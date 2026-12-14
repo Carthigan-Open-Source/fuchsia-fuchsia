@@ -3361,16 +3361,15 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
                 except OSError:
                     pass
             if check_base and change_base:
-                try:
-                    base_anc = subprocess.check_output(
-                        ["git", "-C", workdir, "show", f"{change_base}:{anc_rel}"],
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                    )
-                    if base_anc:
-                        candidates.append(base_anc)
-                except Exception:
-                    pass
+                base_anc = git_show(change_base, anc_rel)
+                if (
+                    not base_anc
+                    and repo_prefix
+                    and pcl.to_repo_path(anc_rel, repo_prefix) is None
+                ):
+                    base_anc = pcl.git_show(workdir, "HEAD", anc_rel)
+                if base_anc:
+                    candidates.append(base_anc)
             for raw_anc in candidates:
                 anc_clean = re.sub(r"#[^\n]*", "", raw_anc)
                 if rel_pat.search(anc_clean) or abs_pat.search(anc_clean):
@@ -3390,9 +3389,18 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
     except OSError:
         return False
     if ignore_changed and change_base:
-        for base_f in git_lines(
-            ["ls-tree", "-r", "--name-only", change_base, "--", f"{pkg_dir}/"]
-        ):
+        pkg_repo_rel = pcl.to_repo_path(pkg_dir, repo_prefix)
+        if pkg_repo_rel is not None:
+            ls_tree_args = ["ls-tree", "-r", "--name-only", change_base]
+            if pkg_repo_rel:
+                ls_tree_args += ["--", f"{pkg_repo_rel}/"]
+            base_tree_files = git_ws_lines(ls_tree_args)
+        else:
+            base_tree_files = pcl.git_lines(
+                workdir,
+                ["ls-tree", "-r", "--name-only", "HEAD", "--", f"{pkg_dir}/"],
+            )
+        for base_f in base_tree_files:
             rel_inside = (
                 base_f[len(pkg_dir) + 1 :]
                 if base_f.startswith(pkg_dir + "/")
@@ -3430,25 +3438,26 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
             for i in range(1, len(p_parts)):
                 rel_p = "../" + "/".join(p_parts[i:])
                 base_terms.extend([f"{rel_p}:", f'{rel_p}"', f"{rel_p}("])
-            grep_cmd = (
-                ["git", "-C", workdir, "grep", "-l", "--fixed-strings"]
-                + [arg for term in base_terms for arg in ("-e", term)]
-                + [change_base, "--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
-            )
-            try:
-                g_out = subprocess.run(
-                    grep_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
+            term_args = [arg for term in base_terms for arg in ("-e", term)]
+            pathspecs = ["--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
+            grep_scans = [(git_root, repo_prefix, change_base)]
+            if repo_prefix and os.path.realpath(git_root) != os.path.realpath(
+                workdir
+            ):
+                grep_scans.append((workdir, "", "HEAD"))
+            for scan_root, scan_pref, scan_ref in grep_scans:
+                grep_args = (
+                    ["grep", "-l", "--fixed-strings"]
+                    + term_args
+                    + [scan_ref]
+                    + pathspecs
                 )
-                for gl in g_out.stdout.splitlines():
+                for gl in pcl.git_lines(scan_root, grep_args):
                     if ":" in gl:
-                        _, rel_hit = gl.split(":", 1)
-                        if rel_hit:
-                            matched.add(os.path.join(workdir, rel_hit))
-            except OSError:
-                pass
+                        _, repo_hit = gl.split(":", 1)
+                        ws_hit = pcl.to_workspace_path(repo_hit, scan_pref)
+                        if ws_hit:
+                            matched.add(os.path.join(workdir, ws_hit))
             file_cache = _rl.build_file_cache(matched, om_sources)
             base_prefix = workdir.rstrip("/") + "/"
             for fpath in sorted(matched):
@@ -3457,14 +3466,13 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
                 rel_p = fpath[len(base_prefix) :]
                 if rel_p not in changed and fpath in file_cache:
                     continue
-                try:
-                    base_raw = subprocess.check_output(
-                        ["git", "-C", workdir, "show", f"{change_base}:{rel_p}"],
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                    )
-                except Exception:
-                    base_raw = ""
+                base_raw = git_show(change_base, rel_p)
+                if (
+                    not base_raw
+                    and repo_prefix
+                    and pcl.to_repo_path(rel_p, repo_prefix) is None
+                ):
+                    base_raw = pcl.git_show(workdir, "HEAD", rel_p)
                 if not base_raw:
                     continue
                 no_c = re.sub(r"#[^\n]*", "", base_raw)

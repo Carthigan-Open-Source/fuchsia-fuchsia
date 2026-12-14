@@ -7,7 +7,6 @@ use crate::mm::memory::MemoryObject;
 use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
     CacheConfig, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink,
     FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FileToken,
@@ -19,6 +18,7 @@ use crate::vfs::{
 use anyhow::{Error, anyhow};
 use ext4_metadata::{Metadata, Node, NodeInfo};
 use fidl_fuchsia_io as fio;
+use fs_args::MountParams;
 use once_cell::sync::OnceCell;
 use starnix_logging::{impossible_error, log_warn, track_stub};
 use starnix_sync::{

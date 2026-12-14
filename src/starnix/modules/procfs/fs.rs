@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use crate::proc_directory::ProcDirectory;
+use fs_args::MountParams;
 use starnix_core::mm::PAGE_SIZE;
 use starnix_core::task::{CurrentTask, Task, TaskContainer};
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNodeInfo, FsStr,
     FsString,

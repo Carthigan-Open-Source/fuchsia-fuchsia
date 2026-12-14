@@ -555,7 +555,7 @@ impl SocketOps for ZxioBackedSocket {
                             "fake NFLOG message on port 80 connect"
                         );
                         let uid = current_task.current_creds().uid;
-                        crate::vfs::socket::send_fake_nflog_message(uid);
+                        crate::vfs::socket::send_fake_nflog_message(current_task.kernel(), uid);
                     }
                 }
             }

@@ -88,70 +88,48 @@ mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
     use crate::resource::ResourcePathError;
-    use assert_matches::assert_matches;
+    use crate::test::assert_parse_err;
     use std::convert::TryFrom as _;
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainScheme),
-            ("fuchsia-pkg:///name#resource", ParseError::CannotContainScheme),
-            ("fuchsia-pkg://name#resource", ParseError::CannotContainScheme),
-            ("//example.org/name#resource", ParseError::HostMustBeEmpty),
-            ("///name#resource", ParseError::AbsolutePathNotSupported),
-            (
-                "nAme#resource",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::InvalidCharacter {
-                    character: 'A',
-                }),
-            ),
-            ("name", ParseError::MissingResource),
-            ("name#", ParseError::InvalidResourcePath(ResourcePathError::PathIsEmpty)),
-            ("#resource", ParseError::MissingName),
-            (".#resource", ParseError::MissingName),
-            ("..#resource", ParseError::MissingName),
-            (
-                "name#resource/",
-                ParseError::InvalidResourcePath(ResourcePathError::PathEndsWithSlash),
-            ),
-            ("/name#resource", ParseError::AbsolutePathNotSupported),
-            (
-                "./name#resource",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::DotSegment),
-            ),
-            ("name#..", ParseError::InvalidResourcePath(ResourcePathError::NameIsDotDot)),
-            (
-                "name#resource%00",
-                ParseError::InvalidResourcePath(ResourcePathError::NameContainsNull),
-            ),
-            ("extra/segment#resource", ParseError::RelativePathCannotSpecifyVariant),
-            ("too/many/segments#resource", ParseError::ExtraPathSegments),
-        ] {
-            assert_matches!(
-                RelativeComponentUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}; expected = {:?}",
-                url, err
-            );
-            assert_matches!(
-                url.parse::<RelativeComponentUrl>(),
-                Err(e) if e == err,
-                "the url {:?}; expected = {:?}",
-                url, err
-            );
-            assert_matches!(
-                RelativeComponentUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}; expected = {:?}",
-                url, err
-            );
-            assert_matches!(
-                serde_json::from_str::<RelativeComponentUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            RelativeComponentUrl,
+            [
+                ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainScheme),
+                ("fuchsia-pkg:///name#resource", ParseError::CannotContainScheme),
+                ("fuchsia-pkg://name#resource", ParseError::CannotContainScheme),
+                ("//example.org/name#resource", ParseError::HostMustBeEmpty),
+                ("///name#resource", ParseError::AbsolutePathNotSupported),
+                (
+                    "nAme#resource",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::InvalidCharacter {
+                        character: 'A',
+                    }),
+                ),
+                ("name", ParseError::MissingResource),
+                ("name#", ParseError::InvalidResourcePath(ResourcePathError::PathIsEmpty)),
+                ("#resource", ParseError::MissingName),
+                (".#resource", ParseError::MissingName),
+                ("..#resource", ParseError::MissingName),
+                (
+                    "name#resource/",
+                    ParseError::InvalidResourcePath(ResourcePathError::PathEndsWithSlash),
+                ),
+                ("/name#resource", ParseError::AbsolutePathNotSupported),
+                (
+                    "./name#resource",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::DotSegment),
+                ),
+                ("name#..", ParseError::InvalidResourcePath(ResourcePathError::NameIsDotDot)),
+                (
+                    "name#resource%00",
+                    ParseError::InvalidResourcePath(ResourcePathError::NameContainsNull),
+                ),
+                ("extra/segment#resource", ParseError::RelativePathCannotSpecifyVariant),
+                ("too/many/segments#resource", ParseError::ExtraPathSegments),
+            ]
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "pl031-rtc-driver",
     srcs = [

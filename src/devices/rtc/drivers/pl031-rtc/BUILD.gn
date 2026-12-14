@@ -64,6 +64,7 @@ fuchsia_cc_driver("pl031-rtc-driver") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/rtc/lib/rtc:rtc_wire",
   ]
+  public = []
 }
 
 fuchsia_driver_component("pl031-rtc") {

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use packet_encoding::{decodable_enum, Decodable, Encodable};
+use packet_encoding::{Decodable, Encodable, decodable_enum};
 
 mod change_path;
 mod get_folder_items;
@@ -17,7 +17,7 @@ pub use self::get_item_attributes::*;
 pub use self::get_total_items::*;
 pub use self::set_addressed_player::*;
 pub use self::set_browsed_player::*;
-use crate::packets::{adjust_byte_size, AdvancedDecodable, Error, PacketResult, PduId, StatusCode};
+use crate::packets::{AdvancedDecodable, Error, PacketResult, PduId, StatusCode, adjust_byte_size};
 
 decodable_enum! {
     pub enum Scope <u8, Error, OutOfRange> {
@@ -48,6 +48,33 @@ impl BrowsePreamble {
 
         Self { pdu_id: general_reject_pdu_id, parameter_length, body }
     }
+
+    /// Validates the browse preamble header without copying the payload and returns
+    /// `(pdu_id, parameter_length)`.
+    fn try_decode_header(buf: &[u8], should_adjust: bool) -> PacketResult<(u8, u16)> {
+        if buf.len() < 3 {
+            return Err(Error::InvalidMessage);
+        }
+
+        let pdu_id = buf[0];
+        let mut parameter_length = u16::from_be_bytes([buf[1], buf[2]]);
+        if should_adjust {
+            parameter_length = adjust_byte_size(parameter_length as usize).map(|v| v as u16)?;
+        }
+
+        if parameter_length as usize != buf.len() - 3 {
+            return Err(Error::InvalidMessage);
+        }
+
+        Ok((pdu_id, parameter_length))
+    }
+
+    /// Validates a browse packet preamble without allocating and returns its raw PDU ID.
+    pub fn decode_pdu_id(buf: &[u8]) -> PacketResult<u8> {
+        Self::try_decode_header(buf, false)
+            .or_else(|_| Self::try_decode_header(buf, true))
+            .map(|(pdu_id, _)| pdu_id)
+    }
 }
 
 impl Decodable for BrowsePreamble {
@@ -68,22 +95,8 @@ impl AdvancedDecodable for BrowsePreamble {
     type Error = Error;
 
     fn try_decode(buf: &[u8], should_adjust: bool) -> Result<(Self, usize), Error> {
-        if buf.len() < 3 {
-            return Err(Error::InvalidMessage);
-        }
-
-        let pdu_id = buf[0];
-        let mut parameter_length = u16::from_be_bytes(buf[1..3].try_into().unwrap());
-        let body = buf[3..].to_vec();
-        if should_adjust {
-            parameter_length = adjust_byte_size(parameter_length as usize).map(|v| v as u16)?;
-        }
-
-        if parameter_length as usize != body.len() {
-            return Err(Error::InvalidMessage);
-        }
-
-        Ok((Self { pdu_id, parameter_length, body }, buf.len()))
+        let (pdu_id, parameter_length) = Self::try_decode_header(buf, should_adjust)?;
+        Ok((Self { pdu_id, parameter_length, body: buf[3..].to_vec() }, buf.len()))
     }
 }
 
@@ -150,5 +163,18 @@ mod tests {
         assert_eq!(avctp.pdu_id, 0x74);
         assert_eq!(avctp.parameter_length, 5);
         assert_eq!(avctp.body, vec![0x01, 0x02, 0x03, 0x04, 0x05]);
+    }
+
+    #[test]
+    fn test_decode_pdu_id() {
+        assert_eq!(
+            BrowsePreamble::decode_pdu_id(&[0x74, 0x00, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05]),
+            Ok(0x74)
+        );
+        // Accepts length adjusted for known 2-byte overcount quirk.
+        assert_eq!(BrowsePreamble::decode_pdu_id(&[0x71, 0x00, 0x04, 0xaa, 0xbb]), Ok(0x71));
+        // Rejects truncated preamble and mismatched length.
+        assert_eq!(BrowsePreamble::decode_pdu_id(&[0x74, 0x00]), Err(Error::InvalidMessage));
+        assert_eq!(BrowsePreamble::decode_pdu_id(&[0x00, 0x01, 0x02]), Err(Error::InvalidMessage));
     }
 }

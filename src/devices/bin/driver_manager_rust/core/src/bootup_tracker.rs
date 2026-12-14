@@ -215,6 +215,16 @@ mod tests {
             Box::new(MockBindManagerBridge)
         }
         fn on_binding_state_changed(&self) {}
+        fn match_parent_specs(&self, _node: &Rc<Node>) -> Vec<fdf::CompositeParent> {
+            Vec::new()
+        }
+        fn node_matches_any_parent_spec(
+            &self,
+            _node: &Rc<Node>,
+            _parent_specs: &[fdf::ParentSpec2],
+        ) -> bool {
+            false
+        }
         async fn request_match_from_driver_index(
             &self,
             _args: fdi::MatchDriverArgs,

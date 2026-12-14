@@ -7,8 +7,9 @@
 #include <fidl/fuchsia.driver.framework/cpp/natural_types.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/wire.h>
 #include <lib/async/cpp/task.h>
-#include <lib/ddk/metadata.h>
 #include <lib/trace/event.h>
+
+#include <cstring>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
@@ -21,40 +22,53 @@ namespace usb_peripheral {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace ffunction = fuchsia_hardware_usb_function;
 
-zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework::Node> parent,
-                                   const std::shared_ptr<fdf::Namespace>& incoming,
-                                   const std::shared_ptr<fdf::OutgoingDirectory>& outgoing) {
+void UsbFunction::AddChild(
+    fidl::Client<fuchsia_driver_framework::Node>& parent,
+    const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
+    const std::optional<fuchsia_boot_metadata::MacAddressMetadata>& mac_address_metadata,
+    const std::optional<fuchsia_boot_metadata::SerialNumberMetadata>& serial_number_metadata,
+    fit::callback<void(zx::result<>)> callback) {
   TRACE_DURATION("usb-peripheral", __func__);
   outgoing_ = outgoing;
   inspect_.Init(peripheral_->inspect_node(), name_, static_cast<uint8_t>(index_));
-  if (child_.is_valid()) {
-    return zx::error(ZX_ERR_ALREADY_BOUND);
+  if (child_.is_valid() || add_child_in_progress_) {
+    callback(zx::error(ZX_ERR_ALREADY_BOUND));
+    return;
   }
 
   {
-    zx::result result =
-        compat_server_.Initialize(incoming, outgoing, std::string{UsbPeripheral::kChildNodeName},
-                                  name_, compat::ForwardMetadata::None(), {});
-    if (result.is_error()) {
-      fdf::error("Failed to initialize compat server: {}", result);
-      return result.take_error();
+    auto& compat_server = compat_server_.emplace();
+    compat_server.Initialize(name_);
+    if (zx_status_t status = compat_server.Serve(dispatcher_, outgoing.get()); status != ZX_OK) {
+      fdf::error("Failed to serve compat server: {}", zx_status_get_string(status));
+      compat_server_.reset();
+      callback(zx::error(status));
+      return;
     }
   }
 
-  auto& mac_address_metadata_server = mac_address_metadata_server_.emplace(name_);
-  if (zx::result result =
-          mac_address_metadata_server.ForwardAndServe(*outgoing, dispatcher_, incoming);
-      result.is_error()) {
-    fdf::error("Failed to forward mac address metadata: {}", result);
-    return result.take_error();
+  if (mac_address_metadata.has_value()) {
+    auto& mac_address_metadata_server = mac_address_metadata_server_.emplace(name_);
+    if (zx::result result =
+            mac_address_metadata_server.Serve(*outgoing, dispatcher_, *mac_address_metadata);
+        result.is_error()) {
+      fdf::error("Failed to serve mac address metadata: {}", result);
+      mac_address_metadata_server_.reset();
+      callback(result.take_error());
+      return;
+    }
   }
 
-  auto& serial_number_metadata_server = serial_number_metadata_server_.emplace(name_);
-  if (zx::result result =
-          serial_number_metadata_server.ForwardAndServe(*outgoing, dispatcher_, incoming);
-      result.is_error()) {
-    fdf::error("Failed to forward serial number metadata: {}", result);
-    return result.take_error();
+  if (serial_number_metadata.has_value()) {
+    auto& serial_number_metadata_server = serial_number_metadata_server_.emplace(name_);
+    if (zx::result result =
+            serial_number_metadata_server.Serve(*outgoing, dispatcher_, *serial_number_metadata);
+        result.is_error()) {
+      fdf::error("Failed to serve serial number metadata: {}", result);
+      serial_number_metadata_server_.reset();
+      callback(result.take_error());
+      return;
+    }
   }
 
   bindings_.set_empty_set_handler([weak_this = weak_from_this()]() {
@@ -81,8 +95,10 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
       name_);
   if (result.is_error()) {
     fdf::error("Failed to add usb-function service: {}", result);
-    return result.take_error();
+    callback(result.take_error());
+    return;
   }
+  usb_function_service_added_ = true;
 
   auto& desc = GetFunctionDescriptor();
 
@@ -99,13 +115,17 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
                          static_cast<uint32_t>(peripheral_->device_desc().id_product)),
   };
 
-  std::vector offers = compat_server_.CreateOffers2();
+  std::vector offers = compat_server_->CreateOffers2();
   offers.push_back(fdf::MakeOffer2<ffunction::UsbFunctionService>(name_));
-  if (std::optional offer = mac_address_metadata_server.CreateOffer(); offer.has_value()) {
-    offers.push_back(std::move(offer.value()));
+  if (mac_address_metadata_server_.has_value()) {
+    if (std::optional offer = mac_address_metadata_server_->CreateOffer(); offer.has_value()) {
+      offers.push_back(std::move(offer.value()));
+    }
   }
-  if (std::optional offer = serial_number_metadata_server.CreateOffer(); offer.has_value()) {
-    offers.push_back(std::move(offer.value()));
+  if (serial_number_metadata_server_.has_value()) {
+    if (std::optional offer = serial_number_metadata_server_->CreateOffer(); offer.has_value()) {
+      offers.push_back(std::move(offer.value()));
+    }
   }
 
   auto bus_info = fuchsia_driver_framework::BusInfo{{
@@ -126,20 +146,34 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
   auto [node_controller_client_end, node_controller_server_end] =
       fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
 
-  fidl::Result add_child_result =
-      fidl::Call(parent)->AddChild({std::move(args), std::move(node_controller_server_end), {}});
+  add_child_in_progress_ = true;
+  parent->AddChild({std::move(args), std::move(node_controller_server_end), {}})
+      .Then([weak_this = weak_from_this(),
+             node_controller_client_end = std::move(node_controller_client_end),
+             callback = std::move(callback)](
+                fidl::Result<fuchsia_driver_framework::Node::AddChild>& add_child_result) mutable {
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          if (add_child_result.is_ok()) {
+            (void)fidl::WireCall(node_controller_client_end)->Remove();
+          }
+          callback(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
 
-  if (add_child_result.is_error()) {
-    fdf::error("Failed to add child: {}", add_child_result.error_value().FormatDescription());
-    return zx::error(add_child_result.error_value().is_framework_error()
-                         ? add_child_result.error_value().framework_error().status()
-                         : ZX_ERR_INTERNAL);
-  }
+        self->add_child_in_progress_ = false;
+        if (add_child_result.is_error()) {
+          fdf::error("Failed to add child: {}", add_child_result.error_value().FormatDescription());
+          callback(zx::error(add_child_result.error_value().is_framework_error()
+                                 ? add_child_result.error_value().framework_error().status()
+                                 : ZX_ERR_INTERNAL));
+          return;
+        }
 
-  child_.Bind(std::move(node_controller_client_end), dispatcher_,
-              std::make_unique<NodeControllerEventHandler>(this));
-
-  return zx::ok();
+        self->child_.Bind(std::move(node_controller_client_end), self->dispatcher_,
+                          std::make_unique<NodeControllerEventHandler>(self.get()));
+        callback(zx::ok());
+      });
 }
 
 UsbFunction::~UsbFunction() {
@@ -157,9 +191,11 @@ UsbFunction::~UsbFunction() {
     // This also ensures teardown synchronization in the parent, keeping the system
     // clean by the time the parent's completion callbacks execute.
     fdf::debug("UsbFunction destructor: cleaning up child {}", name_);
-    if (zx::result result = outgoing_->RemoveService<ffunction::UsbFunctionService>(name_);
-        result.is_error()) {
-      fdf::warn("Failed to remove usb-function service for {}: {}", name_, result);
+    if (usb_function_service_added_) {
+      if (zx::result result = outgoing_->RemoveService<ffunction::UsbFunctionService>(name_);
+          result.is_error()) {
+        fdf::warn("Failed to remove usb-function service for {}: {}", name_, result);
+      }
     }
     if (mac_address_metadata_server_) {
       if (zx::result result = outgoing_->RemoveService(
@@ -357,7 +393,6 @@ void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
     return;
   }
 
-  fidl::Arena arena;
   fdescriptor::wire::UsbEndpointDescriptor fep_desc = {
       .b_endpoint_address = ep_address,
       .bm_attributes = endpoint_configuration.descriptor()->bm_attributes(),
@@ -377,33 +412,20 @@ void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
             htole16(endpoint_configuration.super_speed_companion()->w_bytes_per_interval()),
     };
   }
-  peripheral_->dci()
-      .buffer(arena)
-      ->ConfigureEndpoint(fep_desc, fss_comp_desc)
-      .Then([weak_this = weak_from_this(), ep_address, async_completer = completer.ToAsync()](
-                fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::ConfigureEndpoint>&
-                    result) mutable {
-        if (!result.ok()) {
-          if (!result.is_canceled()) {
-            fdf::error("Failed to send ConfigureEndpoint request: {}", result.status_string());
-          }
-          async_completer.Reply(fit::as_error(result.status()));
-          return;
-        }
+  peripheral_->UsbDciConfigureEndpoint(
+      fep_desc, fss_comp_desc,
+      [weak_this = weak_from_this(),
+       async_completer = completer.ToAsync()](zx_status_t status) mutable {
         std::shared_ptr self = weak_this.lock();
         if (!self) {
           fdf::warn("UsbFunction destroyed while ConfigureEndpoint was pending.");
           async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
           return;
         }
-        if (result->is_error()) {
-          fdf::error("Failed to configure endpoint: {}",
-                     zx_status_get_string(result->error_value()));
-          async_completer.Reply(fit::as_error(result->error_value()));
+        if (status != ZX_OK) {
+          async_completer.Reply(fit::as_error(status));
           return;
         }
-        self->peripheral_->dci_inspect().RecordEvent(
-            std::format("endpoint 0x{:02x} configured", ep_address));
         async_completer.Reply(fit::ok());
       });
 }
@@ -600,8 +622,7 @@ void UsbFunction::CompletePendingUnconfigures(zx_status_t status) {
     if (status != ZX_OK || !function_intf_.is_valid()) {
       pending_config->completer(status != ZX_OK ? status : ZX_ERR_BAD_STATE);
     } else {
-      Configure(static_cast<usb_speed_t>(pending_config->speed),
-                std::move(pending_config->completer));
+      Configure(pending_config->speed, std::move(pending_config->completer));
     }
   }
 }
@@ -761,7 +782,8 @@ void UsbFunction::SendSetConfiguredTrue(fdescriptor::wire::UsbSpeed fspeed,
       });
 }
 
-void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> completer) {
+void UsbFunction::Configure(fdescriptor::UsbSpeed speed,
+                            fit::callback<void(zx_status_t)> completer) {
   TRACE_DURATION("usb-peripheral", __func__);
   if (!function_intf_.is_valid()) {
     fdf::error("Configure failed as the interface is invalid.");
@@ -769,11 +791,10 @@ void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> 
     return;
   }
 
-  fdescriptor::wire::UsbSpeed fspeed = static_cast<fdescriptor::wire::UsbSpeed>(speed);
   switch (state_) {
     case FunctionState::kBound:
     case FunctionState::kUnconfigured:
-      SendSetConfiguredTrue(fspeed, std::move(completer));
+      SendSetConfiguredTrue(speed, std::move(completer));
       return;
     case FunctionState::kConfiguring:
     case FunctionState::kConfigured:
@@ -798,11 +819,11 @@ void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> 
         canceled_configure = std::move(pending_configure_->completer);
       }
       pending_configure_ = PendingConfigure{
-          .speed = fspeed,
+          .speed = speed,
           .completer = std::move(completer),
       };
       if (state_ != FunctionState::kUnconfiguring) {
-        StartUnconfigure(fspeed);
+        StartUnconfigure(speed);
       }
       if (canceled_configure) {
         canceled_configure(ZX_ERR_CANCELED);
@@ -961,39 +982,36 @@ std::optional<std::vector<uint8_t>> UsbFunction::GetEndpointsForInterface(
   }
   std::vector<uint8_t> endpoints;
 
-  const auto* header = reinterpret_cast<const usb_descriptor_header_t*>(descriptors_.data());
-  const auto* end =
-      reinterpret_cast<const usb_descriptor_header_t*>(descriptors_.data() + descriptors_.size());
+  const uint8_t* ptr = descriptors_.data();
+  const uint8_t* end = ptr + descriptors_.size();
 
   std::optional<uint8_t> cur_interface;
   std::optional<uint8_t> cur_alt;
 
-  while (reinterpret_cast<const uint8_t*>(header) + sizeof(usb_descriptor_header_t) <=
-         reinterpret_cast<const uint8_t*>(end)) {
-    if (header->b_length < sizeof(usb_descriptor_header_t) ||
-        reinterpret_cast<const uint8_t*>(header) + header->b_length >
-            reinterpret_cast<const uint8_t*>(end)) {
+  while (ptr + sizeof(usb_descriptor_header_t) <= end) {
+    usb_descriptor_header_t header{};
+    std::memcpy(&header, ptr, sizeof(header));
+    if (header.b_length < sizeof(usb_descriptor_header_t) || ptr + header.b_length > end) {
       break;
     }
-    if (header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-      if (header->b_length >= sizeof(usb_interface_descriptor_t)) {
-        const auto* desc = reinterpret_cast<const usb_interface_descriptor_t*>(header);
-        cur_interface = desc->b_interface_number;
-        cur_alt = desc->b_alternate_setting;
+    if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+      if (header.b_length >= sizeof(usb_interface_info_descriptor_t)) {
+        usb_interface_info_descriptor_t desc{};
+        std::memcpy(&desc, ptr, sizeof(desc));
+        cur_interface = desc.b_interface_number;
+        cur_alt = desc.b_alternate_setting;
       } else {
         cur_interface.reset();
         cur_alt.reset();
       }
-    } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
-      if (cur_interface == interface_num && cur_alt == alt_setting) {
-        if (header->b_length >= sizeof(usb_endpoint_descriptor_t)) {
-          const auto* desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-          endpoints.push_back(desc->b_endpoint_address);
-        }
-      }
+    } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint &&
+               cur_interface == interface_num && cur_alt == alt_setting &&
+               header.b_length >= sizeof(usb_endpoint_info_descriptor_t)) {
+      usb_endpoint_info_descriptor_t desc{};
+      std::memcpy(&desc, ptr, sizeof(desc));
+      endpoints.push_back(desc.b_endpoint_address);
     }
-    header = reinterpret_cast<const usb_descriptor_header_t*>(
-        reinterpret_cast<const uint8_t*>(header) + header->b_length);
+    ptr += header.b_length;
   }
 
   return endpoints;

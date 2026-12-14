@@ -3,11 +3,10 @@
 // found in the LICENSE file.
 
 use crate::ptrace::{PtraceEventData, PtraceOptions, StopState};
-use crate::signals::SignalInfo;
-use crate::signals::syscalls::WaitingOptions;
+use crate::signals::{SignalInfo, WaitingOptions};
 use crate::task::{
-    Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, WaitQueue, ZombieNotification,
-    ZombieProcess,
+    Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, WaitQueue, WaitResult,
+    ZombieNotification, ZombieProcess,
 };
 use starnix_types::ownership::{OwnedRef, Releasable};
 use starnix_uapi::error;
@@ -245,8 +244,18 @@ impl TracedZombie {
     }
 
     fn detach(self, pids: &mut PidTableGuard<'_>) -> Option<ZombieNotification> {
+        // The tracer has reaped or detached from this ptrace zombie, so clear its ptrace state
+        // to stop reporting the former tracer (e.g. `TracerPid` in `/proc/<pid>/status`).
+        self.artificial_zombie.task.write().clear_ptrace();
         self.artificial_zombie.release(pids);
         self.notification
+    }
+
+    fn discard(self, pids: &mut PidTableGuard<'_>) {
+        self.artificial_zombie.release(pids);
+        if let Some(notification) = self.notification {
+            notification.discard(pids);
+        }
     }
 }
 
@@ -290,6 +299,14 @@ impl ZombiePtracees {
         tid: &Pid,
     ) -> Option<ZombieNotification> {
         self.zombies.remove(tid).and_then(|traced_zombie| traced_zombie.detach(pids))
+    }
+
+    /// Discards the zombie ptracee entry for `tid` without clearing its ptrace state (used when
+    /// the tracer is also the parent and will reap the canonical zombie instead).
+    pub fn discard(&mut self, pids: &mut PidTableGuard<'_>, tid: &Pid) {
+        if let Some(traced_zombie) = self.zombies.remove(tid) {
+            traced_zombie.discard(pids);
+        }
     }
 
     /// Detaches from every zombie tracee.
@@ -360,39 +377,28 @@ impl ZombiePtracees {
         self.zombies.contains_key(tid)
     }
 
-    /// Returns a zombie matching the given selector and options, and
-    /// (optionally) a thread group to notify after the caller has consumed that
-    /// zombie.
+    /// Returns the wait result for a zombie matching the given selector and options, and
+    /// (when reaping) any deferred parent notification to deliver after releasing the tracer's
+    /// thread group lock.
     pub fn get_waitable_entry(
         &mut self,
+        pids: &mut PidTableGuard<'_>,
         selector: &ProcessSelector,
         options: &WaitingOptions,
-    ) -> Option<(ZombieProcess, Option<(Weak<ThreadGroup>, OwnedRef<ZombieProcess>)>)> {
+    ) -> Option<(WaitResult, Option<ZombieNotification>)> {
         // Look for the last zombie in the map that matches process
         // selector and waiting options.
-        let Some((t, found_zombie)) = self
-            .zombies
-            .iter()
-            .map(|(t, z)| (t.clone(), &z.artificial_zombie))
-            .rfind(|(_, zombie)| zombie.matches_selector_and_waiting_option(selector, options))
-        else {
-            return None;
-        };
-
-        let result;
-        if !options.keep_waitable_state {
-            // Maybe notify child waiters.
-            result = self.zombies.remove(&t).map(|traced_zombie| {
-                (
-                    traced_zombie.artificial_zombie,
-                    traced_zombie.notification.map(|n| (n.recipient, n.zombie)),
-                )
-            });
-        } else {
-            result = Some((found_zombie.as_artificial(), None));
+        let (t, traced_zombie) = self.zombies.iter().rfind(|(_, z)| {
+            z.artificial_zombie.matches_selector_and_waiting_option(selector, options)
+        })?;
+        let wait_result = traced_zombie.artificial_zombie.to_wait_result();
+        if options.keep_waitable_state {
+            return Some((wait_result, None));
         }
 
-        result
+        let t = t.clone();
+        let traced_zombie = self.zombies.remove(&t)?;
+        Some((wait_result, traced_zombie.detach(pids)))
     }
 }
 

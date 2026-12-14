@@ -83,6 +83,7 @@ fuchsia_cc_driver("aml-cpu-legacy-driver") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
@@ -90,6 +91,7 @@ fuchsia_cc_driver("aml-cpu-legacy-driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("aml-cpu-legacy-component") {
@@ -120,13 +122,16 @@ cc_test_executable("aml-cpu-legacy-test-bin") {
     "//sdk/lib/driver/fake-mmio-reg/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/fidl",
     "//sdk/lib/inspect/testing/cpp:zxtest",
     "//src/devices/lib/amlogic",
     "//src/devices/testing/mock-ddk",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/mock-function",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zircon-internal",
@@ -135,6 +140,7 @@ cc_test_executable("aml-cpu-legacy-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("aml-cpu-legacy-test") {

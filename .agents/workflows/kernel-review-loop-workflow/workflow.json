@@ -50,7 +50,7 @@
                     "deep",
                     "standard"
                 ],
-                "default": "deep",
+                "default": "standard",
                 "description": "Step 4a upstream Fuchsia /review effort level."
             },
             "coder_type": {

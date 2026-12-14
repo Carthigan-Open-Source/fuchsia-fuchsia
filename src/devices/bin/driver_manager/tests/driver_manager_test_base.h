@@ -31,14 +31,13 @@ class TestNodeManagerBase : public driver_manager::NodeManager {
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
+      std::vector<fuchsia_power_broker::LevelDependency> deps,
       driver_manager::Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb) override {
-    cb(zx::ok(false));
+      fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)> cb)
+      override {
+    cb(zx::ok(std::nullopt));
   }
 
   bool SuspendEnabled() override { return false; }

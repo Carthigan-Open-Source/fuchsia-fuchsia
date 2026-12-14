@@ -17,13 +17,6 @@ group("archivist-for-embedding-bundle") {
   deps = [ ":archivist-for-embedding-component" ]
 }
 
-# Retained for GN assembly / bootfs image building until bootfs libvfs
-# consumers flip to Bazel together (https://fxbug.dev/583936559).
-fuchsia_package("package") {
-  package_name = "archivist"
-  deps = [ ":component" ]
-}
-
 fuchsia_package("archivist-for-embedding") {
   visibility = [
     "//bundles/buildbot/*",
@@ -73,10 +66,7 @@ fuchsia_fuzzer_package("archivist-fuzzers") {
 
 group("archivist") {
   testonly = true
-  deps = [
-    ":package",
-    ":tests",
-  ]
+  deps = [ ":tests" ]
 }
 
 group("tests") {

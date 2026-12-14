@@ -1749,6 +1749,120 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         sysroot_flags = [t for t in remote_command if t.startswith("--sysroot")]
         self.assertEqual(sysroot_flags, [f"--sysroot={explicit_sysroot}"])
 
+    def test_filtered_outputs_for_comparison_link_depfile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exec_root = Path(td) / "my workspace"
+            working_dir = exec_root / "out" / "default"
+            working_dir.mkdir(parents=True)
+            scrt1 = working_dir / "gen/zircon/public/sysroot/lib/Scrt1.o"
+            scrt1.parent.mkdir(parents=True)
+            scrt1.write_bytes(b"scrt1")
+            libcxx = working_dir / "lib/libc++.a"
+            libcxx.parent.mkdir(parents=True)
+            libcxx.write_bytes(b"libcxx")
+            spaced = working_dir / "lib/with space/a$b#1.o"
+            spaced.parent.mkdir(parents=True)
+            spaced.write_bytes(b"spaced")
+            # Verify ephemeral `.rcgu.o` files are filtered even when present on disk.
+            existing_rcgu = working_dir / "exe.unstripped" / "foo.0.rcgu.o"
+            existing_rcgu.parent.mkdir(parents=True, exist_ok=True)
+            existing_rcgu.write_bytes(b"ephemeral")
+
+            compiler = Path("../tools/bin/rustc")
+            source = Path("../foo/src/lib.rs")
+            rlib = Path("obj/foo.rlib")
+            command = _strs(
+                [
+                    compiler,
+                    source,
+                    "-o",
+                    rlib,
+                    "-Clink-arg=--dependency-file=foo.link.d",
+                ]
+            )
+            r = rustc_remote_wrapper.RustRemoteAction(
+                ["--canonicalize_working_dir=true", "--", *command],
+                env={},
+                exec_root=exec_root,
+                working_dir=working_dir,
+                auto_reproxy=False,
+            )
+            mocks = self.generate_prepare_mocks(
+                source_files_path_contents=[source],
+                compiler_shlibs=[Path("fake/lib/librustc.so")],
+            )
+            with contextlib.ExitStack() as stack:
+                for m in mocks:
+                    stack.enter_context(m)
+                prepare_status = r.prepare()
+            self.assertEqual(prepare_status, 0)
+
+            action = r.remote_action
+            local_dep = working_dir / "foo.link.d"
+            remote_dep = working_dir / "foo.link.d.remote"
+            local_filtered = working_dir / "foo.link.d.local_filtered"
+            remote_filtered = working_dir / "foo.link.d.remote_filtered"
+            escaped_scrt1 = str(scrt1).replace(" ", "\\ ")
+            local_dep.write_text(
+                f"exe.unstripped/foo: \\\n"
+                f" {escaped_scrt1} \\\n"
+                f" ../../out/default/lib/libc++.a \\\n"
+                f" lib/with\\ space/a$$b\\#1.o \\\n"
+                f" /tmp/user@host:1/rustcAAAAAA/list \\\n"
+                f" /tmp/dir\\ with\\ space/foo.rcgu.o\n\n"
+                f"{escaped_scrt1}:\n"
+                f"/tmp/user@host:1/rustcAAAAAA/list:\n"
+            )
+            remote_dep.write_text(
+                f"{action.remote_working_dir}/exe.unstripped/foo: \\\n"
+                f" {action.remote_working_dir}/gen/zircon/public/sysroot/lib/Scrt1.o \\\n"
+                f" ../../set_by_reclient/a/lib/libc++.a \\\n"
+                f" {action.remote_working_dir}/lib/with\\ space/a$$b\\#1.o \\\n"
+                f" /tmp/rustcBBBBBB/list \\\n"
+                f" exe.unstripped/foo.0.rcgu.o\n"
+            )
+            self.assertTrue(
+                action._filtered_outputs_for_comparison(
+                    local_dep, local_filtered, remote_dep, remote_filtered
+                )
+            )
+            self.assertEqual(
+                local_filtered.read_text(),
+                remote_filtered.read_text(),
+            )
+            self.assertEqual(
+                local_filtered.read_text(),
+                "exe.unstripped/foo: gen/zircon/public/sysroot/lib/Scrt1.o "
+                "lib/libc++.a lib/with\\ space/a$$b\\#1.o\n",
+            )
+
+            # Also verify working-dir-relative paths (including `..` segments,
+            # matching RemoteAction._compare_against_local()) and that a
+            # non-link_depfile `.d` file falls through.
+            with contextlib.chdir(working_dir):
+                rel_local_filtered = Path("foo.link.d.rel_local_filtered")
+                rel_remote_filtered = Path("foo.link.d.rel_remote_filtered")
+                self.assertTrue(
+                    r._filtered_outputs_for_comparison(
+                        Path("exe.unstripped/../foo.link.d"),
+                        rel_local_filtered,
+                        Path("foo.link.d.remote"),
+                        rel_remote_filtered,
+                    )
+                )
+                self.assertEqual(
+                    rel_local_filtered.read_text(),
+                    rel_remote_filtered.read_text(),
+                )
+                self.assertFalse(
+                    r._filtered_outputs_for_comparison(
+                        Path("foo.d"),
+                        Path("foo.d.local_filtered"),
+                        Path("foo.d.remote"),
+                        Path("foo.d.remote_filtered"),
+                    )
+                )
+
 
 class MainTests(unittest.TestCase):
     def test_help_implicit(self) -> None:

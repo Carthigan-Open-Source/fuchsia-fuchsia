@@ -199,31 +199,28 @@ class SocketDevice : public Device, public fidl::WireServer<vsock::Device> {
     void ProcessDescriptors(F func) {
       ring().IrqRingUpdate([this, &func](vring_used_elem* used_elem) {
         uint16_t id = static_cast<uint16_t>(used_elem->id);
-        if (id >= active_heads_.size() || !active_heads_[id]) {
+        if (id >= tx_entries_.size() || !tx_entries_[id].active) {
           fdf::error("Unexpected descriptor index {} in used ring", id);
           return;
         }
-        active_heads_[id] = false;
+        const TxEntry entry = tx_entries_[id];
+        tx_entries_[id] = {};
 
-        uint16_t desc_count = 0;
-        uint64_t payload_addr = 0;
-        const Ring::FreeChainResult free_result =
-            ring().FreeDescChain(id, [&desc_count, &payload_addr](const vring_desc& desc) {
-              if (desc_count == 1) {
-                payload_addr = desc.addr;
-              }
-              ++desc_count;
-            });
-        if (free_result.chain_valid && desc_count == 2) {
-          ConnectionKey key = *reinterpret_cast<ConnectionKey*>(
-              GetRawDesc(id, sizeof(ConnectionKey), sizeof(virtio_vsock_hdr_t)));
-          func(key, payload_addr);
+        const bool freed = ring().FreeDescChain(id);
+        if (freed && entry.is_indirect) {
+          func(entry.key, entry.payload_addr);
         }
       });
     }
 
    private:
-    std::vector<bool> active_heads_;
+    struct TxEntry {
+      bool active = false;
+      bool is_indirect = false;
+      ConnectionKey key = ConnectionKey(0, 0, 0);
+      uint64_t payload_addr = 0;
+    };
+    std::vector<TxEntry> tx_entries_;
   };
 
   // A Connection may get placed in three different containers. A hash table

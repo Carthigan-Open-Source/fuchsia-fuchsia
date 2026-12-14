@@ -12,6 +12,10 @@ group("hermetic_tests") {
 
 # [START example]
 test("driver_test_realm_example_hermetic_cpp") {
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   sources = [ "test.cc" ]
   deps = [
     "//examples/drivers/driver_test_realm/sample_driver:fuchsia.hardware.sample_cpp",
@@ -21,10 +25,16 @@ test("driver_test_realm_example_hermetic_cpp") {
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//zircon/system/ulib/fbl",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
 }
 
 fuchsia_unittest_package("package") {

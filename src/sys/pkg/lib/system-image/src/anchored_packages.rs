@@ -95,9 +95,9 @@ fn parse_json(contents: &[u8]) -> Result<AnchoredPackageMap, AnchoredPackagesErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_hash::Hash;
     use fuchsia_url::fuchsia_pkg::{AbsolutePackageUrl, UnpinnedAbsolutePackageUrl};
+    use std::assert_matches;
     use std::str::FromStr;
 
     fn populated_anchored_packages() -> (AnchoredPackages, &'static str) {

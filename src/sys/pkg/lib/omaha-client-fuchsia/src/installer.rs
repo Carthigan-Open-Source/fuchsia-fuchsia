@@ -453,7 +453,6 @@ pub fn is_update_urgent(update_check: &UpdateCheck) -> bool {
 mod tests {
     use super::*;
     use crate::app_set::{AppIdSource, AppMetadata};
-    use assert_matches::assert_matches;
     use fidl_fuchsia_pkg::{CupRequest, CupRequestStream};
     use fidl_fuchsia_update_installer::{
         FailPrepareData, InstallationProgress, InstallerRequest, InstallerRequestStream,
@@ -464,6 +463,7 @@ mod tests {
     use futures::future::BoxFuture;
     use omaha_client::protocol::response::{App, Manifest, Package, Packages};
     use serde_json::Map;
+    use std::assert_matches;
     use std::sync::Arc;
     use std::task::Poll;
 

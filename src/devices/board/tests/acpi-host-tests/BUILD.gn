@@ -10,10 +10,12 @@ if (is_linux) {
   executable("acpi-host-test-bin") {
     testonly = true
     deps = [
+      "//sdk/lib/fit",
       "//src/devices/board/lib/acpi:host-acpi",
       "//src/devices/testing/no_ddk",
       "//third_party/acpica",
       "//third_party/googletest:gtest",
+      "//zircon/system/public",
     ]
 
     sources = [

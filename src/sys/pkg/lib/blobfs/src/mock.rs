@@ -8,7 +8,7 @@ use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fuchsia_hash::Hash;
 use futures::StreamExt as _;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::convert::TryInto as _;
 
 /// A testing server implementation of /blob.
@@ -111,48 +111,52 @@ impl Mock {
         }
     }
 
-    /// Consume N directory requests, verifying they are intended to determine whether the blobs
-    /// specified `readable` and `missing` are readable or not using `GetVmo`, responding to the
-    /// check based on which collection the hash is in.
+    /// Consume `BlobCreator.NeedsOverwrite` requests for each hash in `expected` in any order,
+    /// responding to each with its mapped result.
     ///
     /// # Panics
     ///
-    /// Panics on error or assertion violation (unexpected requests, request for unspecified blob)
-    pub async fn expect_readable_missing_checks(&mut self, readable: &[Hash], missing: &[Hash]) {
-        let mut readable = readable.iter().copied().collect::<HashSet<_>>();
-        let mut missing = missing.iter().copied().collect::<HashSet<_>>();
+    /// Panics if `expected` contains duplicate hashes, on error, or on assertion violation
+    /// (unexpected requests, request for unspecified blob).
+    pub async fn expect_needs_overwrite_checks(
+        &mut self,
+        expected: impl IntoIterator<Item = (Hash, Result<bool, zx::Status>)>,
+    ) {
+        let mut expected_map = HashMap::new();
+        for (hash, res) in expected {
+            assert!(expected_map.insert(hash, res).is_none(), "duplicate expected hash: {hash}");
+        }
 
-        while !(readable.is_empty() && missing.is_empty()) {
+        while !expected_map.is_empty() {
             match self.creator_stream.next().await {
                 Some(Ok(ffxfs::BlobCreatorRequest::NeedsOverwrite { blob_hash, responder })) => {
                     let hash = Hash::from(blob_hash);
-                    if readable.remove(&hash) {
-                        let () = responder.send(Ok(false)).unwrap();
-                    } else if missing.remove(&hash) {
-                        let () = responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap();
-                    } else {
-                        panic!("Unexpected blob existance check for {hash}");
-                    }
+                    let res = expected_map
+                        .remove(&hash)
+                        .unwrap_or_else(|| panic!("unexpected NeedsOverwrite check for {hash}"));
+                    let () = responder.send(res.map_err(zx::Status::into_raw)).unwrap();
                 }
                 other => panic!("unexpected request: {other:?}"),
             }
         }
     }
 
-    /// Expects and handles a call to [`Client::filter_to_missing_blobs`].
-    /// Verifies the call intends to determine whether the blobs specified in `readable` and
-    /// `missing` are readable or not, responding to the check based on which collection the hash is
-    /// in.
+    /// Consume N `BlobCreator.NeedsOverwrite` requests, verifying they are intended to determine
+    /// whether the blobs specified in `readable` and `missing` are present and up to date,
+    /// responding based on which collection each hash is in.
     ///
     /// # Panics
     ///
     /// Panics on error or assertion violation (unexpected requests, request for unspecified blob)
-    pub async fn expect_filter_to_missing_blobs_with_readable_missing_ids(
-        &mut self,
-        readable: &[Hash],
-        missing: &[Hash],
-    ) {
-        self.expect_readable_missing_checks(readable, missing).await;
+    pub async fn expect_readable_missing_checks(&mut self, readable: &[Hash], missing: &[Hash]) {
+        self.expect_needs_overwrite_checks(
+            readable
+                .iter()
+                .copied()
+                .map(|hash| (hash, Ok(false)))
+                .chain(missing.iter().copied().map(|hash| (hash, Err(zx::Status::NOT_FOUND)))),
+        )
+        .await;
     }
 
     /// Asserts that the request stream closes without any further requests.

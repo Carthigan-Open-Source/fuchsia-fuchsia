@@ -274,8 +274,7 @@ pub fn sys_bind(
                     socket,
                 )?;
             } else {
-                let mode = file.node().info().mode;
-                let mode = current_task.fs().apply_umask(mode).with_type(FileMode::IFSOCK);
+                let mode = file.node().info().mode.with_type(FileMode::IFSOCK);
                 let (parent, basename) = current_task.lookup_parent_at(
                     &mut LookupContext::default(),
                     FdNumber::AT_FDCWD,

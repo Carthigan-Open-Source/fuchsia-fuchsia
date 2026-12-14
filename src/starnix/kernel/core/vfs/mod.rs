@@ -28,7 +28,6 @@ pub mod aio;
 pub mod buffers;
 pub mod eventfd;
 pub mod file_server;
-pub mod fs_args;
 pub mod fs_node_cache;
 pub mod fs_registry;
 pub mod fsverity;
@@ -56,7 +55,9 @@ pub use file_system::*;
 pub use file_write_guard::*;
 pub use fs_context::*;
 pub use fs_node::*;
-pub use fs_node_posix_acl::{PosixAclCachePolicy, PosixAclKind, PosixAclSetOp};
+pub use fs_node_posix_acl::{
+    PosixAclCachePolicy, PosixAclKind, PosixAclOwnerAuth, PosixAclSetOp, PosixAclSgidAuth,
+};
 pub use memory_directory::*;
 pub use memory_regular::*;
 pub use namespace::*;

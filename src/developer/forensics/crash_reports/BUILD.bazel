@@ -57,12 +57,82 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "crash_reporter",
+    srcs = [
+        "crash_reporter.cc",
+        "product_quotas.cc",
+    ],
+    hdrs = [
+        "crash_reporter.h",
+        "product_quotas.h",
+    ],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils/cobalt",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":crash_register",
+        ":crash_reporter_internal",
+        ":crash_server",
+        ":filing_result",
+        ":log_tags",
+        ":product",
+        ":queue",
+        ":report_id",
+        ":report_util",
+        ":reporting_policy_watcher",
+        ":snapshot_collector",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:utc_clock_ready_watcher",
+        "//src/developer/forensics/utils:utc_time_provider",
+        "//src/lib/timekeeper",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "crash_reporter_internal",
     hdrs = ["crash_reporter_internal.h"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
         "//sdk/lib/fit",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_server",
+    srcs = ["crash_server.cc"],
+    hdrs = ["crash_server.h"],
+    implementation_deps = [
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/utils:sized_data",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":log_tags",
+        ":report",
+        ":sized_data_reader",
+        ":snapshot",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//third_party/crashpad:net",
+        "//third_party/mini_chromium:base",
     ],
     alwayslink = True,
 )
@@ -126,6 +196,32 @@ fx_cc_library(
     hdrs = ["program_shortname.h"],
     implementation_deps = ["//sdk/lib/syslog/cpp"],
     visibility = ["//src/developer/forensics:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "queue",
+    srcs = ["queue.cc"],
+    hdrs = ["queue.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":crash_server",
+        ":filing_result",
+        ":log_tags",
+        ":report",
+        ":report_id",
+        ":reporting_policy_watcher",
+        ":store",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+    ],
     alwayslink = True,
 )
 
@@ -235,6 +331,34 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
         "//src/developer/forensics/feedback/annotations",
         "//src/developer/forensics/utils:sized_data",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "snapshot_collector",
+    srcs = ["snapshot_collector.cc"],
+    hdrs = ["snapshot_collector.h"],
+    implementation_deps = [
+        ":errors",
+        ":report_util",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/uuid",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotation_map",
+        ":constants",
+        ":queue",
+        ":store",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/feedback_data:data_provider",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/timekeeper",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )

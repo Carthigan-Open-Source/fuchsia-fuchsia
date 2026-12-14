@@ -55,6 +55,8 @@ library_headers("pci-protocol-fake-headers") {
       "//zircon/system/ulib/zx",
     ]
   }
+  check_includes = false
+  check_includes_strict = false
 }
 
 source_set("pci-protocol-fake") {
@@ -64,7 +66,11 @@ source_set("pci-protocol-fake") {
     "protocol/internal.cc",
   ]
   if (is_fuchsia) {
-    deps = [ "//sdk/lib/stdcompat" ]
+    deps = [
+      "//sdk/lib/stdcompat",
+      "//zircon/system/public",
+      "//zircon/system/ulib/sync",
+    ]
   } else {
     deps = []
   }
@@ -77,12 +83,15 @@ if (is_fuchsia) {
     configs += [ "//build/config:Wno-conversion" ]
     deps = [
       ":pci-protocol-fake",
+      "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/driver/mmio/cpp",
       "//sdk/lib/driver/pci/cpp",
+      "//sdk/lib/fit",
       "//zircon/system/public",
+      "//zircon/system/ulib/sync",
       "//zircon/system/ulib/zxtest",
     ]
     testonly = true

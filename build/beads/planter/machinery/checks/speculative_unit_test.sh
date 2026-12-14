@@ -45,7 +45,14 @@ target_dirs = list(
     )
 )
 if pcl is not None:
-    target_dirs = pcl.with_overlaid_target_dirs(target_dirs)
+    target_dirs = pcl.with_overlaid_target_dirs(
+        pcl.parse_target_dirs(sys.argv[3], workdir)
+    )
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=target_dirs or None
+    )
+else:
+    git_root, repo_prefix = workdir, ""
 base = sys.argv[4]
 
 RUST_CRATE_RULES = {
@@ -145,12 +152,12 @@ def resolve_base_ref():
     )
     try:
         head_sha = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", "--verify", "HEAD"],
+            ["git", "-C", git_root, "rev-parse", "--verify", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
         base_sha = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", "--verify", f"{eff_base}^{{commit}}"],
+            ["git", "-C", git_root, "rev-parse", "--verify", f"{eff_base}^{{commit}}"],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
@@ -159,12 +166,12 @@ def resolve_base_ref():
     if head_sha and head_sha == base_sha:
         try:
             head_subj = subprocess.check_output(
-                ["git", "-C", workdir, "log", "-1", "--format=%s", "HEAD"],
+                ["git", "-C", git_root, "log", "-1", "--format=%s", "HEAD"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             ).strip()
             head_files = subprocess.check_output(
-                ["git", "-C", workdir, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                ["git", "-C", git_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             ).splitlines()
@@ -195,8 +202,8 @@ def discover_candidate_dirs():
     else:
         changed = []
         for cmd in (
-            ["git", "-C", workdir, "diff", "--name-only", BASE_REF],
-            ["git", "-C", workdir, "ls-files", "--others", "--exclude-standard"],
+            ["git", "-C", git_root, "diff", "--name-only", BASE_REF],
+            ["git", "-C", git_root, "ls-files", "--others", "--exclude-standard"],
         ):
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode == 0:
@@ -223,16 +230,25 @@ def discover_candidate_dirs():
 
 
 def git_show_at_base(path, fallback_refs=()):
+    if pcl is not None and repo_prefix and pcl.to_repo_path(path, repo_prefix) is None:
+        return pcl.git_show(workdir, "HEAD", path, default=None)
     for ref in dict.fromkeys([BASE_REF, *fallback_refs]):
         if not ref:
             continue
-        r = subprocess.run(
-            ["git", "-C", workdir, "show", f"{ref}:{path}"],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode == 0:
-            return r.stdout
+        if pcl is not None:
+            cand = pcl.git_show(
+                git_root, ref, path, repo_prefix=repo_prefix, default=None
+            )
+            if cand is not None:
+                return cand
+        else:
+            r = subprocess.run(
+                ["git", "-C", git_root, "show", f"{ref}:{path}"],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode == 0:
+                return r.stdout
     return None
 
 
@@ -405,31 +421,41 @@ def is_gn_unit_test_wired(d, no_comments, name):
     test_target = f"{name}_test"
     gn_rel = f"{d}/BUILD.gn"
     sec_gn_rel = f"build/secondary/{gn_rel}"
-    try:
-        res = subprocess.run(
-            [
-                "git",
-                "-C",
-                workdir,
-                "grep",
-                "-l",
-                "-F",
-                test_target,
-                "--",
-                ":(glob)**/BUILD.gn",
-                ":(glob)**/*.gni",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+    grep_args = [
+        "-l",
+        "-F",
+        test_target,
+        "--",
+        ":(glob)**/BUILD.gn",
+        ":(glob)**/*.gni",
+    ]
+    if pcl is not None:
         cand_files = [
-            p.strip()
-            for p in res.stdout.splitlines()
-            if p.strip() and p.strip() not in (gn_rel, sec_gn_rel)
+            p
+            for p in pcl.git_grep_ws_files(
+                workdir,
+                grep_args,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+                timeout=10,
+            )
+            if p not in (gn_rel, sec_gn_rel)
         ]
-    except Exception:
-        cand_files = []
+    else:
+        try:
+            res = subprocess.run(
+                ["git", "-C", git_root, "grep"] + grep_args,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            cand_files = [
+                p.strip()
+                for p in res.stdout.splitlines()
+                if p.strip() and p.strip() not in (gn_rel, sec_gn_rel)
+            ]
+        except Exception:
+            cand_files = []
     base_name = os.path.basename(d)
     ref_re = re.compile(
         r'(?://' + re.escape(d) + r"|" + re.escape(base_name) + r"):" + re.escape(test_target) + r'\b'

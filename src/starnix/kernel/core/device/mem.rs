@@ -322,13 +322,10 @@ impl FileOps for DevKmsg {
         _file: &FileObject,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        let mut events = FdEvents::empty();
-        if let Some(subscription) = self.0.as_ref() {
-            if subscription.lock().available()? > 0 {
-                events |= FdEvents::POLLIN;
-            }
-        }
-        Ok(events)
+        Ok(self
+            .0
+            .as_ref()
+            .map_or(FdEvents::empty(), |subscription| subscription.lock().peek_events()))
     }
 
     fn read(
@@ -502,6 +499,52 @@ mod tests {
             assert_eq!(child_mm.read_memory_to_array::<4>(addr).unwrap(), [0xaa; 4]);
             assert_eq!(child_mm.read_memory_to_array::<4>(page1).unwrap(), [0; 4]);
             assert_eq!(mm.read_memory_to_array::<4>(page1).unwrap(), [0xbb; 4]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dev_kmsg_epoll_reports_pollin_on_buffered_error() {
+        use crate::task::syslog::test_support::{MockArchiveAccessor, MockSnapshotBatch};
+        use crate::vfs::EpollFileObject;
+        use crate::vfs::buffers::VecOutputBuffer;
+        use starnix_uapi::vfs::EpollEvent;
+
+        spawn_kernel_and_run(async |current_task| {
+            let _mock = MockArchiveAccessor::install_batches(
+                &current_task.kernel().syslog,
+                (0..16)
+                    .map(|_| {
+                        MockSnapshotBatch::ReaderError(fidl_fuchsia_diagnostics::ReaderError::Io)
+                    })
+                    .collect(),
+            );
+            let subscription =
+                Syslog::snapshot_then_subscribe(current_task.kernel()).expect("subscribe");
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(DevKmsg(Some(subscription.into()))),
+                OpenFlags::RDONLY | OpenFlags::NONBLOCK,
+                "[fuchsia:kmsg]",
+            );
+            let epoll_file = EpollFileObject::new_file(current_task);
+            let epoll = epoll_file.downcast_file::<EpollFileObject>().expect("epoll");
+            epoll
+                .add(current_task, &file, &epoll_file, EpollEvent::new(FdEvents::POLLIN, 1))
+                .expect("epoll_ctl ADD");
+
+            let events = epoll
+                .wait(
+                    current_task,
+                    1,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
+                )
+                .expect("epoll_wait");
+            assert_eq!(events.len(), 1);
+            assert!(events[0].events().contains(FdEvents::POLLIN));
+
+            let mut buf = VecOutputBuffer::new(1024);
+            assert_eq!(file.read(current_task, &mut buf), error!(EIO));
         })
         .await;
     }

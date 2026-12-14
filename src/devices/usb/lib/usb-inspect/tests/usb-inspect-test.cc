@@ -67,14 +67,24 @@ TEST_F(UsbInspectTest, TestEndpointInspect) {
   EXPECT_EQ(3u, history_node->children().size());
 }
 
+TEST_F(UsbInspectTest, TestSpeedToString) {
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kUndefined), "undefined");
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kFull), "full");
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kLow), "low");
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kHigh), "high");
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kSuper), "super");
+  EXPECT_STREQ(SpeedToString(fdescriptor::UsbSpeed::kEnhancedSuper), "enhanced_super");
+  EXPECT_STREQ(SpeedToString(static_cast<fdescriptor::UsbSpeed>(0xFF)), "undefined");
+}
+
 TEST_F(UsbInspectTest, TestDciInspect) {
   inspect::Inspector inspector;
   DciInspect dci;
 
   dci.Init(inspector.GetRoot(), "dci_test");
   dci.UpdateState("kPeripheralReady");
-  dci.UpdateConnectionStatus(true, USB_SPEED_SUPER);
-  dci.UpdateSpeed(USB_SPEED_HIGH);
+  dci.UpdateConnectionStatus(true, fdescriptor::UsbSpeed::kSuper);
+  dci.UpdateSpeed(fdescriptor::UsbSpeed::kHigh);
   dci.UpdateUsbMode(UsbMode::kPeripheral);
 
   dci.RecordSetConfiguration(1);
@@ -296,7 +306,7 @@ TEST_F(UsbInspectTest, TestTruncatedDescriptors) {
   func.UpdateConfiguration(1, true);
 
   // Provide a truncated interface descriptor (b_length is smaller than
-  // sizeof(usb_interface_descriptor_t))
+  // sizeof(usb_interface_info_descriptor_t))
   std::vector<uint8_t> truncated = {
       4,
       fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
@@ -320,29 +330,27 @@ TEST_F(UsbInspectTest, TestInspectMalformedSsCompanionWithoutEp) {
   func.Init(inspector.GetRoot(), "function_test", 1);
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_ss_ep_comp_descriptor_t ss_comp;
+    usb_interface_info_descriptor_t intf;
+    usb_ss_ep_comp_descriptor_info_t ss_comp;
   } __PACKED malformed = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 8,
-              .b_interface_sub_class = 6,
-              .b_interface_protocol = 80,
-              .i_interface = 0,
-          },
-      .ss_comp =
-          {
-              .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-              .b_max_burst = 0,
-              .bm_attributes = 0,
-              .w_bytes_per_interval = 0,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 8,
+          .b_interface_sub_class = 6,
+          .b_interface_protocol = 80,
+          .i_interface = 0,
+      },
+      .ss_comp = {
+          .b_length = sizeof(usb_ss_ep_comp_descriptor_info_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+          .b_max_burst = 0,
+          .bm_attributes = 0,
+          .w_bytes_per_interval = 0,
+      },
   };
 
   std::vector<uint8_t> descs(reinterpret_cast<uint8_t*>(&malformed),
@@ -359,21 +367,20 @@ TEST_F(UsbInspectTest, TestClassSpecificDescriptors) {
   func.Init(inspector.GetRoot(), "function_test", 1);
 
   struct {
-    usb_interface_descriptor_t intf;
+    usb_interface_info_descriptor_t intf;
     uint8_t hid_desc[9];
   } __PACKED cs_test = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 0,
-              .b_interface_class = 3,
-              .b_interface_sub_class = 1,
-              .b_interface_protocol = 2,
-              .i_interface = 0,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = 3,
+          .b_interface_sub_class = 1,
+          .b_interface_protocol = 2,
+          .i_interface = 0,
+      },
       .hid_desc = {9, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x3f, 0x00},
   };
 
@@ -453,28 +460,26 @@ TEST_F(UsbInspectTest, TestTruncatedEndpointDescriptor) {
   func.Init(inspector.GetRoot(), "function_test", 1);
 
   struct {
-    usb_interface_descriptor_t intf;
+    usb_interface_info_descriptor_t intf;
     uint8_t truncated_ep[4];
   } __PACKED bad_ep_test = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 0,
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .truncated_ep =
-          {
-              4,
-              fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              0x81,
-              2,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 0,
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .truncated_ep = {
+          4,
+          fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          0x81,
+          2,
+      },
   };
 
   std::vector<uint8_t> descs(reinterpret_cast<uint8_t*>(&bad_ep_test),
@@ -498,53 +503,49 @@ TEST_F(UsbInspectTest, TestMultipleInterfacesAndFlushing) {
   func.Init(inspector.GetRoot(), "function_test", 1);
 
   struct {
-    usb_interface_descriptor_t intf0;
-    usb_endpoint_descriptor_t ep0;
-    usb_interface_descriptor_t intf1;
-    usb_endpoint_descriptor_t ep1;
+    usb_interface_info_descriptor_t intf0;
+    usb_endpoint_info_descriptor_t ep0;
+    usb_interface_info_descriptor_t intf1;
+    usb_endpoint_info_descriptor_t ep1;
   } __PACKED multi_test = {
-      .intf0 =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 0,
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .ep0 =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0x01,
-              .bm_attributes = 2,
-              .w_max_packet_size = 64,
-              .b_interval = 0,
-          },
-      .intf1 =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 1,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 0,
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .ep1 =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0x82,
-              .bm_attributes = 2,
-              .w_max_packet_size = 64,
-              .b_interval = 0,
-          },
+      .intf0 = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 0,
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .ep0 = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x01,
+          .bm_attributes = 2,
+          .w_max_packet_size = 64,
+          .b_interval = 0,
+      },
+      .intf1 = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 0,
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .ep1 = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x82,
+          .bm_attributes = 2,
+          .w_max_packet_size = 64,
+          .b_interval = 0,
+      },
   };
 
   std::vector<uint8_t> descs(reinterpret_cast<uint8_t*>(&multi_test),
@@ -565,39 +566,36 @@ TEST_F(UsbInspectTest, TestValidSsEpCompanion) {
   func.Init(inspector.GetRoot(), "function_test", 1);
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t ep;
-    usb_ss_ep_comp_descriptor_t ss_comp;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t ep;
+    usb_ss_ep_comp_descriptor_info_t ss_comp;
   } __PACKED valid_test = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 0,
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0x81,
-              .bm_attributes = 2,
-              .w_max_packet_size = 1024,
-              .b_interval = 0,
-          },
-      .ss_comp =
-          {
-              .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-              .b_max_burst = 3,
-              .bm_attributes = 0,
-              .w_bytes_per_interval = 0,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 0,
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x81,
+          .bm_attributes = 2,
+          .w_max_packet_size = 1024,
+          .b_interval = 0,
+      },
+      .ss_comp = {
+          .b_length = sizeof(usb_ss_ep_comp_descriptor_info_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+          .b_max_burst = 3,
+          .bm_attributes = 0,
+          .w_bytes_per_interval = 0,
+      },
   };
 
   std::vector<uint8_t> descs(reinterpret_cast<uint8_t*>(&valid_test),

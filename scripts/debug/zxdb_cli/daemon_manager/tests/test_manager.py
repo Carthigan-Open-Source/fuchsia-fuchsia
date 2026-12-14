@@ -48,6 +48,7 @@ async def _run_unix_daemon_server(
     *,
     session_id: str | None = None,
     received_commands: list[str] | None = None,
+    received_payloads: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[asyncio.AbstractServer]:
     socket_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -57,6 +58,8 @@ async def _run_unix_daemon_server(
         try:
             while line := await reader.readline():
                 payload = json.loads(line.decode("utf-8"))
+                if received_payloads is not None and isinstance(payload, dict):
+                    received_payloads.append(payload)
                 cmd = payload.get("command")
                 if received_commands is not None and isinstance(cmd, str):
                     received_commands.append(cmd)
@@ -2212,6 +2215,28 @@ class TestDaemonManager(unittest.IsolatedAsyncioTestCase):
                 manager = DaemonManager(session_id="expected-sess")
                 resp = await manager._send_start_request(timeout=5.0)
                 self.assertTrue(resp.success)
+
+    async def test_send_start_request_forwards_core_file(self) -> None:
+        """Tests _send_start_request serializes core_file (converting Path to str)."""
+        with _isolated_runtime_env():
+            sock_path = session.get_daemon_socket_path("core-sess")
+            payloads: list[dict[str, Any]] = []
+            async with _run_unix_daemon_server(
+                sock_path,
+                session_id="core-sess",
+                received_payloads=payloads,
+            ):
+                manager = DaemonManager(
+                    session_id="core-sess",
+                    core_file=Path("/tmp/crash.a.zst"),
+                )
+                resp = await manager._send_start_request(timeout=5.0)
+                self.assertTrue(resp.success)
+
+            self.assertEqual(len(payloads), 1)
+            self.assertEqual(payloads[0]["command"], "start")
+            self.assertEqual(payloads[0]["core_file"], "/tmp/crash.a.zst")
+            self.assertFalse(payloads[0]["connect"])
 
     async def test_stop_sync_session_dir_cleanup_and_missing_session_readonly(
         self,

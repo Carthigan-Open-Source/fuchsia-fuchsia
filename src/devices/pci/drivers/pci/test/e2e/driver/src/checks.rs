@@ -4,11 +4,14 @@
 
 use bitfield::bitfield;
 use core::fmt::{Debug, Display};
+use core::pin::Pin;
 use fidl_next::Client;
 use fidl_next_fuchsia_hardware_pci::{
     BarResult, CapabilityId, Command, Config, Device, DeviceInfo, ExtendedCapabilityId,
     InterruptMode, InterruptModes, MAX_BAR_COUNT,
 };
+use fuchsia_async::{MonotonicDuration, MonotonicInstant, OnInterrupt, TimeoutExt};
+use futures::StreamExt;
 use log::{error, info};
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
@@ -53,6 +56,22 @@ enum BarAttrs {
     Memory { memory_type: u8, prefetchable: bool },
 }
 
+// PCI Local Bus Specification v3.0 6.8.1.3.
+const MSI_CTRL_OFFSET: u16 = 2;
+
+// PCI Local Bus Specification v3.0 6.8.1.3.
+bitfield! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct MsiControl(u16);
+    impl Debug;
+    bool, enable, _: 0;
+    u8, multiple_message_capable, _: 3, 1;
+    u8, multiple_message_enable, _: 6, 4;
+    bool, can_be_64bit, _: 7;
+}
+
+const IRQ_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(5);
+
 type Pci = Client<Device>;
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +94,13 @@ pub async fn map_mmio_bar(pci: &Pci, bar_id: u32) -> Result<MmioRegion<VmoMemory
     };
     let size = usize::try_from(bar.size).map_err(|_| Status::OUT_OF_RANGE)?;
     VmoMapping::map(0, size, vmo)
+}
+
+pub async fn wait_irq(mut stream: Pin<&mut OnInterrupt>) -> Result<(), Status> {
+    match stream.next().on_timeout(MonotonicInstant::after(IRQ_TIMEOUT), || None).await {
+        Some(res) => res.map(|_| ()),
+        None => Err(Status::TIMED_OUT),
+    }
 }
 
 fn fidl_err<T, E: Debug>(res: Result<T, fidl_next::Error<E>>) -> Result<T, Status> {
@@ -245,29 +271,7 @@ impl Tester {
         info!("PCI_QEMU_TEST {} {} bar{bar_id} addr={:#x}", self.bdf, self.device, bar.address);
 
         let actual: Result<_, Status> = async {
-            let bar_off = u16::try_from(bar_id)
-                .ok()
-                .and_then(|id| id.checked_mul(BAR_STRIDE_BYTES))
-                .and_then(|off| off.checked_add(u16::from(Config::BaseAddresses)))
-                .ok_or(Status::OUT_OF_RANGE)?;
-            let low = BaseAddressRegister(cfg32(pci, bar_off).await?);
-            let (cfg_addr, attrs) = if low.io_space() {
-                (low.io_addr(), BarAttrs::Io)
-            } else {
-                let attrs = BarAttrs::Memory {
-                    memory_type: low.memory_type(),
-                    prefetchable: low.prefetchable(),
-                };
-                let addr = if low.memory_type() == BAR_MEMORY_TYPE_64 {
-                    let hi_off =
-                        bar_off.checked_add(BAR_STRIDE_BYTES).ok_or(Status::OUT_OF_RANGE)?;
-                    let high = cfg32(pci, hi_off).await?;
-                    (u64::from(high) << 32) | low.memory_addr()
-                } else {
-                    low.memory_addr()
-                };
-                (addr, attrs)
-            };
+            let (cfg_addr, attrs) = read_bar_config(pci, bar_id).await?;
             let handle = match &bar.result {
                 BarResult::Vmo(vmo) => BarHandle::Vmo(vmo.get_size()),
                 BarResult::Io(io) => {
@@ -278,15 +282,6 @@ impl Tester {
             Ok((bar.bar_id, bar.size, cfg_addr, attrs, handle))
         }
         .await;
-        let expected_attrs = match kind {
-            BarKind::Io => BarAttrs::Io,
-            BarKind::Mmio32 => {
-                BarAttrs::Memory { memory_type: BAR_MEMORY_TYPE_32, prefetchable: false }
-            }
-            BarKind::Mmio64Prefetch => {
-                BarAttrs::Memory { memory_type: BAR_MEMORY_TYPE_64, prefetchable: true }
-            }
-        };
         let expected_vmo_size = size.next_multiple_of(u64::from(zx::system_get_page_size()));
         let expected_handle = match kind {
             BarKind::Io if cfg!(target_arch = "x86_64") => {
@@ -297,7 +292,22 @@ impl Tester {
         self.check_eq(
             &case,
             actual,
-            Ok((bar_id, size, bar.address, expected_attrs, expected_handle)),
+            Ok((bar_id, size, bar.address, expected_bar_attrs(kind), expected_handle)),
+        );
+    }
+
+    pub async fn check_bar_denied(&mut self, pci: &Pci, bar_id: u32, kind: BarKind) {
+        let case = format!("bar{bar_id}");
+        let res = pci.get_bar(bar_id).await.flat().map(|r| r.result.bar_id);
+        let cfg = read_bar_config(pci, bar_id).await;
+        if let Ok((addr, _)) = cfg {
+            info!("PCI_QEMU_TEST {} {} bar{bar_id} addr={addr:#x}", self.bdf, self.device);
+        }
+        let actual = cfg.map(|(addr, attrs)| (res, addr != 0, attrs));
+        self.check_eq(
+            &case,
+            actual,
+            Ok((Err(Status::ACCESS_DENIED), true, expected_bar_attrs(kind))),
         );
     }
 
@@ -362,6 +372,17 @@ impl Tester {
         let modes = fidl_err(pci.get_interrupt_modes().await).map(|r| r.modes);
         self.check_eq("interrupt_modes", modes, Ok(expected));
 
+        if expected.msi_count > 0 {
+            let mmc: Result<u8, Status> = async {
+                let caps = fidl_err(pci.get_capabilities(CapabilityId::Msi).await)?;
+                let cap = *caps.offsets.first().ok_or(Status::NOT_FOUND)?;
+                let ctrl = MsiControl(cfg16(pci, u16::from(cap) + MSI_CTRL_OFFSET).await?);
+                Ok(1u8 << ctrl.multiple_message_capable())
+            }
+            .await;
+            self.check_eq("interrupt_msi_mmc", mmc, Ok(expected.msi_count));
+        }
+
         for (mode, count) in [
             (InterruptMode::Legacy, u32::from(expected.has_legacy)),
             (InterruptMode::Msi, u32::from(expected.msi_count)),
@@ -389,6 +410,109 @@ impl Tester {
             (Err(Status::INVALID_ARGS), Ok(()), Err(Status::BAD_STATE)),
         );
     }
+
+    pub async fn check_msi_enables_bus_mastering(&mut self, pci: &Pci, mode: InterruptMode) {
+        let bme = Command::BUS_MASTER_EN.bits();
+        let res: Result<_, Status> = async {
+            let init = cfg16(pci, Config::Command).await?;
+            pci.set_bus_mastering(false).await.flat()?;
+            pci.set_interrupt_mode(mode, 1).await.flat()?;
+            let enabled = (cfg16(pci, Config::Command).await? & bme) == bme;
+            pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat()?;
+            pci.set_bus_mastering((init & bme) != 0).await.flat()?;
+            Ok(enabled)
+        }
+        .await;
+        self.check_eq(&format!("bus_master_on_{mode:?}"), res, Ok(true));
+    }
+
+    pub async fn check_map_interrupt_errors(&mut self, pci: &Pci, mode: InterruptMode, count: u32) {
+        let res: Result<_, Status> = async {
+            pci.set_interrupt_mode(mode, count).await.flat()?;
+            let irq = pci.map_interrupt(0).await.flat()?.interrupt;
+            let bad_disable = pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat();
+            let bad_reselect = pci.set_interrupt_mode(mode, count).await.flat();
+            let dup = pci.map_interrupt(0).await.flat().map(|_| ());
+            let oob_max = pci.map_interrupt(u32::MAX).await.flat().map(|_| ());
+            drop(irq);
+            pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat()?;
+            Ok((bad_disable, bad_reselect, dup, oob_max))
+        }
+        .await;
+        let expect = (
+            Err(Status::BAD_STATE),
+            Err(Status::BAD_STATE),
+            Err(Status::ALREADY_BOUND),
+            Err(Status::INVALID_ARGS),
+        );
+        self.check_eq(&format!("map_interrupt_{mode:?}"), res, Ok(expect));
+    }
+
+    pub async fn check_map_interrupt_out_of_range(
+        &mut self,
+        pci: &Pci,
+        mode: InterruptMode,
+        count: u32,
+    ) {
+        let res: Result<_, Status> = async {
+            pci.set_interrupt_mode(mode, count).await.flat()?;
+            let oob = pci.map_interrupt(count).await.flat().map(|_| ());
+            pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat()?;
+            Ok(oob)
+        }
+        .await;
+        self.check_eq(&format!("map_interrupt_{mode:?}_oob"), res, Ok(Err(Status::INVALID_ARGS)));
+    }
+
+    pub async fn check_msix_hold(&mut self, pci: &Pci, count: u32) {
+        let res: Result<_, Status> = async {
+            pci.set_interrupt_mode(InterruptMode::MsiX, count).await.flat()?;
+            let mut irqs = Vec::new();
+            for id in 0..count {
+                irqs.push(pci.map_interrupt(id).await.flat()?.interrupt);
+            }
+            let held = pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat();
+            drop(irqs);
+            let released = pci.set_interrupt_mode(InterruptMode::Disabled, 0).await.flat();
+            Ok((held, released))
+        }
+        .await;
+        self.check_eq("msix_hold", res, Ok((Err(Status::BAD_STATE), Ok(()))));
+    }
+}
+
+fn expected_bar_attrs(kind: BarKind) -> BarAttrs {
+    match kind {
+        BarKind::Io => BarAttrs::Io,
+        BarKind::Mmio32 => {
+            BarAttrs::Memory { memory_type: BAR_MEMORY_TYPE_32, prefetchable: false }
+        }
+        BarKind::Mmio64Prefetch => {
+            BarAttrs::Memory { memory_type: BAR_MEMORY_TYPE_64, prefetchable: true }
+        }
+    }
+}
+
+async fn read_bar_config(pci: &Pci, bar_id: u32) -> Result<(u64, BarAttrs), Status> {
+    let bar_off = u16::try_from(bar_id)
+        .ok()
+        .and_then(|id| id.checked_mul(BAR_STRIDE_BYTES))
+        .and_then(|off| off.checked_add(u16::from(Config::BaseAddresses)))
+        .ok_or(Status::OUT_OF_RANGE)?;
+    let low = BaseAddressRegister(cfg32(pci, bar_off).await?);
+    if low.io_space() {
+        return Ok((low.io_addr(), BarAttrs::Io));
+    }
+    let attrs =
+        BarAttrs::Memory { memory_type: low.memory_type(), prefetchable: low.prefetchable() };
+    let addr = if low.memory_type() == BAR_MEMORY_TYPE_64 {
+        let hi_off = bar_off.checked_add(BAR_STRIDE_BYTES).ok_or(Status::OUT_OF_RANGE)?;
+        let high = cfg32(pci, hi_off).await?;
+        (u64::from(high) << 32) | low.memory_addr()
+    } else {
+        low.memory_addr()
+    };
+    Ok((addr, attrs))
 }
 
 async fn cfg8(pci: &Pci, offset: impl Into<u16>) -> Result<u8, Status> {

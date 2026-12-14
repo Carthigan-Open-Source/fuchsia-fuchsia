@@ -7,8 +7,8 @@ import("//build/rust/rustc_test.gni")
 import(
     "//src/connectivity/lowpan/tests/thread-integration-tests/common/thread_test_package.gni")
 
-# NAT64 Thread integration tests: Thread nodes reach IPv4 hosts on the WLAN
-# through a Thread Border Router's NAT64 translator.
+# NAT64 Thread integration tests: Thread nodes reach IPv4 hosts through a
+# Thread Border Router's NAT64 translator.
 
 group("tests") {
   testonly = true
@@ -26,7 +26,6 @@ rustc_test("bin") {
     "//src/connectivity/lowpan/tests/thread-integration-tests/common:thread_testing_common",
     "//src/connectivity/network/testing/netemul/rust:lib",
     "//src/lib/fuchsia",
-    "//src/lib/network/fidl_fuchsia_net_ext",
     "//third_party/rust_crates:log",
   ]
   configs += [ "//build/config/rust/lints:deny_unused_results" ]

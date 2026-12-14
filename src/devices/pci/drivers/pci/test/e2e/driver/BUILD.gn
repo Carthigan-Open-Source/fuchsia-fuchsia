@@ -55,8 +55,11 @@ driver_bind_rules("pci-qemu-test-driver-bind") {
 fuchsia_rust_driver("pci-qemu-test-driver-driver") {
   sources = [
     "src/checks.rs",
+    "src/e1000e.rs",
+    "src/edu.rs",
     "src/lib.rs",
     "src/pci_testdev.rs",
+    "src/virtio_balloon.rs",
   ]
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
@@ -66,8 +69,11 @@ fuchsia_rust_driver("pci-qemu-test-driver-driver") {
     "//sdk/lib/driver/component/rust",
     "//sdk/lib/driver/mmio/rust:mmio",
     "//sdk/rust/zx",
+    "//src/devices/lib/dma-buffer/rust",
     "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia-async",
     "//third_party/rust_crates:bitfield",
+    "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
 }

@@ -284,6 +284,7 @@ if (is_host) {
 if (is_host) {
   python_library("fetch_cipd_prebuilt") {
     sources = [ "fetch_cipd_prebuilt.py" ]
+    deps = [ "//build/scripts:luci" ]
     enable_mypy = false
   }
 }
@@ -337,7 +338,9 @@ if (is_host) {
       ":bazel_invocation",
       ":build_utils",
       "//build/auth:auth_env",
+      "//build/rbe:rbe_profile",
       "//build/resultstore:related_invocations",
+      "//build/resultstore:rs_profile",
       "//build/resultstore:rsclient",
     ]
     enable_mypy = false

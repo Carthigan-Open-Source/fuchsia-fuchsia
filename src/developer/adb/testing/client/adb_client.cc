@@ -15,12 +15,13 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
 
-#include <usb/usb.h>
+#include <usb/descriptors.h>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
 #include "src/developer/adb/third_party/adb/types.h"
@@ -68,8 +69,6 @@ void AdbClientImpl::Setup(AdbClientImpl::SetupCompleter::Sync& completer) {
   usb_ = {};
   bulk_in_ = {};
   bulk_out_ = {};
-  bulk_in_addr_ = 0;
-  bulk_out_addr_ = 0;
   read_request_pending_ = false;
   read_vmo_.reset();
   ClearWritePool();
@@ -702,47 +701,82 @@ zx_status_t AdbClientImpl::ProcessDevice(
   }
 
   FX_LOGS(INFO) << "Searching for ADB interface in descriptors";
-  return FindAdbInterface(full_desc_result->desc().data(), full_desc_result->desc().size());
+  zx::result<AdbBulkEndpoints> parsed = ParseAdbBulkEndpoints(full_desc_result->desc());
+  if (parsed.is_error()) {
+    return parsed.status_value();
+  }
+  FX_LOGS(INFO) << "Found ADB bulk endpoints: IN 0x" << std::hex
+                << static_cast<uint32_t>(parsed->bulk_in) << ", OUT 0x"
+                << static_cast<uint32_t>(parsed->bulk_out);
+  return ConnectEndpoints(*parsed);
 }
 
-zx_status_t AdbClientImpl::FindAdbInterface(const uint8_t* data, size_t len) {
-  bulk_in_addr_ = 0;
-  bulk_out_addr_ = 0;
-  usb_desc_iter_t iter;
-  if (usb_desc_iter_init_unowned(const_cast<uint8_t*>(data), len, &iter) != ZX_OK) {
-    return ZX_ERR_INTERNAL;
-  }
+zx::result<AdbClientImpl::AdbBulkEndpoints> AdbClientImpl::ParseAdbBulkEndpoints(
+    std::span<const uint8_t> descriptors) {
+  std::optional<AdbBulkEndpoints> endpoints;
 
-  usb_interface_descriptor_t* intf = nullptr;
-  while ((intf = usb_desc_iter_next_interface(&iter, true)) != nullptr) {
-    // ADB interface: Class 0xFF (Vendor Specific), Subclass 0x42, Protocol 0x01
-    if (intf->b_interface_class == 0xFF && intf->b_interface_sub_class == 0x42 &&
-        intf->b_interface_protocol == 0x01) {
-      FX_LOGS(INFO) << "Found ADB interface";
-      bulk_in_addr_ = 0;
-      bulk_out_addr_ = 0;
-      usb_endpoint_descriptor_t* ep = nullptr;
-      while ((ep = usb_desc_iter_next_endpoint(&iter)) != nullptr) {
-        if (usb_ep_type(ep) == fdescriptor::EndpointType::kBulk) {
-          if (usb_ep_direction(ep) == fdescriptor::EndpointDirection::kIn) {
-            bulk_in_addr_ = ep->b_endpoint_address;
-          } else {
-            bulk_out_addr_ = ep->b_endpoint_address;
-          }
+  while (descriptors.size() >= sizeof(usb_descriptor_header_t)) {
+    usb_descriptor_header_t header{};
+    std::memcpy(&header, descriptors.data(), sizeof(header));
+    if (header.b_length < sizeof(usb_descriptor_header_t) || header.b_length > descriptors.size()) {
+      break;
+    }
+
+    if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+      if (header.b_length < sizeof(usb_interface_info_descriptor_t)) {
+        break;
+      }
+      if (endpoints && endpoints->bulk_in && endpoints->bulk_out) {
+        return zx::ok(*endpoints);
+      }
+      endpoints.reset();
+
+      usb_interface_info_descriptor_t intf{};
+      std::memcpy(&intf, descriptors.data(), sizeof(intf));
+      // ADB interface (default alt setting): Class 0xFF (Vendor Specific), Subclass 0x42,
+      // Protocol 0x01.
+      if (intf.b_alternate_setting == 0 &&
+          intf.b_interface_class == fdescriptor::UsbClass::kVendor &&
+          intf.b_interface_sub_class == fdescriptor::VendorSubclass::kAdbFastboot &&
+          intf.b_interface_protocol == fdescriptor::AdbFastbootProtocol::kAdb) {
+        endpoints.emplace();
+      }
+    } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterfaceAssociation) {
+      if (header.b_length < sizeof(usb_interface_assoc_descriptor_t)) {
+        break;
+      }
+      if (endpoints && endpoints->bulk_in && endpoints->bulk_out) {
+        return zx::ok(*endpoints);
+      }
+      endpoints.reset();
+    } else if (endpoints && header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
+      if (header.b_length < sizeof(usb_endpoint_info_descriptor_t)) {
+        break;
+      }
+      usb_endpoint_info_descriptor_t ep{};
+      std::memcpy(&ep, descriptors.data(), sizeof(ep));
+      constexpr uint8_t kValidEpAddrMask =
+          fdescriptor::kEndpointDirectionMask | fdescriptor::kEndpointNumberMask;
+      if (usb_ep_is_bulk(ep) && usb_ep_num(ep) != 0 &&
+          (ep.b_endpoint_address & kValidEpAddrMask) == ep.b_endpoint_address) {
+        if (usb_ep_is_in(ep)) {
+          endpoints->bulk_in = ep.b_endpoint_address;
+        } else {
+          endpoints->bulk_out = ep.b_endpoint_address;
         }
       }
-      if (bulk_in_addr_ && bulk_out_addr_) {
-        FX_LOGS(INFO) << "Found ADB bulk endpoints: IN 0x" << std::hex
-                      << static_cast<uint32_t>(bulk_in_addr_) << ", OUT 0x"
-                      << static_cast<uint32_t>(bulk_out_addr_);
-        return ConnectEndpoints();
-      }
     }
+
+    descriptors = descriptors.subspan(header.b_length);
   }
-  return ZX_ERR_NOT_FOUND;
+
+  if (endpoints && endpoints->bulk_in && endpoints->bulk_out) {
+    return zx::ok(*endpoints);
+  }
+  return zx::error(ZX_ERR_NOT_FOUND);
 }
 
-zx_status_t AdbClientImpl::ConnectEndpoints() {
+zx_status_t AdbClientImpl::ConnectEndpoints(const AdbBulkEndpoints& endpoints) {
   FX_LOGS(INFO) << "Connecting to ADB bulk endpoints";
   auto base_svc_dir = component::OpenDirectory("/svc");
   if (base_svc_dir.is_error()) {
@@ -766,7 +800,8 @@ zx_status_t AdbClientImpl::ConnectEndpoints() {
   //    to, as it provides access to the scoped ADB interface endpoints.
   auto result = device_watcher::WatchDirectoryForItems<zx_status_t>(
       watcher_dir->borrow(),
-      [this, &base_svc_dir](std::string_view try_instance) -> std::optional<zx_status_t> {
+      [this, &base_svc_dir,
+       endpoints](std::string_view try_instance) -> std::optional<zx_status_t> {
         if (try_instance == "." || try_instance == "..") {
           return std::nullopt;
         }
@@ -795,7 +830,7 @@ zx_status_t AdbClientImpl::ConnectEndpoints() {
         }
 
         fuchsia_hardware_usb::UsbConnectToEndpointRequest in_req;
-        in_req.ep_addr(bulk_in_addr_);
+        in_req.ep_addr(endpoints.bulk_in);
         in_req.ep(std::move(in_endpoints->server));
 
         auto in_res = usb->ConnectToEndpoint(std::move(in_req));
@@ -806,7 +841,7 @@ zx_status_t AdbClientImpl::ConnectEndpoints() {
         }
 
         fuchsia_hardware_usb::UsbConnectToEndpointRequest out_req;
-        out_req.ep_addr(bulk_out_addr_);
+        out_req.ep_addr(endpoints.bulk_out);
         out_req.ep(std::move(out_endpoints->server));
 
         auto out_res = usb->ConnectToEndpoint(std::move(out_req));

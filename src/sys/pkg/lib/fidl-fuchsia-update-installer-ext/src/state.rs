@@ -929,10 +929,10 @@ fn arb_info_and_progress() -> impl Strategy<Value = (UpdateInfo, Progress)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_inspect::Inspector;
     use serde_json::json;
+    use std::assert_matches;
 
     prop_compose! {
         fn arb_progress()(fraction_completed: f32, bytes_downloaded: u64) -> Progress {

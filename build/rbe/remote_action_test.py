@@ -5417,67 +5417,87 @@ remote_metadata: {{
         self.assertEqual(action.download_inputs(lambda p: True), {})
 
 
-class LinkDepfileComparisonTests(unittest.TestCase):
-    def test_filtered_outputs_for_comparison_link_depfile(self) -> None:
+class CompareOutputFilterTests(unittest.TestCase):
+    def test_filtered_outputs_for_comparison_custom_filter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            exec_root = Path(td) / "my workspace"
+            exec_root = Path(td) / "workspace"
             working_dir = exec_root / "out" / "default"
             working_dir.mkdir(parents=True)
-            scrt1 = working_dir / "gen/zircon/public/sysroot/lib/Scrt1.o"
-            scrt1.parent.mkdir(parents=True)
-            scrt1.write_bytes(b"scrt1")
-            libcxx = working_dir / "lib/libc++.a"
-            libcxx.parent.mkdir(parents=True)
-            libcxx.write_bytes(b"libcxx")
-            spaced = working_dir / "lib/with space/a$b#1.o"
-            spaced.parent.mkdir(parents=True)
-            spaced.write_bytes(b"spaced")
+
+            def custom_filter(
+                local_file: Path,
+                local_file_filtered: Path,
+                remote_file: Path,
+                remote_file_filtered: Path,
+            ) -> bool:
+                if local_file.name == "override.d":
+                    local_file_filtered.write_text("filtered-local")
+                    remote_file_filtered.write_text("filtered-remote")
+                    return True
+                return False
+
             action = remote_action.RemoteAction(
                 rewrapper=Path("/path/to/rewrapper"),
-                command=["rustc"],
+                command=["tool"],
                 env={},
                 rbe_profile=_FAKE_PROFILE,
                 exec_root=exec_root,
                 working_dir=working_dir,
-                output_files=[Path("foo.link.d")],
-                options=["--canonicalize_working_dir=true"],
+                compare_output_filter=custom_filter,
             )
-            local_dep = working_dir / "foo.link.d"
-            remote_dep = working_dir / "foo.link.d.remote"
-            local_filtered = working_dir / "foo.link.d.local_filtered"
-            remote_filtered = working_dir / "foo.link.d.remote_filtered"
-            escaped_scrt1 = str(scrt1).replace(" ", "\\ ")
-            local_dep.write_text(
-                f"exe.unstripped/foo: \\\n"
-                f" {escaped_scrt1} \\\n"
-                f" ../../out/default/lib/libc++.a \\\n"
-                f" lib/with\\ space/a$$b\\#1.o \\\n"
-                f" /tmp/user@host:1/rustcAAAAAA/list \\\n"
-                f" /tmp/dir\\ with\\ space/foo.rcgu.o\n\n"
-                f"{escaped_scrt1}:\n"
-                f"/tmp/user@host:1/rustcAAAAAA/list:\n"
+            # Custom filter takes precedence over the built-in .d filter.
+            local_override = working_dir / "override.d"
+            remote_override = working_dir / "override.d.remote"
+            local_filtered = working_dir / "override.d.local_filtered"
+            remote_filtered = working_dir / "override.d.remote_filtered"
+            local_override.write_text("raw-local")
+            remote_override.write_text("raw-remote")
+
+            self.assertTrue(
+                action._filtered_outputs_for_comparison(
+                    local_override,
+                    local_filtered,
+                    remote_override,
+                    remote_filtered,
+                )
             )
-            remote_dep.write_text(
-                f"{action.remote_working_dir}/exe.unstripped/foo: \\\n"
-                f" {action.remote_working_dir}/gen/zircon/public/sysroot/lib/Scrt1.o \\\n"
-                f" ../../set_by_reclient/a/lib/libc++.a \\\n"
-                f" {action.remote_working_dir}/lib/with\\ space/a$$b\\#1.o \\\n"
-                f" /tmp/rustcBBBBBB/list \\\n"
-                f" exe.unstripped/foo.0.rcgu.o\n"
+            self.assertEqual(local_filtered.read_text(), "filtered-local")
+            self.assertEqual(remote_filtered.read_text(), "filtered-remote")
+
+            # Unhandled .d files still fall through to the built-in .d filter.
+            local_fallback = working_dir / "fallback.d"
+            remote_fallback = working_dir / "fallback.d.remote"
+            local_fallback_filtered = working_dir / "fallback.d.local_filtered"
+            remote_fallback_filtered = (
+                working_dir / "fallback.d.remote_filtered"
+            )
+            local_fallback.write_text(f"out: {working_dir}/in.rs\n")
+            remote_fallback.write_text(
+                f"out: {action.remote_working_dir}/in.rs\n"
             )
             self.assertTrue(
                 action._filtered_outputs_for_comparison(
-                    local_dep, local_filtered, remote_dep, remote_filtered
+                    local_fallback,
+                    local_fallback_filtered,
+                    remote_fallback,
+                    remote_fallback_filtered,
                 )
             )
             self.assertEqual(
-                local_filtered.read_text(),
-                remote_filtered.read_text(),
+                local_fallback_filtered.read_text(), "out: in.rs\n"
             )
             self.assertEqual(
-                local_filtered.read_text(),
-                "exe.unstripped/foo: gen/zircon/public/sysroot/lib/Scrt1.o "
-                "lib/libc++.a lib/with\\ space/a$$b\\#1.o\n",
+                remote_fallback_filtered.read_text(), "out: in.rs\n"
+            )
+
+            other = working_dir / "foo.bin"
+            self.assertFalse(
+                action._filtered_outputs_for_comparison(
+                    other,
+                    working_dir / "foo.bin.local_filtered",
+                    working_dir / "foo.bin.remote",
+                    working_dir / "foo.bin.remote_filtered",
+                )
             )
 
 

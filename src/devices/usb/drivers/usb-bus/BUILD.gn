@@ -116,6 +116,7 @@ fuchsia_driver_component("usb-bus") {
   visibility = [
     ":*",
     "//build/bazel/rules/drivers:*",
+    "//src/camera/*",
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",

@@ -39,6 +39,7 @@ driver_bind_rules("x64-bind") {
 fuchsia_cc_driver("platform-bus-x86-driver") {
   legacy = true
   output_name = "platform-bus-x86"
+  public = []
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
@@ -59,6 +60,10 @@ fuchsia_cc_driver("platform-bus-x86-driver") {
   ]
 
   configs += [ ":config" ]
+  public_deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/fidl/cpp",
+  ]
   deps = [
     ":x64-bind",
     ":x86-config",
@@ -77,14 +82,18 @@ fuchsia_cc_driver("platform-bus-x86-driver") {
     "//src/lib/ddk",
 
     # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete the below
+    "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit",
+    "//src/devices/lib/iommu",
     "//src/devices/testing/driver-unit-test",
     "//src/lib/ddk:ddk-deprecated-binding-headers",
     "//src/lib/ddktl",
     "//src/lib/lazy_init",
     "//src/ui/input/lib/hid",
+    "//src/zircon/lib/zircon",
     "//third_party/acpica",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/zircon-internal",

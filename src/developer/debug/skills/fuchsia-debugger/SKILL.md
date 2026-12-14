@@ -1,15 +1,17 @@
 ---
 name: fuchsia-debugger
 description: >
-  Debugs Fuchsia target tests, live components, processes, and DFv2 driver
-  hosts with fx debug cli, a turn-based zxdb interface over the Debug Adapter
-  Protocol. Use when asked to debug with fx debug or zxdb, analyze runtime
-  state of target components, processes, and threads, diagnose failed,
-  crashed, or unresponsive target tests, investigate hung, deadlocked, or
-  stalled processes and drivers, or set breakpoints, watchpoints, and
-  tracepoints. Use in conjunction with crash-triage-pathfinder, ffx-log, and
-  ffx-inspect for complete debugging information. Don't use for host-only
-  Linux tests or for changing the zxdb codebase itself (use editing-zxdb).
+  Debugs Fuchsia target tests, live components, processes, DFv2 driver hosts,
+  and offline core dumps (minidumps and zxdumps) with fx debug cli, a turn-
+  based zxdb interface over the Debug Adapter Protocol. Use when asked to
+  debug with fx debug or zxdb, analyze runtime state of target components,
+  processes, and threads, inspect an offline minidump or zxdump core file,
+  diagnose failed, crashed, or unresponsive target tests, investigate hung,
+  deadlocked, or stalled processes and drivers, or set breakpoints,
+  watchpoints, and tracepoints. Use in conjunction with crash-triage-
+  pathfinder, ffx-log, and ffx-inspect for complete debugging information.
+  Don't use for host-only Linux tests or for changing the zxdb codebase itself
+  (use editing-zxdb).
 ---
 
 # Fuchsia debugger
@@ -80,4 +82,17 @@ Choose the entry workflow that matches your target:
     fx debug cli start
     fx debug cli driver-list --filter <driver_substr>
     fx debug cli attach <process_name_or_koid>
+    ```
+
+3.  **Offline core dump (minidump or zxdump):** Start the daemon with
+    `--core-file`. No connected device or package server is required.
+    Single-process dumps attach automatically. For job archives, list processes
+    with `console ps` and attach by KOID:
+
+    ```posix-terminal
+    fx debug cli start --core-file <path_to_dump>
+    fx debug cli get-state
+    fx debug cli console ps
+    fx debug cli attach <koid>
+    fx debug cli stack-trace -p <koid>
     ```

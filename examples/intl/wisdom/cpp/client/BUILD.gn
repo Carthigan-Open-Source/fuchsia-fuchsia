@@ -57,6 +57,7 @@ executable("intl_wisdom_client") {
     "//examples/intl/wisdom/cpp:*",
   ]
   deps = [
+    ":icu_headers",
     ":lib",
     "//examples/intl/wisdom/fidl:wisdom_hlcpp",
     "//sdk/lib/async-default",

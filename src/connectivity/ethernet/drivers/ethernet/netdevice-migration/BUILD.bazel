@@ -85,6 +85,36 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+fx_cc_library(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.cc"],
+    hdrs = ["fixture.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl",
+        "//src/lib/testing/predicates",
+    ],
+    deps = [
+        ":src",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 fx_cc_test_binary(
     name = "unit-tests",
     srcs = ["unit-tests.cc"],
@@ -95,17 +125,19 @@ fx_cc_test_binary(
     gn_output_name = "netdevice-migration-unit-tests",
     tags = ["manual"],
     deps = [
+        ":fixture",
         ":src",
-        "//sdk/lib/async:async-cpp",
-        "//sdk/lib/driver/compat/cpp",
-        "//sdk/lib/driver/testing/cpp",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/fit",
         "//src/devices/testing/fake-bti",
         "//src/lib/fxl",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//zircon/system/public",
-        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
@@ -116,4 +148,33 @@ fx_unittest_package(
     name = "netdevice-migration-tests",
     max_log_severity = "ERROR",
     unit_tests = [":unit-tests"],
+)
+
+fx_cc_test_binary(
+    name = "unplug-log-unit-tests",
+    srcs = ["unplug-log-unit-tests.cc"],
+    gn_output_name = "netdevice-migration-unplug-log-unit-tests",
+    tags = ["manual"],
+    deps = [
+        ":fixture",
+        ":src",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "netdevice-migration-unplug-log-tests",
+    # Enforce that SetMacParam() emits neither WARN nor ERROR logs on ZX_OK,
+    # ZX_ERR_IO_NOT_PRESENT (unplug), or ZX_ERR_NOT_SUPPORTED.
+    max_log_severity = "INFO",
+    unit_tests = [":unplug-log-unit-tests"],
 )

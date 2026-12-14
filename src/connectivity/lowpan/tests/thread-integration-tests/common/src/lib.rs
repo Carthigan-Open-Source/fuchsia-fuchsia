@@ -15,6 +15,13 @@
 //! It can also run Wi-Fi nodes ([`WifiNode`]): a netstack alone, with a WLAN client interface on
 //! that same network.
 //!
+//! The WLAN can have a router ([`ThreadTestNetworkBuilder::add_wlan_router`]), a netstack alone
+//! too, standing for the home Wi-Fi router and the internet behind it ([`INTERNET_HOST_V6`]). It
+//! configures the other hosts on the WLAN as a home router does: their IPv4 addresses and default
+//! routes as if its DHCP server had leased them, and their IPv6 ones through stateless address
+//! autoconfiguration from the prefix it advertises ([`WLAN_ROUTER_PREFIX`]). Without it, the WLAN
+//! has no router but the Thread Border Routers, and no IPv4 addresses.
+//!
 //! All the Thread nodes of a network join the same `rf-medium-dispatcher` (the simulated IEEE
 //! 802.15.4 medium, in a netemul realm of its own), which determines which nodes can hear each
 //! other. Each [`ThreadTestNetwork`] spawns its own medium.
@@ -31,19 +38,22 @@ mod realm;
 mod test_services;
 pub mod utilities;
 mod wifi_node;
+mod wlan_router;
 
 pub use node::{LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset, ThreadNodeKind};
-pub use realm::WLAN_INTERFACE_NAME;
+pub use realm::{RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_route};
 pub use test_services::{MasqueradeInstance, TestServices};
 pub use wifi_node::WifiNode;
+pub use wlan_router::{INTERNET_HOST_V4, INTERNET_HOST_V6, WLAN_ROUTER_PREFIX};
 
 use fidl_test_lowpan_rfsim as rfsim;
 use futures::{Stream, StreamExt as _, stream};
 use medium::MediumRealm;
 use std::collections::HashSet;
+use wlan_router::WlanRouter;
 
-/// Name of the netemul network the WLAN client interfaces of the Thread Border Routers and
-/// Wi-Fi nodes are on.
+/// Name of the netemul network the WLAN client interfaces of the Thread Border Routers, Wi-Fi
+/// nodes and WLAN router are on.
 ///
 /// A sandbox holds at most one [`ThreadTestNetwork`], since network names are unique in a sandbox.
 pub const WLAN_NETWORK_NAME: &str = "wlan";
@@ -62,6 +72,7 @@ enum NodeSpec {
 #[derive(Debug, Default)]
 pub struct ThreadTestNetworkBuilder {
     nodes: Vec<(String, NodeSpec)>,
+    wlan_router: bool,
 }
 
 impl ThreadTestNetworkBuilder {
@@ -90,18 +101,45 @@ impl ThreadTestNetworkBuilder {
         self
     }
 
-    /// Spawns the network's `rf-medium-dispatcher`, creates the network, its nodes and its
-    /// Wi-Fi nodes in `sandbox`, and starts every node's `lowpan-ot-driver`.
+    /// Makes [`ThreadTestNetworkBuilder::build`] create the WLAN router (see the crate
+    /// documentation) before the nodes, so that it leases each host an IPv4 address as it joins.
+    /// The router's realm is named `wlan-router`, which no node may then be named.
+    ///
+    /// Panics if called twice: a WLAN has one router.
+    pub fn add_wlan_router(mut self) -> Self {
+        assert!(!self.wlan_router, "the network already has a WLAN router");
+        self.wlan_router = true;
+        self
+    }
+
+    /// Spawns the network's `rf-medium-dispatcher`, creates the network, its WLAN router, its nodes
+    /// and its Wi-Fi nodes in `sandbox`, and starts every node's `lowpan-ot-driver`.
+    ///
+    /// With a WLAN router, the other hosts on the WLAN have their IPv4 addresses and default routes
+    /// once this returns. Their IPv6 addresses and routes follow from the router's advertisements
+    /// later: see [`wait_for_ipv6_route`].
     ///
     /// Panics if `sandbox` already has a `ThreadTestNetwork`, on duplicate names, or with more than
     /// `test.lowpan.rfsim/MAX_NODES` Thread nodes. Does not wait for the drivers to be ready: see
     /// [`Node::wait_for_lowpan_device`].
     pub async fn build<'a>(self, sandbox: &'a netemul::TestSandbox) -> ThreadTestNetwork<'a> {
-        let Self { nodes: specs } = self;
+        let Self { nodes: specs, wlan_router } = self;
         let medium = MediumRealm::new().expect("spawning rf-medium-dispatcher");
         let wlan =
             sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
-        let mut names = HashSet::new();
+        // Created first, so that it leases addresses to the hosts as they join.
+        let mut wlan_router = if wlan_router {
+            Some(
+                WlanRouter::new(sandbox, &wlan)
+                    .await
+                    .unwrap_or_else(|e| panic!("creating the WLAN router: {e:?}")),
+            )
+        } else {
+            None
+        };
+        // The router's realm name is taken: see `add_wlan_router`.
+        let mut names: HashSet<String> =
+            wlan_router.as_ref().map(|_| wlan_router::NAME.to_string()).into_iter().collect();
         let mut nodes = Vec::new();
         let mut wifi_nodes = Vec::new();
         for (name, spec) in specs {
@@ -119,17 +157,29 @@ impl ThreadTestNetworkBuilder {
                     let node = Node::new(sandbox, &wlan, medium.connector(), &name, kind, node_id)
                         .await
                         .unwrap_or_else(|e| panic!("creating node {name:?}: {e:?}"));
+                    if let (Some(router), Some(interface)) =
+                        (wlan_router.as_mut(), node.wlan_interface())
+                    {
+                        router.lease_ipv4(interface).await.unwrap_or_else(|e| {
+                            panic!("leasing an IPv4 address to node {name:?}: {e:?}")
+                        });
+                    }
                     nodes.push(node);
                 }
                 NodeSpec::Wifi => {
                     let node = WifiNode::new(sandbox, &wlan, &name)
                         .await
                         .unwrap_or_else(|e| panic!("creating Wi-Fi node {name:?}: {e:?}"));
+                    if let Some(router) = wlan_router.as_mut() {
+                        router.lease_ipv4(node.wlan_interface()).await.unwrap_or_else(|e| {
+                            panic!("leasing an IPv4 address to Wi-Fi node {name:?}: {e:?}")
+                        });
+                    }
                     wifi_nodes.push(node);
                 }
             }
         }
-        ThreadTestNetwork { nodes, wifi_nodes, wlan, medium, shutdown_called: false }
+        ThreadTestNetwork { nodes, wifi_nodes, wlan_router, wlan, medium, shutdown_called: false }
     }
 }
 
@@ -141,6 +191,8 @@ pub struct ThreadTestNetwork<'a> {
     nodes: Vec<Node<'a>>,
     // Dropped before the WLAN network their interfaces are on.
     wifi_nodes: Vec<WifiNode<'a>>,
+    // Dropped before the WLAN network its interface is on.
+    wlan_router: Option<WlanRouter<'a>>,
     wlan: netemul::TestNetwork<'a>,
     medium: MediumRealm,
     // Set by `shutdown`, checked on drop.
@@ -176,8 +228,8 @@ impl<'a> ThreadTestNetwork<'a> {
             .unwrap_or_else(|| panic!("no Wi-Fi node named {name:?}"))
     }
 
-    /// The netemul network the WLAN client interfaces of the Thread Border Routers and Wi-Fi nodes
-    /// are on.
+    /// The netemul network the WLAN client interfaces of the Thread Border Routers, Wi-Fi nodes and
+    /// WLAN router are on.
     pub fn wlan_network(&self) -> &netemul::TestNetwork<'a> {
         &self.wlan
     }
@@ -258,10 +310,11 @@ impl Drop for ThreadTestNetwork<'_> {
 
 impl std::fmt::Debug for ThreadTestNetwork<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { nodes, wifi_nodes, wlan, medium: _, shutdown_called: _ } = self;
+        let Self { nodes, wifi_nodes, wlan_router, wlan, medium: _, shutdown_called: _ } = self;
         f.debug_struct("ThreadTestNetwork")
             .field("nodes", nodes)
             .field("wifi_nodes", wifi_nodes)
+            .field("wlan_router", wlan_router)
             .field("wlan", wlan)
             .finish_non_exhaustive()
     }

@@ -38,6 +38,7 @@ rustc_library("syscalls") {
     "misc.rs",
     "mm.rs",
     "reboot.rs",
+    "signals.rs",
   ]
   crate_name = "starnix_modules_syscalls"
   source_root = "lib.rs"
@@ -52,6 +53,7 @@ rustc_library("syscalls") {
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
     "//sdk/rust/zx",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-rcu",
     "//src/lib/fuchsia-runtime",
     "//src/starnix/kernel/core",
     "//src/starnix/lib/linux_uapi",
@@ -72,6 +74,7 @@ rustc_test("syscalls_test") {
     "misc.rs",
     "mm.rs",
     "reboot.rs",
+    "signals.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"
@@ -80,6 +83,7 @@ rustc_test("syscalls_test") {
            "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
            "//sdk/rust/zx",
            "//src/lib/fuchsia-component",
+           "//src/lib/fuchsia-rcu",
            "//src/lib/fuchsia-runtime",
            "//src/starnix/kernel/core",
            "//src/starnix/lib/linux_uapi",
@@ -97,7 +101,7 @@ rustc_test("syscalls_test") {
     "asan",
     "hwasan",
   ]
-  lint_config = "//src/starnix/build:kernel_library_config"
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
 }
 
 fuchsia_component_manifest("starnix-syscalls-tests-manifest") {
@@ -118,4 +122,9 @@ fuchsia_test_component("starnix-syscalls-tests-component") {
 fuchsia_test_package("starnix-syscalls-tests-package") {
   package_name = "starnix-syscalls-tests-gn"
   test_components = [ ":starnix-syscalls-tests-component" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

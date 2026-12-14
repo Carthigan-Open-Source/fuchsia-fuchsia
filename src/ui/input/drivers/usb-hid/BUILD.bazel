@@ -1,0 +1,271 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-hid-dml",
+    dml = "meta/usb-hid.dml",
+    driver_name = "usb-hid",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+dml_outputs(
+    name = "usb-one-endpoint-hid-fake-usb-dml",
+    dml = "meta/usb-one-endpoint-hid-fake-usb.dml",
+    driver_name = "usb-one-endpoint-hid-fake-usb",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+dml_outputs(
+    name = "usb-two-endpoint-hid-fake-usb-dml",
+    dml = "meta/usb-two-endpoint-hid-fake-usb.dml",
+    driver_name = "usb-two-endpoint-hid-fake-usb",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+driver_bind_bytecode(
+    name = "usb_hid_bind",
+    bind_output = "usb-hid.bindbc",
+    dml = ":usb-hid-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+driver_bind_bytecode(
+    name = "one_endpoint_hid_bind",
+    dml = ":usb-one-endpoint-hid-fake-usb-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.usb",
+        "//src/ui/input/drivers/usb-hid/fuchsia.usb.hid.bind:fuchsia.usb.hid.test",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "two_endpoint_hid_bind",
+    dml = ":usb-two-endpoint-hid-fake-usb-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.usb",
+        "//src/ui/input/drivers/usb-hid/fuchsia.usb.hid.bind:fuchsia.usb.hid.test",
+    ],
+)
+
+fx_cc_library(
+    name = "usb-hid-common",
+    srcs = ["usb-hid.cc"],
+    hdrs = ["usb-hid.h"],
+    public_configs = ["//build/config:all_source"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/usb/lib/usb:hid",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "usb-hid-driver",
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    output_name = "usb-hid",
+    deps = [":usb-hid-common"],
+)
+
+driver_component(
+    name = "usb-hid",
+    dml = ":usb-hid-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/ui/input/drivers:__pkg__",
+    ],
+    deps = [
+        ":usb-hid-driver",
+        ":usb_hid_bind",
+    ],
+)
+
+# Included in the `bootfs` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "usb-hid",
+    components = [":usb-hid"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+cc_driver(
+    name = "usb-one-endpoint-hid-fake-usb-driver",
+    srcs = [
+        "function/one-endpoint-hid-function.cc",
+        "function/one-endpoint-hid-function.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "usb-one-endpoint-hid-fake-usb",
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/usb/lib/usb:hid",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "usb-one-endpoint-hid-fake-usb",
+    dml = ":usb-one-endpoint-hid-fake-usb-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":one_endpoint_hid_bind",
+        ":usb-one-endpoint-hid-fake-usb-driver",
+    ],
+)
+
+cc_driver(
+    name = "usb-two-endpoint-hid-fake-usb-driver",
+    srcs = [
+        "function/two-endpoint-hid-function.cc",
+        "function/two-endpoint-hid-function.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "usb-two-endpoint-hid-fake-usb",
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/usb/lib/usb:hid",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "usb-two-endpoint-hid-fake-usb",
+    dml = ":usb-two-endpoint-hid-fake-usb-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":two_endpoint_hid_bind",
+        ":usb-two-endpoint-hid-fake-usb-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "usb-hid-test",
+    srcs = ["usb-hid-test.cc"],
+    deps = [
+        ":usb-hid-common",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_component(
+    name = "usb-hid-test-component",
+    binary = ":usb-hid-test",
+    component_name = "usb-hid-test",
+)
+
+# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Bazel-only
+# constants that bazel2gn cannot translate; GN test package is kept above the
+# sentinel.
+# @bazel2gn:skip
+fx_package(
+    name = "usb-hid-test-package",
+    package_name = "usb-hid-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":usb-hid",
+        ":usb-one-endpoint-hid-fake-usb",
+        ":usb-two-endpoint-hid-fake-usb",
+        "//src/devices/board/drivers/integration-test",
+        "//src/devices/bus/drivers/platform",
+        "//src/devices/usb/drivers/usb-bus",
+        "//src/devices/usb/drivers/usb-composite",
+        "//src/devices/usb/drivers/usb-peripheral:driver",
+        "//src/devices/usb/drivers/usb-virtual-bus",
+        "//src/ui/input/drivers/hid",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":usb-hid-test-component"],
+)
+
+fx_test(
+    name = "usb-hid-test-package_test",
+    max_log_severity = "ERROR",
+    package = ":usb-hid-test-package",
+)

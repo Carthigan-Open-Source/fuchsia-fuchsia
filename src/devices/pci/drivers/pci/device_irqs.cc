@@ -265,13 +265,13 @@ zx_status_t Device::EnableMsi(uint32_t irq_cnt) {
   }
 
   auto ctrl = caps_.msi->ctrl().ReadFrom(cfg_.get());
-  caps_.msi->tgt_addr().FromValue(static_cast<uint32_t>(info.target_addr)).WriteTo(cfg_.get());
+  caps_.msi->msg_addr().FromValue(static_cast<uint32_t>(info.target_addr)).WriteTo(cfg_.get());
   if (caps_.msi->is_64bit()) {
-    caps_.msi->tgt_addr_upper()
+    caps_.msi->msg_addr_upper()
         .FromValue(static_cast<uint32_t>(info.target_addr >> 32u))
         .WriteTo(cfg_.get());
   }
-  caps_.msi->tgt_data().FromValue(static_cast<uint16_t>(info.target_data)).WriteTo(cfg_.get());
+  caps_.msi->msg_data().FromValue(static_cast<uint16_t>(info.target_data)).WriteTo(cfg_.get());
   if (ctrl.mm_capable()) {
     ctrl.set_mm_enable(MsiCapability::CountToMmc(irq_cnt));
   }

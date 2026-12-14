@@ -111,7 +111,6 @@ rustc_test("blobfs_test") {
            "//src/storage/lib/delivery_blob",
            "//src/sys/pkg/lib/fuchsia-merkle",
            "//src/sys/pkg/testing/blobfs-ramdisk",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:test-case",
          ]
   output_name = "blobfs_lib_test"

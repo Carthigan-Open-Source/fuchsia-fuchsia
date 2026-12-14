@@ -17,3 +17,13 @@ pub struct MemoryAllocatorConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub scudo_options: BTreeMap<String, String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<MemoryAllocatorConfig>();
+    }
+}

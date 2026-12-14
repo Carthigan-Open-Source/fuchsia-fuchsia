@@ -52,6 +52,7 @@ set -uo pipefail
 # and takes the workdir build lock. PLANTER_SKIP_BUILD=1 reuses existing
 # outputs. With several target directories it only runs for the first one.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
@@ -74,19 +75,39 @@ CLI="$WORKDIR/build/beads/verifications/verify_package_cutover.py"
 if [[ ! -f "$CLI" ]]; then
   # Without the CLI the cutover cannot be detected precisely. Stay silent
   # unless the change touches a BUILD.bazel file at all.
-  python3 - "$WORKDIR" <<'PYEOF'
-import json, os, subprocess, sys
-workdir = sys.argv[1]
-base = os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip() or "HEAD"
-changed = os.environ.get("PLANTER_CHANGED_FILES", "")
-if not changed.strip():
-    try:
-        changed = subprocess.check_output(
-            ["git", "-C", workdir, "diff", "--name-only", base],
-            stderr=subprocess.DEVNULL, text=True)
-    except Exception:
-        changed = ""
-if not any(os.path.basename(p.strip()) == "BUILD.bazel" for p in changed.splitlines()):
+  python3 - "$WORKDIR" "$SCRIPT_DIR" "$TARGET_DIRS" <<'PYEOF'
+import json, os, sys
+workdir = os.path.abspath(sys.argv[1])
+sys.path.insert(0, os.path.abspath(sys.argv[2]))
+import planter_check_lib as pcl
+
+tdirs = pcl.parse_target_dirs(sys.argv[3], workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=tdirs or None
+)
+raw_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+    or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+    or "HEAD"
+)
+base = pcl.resolve_change_base(workdir, raw_base, target_dirs=tdirs or None)
+raw_changed = os.environ.get("PLANTER_CHANGED_FILES", "")
+if raw_changed.strip():
+    changed_paths = pcl.normalize_workspace_paths(
+        raw_changed.splitlines(),
+        workdir,
+        git_root=git_root,
+        repo_prefix=repo_prefix,
+    )
+else:
+    changed_paths = pcl.git_ws_lines(
+        git_root, ["diff", "--name-only", base], repo_prefix=repo_prefix
+    ) + pcl.git_ws_lines(
+        git_root,
+        ["ls-files", "--others", "--exclude-standard"],
+        repo_prefix=repo_prefix,
+    )
+if not any(os.path.basename(p) == "BUILD.bazel" for p in changed_paths):
     print("[]")
     sys.exit(0)
 print(json.dumps([{
@@ -101,6 +122,84 @@ print(json.dumps([{
     "remediation": "",
 }], indent=2))
 PYEOF
+  exit 0
+fi
+
+# Resolve nested repository context and normalize PLANTER_CHANGED_FILES before
+# invoking verify_package_cutover.py (which currently runs git against outer
+# workdir only).
+changed_file=""
+raw_changed_env="${PLANTER_CHANGED_FILES:-}"
+if [[ -n "${raw_changed_env//[[:space:]]/}" ]]; then
+  changed_file="$(mktemp)"
+  trap 'rm -f "$changed_file"' EXIT
+fi
+nested_check_out="$(python3 - "$WORKDIR" "$SCRIPT_DIR" "$TARGET_DIRS" "$changed_file" <<'PYEOF'
+import json, os, sys
+workdir = os.path.abspath(sys.argv[1])
+sys.path.insert(0, os.path.abspath(sys.argv[2]))
+import planter_check_lib as pcl
+
+tdirs = pcl.parse_target_dirs(sys.argv[3], workdir)
+changed_file_out = sys.argv[4]
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=tdirs or None
+)
+raw_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
+    or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
+    or "HEAD"
+)
+base = pcl.resolve_change_base(workdir, raw_base, target_dirs=tdirs or None)
+raw_changed = os.environ.get("PLANTER_CHANGED_FILES", "")
+if raw_changed.strip():
+    changed_paths = pcl.normalize_workspace_paths(
+        raw_changed.splitlines(),
+        workdir,
+        git_root=git_root,
+        repo_prefix=repo_prefix,
+    )
+    if changed_file_out:
+        with open(changed_file_out, "w", encoding="utf-8") as fh:
+            for p in changed_paths:
+                fh.write(p + "\n")
+else:
+    changed_paths = None
+
+if not repo_prefix:
+    sys.exit(0)
+
+if changed_paths is None:
+    changed_paths = pcl.git_ws_lines(
+        git_root, ["diff", "--name-only", base], repo_prefix=repo_prefix
+    ) + pcl.git_ws_lines(
+        git_root,
+        ["ls-files", "--others", "--exclude-standard"],
+        repo_prefix=repo_prefix,
+    )
+bazel_files = sorted(
+    {p for p in changed_paths if os.path.basename(p) == "BUILD.bazel"}
+)
+if not bazel_files:
+    print("[]")
+    sys.exit(0)
+print(json.dumps([{
+    "source": "cutover_consistency",
+    "category": "cutover_info_not_compared",
+    "severity": "INFO",
+    "file": bazel_files[0],
+    "line": 0,
+    "message": (
+        f"[verify_package_cutover.py] Nested repository '{repo_prefix}' is not "
+        "yet supported by verify_package_cutover.py / cutover_utils.py, so "
+        f"package cutovers under '{repo_prefix}' were not compared."
+    ),
+    "remediation": "",
+}], indent=2))
+PYEOF
+)"
+if [[ -n "$nested_check_out" ]]; then
+  printf '%s\n' "$nested_check_out"
   exit 0
 fi
 
@@ -121,11 +220,7 @@ if [[ -n "${record_dir//[[:space:]]/}" ]] && grep -q -- '--record-dir' "$CLI"; t
   [[ "$record_dir" == /* ]] || record_dir="$PWD/$record_dir"
   args+=(--record-dir "$record_dir")
 fi
-changed_file=""
-if [[ -n "${PLANTER_CHANGED_FILES:-}" ]]; then
-  changed_file="$(mktemp)"
-  trap 'rm -f "$changed_file"' EXIT
-  printf '%s\n' "$PLANTER_CHANGED_FILES" > "$changed_file"
+if [[ -n "$changed_file" && -s "$changed_file" ]]; then
   args+=(--changed-files "$changed_file")
 fi
 cd "$WORKDIR" && "$PYTHON" "$CLI" "${args[@]}"

@@ -10,8 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN's bootfs_test() expects the binary at test/zircon-assert-unittests via distribution_entries metadata, and fuchsia_unittest_package() also needs test_component_manifest_program when distribution_entries is set.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/zircon-assert-unittests", root_build_dir) destination = "test/zircon-assert-unittests" label = get_label_info(":zircon-assert-unittests", "label_with_toolchain") } ] test_component_manifest_program = [ { program = { binary = "test/zircon-assert-unittests" } } ] test_component_manifest_program_barrier = [] }
 fx_cc_test_binary(
     name = "zircon-assert-unittests",
     srcs = ["zircon-assert-tests.cc"],
@@ -39,4 +37,5 @@ fx_bootfs_test(
     name = "zircon-assert-bootfs-test",
     binary = ":zircon-assert-unittests",
     test_name = "zircon-assert-unittests",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

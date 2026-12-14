@@ -506,6 +506,7 @@ mod tests {
             last_window_update: (SeqNum::new(50), WindowSize::new(1000).unwrap()),
             sack_permitted: false,
             ts_opt: TimestampOptionState::Disabled,
+            drs: Default::default(),
         };
 
         let state = State::<FakeInstant, RingBuffer, RingBuffer, ()>::Established(Established {
@@ -583,6 +584,7 @@ mod tests {
             last_window_update: (SeqNum::new(50), WindowSize::new(1000).unwrap()),
             sack_permitted: false,
             ts_opt: TimestampOptionState::Disabled,
+            drs: Default::default(),
         };
 
         let state = State::<FakeInstant, RingBuffer, RingBuffer, ()>::Established(Established {

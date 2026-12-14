@@ -249,10 +249,10 @@ where
 mod tests {
     use super::*;
     use crate::tests::example_archive;
-    use assert_matches::assert_matches;
     use fuchsia_fs::file::Adapter;
     use futures::io::Cursor;
     use futures::stream::TryStreamExt as _;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn list() {

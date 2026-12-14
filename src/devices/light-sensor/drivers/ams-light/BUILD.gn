@@ -69,7 +69,9 @@ source_set("common") {
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+    "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
     "//sdk/lib/driver/platform-device/cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/sync",
   ]
   public_deps = [
@@ -118,6 +120,7 @@ cc_test_executable("ams-light-test-bin") {
     "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/gpio/testing/fake-gpio",
     "//src/devices/i2c/testing/fake-i2c",
@@ -126,7 +129,9 @@ cc_test_executable("ams-light-test-bin") {
     "//src/ui/input/lib/input-report-reader",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false

@@ -12,7 +12,9 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 # //src/lib/ddk remains GN-only (TODO(b/572590277)) and is not used by gpioutil.
+# Binaries do not export public headers in GN.
 # @bazel2gn:raw_attribute:deps += [ "//src/lib/ddk" ]
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "gpioutil",
     srcs = [
@@ -33,8 +35,10 @@ fx_cc_binary(
 
 # //src/lib/ddk remains GN-only (TODO(b/572590277)) and is not used by gpioutil.
 # test/gpioutil-test.cc includes "gpioutil.h" from the package root.
+# Binaries do not export public headers in GN.
 # @bazel2gn:raw_attribute:deps += [ "//src/lib/ddk" ]
 # @bazel2gn:raw_attribute:include_dirs = [ "." ]
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "gpioutil-test-bin",
     srcs = [

@@ -16,6 +16,7 @@ fx_cc_library_headers(
 
         # <hwreg/i2c.h> has #include <hwreg/bitfields.h>
         "//zircon/system/ulib/hwreg",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
     ],
 )
 

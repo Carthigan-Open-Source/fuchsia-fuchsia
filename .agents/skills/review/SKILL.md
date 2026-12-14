@@ -1,8 +1,8 @@
 ---
 name: review
 description: >
-  Performs an AI code review of Fuchsia changes (fuchsia.git and
-  vendor/google) using the same Fuchsia review skills as the Gerrit CL Review
+  Performs an AI code review of Fuchsia changes (fuchsia.git, vendor/google,
+  and other jiri projects) using the same Fuchsia review skills as the Gerrit
   Agent. Use when asked to review, self-review, or `/review` changes in a
   Fuchsia checkout (including `/review quick`, `/review deep`, and `/review
   simplify`). Supports `quick`, `standard`, `deep`, and `simplify` modes, up-
@@ -24,10 +24,11 @@ It is named `review` so that `/review` in a Fuchsia checkout runs it.
 
 ## Overview & Flow
 
-1.  **Scope, Effort & Skip Globs**: Detects `fuchsia.git` and `vendor/google`
-    changes (`jj` or `git`), picks the effort/mode (`quick`, `standard`, `deep`,
-    or `simplify`), and filters out non-reviewable files (`Cargo.lock`,
-    `*.golden`, `*.pb.*`, binaries, `out/**`) before dispatching reviewers.
+1.  **Scope, Effort & Skip Globs**: Detects changes in `fuchsia.git`,
+    `vendor/google`, and other jiri projects (`jj` or `git`), picks the
+    effort/mode (`quick`, `standard`, `deep`, or `simplify`), and filters out
+    non-reviewable files (`Cargo.lock`, `*.golden`, `*.pb.*`, binaries,
+    `out/**`) before dispatching reviewers.
 1.  **Mode Dispatch & Round-1 Review**: Resolves domain skills from
     `.agents/code-review/agent_configs.textproto` via `resolve_skills.py`, then
     loads **only** the selected mode's execution profile under `modes/`:
@@ -78,17 +79,21 @@ It is named `review` so that `/review` in a Fuchsia checkout runs it.
     (for example `/review --autofix` or `/review deep --autofix`) and runs only
     in Step 5 after the report is rendered; Round-1 reviewers and the Round-2
     challenger always remain strictly read-only.
-1.  Check each repository in the checkout separately: the fuchsia.git root, and
-    `vendor/google` inside it if that directory exists. Detect the VCS at each
-    repository's root (`jj` if a `.jj` directory exists there, otherwise `git`).
+1.  Check each repository in the checkout separately: the fuchsia.git root,
+    `vendor/google` inside it if that directory exists, and, if
+    `.jiri_root/bin/jiri` exists, every other jiri project that
+    `.jiri_root/bin/jiri status -commits=false` (run from the fuchsia.git root)
+    lists with changes or commits ahead of `JIRI_HEAD`, such as a project nested
+    under `vendor/google/third_party/`. Detect the VCS at each repository's root
+    (`jj` if a `.jj` directory exists there, otherwise `git`).
 1.  Pick the target, treating each repository with changes as its own scope:
     - If the user named revisions, commits, branches, or Gerrit changes, review
-      those in their owning repository (or both repositories if both are named).
-    - Otherwise, if either repository has working-copy changes (`jj diff -r @`
-      or `git diff HEAD`), review every repository that does.
+      those in their owning repository (or in each named repository).
+    - Otherwise, if any repository has working-copy changes (`jj diff -r @` or
+      `git diff HEAD`), review every repository that does.
     - Otherwise, review the most recent commit (`@-` in `jj`, `HEAD` in `git`)
       in each repository ahead of `JIRI_HEAD` (or `origin/main`), falling back
-      to the current directory's repository if neither is ahead.
+      to the current directory's repository if none is ahead.
 1.  For each repository in scope, record its root, VCS, immutable commit
     hash(es) (or `working copy` for uncommitted changes), and changed files as
     paths relative to that repository, exactly as Gerrit shows them.
@@ -108,7 +113,7 @@ Run from the fuchsia.git root once per repository in scope:
 ```bash
 fuchsia-vendored-python .agents/skills/review/scripts/resolve_skills.py \
   --files="<path 1>,<path 2>" \
-  --project="<fuchsia|vendor/google>" \
+  --project="<fuchsia|vendor/google|other Gerrit project>" \
   --output_format=envelope
 ```
 
@@ -131,6 +136,11 @@ both scripts use only the standard library.
   `vendor/google/.agents/code-review/agent_configs.textproto` and resolves its
   skills relative to `vendor/google`. Pass `--repo_root=<fuchsia.git root>` if
   you run the script outside the checkout.
+- For any other jiri project, pass its Gerrit project (the path of its `origin`
+  remote with any leading `/a/` or `/` and trailing `.git` stripped, such as
+  `third_party/<name>`) as `--project`, with paths relative to that project.
+  Only config entries that list that project or list no project can match, so
+  these projects often get just the `general` task.
 - If `retained_files` is empty across **all** repositories in scope, skip Step 4
   (do not load a mode skill) and render `decision: "not_applicable"` with
   `skipped_files` in Step 5.
@@ -159,12 +169,13 @@ Once the selected mode profile finishes, proceed to Step 5.
 
 ## Step 5: Merge, render, and present
 
-1.  Combine verified results across all repositories in scope. For
-    `vendor/google`, prefix every `file_path` in `reviewed_files`,
-    `skipped_files`, and `findings` with `vendor/google/` (if not already
+1.  Combine verified results across all repositories in scope. For every
+    repository other than fuchsia.git, prefix every non-empty `file_path` in
+    `reviewed_files`, `skipped_files`, and `findings` with the repository's path
+    from the fuchsia.git root, such as `vendor/google/` (if not already
     prefixed), stripping any leading `/` first so `"/COMMIT_MSG"` becomes
-    `"vendor/google/COMMIT_MSG"`, so all paths are relative to the fuchsia.git
-    root. Write one merged JSON object to `<out_dir>/review.json` with:
+    `"<repo>/COMMIT_MSG"`, so all paths are relative to the fuchsia.git root.
+    Write one merged JSON object to `<out_dir>/review.json` with:
     - `decision`: `changes_requested` if any surviving finding is `blocking`
       (and not `pre_existing` and `effort != "simplify"`),
       `approved_with_suggestions` if there are only suggestions (including
@@ -177,8 +188,8 @@ Once the selected mode profile finishes, proceed to Step 5.
       high-level coverage (such as clean production files, `[Pre-existing]`
       notes, same-session self-review, or any reviewer that failed twice),
       without repeating individual findings or challenger jargon in prose.
-    - `scope`: the reviewed target per repository in scope (name both when the
-      review spans both), for example `fuchsia.git` commit `1a2b3c4d` and
+    - `scope`: the reviewed target per repository in scope (name each one when
+      the review spans several), for example `fuchsia.git` commit `1a2b3c4d` and
       `vendor/google` working copy (`git diff HEAD`).
     - `effort`: `"quick"`, `"standard"`, `"deep"`, or `"simplify"`.
     - `challenger_kept` and `challenger_total`: optional non-negative integers
@@ -188,10 +199,10 @@ Once the selected mode profile finishes, proceed to Step 5.
       2 ran.
     - `agent_skills`: the union of all reviewers' `agent_skills`.
     - `reviewed_files`: the union of all reviewers' `reviewed_files` (with
-      `vendor/google/` prefixes applied).
-    - `skipped_files`: all files matched by up-front skip globs (with
-      `vendor/google/` prefixes applied).
-    - `findings`: all surviving findings (with `vendor/google/` prefixes,
+      repository prefixes applied).
+    - `skipped_files`: all files matched by up-front skip globs (with repository
+      prefixes applied).
+    - `findings`: all surviving findings (with repository prefixes,
       `confidence`, and `pre_existing` applied).
 1.  Render the report with `--workspace` set to the fuchsia.git root,
     `--effort=<quick|standard|deep|simplify>`, and `--min_confidence=90` (for
@@ -231,11 +242,11 @@ Once the selected mode profile finishes, proceed to Step 5.
         findings with `confidence >= 90`** where `pre_existing` is not `true`
         (accepting both `false` and omitted) and `file_path` is not a
         commit-message label (`COMMIT_MSG`, `/COMMIT_MSG`, or
-        `vendor/google/COMMIT_MSG`). Never auto-apply `suggestion` findings
-        (including `code-simplification` and `[Pre-existing]` items), `blocking`
-        findings with `confidence < 90`, commit-message findings (`COMMIT_MSG`,
-        `/COMMIT_MSG`, `vendor/google/COMMIT_MSG`), or multi-file architectural,
-        FIDL, or syscall ABI refactors.
+        `<repo>/COMMIT_MSG`). Never auto-apply `suggestion` findings (including
+        `code-simplification` and `[Pre-existing]` items), `blocking` findings
+        with `confidence < 90`, commit-message findings (`COMMIT_MSG`,
+        `/COMMIT_MSG`, `<repo>/COMMIT_MSG`), or multi-file architectural, FIDL,
+        or syscall ABI refactors.
       - **Pre-autofix baseline**: Before editing any file, capture a baseline of
         the dirty working copy (record the `jj op log` ID, or save `git diff
         HEAD` and pre-edit copies of target files in `<out_dir>`) so broken

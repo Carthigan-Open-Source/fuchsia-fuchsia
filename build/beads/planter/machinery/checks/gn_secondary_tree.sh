@@ -33,20 +33,35 @@ if script_dir and script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 import planter_check_lib as pcl
 
+git_root, repo_prefix = pcl.resolve_git_context(workdir)
 change_base = pcl.resolve_change_base(workdir)
 
 
 def git(args):
-    try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
+    return pcl.git_output(git_root, args, default="")
+
+
+def git_diff_path(ws_path):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
         return ""
+    return git(["diff", "-U0", change_base, "--", repo_rel])
 
 
-changed = {l.strip() for l in git(["diff", "--name-only", "--diff-filter=AM", change_base]).splitlines() if l.strip()}
-changed.update(l.strip() for l in git(["ls-files", "--others", "--exclude-standard"]).splitlines() if l.strip())
+changed = set(
+    pcl.git_ws_lines(
+        git_root,
+        ["diff", "--name-only", "--diff-filter=AM", change_base],
+        repo_prefix=repo_prefix,
+    )
+)
+changed.update(
+    pcl.git_ws_lines(
+        git_root,
+        ["ls-files", "--others", "--exclude-standard"],
+        repo_prefix=repo_prefix,
+    )
+)
 
 REMEDIATION = (
     "build/secondary/ is a GN-only overlay tree; do not add Bazel builds there or depend on "
@@ -87,7 +102,7 @@ for path in sorted(changed):
 for path in sorted(changed):
     if not path.endswith("third_party_target_map.json"):
         continue
-    diff = git(["diff", "-U0", change_base, "--", path])
+    diff = git_diff_path(path)
     if not diff and path in changed:
         try:
             diff = "".join("+" + l for l in open(os.path.join(workdir, path)))
@@ -111,7 +126,7 @@ for path in sorted(changed):
         base in ("BUILD.bazel", "BUILD") or base.endswith((".bzl", ".BUILD.bazel"))
     ):
         continue
-    diff = git(["diff", "-U0", change_base, "--", path])
+    diff = git_diff_path(path)
     if not diff:
         try:
             diff = "".join("+" + l for l in open(os.path.join(workdir, path)))
@@ -156,7 +171,7 @@ def current_layout_third_party(rel):
 for path in sorted(changed):
     if not path.endswith("MODULE.bazel"):
         continue
-    diff = git(["diff", "-U0", change_base, "--", path])
+    diff = git_diff_path(path)
     for line in diff.splitlines():
         m = REPO_PATH_RE.match(line)
         if m and current_layout_third_party(m.group(1)):

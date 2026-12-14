@@ -109,6 +109,14 @@ class Session : public SettingStoreObserver {
     process_observers_.RemoveObserver(observer);
   }
 
+  // The format of the opened dump file. A dump makes much of the connection-related stuff
+  // obsolete.
+  enum class DumpType : uint8_t {
+    kNone,      // No dump: a live connection or none.
+    kMinidump,  // A Crashpad minidump, served by MinidumpRemoteAPI.
+    kZxdump,    // A Zircon core dump, served by ZxdumpRemoteAPI.
+  };
+
   // Returns information about whether this session is connected to a dump file instead of a live
   // system.
   bool is_dump() const { return dump_type_ != DumpType::kNone; }
@@ -123,8 +131,8 @@ class Session : public SettingStoreObserver {
   void OnStreamReadable();
   void OnStreamError();
 
-  // Returns true if there is currently a connection.
-  bool IsConnected() const { return stream_ != nullptr; }
+  // Returns true if there is currently a connection (live agent stream or open dump file).
+  bool IsConnected() const { return stream_ != nullptr || is_dump(); }
 
   // Returns whether a connection is pending.
   bool HasPendingConnection() const { return pending_connection_.get(); }
@@ -231,6 +239,9 @@ class Session : public SettingStoreObserver {
   // For test purposes, so that the Session appears to be connected.
   void set_stream(debug::StreamBuffer* stream) { stream_ = stream; }
 
+  // For test purposes, so that the Session appears to be opened on a dump file.
+  void set_dump_type_for_testing(DumpType type) { dump_type_ = type; }
+
   AnalyticsReporter& analytics() { return analytics_reporter_; }
 
  protected:
@@ -312,13 +323,6 @@ class Session : public SettingStoreObserver {
   Err WriteCoreDataToFile(const std::filesystem::path& path,
                           const std::vector<uint8_t>& minidump_data);
 
-  // The format of the opened dump file. A dump makes much of the connection-related stuff
-  // obsolete.
-  enum class DumpType : uint8_t {
-    kNone,      // No dump: a live connection or none.
-    kMinidump,  // A Crashpad minidump, served by MinidumpRemoteAPI.
-    kZxdump,    // A Zircon core dump, served by ZxdumpRemoteAPI.
-  };
   DumpType dump_type_ = DumpType::kNone;
 
   // Whether to automatically attach to processes found in Process Limbo upon a

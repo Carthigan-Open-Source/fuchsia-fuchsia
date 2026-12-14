@@ -369,6 +369,145 @@ fx_helper(
             self.assertIn("starlark_call_unexpected_kwarg", cats)
             self.assertIn("starlark_call_missing_kwarg", cats)
 
+    def test_nested_repo_macro_api_parity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gitignore": "/vendor/\n",
+                    "build/bazel/rules/helper.bzl": HEADER
+                    + """
+def fx_helper(*, name, required_dep, optional_flag = False):
+    \"\"\"Helper function without **kwargs.\"\"\"
+    native.filegroup(
+        name = name,
+        srcs = [required_dep] if optional_flag else [],
+        visibility = ["//visibility:private"],
+    )
+""",
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {"foo/BUILD.gn": 'group("foo") {}\n'},
+            )
+            _write_files(
+                sub_repo,
+                {
+                    "foo/BUILD.bazel": """
+load("//build/bazel/rules:helper.bzl", "fx_helper")
+
+fx_helper(
+    name = "my_helper",
+    bogus_kwarg = True,
+)
+"""
+                },
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/foo",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out = subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            findings = json.loads(out)
+            cats = {f["category"] for f in findings}
+            self.assertIn("starlark_call_unexpected_kwarg", cats)
+            self.assertIn("starlark_call_missing_kwarg", cats)
+            self.assertEqual(
+                {f["file"] for f in findings},
+                {"vendor/acme/foo/BUILD.bazel"},
+            )
+
+    def test_nested_repo_outer_bzl_diffs_against_outer_head(self):
+        existing_bzl = (
+            HEADER
+            + """
+ALLOWLIST = [
+    "//src/a",
+]
+
+def _fx_legacy_impl(name, visibility, flag):
+    if flag:
+        pass
+    native.filegroup(name = name, visibility = visibility)
+
+fx_legacy = macro(
+    doc = "Preexisting macro.",
+    implementation = _fx_legacy_impl,
+    attrs = {
+        "flag": attr.bool(doc = "Flag."),
+    },
+)
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gitignore": "/vendor/\n",
+                    "build/bazel/rules/legacy.bzl": existing_bzl,
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {"foo/BUILD.gn": 'group("foo") {}\n'},
+            )
+            # Only touch the allowlist in the outer .bzl (not _fx_legacy_impl).
+            _write_files(
+                tmpdir,
+                {
+                    "build/bazel/rules/legacy.bzl": existing_bzl.replace(
+                        '    "//src/a",\n',
+                        '    "//src/a",\n    "//src/b",\n',
+                    )
+                },
+            )
+            _write_files(
+                sub_repo,
+                {"foo/BUILD.bazel": 'filegroup(name = "foo", srcs = [])\n'},
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/foo",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                    "PLANTER_CHANGED_FILES": (
+                        "build/bazel/rules/legacy.bzl\n"
+                        "vendor/acme/foo/BUILD.bazel\n"
+                    ),
+                }
+            )
+            out = subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            findings = json.loads(out)
+            blocking = [f for f in findings if f["severity"] != "info"]
+            self.assertEqual(blocking, [], findings)
+            self.assertTrue(
+                any(
+                    f["category"] == "macro_configurable_attr_misuse"
+                    and f["file"] == "build/bazel/rules/legacy.bzl"
+                    and f["severity"] == "info"
+                    for f in findings
+                ),
+                findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

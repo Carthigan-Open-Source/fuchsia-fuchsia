@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Checks that Bazel files use Fuchsia-specific C/C++ and Rust rule wrappers."""
+"""Checks that Bazel files use Fuchsia-specific rule wrappers instead of upstream rules."""
 
 import ast
 import dataclasses
@@ -20,7 +20,10 @@ from framework import (
 _REFERENCE_URL = "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#use-fuchsia-specific-wrappers"
 
 _CC_MODULE_PREFIX = "@rules_cc//"
+_GO_MODULE_PREFIXES = ("@io_bazel_rules_go//", "@rules_go//")
+_PYTHON_MODULE_PREFIX = "@rules_python//"
 _RUST_MODULE_PREFIX = "@rules_rust//"
+_SHELL_MODULE_PREFIX = "@rules_shell//"
 
 # Files that load from the Fuchsia Bazel SDK define SDK-based targets and must
 # not load platform //build/bazel/rules/... wrappers.
@@ -58,7 +61,7 @@ _CONDITIONS_DEFAULT = "//conditions:default"
 class _WrapperSpec:
     wrapper_name: str
     wrapper_module: str
-    disallowed_module_prefix: str
+    disallowed_module_prefix: str | tuple[str, ...]
     alt_wrapper_name: str | None = None
     alt_wrapper_module: str | None = None
 
@@ -89,6 +92,16 @@ _WRAPPED_RULES: dict[str, _WrapperSpec] = {
         wrapper_module="//build/bazel/rules/cc:fx_cc_binary.bzl",
         disallowed_module_prefix=_CC_MODULE_PREFIX,
     ),
+    "go_test": _WrapperSpec(
+        wrapper_name="host_go_test",
+        wrapper_module="//build/bazel/rules/host_tests:host_go_test.bzl",
+        disallowed_module_prefix=_GO_MODULE_PREFIXES,
+    ),
+    "py_test": _WrapperSpec(
+        wrapper_name="host_py_test",
+        wrapper_module="//build/bazel/rules/host_tests:host_py_test.bzl",
+        disallowed_module_prefix=_PYTHON_MODULE_PREFIX,
+    ),
     "rust_binary": _WrapperSpec(
         wrapper_name="rustc_binary",
         wrapper_module="//build/bazel/rules/rust:rustc_binary.bzl",
@@ -118,6 +131,11 @@ _WRAPPED_RULES: dict[str, _WrapperSpec] = {
         wrapper_name="rustc_test",
         wrapper_module="//build/bazel/rules/rust:rustc_test.bzl",
         disallowed_module_prefix=_RUST_MODULE_PREFIX,
+    ),
+    "sh_test": _WrapperSpec(
+        wrapper_name="host_test",
+        wrapper_module="//build/bazel/rules/host_tests:host_test.bzl",
+        disallowed_module_prefix=_SHELL_MODULE_PREFIX,
     ),
 }
 
@@ -269,7 +287,7 @@ def _resolve_wrapped_rule(fc: FileContext, call: CallInfo) -> str | None:
 
 @register_check
 class FuchsiaWrappersCheck(BazelCheck):
-    """Requires Fuchsia-specific C/C++ and Rust wrapper macros instead of upstream rules."""
+    """Requires Fuchsia-specific wrapper macros instead of upstream rules."""
 
     name = "bazel_fuchsia_wrappers"
     file_kinds = frozenset({FileKind.BUILD, FileKind.BZL})
@@ -278,9 +296,10 @@ class FuchsiaWrappersCheck(BazelCheck):
         # third-party Rust crates and cannot depend on platform wrappers under
         # //build/bazel/rules/.
         "build/bazel/update-rustc-third-party/**",
-        # The Fuchsia C/C++ and Rust wrapper rules themselves load and invoke
-        # the underlying @rules_cc and @rules_rust rules.
+        # The Fuchsia C/C++, Rust, and host test wrapper rules themselves load
+        # and invoke the underlying upstream rules.
         "build/bazel/rules/cc/**",
+        "build/bazel/rules/host_tests/*.bzl",
         "build/bazel/rules/rust/**",
         # The Fuchsia Bazel SDK rules and tests cannot depend on platform
         # wrapper rules under //build/bazel/rules/. (Note: Other files that load

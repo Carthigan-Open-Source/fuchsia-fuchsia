@@ -912,11 +912,11 @@ fn shared_ioctl(
 mod tests {
     use super::*;
     use crate::tty_device_init;
+    use fs_args::MountParams;
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::task::{DelayedReleaser, ExitStatus, KernelFeatures};
     use starnix_core::testing::*;
     use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::{MountInfo, NamespaceNode, OpenAccessCheck};
     use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::Credentials;

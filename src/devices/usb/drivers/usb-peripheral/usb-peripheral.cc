@@ -21,12 +21,12 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
 #include <usb/peripheral.h>
-#include <usb/usb.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/config-parser.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
@@ -145,6 +145,8 @@ namespace usb_peripheral {
 UsbPeripheral::~UsbPeripheral() {
   intf_srv_.Stop();
   bindings_.RemoveAll();
+  pending_add_functions_completer_ = nullptr;
+  pending_clear_after_add_.reset();
   CompleteStart(zx::error(ZX_ERR_CANCELED));
   CompleteStop(zx::ok());
 }
@@ -301,9 +303,76 @@ void UsbPeripheral::UsbDciEndpointClearStallInternal(uint8_t ep_address, bool re
               ep_address);
         }
         CompleteAsyncClearStall(ep_address, ep_index, seq);
+        if (ep_index.has_value()) {
+          ++ep_reset_gen_[*ep_index];
+        }
         if (record_inspect_event) {
           dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} stall cleared", ep_address));
         }
+        if (callback) {
+          callback(ZX_OK);
+        }
+      });
+}
+
+void UsbPeripheral::UsbDciConfigureEndpoint(
+    const fdescriptor::wire::UsbEndpointDescriptor& ep_desc,
+    const fdescriptor::wire::UsbSsEpCompDescriptor& ss_comp_desc,
+    fit::callback<void(zx_status_t)> callback) {
+  const uint8_t ep_address = ep_desc.b_endpoint_address;
+  TRACE_DURATION("usb-peripheral", __func__, "ep_address", ep_address);
+  if (!dci_.is_valid()) {
+    if (callback) {
+      callback(ZX_ERR_BAD_STATE);
+    }
+    return;
+  }
+  std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address);
+  uint64_t stall_seq = 0;
+  uint64_t enable_seq = 0;
+  if (ep_index.has_value()) {
+    stall_seq = ++ep_stall_next_seq_[*ep_index];
+    enable_seq = ++ep_enable_next_seq_[*ep_index];
+  }
+  fidl::Arena arena;
+  dci_.buffer(arena)
+      ->ConfigureEndpoint(ep_desc, ss_comp_desc)
+      .Then([this, ep_address, ep_index, stall_seq, enable_seq, callback = std::move(callback)](
+                fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::ConfigureEndpoint>&
+                    result) mutable {
+        if (!result.ok()) {
+          if (!result.is_canceled()) {
+            fdf::error("Failed to send ConfigureEndpoint request: {}", result.status_string());
+          }
+          if (callback) {
+            callback(result.status());
+          }
+          return;
+        }
+        if (result->is_error()) {
+          fdf::error("Failed to configure endpoint: {}",
+                     zx_status_get_string(result->error_value()));
+          if (callback) {
+            callback(result->error_value());
+          }
+          return;
+        }
+        if (!IsStoppingOrClearing() && !unconfiguring_functions_ && ep_index.has_value() &&
+            *ep_index != 0 && *ep_index != 16 && endpoint_map_[*ep_index].has_value() &&
+            enable_seq > ep_enable_clear_seq_[*ep_index]) {
+          // Only a disabled -> enabled transition is guaranteed to re-initialize hardware
+          // endpoint state (e.g., DEPCFG ACTION_INITIALIZE resets the data toggle in dwc3,
+          // whereas calling ConfigureEndpoint on an already-enabled endpoint is a no-op).
+          if (!enabled_eps_[*ep_index]) {
+            enabled_eps_[*ep_index] = true;
+            CompleteAsyncClearStall(ep_address, ep_index, stall_seq);
+            ++ep_reset_gen_[*ep_index];
+          }
+          if (enable_seq > ep_enable_set_seq_[*ep_index]) {
+            ep_enable_set_seq_[*ep_index] = enable_seq;
+          }
+        }
+        dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} configured", ep_address));
         if (callback) {
           callback(ZX_OK);
         }
@@ -320,14 +389,16 @@ void UsbPeripheral::UsbDciDisableEndpoint(uint8_t ep_address,
     return;
   }
   std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address);
-  uint64_t seq = 0;
+  uint64_t stall_seq = 0;
+  uint64_t enable_seq = 0;
   if (ep_index.has_value()) {
-    seq = ++ep_stall_next_seq_[*ep_index];
+    stall_seq = ++ep_stall_next_seq_[*ep_index];
+    enable_seq = ++ep_enable_next_seq_[*ep_index];
   }
   fidl::Arena arena;
   dci_.buffer(arena)
       ->DisableEndpoint(ep_address)
-      .Then([this, ep_address, ep_index, seq, callback = std::move(callback)](
+      .Then([this, ep_address, ep_index, stall_seq, enable_seq, callback = std::move(callback)](
                 fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::DisableEndpoint>&
                     result) mutable {
         if (!result.ok()) {
@@ -356,7 +427,8 @@ void UsbPeripheral::UsbDciDisableEndpoint(uint8_t ep_address,
             return;
           }
         }
-        CompleteAsyncClearStall(ep_address, ep_index, seq);
+        CompleteAsyncClearStall(ep_address, ep_index, stall_seq);
+        CompleteAsyncDisableEndpoint(ep_index, enable_seq);
         dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} disabled", ep_address));
         if (callback) {
           callback(ZX_OK);
@@ -495,30 +567,50 @@ void UsbPeripheral::Start(fdf::DriverContext context, fdf::StartCompleter comple
 
 void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
   TRACE_DURATION("usb-peripheral", __func__);
+  parent_node_.Bind(take_node(), dispatcher());
+
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  auto [node_client, node_server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+
+  fuchsia_driver_framework::NodeAddArgs args{{
+      .name = {std::string(kChildNodeName)},
+  }};
+
+  parent_node_->AddChild({std::move(args), std::move(controller_server), std::move(node_server)})
+      .Then([this, config = std::move(config), controller_client = std::move(controller_client),
+             node_client = std::move(node_client)](
+                fidl::Result<fuchsia_driver_framework::Node::AddChild>& result) mutable {
+        if (result.is_error()) {
+          fdf::error("Failed to add owned child {}: {}", kChildNodeName,
+                     result.error_value().FormatDescription());
+          intf_srv_.Stop();
+          CompleteStart(zx::error(result.error_value().is_framework_error()
+                                      ? result.error_value().framework_error().status()
+                                      : ZX_ERR_INTERNAL));
+          return;
+        }
+        child_controller_ = std::move(controller_client);
+        child_node_.Bind(std::move(node_client), dispatcher());
+
+        FetchBootMetadataAsync(
+            [this, config = std::move(config)](zx::result<> metadata_result) mutable {
+              if (metadata_result.is_error()) {
+                intf_srv_.Stop();
+                CompleteStart(metadata_result.take_error());
+                return;
+              }
+              FinishInit(config);
+            });
+      });
+}
+
+void UsbPeripheral::FinishInit(const usb_peripheral_config::Config& config) {
+  TRACE_DURATION("usb-peripheral", __func__);
   auto fail = [this](zx_status_t status) {
     intf_srv_.Stop();
     CompleteStart(zx::error(status));
   };
-
-  // Create child.
-  zx::result child = AddOwnedChild(kChildNodeName);
-  if (child.is_error()) {
-    fdf::error("Failed to add child: {}", child);
-    fail(child.error_value());
-    return;
-  }
-  child_ = std::move(child.value());
-
-  // Advertise a service:
-  fperipheral::Service::InstanceHandler handler({
-      .device = bindings_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
-  });
-  zx::result add_result = outgoing()->AddService<fperipheral::Service>(std::move(handler));
-  if (add_result.is_error()) {
-    fdf::error("Failed to add service: {}", add_result);
-    fail(add_result.error_value());
-    return;
-  }
 
   PeripheralConfigParser peripheral_config = {};
   zx_status_t status;
@@ -555,7 +647,7 @@ void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
     return;
   }
 
-  zx::result serial = GetSerialNumber();
+  zx::result serial = ResolveSerialNumber();
   if (serial.is_error()) {
     fdf::error("Failed to get serial number: {}", serial);
     fail(serial.error_value());
@@ -568,52 +660,141 @@ void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
     return;
   }
 
-  if (!peripheral_config.functions().empty()) {
-    status = SetDefaultConfig(peripheral_config.functions());
-    if (status != ZX_OK) {
-      fdf::error("Failed to set default config: {}", zx_status_get_string(status));
-      fail(status);
+  auto publish_and_complete = [this, fail]() {
+    fperipheral::Service::InstanceHandler handler({
+        .device = bindings_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
+    });
+    zx::result add_result = outgoing()->AddService<fperipheral::Service>(std::move(handler));
+    if (add_result.is_error()) {
+      fdf::error("Failed to add service: {}", add_result);
+      fail(add_result.error_value());
       return;
     }
-  } else {
-    fdf::warn("No functions found in config");
+    CompleteStart(zx::ok());
+  };
+
+  if (!peripheral_config.functions().empty()) {
+    SetDefaultConfig(peripheral_config.functions(), [fail, publish_and_complete =
+                                                               std::move(publish_and_complete)](
+                                                        zx_status_t default_status) mutable {
+      if (default_status != ZX_OK) {
+        fdf::error("Failed to set default config: {}", zx_status_get_string(default_status));
+        fail(default_status);
+        return;
+      }
+      publish_and_complete();
+    });
+    return;
   }
 
-  CompleteStart(zx::ok());
+  fdf::warn("No functions found in config");
+  publish_and_complete();
 }
 
-zx::result<std::string> UsbPeripheral::GetSerialNumber() {
-  TRACE_DURATION("usb-peripheral", __func__);
-  zx::result serial_number_result =
-      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::SerialNumberMetadata>(incoming_);
-  if (serial_number_result.is_error()) {
-    fdf::error("Failed to get serial number metadata: {}", serial_number_result);
-    return serial_number_result.take_error();
+template <typename FidlType>
+void UsbPeripheral::FetchMetadataIfExistsAsync(
+    fidl::WireClient<fuchsia_driver_metadata::Metadata>& client,
+    fit::callback<void(zx::result<std::optional<FidlType>>)> cb) {
+  zx::result client_end =
+      fdf_metadata::ConnectToMetadataProtocol(incoming_->svc_dir(), FidlType::kSerializableName);
+  if (client_end.is_error()) {
+    fdf::debug("Failed to connect to metadata server: {}", client_end);
+    cb(zx::ok(std::nullopt));
+    return;
   }
-  // Return serial number from metadata if present.
-  if (serial_number_result.value().has_value()) {
-    auto& metadata = serial_number_result.value().value();
-    if (!metadata.serial_number().has_value()) {
+
+  client.Bind(std::move(client_end.value()), dispatcher());
+  client->GetPersistedMetadata().Then(
+      [&client, cb = std::move(cb)](
+          fidl::WireUnownedResult<fuchsia_driver_metadata::Metadata::GetPersistedMetadata>&
+              result) mutable {
+        zx::result<std::optional<FidlType>> parsed = zx::ok(std::nullopt);
+        if (!result.ok()) {
+          if (result.status() == ZX_ERR_PEER_CLOSED || result.status() == ZX_ERR_NOT_FOUND) {
+            // Async FIDL clients surface VFS open-failure epitaphs as ZX_ERR_NOT_FOUND (whereas
+            // WireSyncClient surfaces them as ZX_ERR_PEER_CLOSED). Both indicate the metadata
+            // service is not present in the incoming namespace.
+            fdf::debug("Failed to send GetPersistedMetadata request: {}", result.status_string());
+          } else {
+            fdf::error("Failed to send GetPersistedMetadata request: {}", result.status_string());
+            parsed = zx::error(result.status());
+          }
+        } else if (result->is_error()) {
+          if (result->error_value() == ZX_ERR_NOT_FOUND) {
+            fdf::debug("Failed to get persisted metadata: {}",
+                       zx_status_get_string(result->error_value()));
+          } else {
+            fdf::error("Failed to get persisted metadata: {}",
+                       zx_status_get_string(result->error_value()));
+            parsed = zx::error(result->error_value());
+          }
+        } else {
+          fit::result metadata =
+              fidl::Unpersist<FidlType>(result.value()->persisted_metadata.get());
+          if (metadata.is_error()) {
+            fdf::debug("Failed to unpersist metadata: {}",
+                       metadata.error_value().FormatDescription());
+            parsed = zx::error(metadata.error_value().status());
+          } else {
+            parsed = zx::ok(std::optional<FidlType>{std::move(metadata.value())});
+          }
+        }
+        client = {};
+        cb(std::move(parsed));
+      });
+}
+
+void UsbPeripheral::FetchBootMetadataAsync(fit::callback<void(zx::result<>)> callback) {
+  TRACE_DURATION("usb-peripheral", __func__);
+  FetchMetadataIfExistsAsync<fuchsia_boot_metadata::SerialNumberMetadata>(
+      serial_metadata_client_,
+      [this, callback = std::move(callback)](
+          zx::result<std::optional<fuchsia_boot_metadata::SerialNumberMetadata>>
+              serial_result) mutable {
+        if (serial_result.is_error()) {
+          fdf::error("Failed to get serial number metadata: {}", serial_result);
+          callback(serial_result.take_error());
+          return;
+        }
+        serial_number_metadata_ = std::move(serial_result.value());
+
+        FetchMetadataIfExistsAsync<fuchsia_boot_metadata::MacAddressMetadata>(
+            mac_metadata_client_,
+            [this, callback = std::move(callback)](
+                zx::result<std::optional<fuchsia_boot_metadata::MacAddressMetadata>>
+                    mac_result) mutable {
+              if (mac_result.is_error()) {
+                if (!serial_number_metadata_.has_value()) {
+                  fdf::error("Failed to get MAC address metadata: {}", mac_result);
+                  callback(mac_result.take_error());
+                  return;
+                }
+                fdf::debug("Failed to get optional MAC address metadata: {}", mac_result);
+                mac_address_metadata_.reset();
+              } else {
+                mac_address_metadata_ = std::move(mac_result.value());
+              }
+              callback(zx::ok());
+            });
+      });
+}
+
+zx::result<std::string> UsbPeripheral::ResolveSerialNumber() const {
+  TRACE_DURATION("usb-peripheral", __func__);
+  if (serial_number_metadata_.has_value()) {
+    if (!serial_number_metadata_->serial_number().has_value()) {
       fdf::error("Serial number metadata missing serial_number field");
       return zx::error(ZX_ERR_INTERNAL);
     }
-    return zx::ok(std::move(metadata.serial_number().value()));
+    return zx::ok(serial_number_metadata_->serial_number().value());
   }
 
-  // Use MAC address as the next option.
-  zx::result mac_address_result =
-      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::MacAddressMetadata>(incoming_);
-  if (mac_address_result.is_error()) {
-    fdf::error("Failed to get MAC address metadata: {}", mac_address_result);
-    return mac_address_result.take_error();
-  }
-  if (mac_address_result.value().has_value()) {
-    const auto& metadata = mac_address_result.value().value();
-    if (!metadata.mac_address().has_value()) {
+  if (mac_address_metadata_.has_value()) {
+    if (!mac_address_metadata_->mac_address().has_value()) {
       fdf::error("MAC address metadata missing mac_address field");
       return zx::error(ZX_ERR_INTERNAL);
     }
-    const auto& octets = metadata.mac_address().value().octets();
+    const auto& octets = mac_address_metadata_->mac_address().value().octets();
     char buffer[13];
     snprintf(buffer, sizeof(buffer), "%02X%02X%02X%02X%02X%02X", octets[0], octets[1], octets[2],
              octets[3], octets[4], octets[5]);
@@ -621,7 +802,6 @@ zx::result<std::string> UsbPeripheral::GetSerialNumber() {
   }
 
   fdf::info("Serial number/MAC address not found. Using generic (non-unique) serial number.\n");
-
   return zx::ok(std::string{kDefaultSerialNumber});
 }
 
@@ -671,18 +851,18 @@ zx::result<uint8_t> UsbPeripheral::ValidateFunction(size_t function_index, void*
     fdf::error("ValidateFunction: descriptor buffer too short (length {})", length);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  auto* first_header = static_cast<const usb_descriptor_header_t*>(descriptors);
+  usb_descriptor_header_t first_header{};
+  memcpy(&first_header, descriptors, sizeof(first_header));
   uint8_t num_interfaces = 0;
-  if (first_header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-    if (length < sizeof(usb_interface_descriptor_t) ||
-        first_header->b_length != sizeof(usb_interface_descriptor_t)) {
+  if (first_header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+    if (length < sizeof(usb_interface_info_descriptor_t) ||
+        first_header.b_length != sizeof(usb_interface_info_descriptor_t)) {
       fdf::error("{}: interface descriptor is invalid", __func__);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
-  } else if (first_header->b_descriptor_type ==
-             fdescriptor::DescriptorType::kInterfaceAssociation) {
+  } else if (first_header.b_descriptor_type == fdescriptor::DescriptorType::kInterfaceAssociation) {
     if (length < sizeof(usb_interface_assoc_descriptor_t) ||
-        first_header->b_length != sizeof(usb_interface_assoc_descriptor_t)) {
+        first_header.b_length != sizeof(usb_interface_assoc_descriptor_t)) {
       fdf::error("{}: interface association descriptor is invalid", __func__);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
@@ -691,66 +871,66 @@ zx::result<uint8_t> UsbPeripheral::ValidateFunction(size_t function_index, void*
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  const uint8_t* end = static_cast<const uint8_t*>(descriptors) + length;
-  auto* header = reinterpret_cast<const usb_descriptor_header_t*>(descriptors);
+  const uint8_t* ptr = static_cast<const uint8_t*>(descriptors);
+  const uint8_t* end = ptr + length;
 
-  while (reinterpret_cast<const uint8_t*>(header) + sizeof(usb_descriptor_header_t) <=
-         reinterpret_cast<const uint8_t*>(end)) {
-    if (header->b_length < sizeof(usb_descriptor_header_t) ||
-        reinterpret_cast<const uint8_t*>(header) + header->b_length >
-            reinterpret_cast<const uint8_t*>(end)) {
-      fdf::error("{}: invalid or truncated descriptor length {}", __func__, header->b_length);
+  while (ptr + sizeof(usb_descriptor_header_t) <= end) {
+    usb_descriptor_header_t header{};
+    memcpy(&header, ptr, sizeof(header));
+    if (header.b_length < sizeof(usb_descriptor_header_t) || ptr + header.b_length > end) {
+      fdf::error("{}: invalid or truncated descriptor length {}", __func__, header.b_length);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    if (header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-      if (header->b_length < sizeof(usb_interface_descriptor_t)) {
+    if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+      if (header.b_length < sizeof(usb_interface_info_descriptor_t)) {
         fdf::error("{}: interface descriptor too short", __func__);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       if (function_index >= functions_.size() || functions_[function_index] == nullptr) {
         return zx::error(ZX_ERR_BAD_STATE);
       }
-      auto* desc = reinterpret_cast<const usb_interface_descriptor_t*>(header);
+      usb_interface_info_descriptor_t desc{};
+      memcpy(&desc, ptr, sizeof(desc));
       auto& function = GetFunction(function_index);
       ZX_ASSERT(function.configuration() < configurations_.size());
       const auto& configuration = configurations_[function.configuration()];
       const auto& interface_map = configuration.interface_map;
-      if (desc->b_interface_number >= std::size(interface_map)) {
-        fdf::error("Interface number {} too large", desc->b_interface_number);
+      if (desc.b_interface_number >= std::size(interface_map)) {
+        fdf::error("Interface number {} too large", desc.b_interface_number);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      auto mapped_index = interface_map[desc->b_interface_number];
+      auto mapped_index = interface_map[desc.b_interface_number];
       if (!mapped_index.has_value() || *mapped_index != function_index) {
         fdf::error("Function index mismatch at interface {}: expected {}, found {}",
-                   desc->b_interface_number, function_index,
+                   desc.b_interface_number, function_index,
                    mapped_index.has_value() ? std::to_string(*mapped_index) : "nullopt");
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      if (desc->b_alternate_setting == 0) {
+      if (desc.b_alternate_setting == 0) {
         if (num_interfaces == UINT8_MAX) {
           return zx::error(ZX_ERR_INVALID_ARGS);
         }
         num_interfaces++;
       }
-    } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
-      if (header->b_length < sizeof(usb_endpoint_descriptor_t)) {
+    } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
+      if (header.b_length < sizeof(usb_endpoint_info_descriptor_t)) {
         fdf::error("{}: endpoint descriptor too short", __func__);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      auto* desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-      std::optional<uint8_t> index = TryEndpointAddressToIndex(desc->b_endpoint_address);
+      usb_endpoint_info_descriptor_t desc{};
+      memcpy(&desc, ptr, sizeof(desc));
+      std::optional<uint8_t> index = TryEndpointAddressToIndex(desc.b_endpoint_address);
       if (!index.has_value() || *index == 0 || *index == 16 ||
           endpoint_map_[*index] != function_index) {
-        fdf::error("Bad endpoint address {:#x}", desc->b_endpoint_address);
+        fdf::error("Bad endpoint address {:#x}", desc.b_endpoint_address);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
     }
 
-    header = reinterpret_cast<const usb_descriptor_header_t*>(
-        reinterpret_cast<const uint8_t*>(header) + header->b_length);
+    ptr += header.b_length;
   }
 
-  if (reinterpret_cast<const uint8_t*>(header) != end) {
+  if (ptr != end) {
     fdf::error("{}: trailing bytes in descriptor list", __func__);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
@@ -831,7 +1011,7 @@ void UsbPeripheral::FunctionRegistered(fit::callback<void(zx_status_t)> callback
 }
 
 void UsbPeripheral::CheckAndStartController(fit::callback<void(zx_status_t)> callback) {
-  if (state_ != DeviceState::kWaitForFunctionBind) {
+  if (state_ != DeviceState::kWaitForFunctionBind || adding_functions_) {
     callback(ZX_OK);
     return;
   }
@@ -910,6 +1090,7 @@ void UsbPeripheral::CheckAndStartController(fit::callback<void(zx_status_t)> cal
           state_ == DeviceState::kPeripheralReady) {
         configuration_ = 0;
         ClearAllStalledEps();
+        ClearAllEnabledEps();
         if (pending_set_configuration_.has_value()) {
           canceled_completer = std::move(pending_set_configuration_->completer);
           pending_set_configuration_.reset();
@@ -1062,6 +1243,7 @@ void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
     SetState(DeviceState::kUnregisteringFunction);
     configuration_ = 0;
     ClearAllStalledEps();
+    ClearAllEnabledEps();
     if (pending_set_configuration_.has_value()) {
       canceled_completer = std::move(pending_set_configuration_->completer);
       pending_set_configuration_.reset();
@@ -1075,6 +1257,7 @@ void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
                          zx_status_get_string(status));
             }
             ClearAllStalledEps();
+            ClearAllEnabledEps();
             if (state_ == DeviceState::kUnregisteringFunction) {
               SetState(DeviceState::kWaitForFunctionBind);
             }
@@ -1234,6 +1417,8 @@ void UsbPeripheral::StopController(fit::callback<void(zx_status_t)> callback) {
           if (status == ZX_OK) {
             SetUsbMode(fdescriptor::UsbMode::kNone);
           }
+          ClearAllStalledEps();
+          ClearAllEnabledEps();
           auto queued_stops = std::move(pending_stop_callbacks_);
           pending_stop_callbacks_.clear();
 
@@ -1251,6 +1436,8 @@ void UsbPeripheral::StopController(fit::callback<void(zx_status_t)> callback) {
 
   stop_in_progress_ = false;
   SetUsbMode(fdescriptor::UsbMode::kNone);
+  ClearAllStalledEps();
+  ClearAllEnabledEps();
   auto queued_stops = std::move(pending_stop_callbacks_);
   pending_stop_callbacks_.clear();
   if (callback) {
@@ -1963,11 +2150,10 @@ bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) 
 }
 
 zx_status_t UsbPeripheral::ValidateDualSpeedSupport(std::string_view descriptor_name) const {
-  if (speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) &&
-      speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull)) {
+  if (speed_ != fdescriptor::UsbSpeed::kHigh && speed_ != fdescriptor::UsbSpeed::kFull) {
     // USB 3.2 §9.2.6.6 / §9.4.3 & USB 2.0 §9.4.3 / §9.6.2 / §9.6.4: Dual-speed descriptors are
     // valid only for High-Speed-capable devices operating in High-Speed or Full-Speed.
-    fdf::debug("{} unsupported at speed {}", descriptor_name, speed_);
+    fdf::debug("{} unsupported at speed {}", descriptor_name, fidl::ToUnderlying(speed_));
     return ZX_ERR_NOT_SUPPORTED;
   }
   if (device_desc_.b_length != 0 && le16toh(device_desc_.bcd_usb) < USB_2_0) {
@@ -2011,8 +2197,7 @@ zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorTyp
   // configuration descriptor if the device were operating at its other possible speed
   // (Full-Speed = 64-byte Bulk wMaxPacketSize when currently at High-Speed, and High-Speed =
   // 512-byte Bulk wMaxPacketSize when currently at Full-Speed).
-  const uint16_t other_bulk_mps =
-      htole16(speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) ? 64 : 512);
+  const uint16_t other_bulk_mps = htole16(speed_ == fdescriptor::UsbSpeed::kHigh ? 64 : 512);
   size_t offset = 0;
   while (offset + sizeof(usb_descriptor_header_t) <= full_copy.size()) {
     usb_descriptor_header_t hdr;
@@ -2022,8 +2207,8 @@ zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorTyp
       break;
     }
     if (hdr.b_descriptor_type == fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint) &&
-        hdr.b_length >= sizeof(usb_endpoint_descriptor_t)) {
-      usb_endpoint_descriptor_t ep;
+        hdr.b_length >= sizeof(usb_endpoint_info_descriptor_t)) {
+      usb_endpoint_info_descriptor_t ep;
       memcpy(&ep, full_copy.data() + offset, sizeof(ep));
       if (usb_ep_is_bulk(&ep)) {
         ep.w_max_packet_size = other_bulk_mps;
@@ -2109,7 +2294,7 @@ zx_status_t UsbPeripheral::GetDeviceQualifierDescriptor(void* buffer, size_t len
   }
   const uint16_t bcd_usb = le16toh(device_desc_.bcd_usb);
   uint8_t max_packet_size0 = 64;
-  if (speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh)) {
+  if (speed_ == fdescriptor::UsbSpeed::kHigh) {
     // USB 2.0 §5.5.3 / §9.6.2: When operating at High-Speed, DEVICE_QUALIFIER describes
     // Full-Speed operation, where valid bMaxPacketSize0 values are {8, 16, 32, 64}.
     switch (device_desc_.b_max_packet_size0) {
@@ -2268,7 +2453,8 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
   }
 
   configuring_functions_ = true;
-  usb_speed_t speed = speed_;
+  fdescriptor::UsbSpeed speed = speed_;
+  std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_snapshot = ep_reset_gen_;
 
   std::vector<fpromise::promise<void, zx_status_t>> promises;
   promises.reserve(functions_to_configure.size());
@@ -2296,7 +2482,7 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
 
   auto join_task =
       fpromise::join_promise_vector(std::move(promises))
-          .then([this, configuration, completer = std::move(completer)](
+          .then([this, configuration, ep_reset_gen_snapshot, completer = std::move(completer)](
                     fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>&
                         results) mutable {
             zx_status_t final_status = ZX_OK;
@@ -2321,19 +2507,29 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
               dci_inspect_.RecordSetConfiguration(configuration);
 
               // USB 2.0 § 9.4.7: SetConfiguration resets the halt status and data toggle of
-              // each endpoint to not halted. Collect both active function endpoints and
-              // previously stalled endpoints to ensure hardware state is cleared.
+              // each endpoint to not halted. Function drivers disable and re-configure
+              // their endpoints during SetConfigured(false) -> SetConfigured(true), which
+              // resets hardware toggles before RX requests are queued. Always clear any
+              // endpoint still in stalled_eps_, and only issue EndpointClearStall as a
+              // fallback for enabled endpoints that were neither re-initialized nor
+              // explicitly cleared during the transition.
               for (uint8_t ep : stalled_eps_) {
                 eps_to_clear.push_back(ep);
                 previously_stalled_eps.insert(ep);
               }
               ClearAllStalledEps();
 
-              for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
-                if (endpoint_map_[ep_idx].has_value()) {
-                  uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
-                  if (std::ranges::find(eps_to_clear, ep_addr) == eps_to_clear.end()) {
-                    eps_to_clear.push_back(ep_addr);
+              if (configuration_ > 0) {
+                for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
+                  if (ep_idx == 16) {
+                    continue;
+                  }
+                  if (endpoint_map_[ep_idx].has_value() && enabled_eps_[ep_idx] &&
+                      ep_reset_gen_[ep_idx] == ep_reset_gen_snapshot[ep_idx]) {
+                    uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
+                    if (std::ranges::find(eps_to_clear, ep_addr) == eps_to_clear.end()) {
+                      eps_to_clear.push_back(ep_addr);
+                    }
                   }
                 }
               }
@@ -2430,6 +2626,7 @@ void UsbPeripheral::SetInterface(uint8_t interface, uint8_t alt_setting,
   }
 
   auto func_idx = function->function_index();
+  std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_snapshot = ep_reset_gen_;
   fpromise::bridge<zx_status_t, void> bridge;
   function->SetInterface(interface, alt_setting,
                          [completer = std::move(bridge.completer)](zx_status_t status) mutable {
@@ -2439,8 +2636,8 @@ void UsbPeripheral::SetInterface(uint8_t interface, uint8_t alt_setting,
   auto task =
       bridge.consumer.promise_or(fpromise::ok(ZX_ERR_CANCELED))
           .then([this, function, interface, alt_setting, target_config, func_idx,
-                 completer =
-                     std::move(completer)](fpromise::result<zx_status_t, void>& result) mutable {
+                 ep_reset_gen_snapshot, completer = std::move(completer)](
+                    fpromise::result<zx_status_t, void>& result) mutable {
             zx_status_t status = result.is_ok() ? result.value() : ZX_ERR_CANCELED;
             if (status == ZX_OK) {
               // USB 2.0 § 9.4.5: A SetInterface request for an interface resets the halt
@@ -2455,29 +2652,36 @@ void UsbPeripheral::SetInterface(uint8_t interface, uint8_t alt_setting,
                   configuration_ <= configurations_.size()) {
                 configurations_[configuration_ - 1].alternate_setting[interface] = alt_setting;
 
+                std::vector<uint8_t> candidate_eps;
                 if (iface_eps.has_value()) {
-                  // Descriptors are present. Unconditionally clear stalls and reset data
-                  // toggles for all endpoints associated with this specific interface and
-                  // alternate setting.
-                  eps_to_clear = std::move(*iface_eps);
+                  candidate_eps = std::move(*iface_eps);
                 } else {
                   // Fallback ONLY if descriptors are genuinely missing (e.g. mock test
                   // functions). Start from ep_idx = 1 since Endpoint 0 (control pipe) is
                   // never assigned to functions.
                   for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
-                    if (endpoint_map_[ep_idx] == func_idx) {
-                      uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(ep_idx));
-                      eps_to_clear.push_back(ep_addr);
+                    if (ep_idx != 16 && endpoint_map_[ep_idx] == func_idx) {
+                      candidate_eps.push_back(EpIndexToAddress(static_cast<uint8_t>(ep_idx)));
                     }
                   }
                 }
                 // Erase each endpoint from stalled_eps_ before calling DCI so USB 2.0 § 9.4.5
-                // protocol halt state is cleared even if DCI fails.
-                for (uint8_t ep_addr : eps_to_clear) {
-                  if (stalled_eps_.contains(ep_addr)) {
+                // protocol halt state is cleared even if DCI fails. Always issue
+                // EndpointClearStall for endpoints still in stalled_eps_, and only issue it as a
+                // fallback for enabled endpoints that the function did not already re-initialize
+                // (via DisableEndpoint + ConfigureEndpoint) or clear itself.
+                for (uint8_t ep_addr : candidate_eps) {
+                  const bool was_stalled = stalled_eps_.contains(ep_addr);
+                  if (was_stalled) {
                     previously_stalled_eps.insert(ep_addr);
                   }
                   ClearStalledEp(ep_addr);
+                  std::optional<uint8_t> ep_idx = TryEndpointAddressToIndex(ep_addr);
+                  if (was_stalled || (ep_idx.has_value() && *ep_idx != 0 && *ep_idx != 16 &&
+                                      enabled_eps_[*ep_idx] &&
+                                      ep_reset_gen_[*ep_idx] == ep_reset_gen_snapshot[*ep_idx])) {
+                    eps_to_clear.push_back(ep_addr);
+                  }
                 }
               }
               if (!eps_to_clear.empty()) {
@@ -2511,6 +2715,23 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
   TRACE_DURATION("usb-peripheral", __func__);
   fdf::debug("{}", __func__);
 
+  if (adding_functions_) {
+    fdf::info(
+        "UsbPeripheral::ClearFunctions: deferring until in-flight AddFunctionDevices completes "
+        "(stopping={})",
+        stopping_driver);
+    if (!pending_clear_after_add_.has_value()) {
+      pending_clear_after_add_.emplace();
+    }
+    if (stopping_driver) {
+      pending_clear_after_add_->stopping_driver = true;
+    }
+    if (callback) {
+      pending_clear_after_add_->callbacks.push_back(std::move(*callback));
+    }
+    return;
+  }
+
   DeviceState prev_state = state_;
   if (stopping_driver) {
     SetState(DeviceState::kStoppingDriver);
@@ -2523,6 +2744,7 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
   }
 
   ClearAllStalledEps();
+  ClearAllEnabledEps();
   if (callback) {
     on_all_functions_cleared_.push_back(std::move(*callback));
   }
@@ -2594,6 +2816,7 @@ void UsbPeripheral::CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunct
       endpoint_map_[i].reset();
     }
     ClearAllStalledEps();
+    ClearAllEnabledEps();
     strings_.clear();
 
     if (canceled_completer) {
@@ -2649,6 +2872,11 @@ void UsbPeripheral::CheckAllFunctionsCleared() {
   if (HasActiveFunctions() || clear_in_progress_) {
     return;
   }
+  if (adding_functions_) {
+    check_functions_cleared_after_add_ = true;
+    return;
+  }
+  check_functions_cleared_after_add_ = false;
   functions_.clear();
   resource_release_generations_.clear();
   config_generation_++;  // Increment configuration generation fence.
@@ -2706,25 +2934,82 @@ void UsbPeripheral::FunctionCleared(size_t function_index, uint64_t config_gener
   CheckAllFunctionsCleared();
 }
 
-zx_status_t UsbPeripheral::AddFunctionDevices() {
+void UsbPeripheral::AddFunctionDevices(fit::callback<void(zx_status_t)> on_complete) {
   TRACE_DURATION("usb-peripheral", __func__);
   fdf::debug("{}", __func__);
+  ZX_ASSERT(!adding_functions_);
+
+  std::vector<size_t> function_indices;
   for (const auto& configuration : configurations_) {
     for (auto function_index : configuration.functions) {
       if (function_index >= functions_.size() || functions_[function_index] == nullptr) {
         continue;
       }
-      auto& function = GetFunction(function_index);
-      zx::result result = function.AddChild(child_.node_, incoming_, outgoing());
-      if (result.is_ok()) {
-        IncrementActiveFunctions();
-      } else if (result.status_value() != ZX_ERR_ALREADY_BOUND) {
-        fdf::error("Failed to add child {}: {}; Continuing on to next.", function.name(), result);
-      }
+      function_indices.push_back(function_index);
     }
   }
 
-  return ZX_OK;
+  if (function_indices.empty()) {
+    on_complete(ZX_OK);
+    return;
+  }
+
+  adding_functions_ = true;
+  pending_add_children_ = function_indices.size();
+  pending_add_functions_completer_ = std::move(on_complete);
+
+  for (size_t function_index : function_indices) {
+    auto& function = GetFunction(function_index);
+    function.AddChild(
+        child_node_, outgoing(), mac_address_metadata_, serial_number_metadata_,
+        [this, function_index](zx::result<> result) {
+          if (result.is_ok()) {
+            IncrementActiveFunctions();
+          } else if (result.status_value() != ZX_ERR_ALREADY_BOUND) {
+            const std::string name =
+                (function_index < functions_.size() && functions_[function_index] != nullptr)
+                    ? functions_[function_index]->name()
+                    : "<removed>";
+            fdf::error("Failed to add child {}: {}; Continuing on to next.", name, result);
+          }
+          ZX_ASSERT(pending_add_children_ > 0);
+          if (--pending_add_children_ == 0) {
+            FinishAddFunctionDevices();
+          }
+        });
+  }
+}
+
+void UsbPeripheral::FinishAddFunctionDevices() {
+  adding_functions_ = false;
+  auto completer = std::exchange(pending_add_functions_completer_, nullptr);
+
+  if (pending_clear_after_add_.has_value()) {
+    check_functions_cleared_after_add_ = false;
+    PendingClearFunctions pending = std::move(*pending_clear_after_add_);
+    pending_clear_after_add_.reset();
+
+    if (completer) {
+      completer(ZX_ERR_CANCELED);
+    }
+
+    fit::callback<void()> combined_cb = [callbacks = std::move(pending.callbacks)]() mutable {
+      for (auto& cb : callbacks) {
+        if (cb) {
+          cb();
+        }
+      }
+    };
+    ClearFunctions(std::move(combined_cb), pending.stopping_driver);
+    return;
+  }
+
+  if (completer) {
+    completer(ZX_OK);
+  }
+  if (std::exchange(check_functions_cleared_after_add_, false)) {
+    CheckAllFunctionsCleared();
+  }
 }
 
 void UsbPeripheral::DispatchControlToFunctions(
@@ -3013,24 +3298,14 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
           completer(zx::error(ZX_ERR_NOT_SUPPORTED));
           return;
         }
-        uint64_t gen = config_generation_;
-        UsbDciCancelAll(
-            ep_addr, [this, ep_addr, gen, completer = std::move(completer)](zx_status_t) mutable {
-              uint8_t ep_index = EpAddressToIndex(ep_addr);
-              if (IsStoppingOrClearing() || configuration_ == 0 || config_generation_ != gen ||
-                  ep_index >= std::size(endpoint_map_) || !endpoint_map_[ep_index].has_value()) {
-                completer(zx::error(ZX_ERR_CANCELED));
-                return;
-              }
-              UsbDciEndpointSetStall(
-                  ep_addr, [completer = std::move(completer)](zx_status_t status) mutable {
-                    if (status != ZX_OK) {
-                      completer(zx::error(status));
-                    } else {
-                      completer(zx::ok(std::vector<uint8_t>()));
-                    }
-                  });
-            });
+        UsbDciEndpointSetStall(ep_addr,
+                               [completer = std::move(completer)](zx_status_t status) mutable {
+                                 if (status != ZX_OK) {
+                                   completer(zx::error(status));
+                                 } else {
+                                   completer(zx::ok(std::vector<uint8_t>()));
+                                 }
+                               });
         return;
       }
       if (request_type == kStandardEndpointOut &&
@@ -3152,6 +3427,7 @@ void UsbPeripheral::OnHostConnectionChanged(bool connected, fit::callback<void()
 void UsbPeripheral::OnDisconnectUnconfigureComplete(fit::callback<void()> on_complete) {
   if (state_ == DeviceState::kHostConnected || state_ == DeviceState::kPeripheralReady) {
     ClearAllStalledEps();
+    ClearAllEnabledEps();
     if (!connected_) {
       fdf::info("All functions unconfigured on disconnect. Transitioning to kPeripheralReady.");
       configuration_ = 0;
@@ -3231,20 +3507,22 @@ void UsbPeripheral::SetConfiguration(SetConfigurationRequestView request,
     index++;
   }
 
-  if (zx_status_t status = AddFunctionDevices(); status != ZX_OK) {
-    completer.ReplyError(status);
-    return;
-  }
   SetState(DeviceState::kWaitForFunctionBind);
-
-  completer.ReplySuccess();
-
-  // This can trigger a synchronous fidl call to the listener (which can be the same client who
-  // invoked SetConfiguration). So we do this after the reply.
-  CheckAndStartController([](zx_status_t status) {
+  AddFunctionDevices([this, completer = completer.ToAsync()](zx_status_t status) mutable {
     if (status != ZX_OK) {
-      fdf::error("CheckAndStartController failed: {}", zx_status_get_string(status));
+      completer.ReplyError(status);
+      return;
     }
+
+    completer.ReplySuccess();
+
+    // This can trigger a synchronous fidl call to the listener (which can be the same client who
+    // invoked SetConfiguration). So we do this after the reply.
+    CheckAndStartController([](zx_status_t start_status) {
+      if (start_status != ZX_OK) {
+        fdf::error("CheckAndStartController failed: {}", zx_status_get_string(start_status));
+      }
+    });
   });
 }
 
@@ -3255,7 +3533,7 @@ zx_status_t UsbPeripheral::SetDeviceDescriptor(DeviceDescriptor desc) {
     fdf::error("bNumConfigurations must be non-zero");
     return ZX_ERR_INVALID_ARGS;
   } else {
-    device_desc_.b_length = sizeof(usb_device_descriptor_t);
+    device_desc_.b_length = sizeof(usb_device_descriptor_info_t);
     device_desc_.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
     device_desc_.bcd_usb = desc.bcd_usb;
     device_desc_.b_device_class = desc.b_device_class;
@@ -3382,18 +3660,21 @@ void UsbPeripheral::Stop(fdf::StopCompleter completer) {
   ClearFunctions(std::move(on_complete), /*stopping_driver=*/true);
 }
 
-zx_status_t UsbPeripheral::SetDefaultConfig(std::vector<FunctionDescriptor>& functions) {
+void UsbPeripheral::SetDefaultConfig(const std::vector<FunctionDescriptor>& functions,
+                                     fit::callback<void(zx_status_t)> on_complete) {
   TRACE_DURATION("usb-peripheral", __func__);
 
   if (IsStoppingOrClearing()) {
-    return ZX_ERR_BAD_STATE;
+    on_complete(ZX_ERR_BAD_STATE);
+    return;
   }
   if (state_ != DeviceState::kNoConfiguration) {
-    return ZX_ERR_ALREADY_BOUND;
+    on_complete(ZX_ERR_ALREADY_BOUND);
+    return;
   }
 
   auto& descriptor = configurations_.emplace_back(static_cast<uint8_t>(0));
-  device_desc_.b_length = sizeof(usb_device_descriptor_t),
+  device_desc_.b_length = sizeof(usb_device_descriptor_info_t);
   device_desc_.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
   device_desc_.bcd_usb = htole16(USB_2_0);
   device_desc_.b_device_class = 0;
@@ -3403,27 +3684,36 @@ zx_status_t UsbPeripheral::SetDefaultConfig(std::vector<FunctionDescriptor>& fun
   device_desc_.bcd_device = htole16(0x0100);
   device_desc_.b_num_configurations = 1;
 
-  for (auto function : functions) {
+  for (const auto& function : functions) {
     auto result = AddFunction(descriptor, function);
     if (result.is_error()) {
       fdf::error("Failed to add function: ({}:{}:{}) status: {}", function.interface_class,
                  function.interface_subclass, function.interface_protocol, result);
-      return result.status_value();
+      on_complete(result.status_value());
+      return;
     }
   }
 
-  if (zx_status_t status = AddFunctionDevices(); status != ZX_OK) {
-    return status;
-  }
-  if (HasActiveFunctions()) {
-    SetState(DeviceState::kWaitForFunctionBind);
-  }
-  CheckAndStartController([](zx_status_t status) {
+  SetState(DeviceState::kWaitForFunctionBind);
+  AddFunctionDevices([this, on_complete = std::move(on_complete)](zx_status_t status) mutable {
     if (status != ZX_OK) {
-      fdf::error("CheckAndStartController failed: {}", zx_status_get_string(status));
+      on_complete(status);
+      return;
     }
+    if (active_functions_count_ == 0 && state_ == DeviceState::kWaitForFunctionBind) {
+      fit::callback<void()> clear_cb = [on_complete = std::move(on_complete)]() mutable {
+        on_complete(ZX_OK);
+      };
+      ClearFunctions(std::move(clear_cb));
+      return;
+    }
+    CheckAndStartController([](zx_status_t start_status) {
+      if (start_status != ZX_OK) {
+        fdf::error("CheckAndStartController failed: {}", zx_status_get_string(start_status));
+      }
+    });
+    on_complete(ZX_OK);
   });
-  return ZX_OK;
 }
 
 UsbFunction& UsbPeripheral::GetFunction(size_t index) {
@@ -3467,7 +3757,9 @@ void UsbPeripheral::ReleaseResources(size_t function_index) {
     if (endpoint_map_[i] == function_index) {
       FreeEndpointInternal(static_cast<uint8_t>(i), "release");
       endpoint_map_[i].reset();
-      ClearStalledEp(EpIndexToAddress(static_cast<uint8_t>(i)));
+      const uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(i));
+      ClearStalledEp(ep_addr);
+      ClearEnabledEp(ep_addr);
     }
   }
 

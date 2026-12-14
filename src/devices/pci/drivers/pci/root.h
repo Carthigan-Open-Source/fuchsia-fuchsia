@@ -30,35 +30,28 @@ class PciRoot : public UpstreamNode {
   PciRoot& operator=(PciRoot&&) = delete;
   virtual ~PciRoot() {}
 
-  // Prefetch ranges can be allocated from the general mmio allocator
-  // without any specific restrictions. There's no distinction between
-  // prefetchable and non-prefetchable address space at this point
-  // in the upstream allocation chain. This matters for bridges which
-  // specifically will need their prefetch devices to be within the
-  // prefetch window of upstream bridges.
-  PciAllocator& mmio_regions() final { return mmio_regions_; }
-  PciAllocator& pf_mmio_regions() final { return pf_mmio_regions_; }
-  PciAllocator& pio_regions() final { return pio_regions_; }
+  PciAllocator& mmio32_regions() final { return mmio32_regions_; }
+  PciAllocator& mmio64_regions() final { return mmio64_regions_; }
+  PciAllocator& io_regions() final { return io_regions_; }
   zx_status_t SetBusMasteringUpstream(bool) override { return ZX_OK; }
 
  protected:
-  // PciRootAllocators can be trivially constructed because they only need
-  // a way to call protocol operations. We set three of them up for the root
-  // to use for accessing address space over RootService.
+  // PciRootAllocators forward address space requests to fuchsia.hardware.pci.root.Root
+  // across the three standard windows:
   //
-  // 1) mmio which tries to get mmio addresses < 4GB
-  // 2) pf_mmio which will allocate anywhere in the mmio space
-  // 3) pio which will attempt to allocate from the pio allocator
+  // - mmio32: 32-bit MMIO (< 4 GiB)
+  // - mmio64: 64-bit MMIO
+  // - io: I/O space
   PciRoot(uint32_t mbus_id, const fidl::WireSyncClient<fuchsia_hardware_pci_root::Root>& root)
       : UpstreamNode(UpstreamNode::Type::ROOT, mbus_id),
-        mmio_regions_(root, fuchsia_hardware_pci_root::AddressSpace::kMemory, true),
-        pf_mmio_regions_(root, fuchsia_hardware_pci_root::AddressSpace::kMemory, false),
-        pio_regions_(root, fuchsia_hardware_pci_root::AddressSpace::kIo, false) {}
+        mmio32_regions_(root, PciRootAllocator::WindowType::kMmio32),
+        mmio64_regions_(root, PciRootAllocator::WindowType::kMmio64),
+        io_regions_(root, PciRootAllocator::WindowType::kIo) {}
 
  private:
-  PciRootAllocator mmio_regions_;
-  PciRootAllocator pf_mmio_regions_;
-  PciRootAllocator pio_regions_;
+  PciRootAllocator mmio32_regions_;
+  PciRootAllocator mmio64_regions_;
+  PciRootAllocator io_regions_;
 
   // Only allow the bus driver to instantiate a PciRoot
   friend class Bus;

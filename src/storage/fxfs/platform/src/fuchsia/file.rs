@@ -517,7 +517,7 @@ pub async fn fscrypt_policy<O: LocalHandleOwner>(
             .get(FSCRYPT_KEY_ID)
         {
             match key {
-                EncryptionKey::Fxfs(fxfs_key) => {
+                EncryptionKey::Fxfs(fxfs_key) | EncryptionKey::FxfsSingleKey(fxfs_key) => {
                     return Ok(Some(fio::FscryptPolicy {
                         key_identifier: fxfs_key.wrapping_key_id,
                         flags: fio::FscryptPolicyFlags::PAD_16,
@@ -4839,6 +4839,13 @@ mod tests {
             key: fxfs_crypto::WrappedKeyBytes::from([0xff; fxfs_crypto::FXFS_WRAPPED_KEY_SIZE]),
         });
         "fxfs"
+    )]
+    #[test_case(
+        fxfs_crypto::EncryptionKey::FxfsSingleKey(fxfs_crypto::FxfsKey {
+            wrapping_key_id: WRAPPING_KEY_ID,
+            key: fxfs_crypto::WrappedKeyBytes::from([0xff; fxfs_crypto::FXFS_WRAPPED_KEY_SIZE]),
+        });
+        "fxfs_single_key"
     )]
     #[test_case(
         fxfs_crypto::EncryptionKey::FscryptInoLblk32File {

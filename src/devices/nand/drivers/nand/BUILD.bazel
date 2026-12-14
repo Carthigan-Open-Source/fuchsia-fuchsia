@@ -50,6 +50,7 @@ fx_cc_library(
         "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
         "//src/devices/lib/dev-operation",
         "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/inspect",

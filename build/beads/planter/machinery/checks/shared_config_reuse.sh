@@ -69,6 +69,9 @@ raw_dirs = sys.argv[2] if len(sys.argv) > 2 else ""
 target_dirs = pcl.with_relocated_target_dirs(
     workdir, pcl.parse_target_dirs(raw_dirs, workdir)
 )
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
 raw_base = (
     os.environ.get("PLANTER_RESOLVED_CHANGE_BASE")
     or os.environ.get("PLANTER_CHANGE_BASE")
@@ -89,17 +92,12 @@ MIN_OVERLAP = 3
 RATIO = 0.6
 
 
-def git(args):
-    try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return None
-
-
-def git_lines(args):
-    return [l.strip() for l in (git(args) or "").splitlines() if l.strip()]
+def git_show(ws_path):
+    if repo_prefix and pcl.to_repo_path(ws_path, repo_prefix) is None:
+        return pcl.git_show(workdir, "HEAD", ws_path, default=None)
+    return pcl.git_show(
+        git_root, change_base, ws_path, repo_prefix=repo_prefix, default=None
+    )
 
 
 def read(rel):
@@ -284,7 +282,7 @@ for rel in sorted(changed):
     tree = parse(read(rel), rel)
     if tree is None:
         continue
-    base_tree = parse(git(["show", f"{change_base}:{rel}"]), rel)
+    base_tree = parse(git_show(rel), rel)
     base_aliases = {n for n, (r, _) in targets(base_tree).items() if r == "alias"}
     for name, (rule, call) in sorted(targets(tree).items()):
         if rule != "alias" or name in base_aliases:
@@ -536,8 +534,8 @@ for rel in sorted(scan):
             continue
         # Only report references this change broke, not pre-existing stale ones.
         if base_items is None:
-            base_items = {i for _, i in then_change_items(git(["show", f"{change_base}:{rel}"]))}
-        if item in base_items and problem_with(trel, label, git(["show", f"{change_base}:{trel}"])):
+            base_items = {i for _, i in then_change_items(git_show(rel))}
+        if item in base_items and problem_with(trel, label, git_show(trel)):
             continue
         emit(
             "broken_ifttt", "error", rel, line,
@@ -692,7 +690,7 @@ for d in sorted(pkg_dirs):
             for fname in files:
                 if fname == "BUILD.gn" or fname.endswith(".gni"):
                     gn_arg_files.add(os.path.join(rel_root, fname) if rel_root else fname)
-    for gn_src in (read(os.path.join(d, "BUILD.gn")), git(["show", f"{change_base}:{d}/BUILD.gn"])):
+    for gn_src in (read(os.path.join(d, "BUILD.gn")), git_show(f"{d}/BUILD.gn")):
         if not gn_src:
             continue
         for im in re.finditer(r'\bimport\(\s*"//([^"]+)"\s*\)', strip_gn_comments(gn_src)):
@@ -705,7 +703,7 @@ for grel in sorted(gn_arg_files, key=lambda p: (0 if p.endswith(".gni") else 1, 
     cur_txt = read(grel)
     parsed = parse_gn_declare_args(cur_txt, grel) if cur_txt is not None else {}
     if not parsed and grel in touched:
-        parsed = parse_gn_declare_args(git(["show", f"{change_base}:{grel}"]), grel)
+        parsed = parse_gn_declare_args(git_show(grel), grel)
     for aname, (aline, arhs, abb_then) in parsed.items():
         if aname not in declared_args or (declared_args[aname][0].endswith("BUILD.gn") and grel.endswith(".gni")):
             declared_args[aname] = (grel, aline, arhs, abb_then)
@@ -718,7 +716,7 @@ _base_gni_cache = {}
 # Lazily load the change-base contents and parsed exports of build/bazel/BUILD.gn.
 def _get_base_exported_gn_args():
     if "bb" not in _base_ifttt_state:
-        bb_txt = git(["show", f"{change_base}:build/bazel/BUILD.gn"]) or ""
+        bb_txt = git_show("build/bazel/BUILD.gn") or ""
         _base_ifttt_state["bb"] = (bb_txt, parse_exported_gn_args(bb_txt))
     return _base_ifttt_state["bb"]
 
@@ -726,7 +724,7 @@ def _get_base_exported_gn_args():
 # Lazily load the change-base contents and parsed declare_args() of a GN file.
 def _get_base_gn_decls(grel):
     if grel not in _base_gni_cache:
-        txt = git(["show", f"{change_base}:{grel}"]) or ""
+        txt = git_show(grel) or ""
         _base_gni_cache[grel] = (txt, parse_gn_declare_args(txt, grel))
     return _base_gni_cache[grel]
 

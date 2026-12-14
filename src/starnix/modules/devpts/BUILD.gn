@@ -66,6 +66,7 @@ rustc_test("starnix_modules_devpts_lib_test") {
          ] +
          [
            "//src/lib/fuchsia",
+           "//src/starnix/lib/fs_args",
            "//third_party/rust_crates:zerocopy",
          ]
   exclude_toolchain_tags = [

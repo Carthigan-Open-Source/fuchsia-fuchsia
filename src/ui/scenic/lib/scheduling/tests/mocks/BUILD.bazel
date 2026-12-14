@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "frame_scheduler_mocks",
+    testonly = True,
+    srcs = ["frame_scheduler_mocks.cc"],
+    hdrs = ["frame_scheduler_mocks.h"],
+    implementation_deps = [
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/display/tests:mocks",
+    ],
+    # Unguarded Zircon header (<lib/zx/time.h>) and Fuchsia-only deps
+    # (//src/lib/testing/loop_fixture, //src/ui/scenic/lib/scheduling:frame_scheduler).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib/flatland/tests:__pkg__"],
+    deps = ["//src/ui/scenic/lib/scheduling:frame_scheduler"],
+    alwayslink = True,
+)

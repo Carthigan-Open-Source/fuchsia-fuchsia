@@ -57,7 +57,7 @@ source_set("vsock-usb-lib") {
     "//sdk/lib/driver/devfs/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/inspect/component/cpp",
-    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
     "//zircon/system/ulib/fbl",

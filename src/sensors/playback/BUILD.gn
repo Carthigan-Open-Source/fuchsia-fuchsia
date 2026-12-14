@@ -33,14 +33,13 @@ source_set("serialization") {
     "serialization.h",
   ]
 
-  deps = [ "//src/sensors/playback/proto:dataset_proto" ]
-
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fit",
     "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",
+    "//src/sensors/playback/proto:dataset_proto",
     "//third_party/protobuf:protobuf_full",
     "//zircon/system/ulib/zx",
   ]
@@ -50,6 +49,7 @@ test("serialization_test") {
   sources = [ "serialization_unittest.cc" ]
   deps = [
     ":serialization",
+    "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/vfs/cpp",
@@ -75,9 +75,8 @@ source_set("file_reader") {
     "file_reader.h",
   ]
 
-  deps = [ ":serialization" ]
-
   public_deps = [
+    ":serialization",
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -97,12 +96,9 @@ source_set("playback_controller") {
     "playback_controller.h",
   ]
 
-  deps = [
+  public_deps = [
     ":file_reader",
     ":playback_config_validation",
-  ]
-
-  public_deps = [
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -121,9 +117,8 @@ source_set("driver_impl") {
     "driver_impl.h",
   ]
 
-  deps = [ ":playback_controller" ]
-
   public_deps = [
+    ":playback_controller",
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -142,9 +137,8 @@ source_set("playback_impl") {
     "playback_impl.h",
   ]
 
-  deps = [ ":playback_controller" ]
-
   public_deps = [
+    ":playback_controller",
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",

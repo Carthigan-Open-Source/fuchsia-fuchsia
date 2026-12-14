@@ -5,6 +5,9 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_PERIPHERAL_USB_PERIPHERAL_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_PERIPHERAL_USB_PERIPHERAL_H_
 
+#include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.driver.metadata/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.dci/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.function/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/wire.h>
@@ -27,7 +30,7 @@
 #include <utility>
 
 #include <usb-inspect/usb-inspect.h>
-#include <usb/request-cpp.h>
+#include <usb/descriptors.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-dci-interface-server.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
@@ -199,6 +202,11 @@ class UsbPeripheral : public fdf::DriverBase2,
   void UsbDciEndpointClearStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
   void UsbDciDisableEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
 
+  void UsbDciConfigureEndpoint(
+      const fuchsia_hardware_usb_descriptor::wire::UsbEndpointDescriptor& ep_desc,
+      const fuchsia_hardware_usb_descriptor::wire::UsbSsEpCompDescriptor& ss_comp_desc,
+      fit::callback<void(zx_status_t)> callback = {});
+
   // fuchsia_hardware_usb_peripheral::Device protocol implementation.
   void SetConfiguration(SetConfigurationRequestView request,
                         SetConfigurationCompleter::Sync& completer) override;
@@ -292,7 +300,7 @@ class UsbPeripheral : public fdf::DriverBase2,
                          fit::callback<void(zx_status_t)> callback);
   void DisconnectEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback);
 
-  const usb_device_descriptor_t& device_desc() { return device_desc_; }
+  const usb_device_descriptor_info_t& device_desc() { return device_desc_; }
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }
   bool HasActiveFunctionsForTesting() const { return HasActiveFunctions(); }
   size_t functions_count_for_testing() const { return functions_.size(); }
@@ -334,6 +342,7 @@ class UsbPeripheral : public fdf::DriverBase2,
                      fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
   void InitializeDciAsync(usb_peripheral_config::Config config);
   void CompleteInit(usb_peripheral_config::Config config);
+  void FinishInit(const usb_peripheral_config::Config& config);
   void CompleteStart(zx::result<> status);
   void CompleteStop(zx::result<> status);
   void ClearEndpointStalls(std::vector<uint8_t> eps_to_clear,
@@ -366,7 +375,11 @@ class UsbPeripheral : public fdf::DriverBase2,
   // Completes controller stop and child node removal after function teardown.
   void CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunction>> to_teardown);
 
-  zx::result<std::string> GetSerialNumber();
+  template <typename FidlType>
+  void FetchMetadataIfExistsAsync(fidl::WireClient<fuchsia_driver_metadata::Metadata>& client,
+                                  fit::callback<void(zx::result<std::optional<FidlType>>)> cb);
+  void FetchBootMetadataAsync(fit::callback<void(zx::result<>)> callback);
+  zx::result<std::string> ResolveSerialNumber() const;
   void UsbDciEndpointClearStallInternal(uint8_t ep_address, bool record_inspect_event,
                                         fit::callback<void(zx_status_t)> callback);
   void ClearStalledEp(uint8_t ep_address) {
@@ -393,8 +406,32 @@ class UsbPeripheral : public fdf::DriverBase2,
       stalled_eps_.erase(ep_address);
     }
   }
+  void ClearEnabledEp(uint8_t ep_address) {
+    if (std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address)) {
+      enabled_eps_[*ep_index] = false;
+      ep_enable_clear_seq_[*ep_index] = ++ep_enable_next_seq_[*ep_index];
+    }
+  }
+  void ClearAllEnabledEps() {
+    enabled_eps_.fill(false);
+    for (size_t i = 0; i < ep_enable_next_seq_.size(); ++i) {
+      ep_enable_clear_seq_[i] = ++ep_enable_next_seq_[i];
+    }
+  }
+  void CompleteAsyncDisableEndpoint(std::optional<uint8_t> ep_index, uint64_t seq) {
+    if (!ep_index.has_value()) {
+      return;
+    }
+    if (seq > ep_enable_clear_seq_[*ep_index]) {
+      ep_enable_clear_seq_[*ep_index] = seq;
+    }
+    if (seq > ep_enable_set_seq_[*ep_index]) {
+      enabled_eps_[*ep_index] = false;
+    }
+  }
 
-  zx_status_t AddFunctionDevices();
+  void AddFunctionDevices(fit::callback<void(zx_status_t)> on_complete);
+  void FinishAddFunctionDevices();
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
                             size_t length, size_t* out_actual);
   zx_status_t ValidateDualSpeedSupport(std::string_view descriptor_name) const;
@@ -412,7 +449,8 @@ class UsbPeripheral : public fdf::DriverBase2,
   // `dispatcher()`, or synchronously if rejected/canceled) with ZX_OK, ZX_ERR_CANCELED if
   // superseded or interrupted by disconnect/teardown, or the first function error encountered.
   void SetConfiguration(uint8_t configuration, fit::callback<void(zx_status_t)> completer);
-  zx_status_t SetDefaultConfig(std::vector<FunctionDescriptor>& functions);
+  void SetDefaultConfig(const std::vector<FunctionDescriptor>& functions,
+                        fit::callback<void(zx_status_t)> on_complete);
 
   zx_status_t AllocInterface(size_t function_index, uint8_t* out_intf_num);
   struct AllocContext {
@@ -497,7 +535,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   std::vector<DciEndpointInfo> dci_endpoints_;
   bool has_dci_hardware_info_ = false;
   // USB device descriptor set via SetConfiguration()
-  usb_device_descriptor_t device_desc_ = {};
+  usb_device_descriptor_info_t device_desc_ = {};
   // Map from endpoint index to function index.
   std::optional<size_t> endpoint_map_[USB_MAX_EPS];
   // Strings for USB string descriptors.
@@ -514,7 +552,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   // other than StandardRequest::SET_CONFIGURATION or requests targeting descriptors
   uint8_t configuration_ = 0;
   // USB connection speed.
-  usb_speed_t speed_ = 0;
+  fdescriptor::UsbSpeed speed_ = fdescriptor::UsbSpeed::kUndefined;
 
   // Registered listener
   fidl::WireSharedClient<fuchsia_hardware_usb_peripheral::Events> listener_;
@@ -534,7 +572,8 @@ class UsbPeripheral : public fdf::DriverBase2,
   // requests from the host.
   bool IsStoppingOrClearing() const {
     return state_ == DeviceState::kUnregisteringFunction ||
-           state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver;
+           state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver ||
+           pending_clear_after_add_.has_value();
   }
 
   // Registers `on_complete` with the active or newly-started unconfigure batch.
@@ -574,12 +613,24 @@ class UsbPeripheral : public fdf::DriverBase2,
   std::array<uint64_t, USB_MAX_EPS> ep_stall_next_seq_ = {};
   std::array<uint64_t, USB_MAX_EPS> ep_stall_set_seq_ = {};
   std::array<uint64_t, USB_MAX_EPS> ep_stall_clear_seq_ = {};
+  // Tracks which physical endpoints are currently enabled via `ConfigureEndpoint`, guarded by
+  // issue-order enable/disable sequence numbers so stale async completions never corrupt state.
+  std::array<bool, USB_MAX_EPS> enabled_eps_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_next_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_set_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_clear_seq_ = {};
+  // Monotonic per-endpoint generation counter incremented whenever an endpoint's
+  // hardware data toggle and halt state are reset (transitioning from disabled to
+  // configured via `ConfigureEndpoint`, or via `EndpointClearStall`).
+  std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_ = {};
 
   UsbDciInterfaceServer intf_srv_{this};
 
   fidl::ServerBindingGroup<fuchsia_hardware_usb_peripheral::Device> bindings_;
-  fdf::OwnedChildNode child_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> child_controller_;
   std::shared_ptr<fdf::Namespace> incoming_;
+  std::optional<fuchsia_boot_metadata::SerialNumberMetadata> serial_number_metadata_;
+  std::optional<fuchsia_boot_metadata::MacAddressMetadata> mac_address_metadata_;
 
   uint64_t unconfigure_all_count_ = 0;
   uint64_t unconfigure_all_error_count_ = 0;
@@ -611,6 +662,15 @@ class UsbPeripheral : public fdf::DriverBase2,
   };
   std::optional<PendingSetConfiguration> pending_set_configuration_;
   bool clear_in_progress_ = false;
+  bool adding_functions_ = false;
+  bool check_functions_cleared_after_add_ = false;
+  size_t pending_add_children_ = 0;
+  fit::callback<void(zx_status_t)> pending_add_functions_completer_;
+  struct PendingClearFunctions {
+    std::vector<fit::callback<void()>> callbacks;
+    bool stopping_driver = false;
+  };
+  std::optional<PendingClearFunctions> pending_clear_after_add_;
 
   // Declare Inspect members after all driver state fields so lazy callbacks unregister during
   // destruction before any state member is destroyed.
@@ -633,10 +693,14 @@ class UsbPeripheral : public fdf::DriverBase2,
   // capture owning `std::shared_ptr<UsbFunction>` handles.
   std::vector<std::shared_ptr<UsbFunction>> functions_;
 
-  // Must be declared last so that `scope_`, `executor_`, and `dci_` are destroyed first,
-  // synchronously destroying in-flight `fpromise` continuations and passivating async `dci_`
+  // Must be declared last so that `scope_`, `executor_`, and async FIDL clients are destroyed
+  // first, synchronously destroying in-flight `fpromise` continuations and passivating async
   // `.Then()` callbacks before `functions_`, Inspect, or any driver state is destroyed.
   fidl::WireClient<fuchsia_hardware_usb_dci::UsbDci> dci_;
+  fidl::Client<fuchsia_driver_framework::Node> parent_node_;
+  fidl::Client<fuchsia_driver_framework::Node> child_node_;
+  fidl::WireClient<fuchsia_driver_metadata::Metadata> serial_metadata_client_;
+  fidl::WireClient<fuchsia_driver_metadata::Metadata> mac_metadata_client_;
   std::unique_ptr<async::Executor> executor_;
   fpromise::scope scope_;
 };

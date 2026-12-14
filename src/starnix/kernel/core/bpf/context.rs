@@ -5,11 +5,13 @@
 use crate::bpf::attachments::BpfSock;
 use crate::power::EbpfSuspendGuard;
 use crate::task::CurrentTask;
+use ebpf::BpfValue;
 use ebpf_api::{
     BpfSockContext, CurrentTaskContext, Map, MapValueRef, MapsContext, RingBufferReservations,
+    SkLookupContext, SocketLookupProto, SocketLookupTuple,
 };
-
-use starnix_uapi::{gid_t, pid_t, uid_t};
+use starnix_logging::track_stub;
+use starnix_uapi::{EINVAL, gid_t, pid_t, uid_t};
 
 enum SuspendLockState<'a> {
     NotLocked(),
@@ -75,4 +77,27 @@ impl<'a> CurrentTaskContext for EbpfRunContextImpl<'a> {
 
 impl<'a> BpfSockContext for EbpfRunContextImpl<'a> {
     type BpfSockRef = &'a BpfSock<'a>;
+}
+
+impl SkLookupContext for EbpfRunContextImpl<'_> {
+    fn sk_lookup(
+        &mut self,
+        proto: SocketLookupProto,
+        _tuple: SocketLookupTuple,
+    ) -> Option<BpfValue> {
+        match proto {
+            SocketLookupProto::Tcp => {
+                track_stub!(TODO("https://fxbug.dev/591795512"), "bpf_sk_lookup_tcp");
+            }
+            SocketLookupProto::Udp => {
+                track_stub!(TODO("https://fxbug.dev/591795512"), "bpf_sk_lookup_udp");
+            }
+        }
+        None
+    }
+
+    fn sk_release(&mut self, _sk: BpfValue) -> i64 {
+        track_stub!(TODO("https://fxbug.dev/591795512"), "bpf_sk_release");
+        -i64::from(EINVAL)
+    }
 }

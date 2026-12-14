@@ -47,7 +47,6 @@ struct NodeInfo;
 class NodeRemovalTracker;
 class BootupTracker;
 class Resource;
-struct PowerElementStartArgs;
 
 class DriverHostConnection : public fidl::WireAsyncEventHandler<fuchsia_driver_host::Driver> {
  public:
@@ -156,22 +155,21 @@ class NodeManager {
   }
 
   // Create a power element where |element_token| is the access token for the newly created
-  // element. |deps| are the tokens this element should depend on.
+  // element. |deps| are the level dependencies this element should depend on.
   // |is_hermetic_power_test| indicates whether power dependencies or token overrides are active.
   // |cb| is called with:
-  //   - `zx::ok(true)` if the power element was successfully created
-  //   - `zx::ok(false)` if the power element could not be created because this is not a suspend-
-  //     enabled platform.
+  //   - `zx::ok(endpoints)` if the power element was successfully created and its dependency token
+  //     was registered.
+  //   - `zx::ok(std::nullopt)` if the power element could not be created because this is not a
+  //     suspend-enabled platform.
   //   - `zx::error` if an error happens creating the element on a suspend-enabled platform.
   virtual void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
+      std::vector<fuchsia_power_broker::LevelDependency> deps, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb) {
+      fit::callback<void(zx::result<std::optional<PowerElementEndpoints>>)> cb) {
     cb(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
 
@@ -520,8 +518,13 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
     return is_bound() && has_power_element_;
   }
 
+  uint64_t start_generation() const { return start_generation_; }
+
   // Exposed for testing.
   void UpdateBoundStateForTesting(bool bound, bool has_power_element = true) {
+    if (bound) {
+      ++start_generation_;
+    }
     is_bound_override_ = bound;
     has_power_element_override_ = bound && has_power_element;
   }
@@ -970,7 +973,8 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
       DriverHost::DriverLoadArgs load_args, DriverHost::DriverStartArgs start_args,
       std::string_view url,
       fidl::ServerEnd<fuchsia_component_runner::ComponentController> component_controller,
-      PowerElementStartArgs power_element_args, fit::callback<void(zx::result<>)> cb);
+      PowerElementStartArgs power_element_args, uint64_t start_generation,
+      fit::callback<void(zx::result<>)> cb);
 
   // Creates a driver host, if necessary, and then starts the driver with the dynamic linker. If
   // |colocate| is true a driver host is not created because we use an existing one.
@@ -978,7 +982,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
       DriverHost::DriverLoadArgs load_args, DriverHost::DriverStartArgs start_args,
       std::string_view url,
       fidl::ServerEnd<fuchsia_component_runner::ComponentController> component_controller,
-      PowerElementStartArgs power_element_args, bool found_driver_host,
+      PowerElementStartArgs power_element_args, bool found_driver_host, uint64_t start_generation,
       fit::callback<void(zx::result<>)> cb);
 
   zx::result<zx::event> DuplicateNodeToken();
@@ -1042,10 +1046,26 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   std::string driver_host_name_for_colocation_;
   fit::nullable<DriverHost*> driver_host_;
 
+  /// Returns true if |start_generation| is still active and the node is in the Starting state and
+  /// not shutting down. Otherwise returns false (silently if superseded by a newer generation, or
+  /// after resetting power handles and invoking |cb| with ZX_ERR_CANCELED if cancelled/stopped).
+  bool CheckStillStarting(uint64_t start_generation, fit::callback<void(zx::result<>)>& cb) {
+    if (start_generation_ != start_generation) {
+      return false;
+    }
+    if (!std::holds_alternative<Starting>(state_) ||
+        (node_shutdown_coordinator_ && node_shutdown_coordinator_->IsShuttingDown())) {
+      ResetPowerHandles();
+      cb(zx::error(ZX_ERR_CANCELED));
+      return false;
+    }
+    return true;
+  }
+
   /// Resets the power handles for this node. This should be called when the
   /// power element needs to be recreated.
   void ResetPowerHandles() {
-    pe_handles_ = std::nullopt;
+    power_element_endpoints_ = std::nullopt;
     startup_lease_ = std::nullopt;
     has_power_element_ = false;
   }
@@ -1092,6 +1112,19 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   // * DriverComponent -> Unbound, Quarantined
   std::variant<Unbound, Starting, OwnedByParent, CompositeParent, DriverComponent, Quarantined>
       state_;
+  // Monotonic counter incremented on each StartDriver attempt and FinishRestart so stale async
+  // start callbacks from superseded attempts do not mutate or fail a newer attempt.
+  uint64_t start_generation_ = 0;
+
+  // Monotonic counter incremented on each RequestStartComponent call so an earlier in-flight
+  // Controller::Start error cannot cancel a newer RequestStartComponent without mutating
+  // `start_generation_`.
+  uint64_t component_start_generation_ = 0;
+
+  // One-shot BootupTracker::NotifyStartComplete callback for the active
+  // OnComponentStarted -> StartDriver attempt; flushed on completion, restart, shutdown, or
+  // destruction.
+  fit::callback<void()> pending_start_bootup_notify_;
 
   std::optional<fidl::ServerBinding<fuchsia_driver_framework::NodeController>> controller_ref_;
   OnBindWaitCompleter bind_wait_completer_;
@@ -1118,7 +1151,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   ComponentControllerConnection component_controller_handler_;
 
   fuchsia_power_broker::DependencyToken power_element_token_;
-  std::optional<PowerElementHandles> pe_handles_;
+  std::optional<PowerElementEndpoints> power_element_endpoints_;
   std::optional<zx::eventpair> startup_lease_;
 
   // True once the node's power element is created. Notably it is false when

@@ -7,3 +7,4 @@
 pub mod misc;
 pub mod mm;
 pub mod reboot;
+pub mod signals;

@@ -806,8 +806,7 @@ impl TaskMutableState<Base = Task> {
         signal
     }
 
-    #[cfg(test)]
-    pub fn queued_signal_count(&self, signal: Signal) -> usize {
+    pub fn queued_signal_count_for_test(&self, signal: Signal) -> usize {
         self.signals.queued_count(signal)
             + self.base.thread_group().pending_signals.lock().queued_count(signal)
     }

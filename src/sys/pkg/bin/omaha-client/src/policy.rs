@@ -660,7 +660,6 @@ impl TryFrom<omaha_client_structured_config::Config> for PolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use cobalt_client::traits::AsEventCode;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_update::CommitStatusProviderRequest;
@@ -668,6 +667,7 @@ mod tests {
     use fuchsia_async as fasync;
     use omaha_client::time::{MockTimeSource, StandardTimeSource};
     use proptest::prelude::*;
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::Instant;

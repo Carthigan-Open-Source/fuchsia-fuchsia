@@ -14,7 +14,6 @@ bind_library(
     visibility = [
         "//examples/drivers/bind/bindlib_codegen:__pkg__",
         "//sdk:__pkg__",
-        "//sdk/lib/driver/devicetree/visitors/drivers/pci/pci-child-visitor:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/graphics:__subpackages__",

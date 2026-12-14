@@ -62,7 +62,6 @@ rustc_library(
         "//src/sys/pkg/testing/blobfs-ramdisk",
         "//src/sys/pkg/testing/mock-metrics",
         "//third_party/cobalt/src/lib/client/rust:cobalt-client",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:http",
         "//third_party/rust_crates/vendor:log",
@@ -132,7 +131,6 @@ rustc_test(
         "//src/sys/lib/fidl-fuchsia-pkg-rewrite-ext",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
 )
@@ -171,7 +169,6 @@ rustc_test(
         "//src/sys/pkg/lib/fuchsia-merkle",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/blobfs-ramdisk",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
 )
@@ -187,7 +184,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/sys/pkg/lib/fuchsia-merkle",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
     ],
 )
 
@@ -247,7 +243,6 @@ rustc_test(
         "//src/sys/lib/fidl-fuchsia-pkg-ext",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/blobfs-ramdisk",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:test-case",
@@ -265,7 +260,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/sys/lib/fidl-fuchsia-pkg-ext",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
 )
@@ -280,7 +274,6 @@ rustc_test(
         "//sdk/rust/zx",
         "//src/lib/fuchsia",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
     ],
 )
 
@@ -300,7 +293,6 @@ rustc_test(
         "//src/sys/pkg/lib/fuchsia-hash",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/blobfs-ramdisk",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:rand",
     ],
 )
@@ -316,7 +308,6 @@ rustc_test(
         "//sdk/rust/zx",
         "//src/lib/fuchsia",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
 )
@@ -334,7 +325,6 @@ rustc_test(
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/lib/metrics:cobalt_sw_delivery_registry_rustlib",
         "//third_party/cobalt/src/lib/client/rust:cobalt-client",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
     ] + select({
         # TODO(b/308214783): Re-enable on risc-v when flakes fixed.
@@ -359,7 +349,6 @@ rustc_test(
         "//src/sys/lib/fidl-fuchsia-pkg-ext",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/lib/metrics:cobalt_sw_delivery_registry_rustlib",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:omaha_client",
         "//third_party/rust_crates/vendor:serde_json",
     ],
@@ -375,7 +364,6 @@ rustc_test(
         "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
         "//src/lib/fuchsia",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
     ],
 )

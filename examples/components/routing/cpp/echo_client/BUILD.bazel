@@ -13,6 +13,13 @@ load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary"
 
 package(default_applicable_licenses = ["//:license"])
 
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],

@@ -36,7 +36,6 @@ rustc_test(
         ":test.pkg.eventqueue_rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
-        "//third_party/rust_crates/vendor:assert_matches",
     ],
 )
 

@@ -348,9 +348,17 @@ impl Machine {
         }
     }
 
+    /// Returns why a partner is held in `AttachWait`, or `None` if no partner is held.
+    pub(crate) const fn hold_reason(&self) -> Option<HoldReason> {
+        match self.phase {
+            Phase::AttachWait { stage: AttachWaitStage::Held(reason), .. } => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Returns `true` while a partner is held in `AttachWait` until its terminations change.
     pub(crate) const fn is_partner_held(&self) -> bool {
-        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held(..), .. })
+        self.hold_reason().is_some()
     }
 
     /// Returns the `tDRPTry` deadline while in `Try.SNK` VBUS-present polling or
@@ -391,17 +399,11 @@ impl Machine {
                 || (matches!(cc.cc1, CcPinState::Open) && matches!(cc.cc2, CcPinState::Open)))
     }
 
-    /// Returns `true` while a partner is held in `AttachWait` for `reason`.
-    #[cfg(test)]
-    pub(crate) fn is_held_for(&self, reason: HoldReason) -> bool {
-        matches!(self.phase, Phase::AttachWait { stage: AttachWaitStage::Held(r), .. } if r == reason)
-    }
-
     /// Inspect label for why a partner is held, or `none` if no partner is held.
     pub(crate) const fn partner_held_reason(&self) -> &'static str {
-        match self.phase {
-            Phase::AttachWait { stage: AttachWaitStage::Held(reason), .. } => reason.as_str(),
-            _ => "none",
+        match self.hold_reason() {
+            Some(reason) => reason.as_str(),
+            None => "none",
         }
     }
 
@@ -1743,6 +1745,7 @@ pub(crate) enum Effect {
 }
 
 /// Inspect-only telemetry: transitions update it but never branch on it.
+#[cfg_attr(test, derive(Clone, Copy))]
 pub(crate) struct Telemetry {
     /// Time of the last [`TypecState`] change.
     pub(crate) last_updated_time: zx::BootInstant,

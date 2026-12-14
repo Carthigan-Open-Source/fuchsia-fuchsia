@@ -78,7 +78,6 @@ rustc_test(
         "//src/sys/pkg/testing/blobfs-ramdisk",
         "//src/sys/pkg/testing/mock-metrics",
         "//src/sys/pkg/testing/mock-paver",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:hyper",
         "//third_party/rust_crates/vendor:serde_json",
     ],

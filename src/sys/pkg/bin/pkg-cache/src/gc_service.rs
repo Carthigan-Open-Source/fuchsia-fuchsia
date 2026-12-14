@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blob_storage::PersistentBlobReclaimer;
 use crate::frozen_index::{BaseIndex, CacheIndex};
 use crate::index::{PackageIndex, UpgradablePackagesInitialized};
 use anyhow::{Context as _, anyhow};
@@ -24,7 +25,7 @@ use std::sync::Arc;
 /// `gc_pass`, then calls [`PackageIndex::acquire_gc_lock`] and keeps the returned `GcGuard` until
 /// blob deletion completes. Only garbage collection acquires `gc_pass`.
 pub(crate) struct GcService {
-    blobfs: blobfs::Client,
+    persistent_reclaimer: PersistentBlobReclaimer,
     base_packages: Arc<BaseIndex>,
     cache_packages: Arc<CacheIndex>,
     package_index: Arc<PackageIndex>,
@@ -52,7 +53,7 @@ enum PostCommitGcOutcome {
 
 impl GcService {
     pub(crate) fn new(
-        blobfs: blobfs::Client,
+        persistent_reclaimer: PersistentBlobReclaimer,
         base_packages: Arc<BaseIndex>,
         cache_packages: Arc<CacheIndex>,
         package_index: Arc<PackageIndex>,
@@ -60,7 +61,7 @@ impl GcService {
         commit_status_provider: CommitStatusProviderProxy,
     ) -> Arc<Self> {
         Arc::new(Self {
-            blobfs,
+            persistent_reclaimer,
             base_packages,
             cache_packages,
             package_index,
@@ -158,7 +159,7 @@ impl GcService {
             // correct if the list of resident blobs was determined any time after the package index
             // lock is taken. This error can not be ignored because we wouldn't know which blobs to
             // delete.
-            let mut eligible_blobs = self.blobfs.list_known_blobs().await?;
+            let mut eligible_blobs = self.persistent_reclaimer.list_known_blobs().await?;
 
             // Lock the package index until we are done deleting blobs. During resolution, required
             // blobs are added to the index before their presence in blobfs is checked, so locking
@@ -187,7 +188,7 @@ impl GcService {
             info!("Garbage collecting {} blobs...", eligible_blobs.len());
             let mut errors = 0;
             for (i, blob) in eligible_blobs.iter().enumerate() {
-                let () = self.blobfs.delete_blob(blob).await.unwrap_or_else(|e| {
+                let () = self.persistent_reclaimer.delete_blob(blob).await.unwrap_or_else(|e| {
                     error!(blob:%; "Failed to delete blob: {:#}", anyhow!(e));
                     errors += 1;
                 });
@@ -319,7 +320,6 @@ async fn protect_open_blobs(
 mod tests {
     use super::*;
     use crate::test_utils::{expect_get_vmo, get_meta_far, next_get_vmo, respond_get_vmo};
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
@@ -328,6 +328,7 @@ mod tests {
     use fidl_fuchsia_update::{
         CommitStatusProviderMarker, CommitStatusProviderRequest, CommitStatusProviderRequestStream,
     };
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::pin::{Pin, pin};
     use std::task::Poll;
@@ -339,24 +340,21 @@ mod tests {
         Disabled,
     }
 
-    fn create_test_gc_service(
-        executor: &mut fasync::TestExecutor,
-    ) -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
+    fn create_test_gc_service()
+    -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
         let (gc_service, blobfs_dir_stream, _blob_reader_stream, commit_stream) =
-            create_test_gc_service_with_blob_reader(executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         (gc_service, blobfs_dir_stream, commit_stream)
     }
 
-    fn create_test_gc_service_with_upgradable_packages(
-        executor: &mut fasync::TestExecutor,
-    ) -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
+    fn create_test_gc_service_with_upgradable_packages()
+    -> (Arc<GcService>, fio::DirectoryRequestStream, CommitStatusProviderRequestStream) {
         let (gc_service, blobfs_dir_stream, _blob_reader_stream, commit_stream) =
-            create_test_gc_service_with_blob_reader(executor, UpgradablePackages::Enabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Enabled);
         (gc_service, blobfs_dir_stream, commit_stream)
     }
 
     fn create_test_gc_service_with_blob_reader(
-        executor: &mut fasync::TestExecutor,
         upgradable_packages: UpgradablePackages,
     ) -> (
         Arc<GcService>,
@@ -368,31 +366,23 @@ mod tests {
         let (commit_status_provider, commit_stream) =
             fidl::endpoints::create_proxy_and_stream::<CommitStatusProviderMarker>();
 
-        let blobfs_clone = blobfs.clone();
-        let mut setup_fut = pin!(async move {
-            let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-            let (_, open_packages) = crate::root_dir::new(bootfs, blobfs_clone).await.unwrap();
-            let cache_packages = Arc::new(CacheIndex::new_test_only(HashSet::new(), []));
-            let package_index = Arc::new(PackageIndex::new(
-                blobfs.clone(),
-                match upgradable_packages {
-                    UpgradablePackages::Enabled => Some(Arc::clone(&cache_packages)),
-                    UpgradablePackages::Disabled => None,
-                },
-            ));
-            GcService::new(
-                blobfs,
-                Arc::new(BaseIndex::new_test_only(HashSet::new(), [])),
-                cache_packages,
-                package_index,
-                open_packages,
-                commit_status_provider,
-            )
-        });
-        let gc_service = match executor.run_until_stalled(&mut setup_fut) {
-            Poll::Ready(gc_service) => gc_service,
-            Poll::Pending => panic!("setup stalled"),
-        };
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs.clone());
+        let cache_packages = Arc::new(CacheIndex::new_test_only(HashSet::new(), []));
+        let package_index = Arc::new(PackageIndex::new(
+            root_dir_factory,
+            match upgradable_packages {
+                UpgradablePackages::Enabled => Some(Arc::clone(&cache_packages)),
+                UpgradablePackages::Disabled => None,
+            },
+        ));
+        let gc_service = GcService::new(
+            PersistentBlobReclaimer::new_test(blobfs),
+            Arc::new(BaseIndex::new_test_only(HashSet::new(), [])),
+            cache_packages,
+            package_index,
+            open_packages,
+            commit_status_provider,
+        );
         (gc_service, blobfs_dir_stream, blob_reader_stream, commit_stream)
     }
 
@@ -573,8 +563,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -647,8 +636,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -697,8 +685,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -741,8 +728,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -800,8 +786,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -858,8 +843,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -918,8 +902,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -984,7 +967,7 @@ mod tests {
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
         let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service_with_upgradable_packages(&mut executor);
+            create_test_gc_service_with_upgradable_packages();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -1054,7 +1037,7 @@ mod tests {
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
         let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service_with_upgradable_packages(&mut executor);
+            create_test_gc_service_with_upgradable_packages();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -1131,7 +1114,7 @@ mod tests {
     #[fuchsia::test]
     fn gc_after_commit_reports_error_if_commit_status_unavailable() {
         let mut executor = fasync::TestExecutor::new();
-        let (gc_service, _blobfs_dir_stream, commit_stream) = create_test_gc_service(&mut executor);
+        let (gc_service, _blobfs_dir_stream, commit_stream) = create_test_gc_service();
         drop(commit_stream);
         let inspector = finspect::Inspector::default();
         let inspect =
@@ -1158,8 +1141,7 @@ mod tests {
         let mut executor = fasync::TestExecutor::new_with_fake_time();
         executor.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
 
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -1198,7 +1180,7 @@ mod tests {
     fn set_upgradable_urls_waits_for_gc_pass_in_progress() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Enabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Enabled);
 
         const URL: &str = "fuchsia-pkg://fuchsia.com/upgradable";
         let old_content = fuchsia_hash::Hash::from([1u8; 32]);
@@ -1301,7 +1283,7 @@ mod tests {
     fn gc_protects_package_retained_by_set_retained_index_in_progress() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1337,7 +1319,7 @@ mod tests {
     fn gc_protects_package_retained_by_retain_package_in_progress() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         let content = fuchsia_hash::Hash::from([1u8; 32]);
         let meta = fuchsia_hash::Hash::from([2u8; 32]);
         let unowned = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1373,7 +1355,7 @@ mod tests {
     fn gc_protects_package_retained_by_set_retained_index_while_in_writing_index() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         let content0 = fuchsia_hash::Hash::from([1u8; 32]);
         let meta0 = fuchsia_hash::Hash::from([2u8; 32]);
         let meta0_far = get_meta_far("pkg0", [content0], []);
@@ -1449,7 +1431,7 @@ mod tests {
     fn gc_protects_package_retained_by_retain_package_while_in_writing_index() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, mut blobfs_dir_stream, mut blob_reader_stream, mut commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         let content0 = fuchsia_hash::Hash::from([1u8; 32]);
         let content1 = fuchsia_hash::Hash::from([2u8; 32]);
         let meta = fuchsia_hash::Hash::from([3u8; 32]);
@@ -1505,8 +1487,7 @@ mod tests {
     #[fuchsia::test]
     fn caches_commit_event_pair_across_post_commit_gc_and_manager_connections() {
         let mut executor = fasync::TestExecutor::new();
-        let (gc_service, mut blobfs_dir_stream, mut commit_stream) =
-            create_test_gc_service(&mut executor);
+        let (gc_service, mut blobfs_dir_stream, mut commit_stream) = create_test_gc_service();
         let inspector = finspect::Inspector::default();
         let inspect =
             Arc::new(inspector.root().create_string("post_commit_gc", "waiting for commit"));
@@ -1589,7 +1570,7 @@ mod tests {
     fn retain_package_does_not_wait_for_other_retains() {
         let mut executor = fasync::TestExecutor::new();
         let (gc_service, _blobfs_dir_stream, mut blob_reader_stream, _commit_stream) =
-            create_test_gc_service_with_blob_reader(&mut executor, UpgradablePackages::Disabled);
+            create_test_gc_service_with_blob_reader(UpgradablePackages::Disabled);
         let meta0 = fuchsia_hash::Hash::from([1u8; 32]);
         let meta1 = fuchsia_hash::Hash::from([2u8; 32]);
         let content0 = fuchsia_hash::Hash::from([3u8; 32]);

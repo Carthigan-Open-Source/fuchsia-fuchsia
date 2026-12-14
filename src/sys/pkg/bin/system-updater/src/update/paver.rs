@@ -433,8 +433,8 @@ fn make_buffer(contents: impl AsRef<[u8]>) -> fmem::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
+    use std::assert_matches;
     use std::sync::Arc;
 
     #[fuchsia::test]
@@ -877,8 +877,8 @@ mod tests {
 #[cfg(test)]
 mod abr_not_supported_tests {
     use super::*;
-    use assert_matches::assert_matches;
     use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
+    use std::assert_matches;
     use std::sync::Arc;
 
     #[fuchsia::test]

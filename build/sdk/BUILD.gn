@@ -113,9 +113,6 @@ _partner_idk_source_sets_list = [
   "//zircon/system/ulib/zx",
 
   # keep-sorted: end
-
-  # dart_library() targets:
-  "//sdk/testing/sl4f/client",
 ]
 
 # Contains all non-test unstable source sets distributed with the partner IDK.

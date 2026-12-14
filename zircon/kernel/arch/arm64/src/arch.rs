@@ -12,9 +12,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use arch_arm64_aspace_bindings::kMmuTcrFlagsKernel;
 use arm64_mp_bindings::ARM64_MPIDR_MASK;
 use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
-use boot_options::{Arm64AlternateVbar as BootOptionsAlternateVbar, BootOptions};
+use boot_options::{Arm64AlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
-use handoff::{Arm64AlternateVbar, PhysHandoff};
 use kprint::kprintln;
 use lazy_init::LazyInit;
 use libarch::arm64::{
@@ -24,6 +23,7 @@ use libarch::arm64::{
     SystemControlRegisterEl1, TCR_EL1, TCR2_EL1, TranslationControlRegisterEl1, VBAR_EL1,
     VectorBaseAddressRegister, ZCR_EL1, invalidate_local_tlbs,
 };
+use phys_handoff::Handoff;
 use regio::arm64::{SysReg, spec};
 use zx_types::{ZX_ARM64_FEATURE_ISA_MOPS, ZX_ARM64_FEATURE_ISA_SVE};
 
@@ -228,7 +228,7 @@ fn arm64_select_vbar_via_smccc11(function: ArmSmcccFunction) -> usize {
 
     let cpu_num = arch_curr_cpu_num();
 
-    if BootOptions::get().arm64_alternate_vbar != BootOptionsAlternateVbar::Auto {
+    if BootOptions::get().arm64_alternate_vbar != Arm64AlternateVbar::Auto {
         dprintf!(
             INFO,
             "CPU {} using SMCCC_ARCH_WORKAROUND function {:#x} by boot option override\n",
@@ -312,14 +312,14 @@ fn arm64_select_vbar() -> usize {
             return (&raw const arm64_el1_exception_smccc10_workaround).addr();
         }
         Arm64AlternateVbar::None => {
-            if BootOptions::get().arm64_alternate_vbar == BootOptionsAlternateVbar::None {
+            if BootOptions::get().arm64_alternate_vbar == Arm64AlternateVbar::None {
                 dprintf!(
                     INFO,
                     "CPU {} not using any workaround by explicit boot option\n",
                     arch_curr_cpu_num()
                 );
             } else {
-                assert!(BootOptions::get().arm64_alternate_vbar == BootOptionsAlternateVbar::Auto);
+                assert!(BootOptions::get().arm64_alternate_vbar == Arm64AlternateVbar::Auto);
                 // TODO(https://fxbug.dev/322202704): fall back to branch loop?
                 // Just panic on known cores with issues when firmware is lacking?
                 dprintf!(
@@ -491,11 +491,11 @@ pub unsafe fn arch_early_init() {
     // longer be available.
     // SAFETY: `arch_early_init` runs between `post_handoff_bootstrap` and `end_handoff` without
     // concurrent mutation of `gPhysHandoff`.
-    debug_assert!(!unsafe { PhysHandoff::as_ptr() }.is_null());
+    debug_assert!(!unsafe { Handoff::as_ptr() }.is_null());
     // SAFETY: The kernel calls `arch_early_init` once, on the boot CPU, before any other CPU
     // starts, so nothing reads `ALTERNATE_VBAR` concurrently. Physboot stored a valid
     // `Arm64AlternateVbar` in the hand-off, which remains live until `end_handoff`.
-    unsafe { ALTERNATE_VBAR.init(PhysHandoff::get().arch_handoff.alternate_vbar) };
+    unsafe { ALTERNATE_VBAR.init(Handoff::get().arch_handoff.alternate_vbar) };
 
     // put the cpu in a working state and read the feature flags
     // SAFETY: `post_handoff_bootstrap` registered the boot CPU's mpid and made its first

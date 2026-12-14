@@ -50,9 +50,12 @@ executable("cpuctl") {
     "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//sdk/lib/fit",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 cc_test_executable("cpuctl-test-bin") {
@@ -63,7 +66,9 @@ cc_test_executable("cpuctl-test-bin") {
   ]
   output_name = "cpuctl-test"
   deps = [
+    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
     "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
@@ -72,6 +77,7 @@ cc_test_executable("cpuctl-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("cpuctl-test") {

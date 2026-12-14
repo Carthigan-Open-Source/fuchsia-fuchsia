@@ -96,8 +96,8 @@ impl Driver for Vim3DmlDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_driver_metadata as fdr;
-    use fidl_fuchsia_hardware_sdmmc as fsdmmc;
+    use fidl_fuchsia_driver_metadata_common as fdr;
+    use fidl_fuchsia_hardware_sdmmc_common as fsdmmc;
 
     fn load_prepared_devices() -> Vec<dml_config::parser::PreparedDevice> {
         let board_config_bytes =

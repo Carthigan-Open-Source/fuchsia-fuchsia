@@ -1927,41 +1927,71 @@ TEST_P(FsMountTest, ChownOnSGIDFileDropsSGIDBit) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
-// Verify that no-op `fchown()` (all combinations of `-1` and current UID/GID) and same-mode
-// `fchmod()` advance `st_ctim`.
-// Regression test for https://fxbug.dev/591938580.
-TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
-  std::string path = files::JoinPath(mount_path_, "noop_ctime_file");
+void VerifyNoOpChownAndChmodUpdateCtime(const std::string &path, bool require_minus_one_ctime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
   struct stat prev{};
   ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
 
-  auto expect_ctime_advances = [&](auto op) {
+  auto check_ctime = [&](auto op, bool require_advance) {
     ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(op(), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
-    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
-              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    if (require_advance) {
+      EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    } else {
+      EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    }
     prev = after;
   };
 
+  {
+    SCOPED_TRACE("fchown(-1, -1)");
+    ASSERT_NO_FATAL_FAILURE(check_ctime(
+        [&] { return fchown(fd.get(), static_cast<uid_t>(-1), static_cast<gid_t>(-1)); },
+        require_minus_one_ctime));
+  }
+
   const std::pair<uid_t, gid_t> noop_chown_cases[] = {
-      {static_cast<uid_t>(-1), static_cast<gid_t>(-1)},
       {prev.st_uid, static_cast<gid_t>(-1)},
       {static_cast<uid_t>(-1), prev.st_gid},
       {prev.st_uid, prev.st_gid},
   };
   for (const auto [uid, gid] : noop_chown_cases) {
     SCOPED_TRACE(fxl::StringPrintf("fchown(%d, %d)", static_cast<int>(uid), static_cast<int>(gid)));
-    ASSERT_NO_FATAL_FAILURE(expect_ctime_advances([&] { return fchown(fd.get(), uid, gid); }));
+    ASSERT_NO_FATAL_FAILURE(check_ctime([&] { return fchown(fd.get(), uid, gid); }, true));
   }
 
   SCOPED_TRACE("fchmod(same_mode)");
-  ASSERT_NO_FATAL_FAILURE(expect_ctime_advances(
-      [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }));
+  ASSERT_NO_FATAL_FAILURE(check_ctime(
+      [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }, true));
+}
+
+// Verify that no-op `fchown()` (all combinations of `-1` and current UID/GID) and same-mode
+// `fchmod()` advance `st_ctim`.
+// Regression test for https://fxbug.dev/591938580.
+TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
+  VerifyNoOpChownAndChmodUpdateCtime(files::JoinPath(mount_path_, "noop_ctime_file"),
+                                     /*require_minus_one_ctime=*/true);
+}
+
+// Verify that POSIX-required no-op `fchown()` (at least one of current UID/GID specified) and
+// same-mode `fchmod()` advance `st_ctim` on mutable storage (Fxfs-backed `RemoteFs` on Starnix).
+// POSIX permits leaving `st_ctim` unchanged when both owner and group are `-1`.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, NoOpChownAndChmodUpdateCtimeOnMutableStorage) {
+  const char *dir = getenv("MUTABLE_STORAGE");
+  if (test_helper::IsStarnix()) {
+    ASSERT_NE(dir, nullptr) << "MUTABLE_STORAGE environment variable is not set.";
+  }
+  test_helper::ScopedTempDir temp_dir(dir == nullptr ? "/tmp" : dir);
+  ASSERT_FALSE(temp_dir.path().empty());
+  VerifyNoOpChownAndChmodUpdateCtime(files::JoinPath(temp_dir.path(), "noop_ctime_file"),
+                                     /*require_minus_one_ctime=*/false);
 }
 
 // Verify that repeating identical explicit timestamps via `utimensat()` still advances `st_ctim`,
@@ -2352,6 +2382,13 @@ TEST(MknodTest, MknodChrZeroDoesNotRequireCapMknod) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// In Linux UAPI, O_TMPFILE is a compound mask (__O_TMPFILE | O_DIRECTORY).
+// Derive the raw tmpfile bit portably because glibc defines __O_TMPFILE with
+// O_DIRECTORY already included, unlike Bionic and Linux UAPI headers.
+constexpr unsigned int kRawTmpfileBit =
+    static_cast<unsigned int>(O_TMPFILE) & ~static_cast<unsigned int>(O_DIRECTORY);
+static_assert(kRawTmpfileBit != 0);
+
 class OtmpfileTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -2471,6 +2508,67 @@ TEST_F(OtmpfileTest, TmpFileWithOCreatShouldFail) {
   std::string nonexistent = test_folder_ + "/nonexistent";
   fbl::unique_fd nonexistent_fd(open(nonexistent.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
   EXPECT_THAT(nonexistent_fd.get(), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(OtmpfileTest, BareTmpfileBitWithoutDirectoryFailsWithEinval) {
+  ASSERT_TRUE(files::WriteFile(test_file1_, "data"));
+
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDONLY))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDWR))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(
+        open(test_file2_.c_str(),
+             static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_CREAT | O_RDWR)), 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  EXPECT_THAT(access(test_file2_.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDONLY))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDWR))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(OtmpfileTest, TmpfileWithOPathIgnoresTmpfileBit) {
+  ASSERT_TRUE(files::WriteFile(test_file1_, "data"));
+
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_PATH))));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_PATH), static_cast<unsigned int>(O_PATH));
+    EXPECT_EQ(flags & kRawTmpfileBit, 0u);
+  }
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(), O_TMPFILE | O_PATH, 0));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_PATH | O_DIRECTORY),
+              static_cast<unsigned int>(O_PATH | O_DIRECTORY));
+    EXPECT_EQ(flags & kRawTmpfileBit, 0u);
+  }
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(), O_TMPFILE | O_PATH, 0));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(ENOTDIR));
+  }
 }
 
 class OtmpfileAccessTest : public ::testing::Test {
@@ -2696,6 +2794,67 @@ TEST(LinkTest, FileLinkCount) {
 
   // Clean up.
   ASSERT_EQ(rmdir(test_folder.c_str()), 0);
+}
+
+// Hard links to a file that the caller does not own, and cannot both read and write, are only
+// rejected when fs.protected_hardlinks is enabled.
+TEST(LinkTest, ProtectedHardlinksSysctl) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  }
+
+  constexpr char kProtectedHardlinks[] = "/proc/sys/fs/protected_hardlinks";
+  auto restore = test_helper::ScopedSysctl::Create(kProtectedHardlinks);
+  ASSERT_THAT(restore, SyscallResultIsOk());
+
+  test_helper::ScopedTempDir dir;
+  ASSERT_THAT(chmod(dir.path().c_str(), 0777), SyscallSucceeds());
+  const std::string source = dir.path() + "/source";
+  ASSERT_TRUE(fbl::unique_fd(open(source.c_str(), O_CREAT | O_WRONLY, 0600)).is_valid());
+  const std::string source_symlink = dir.path() + "/source_symlink";
+  ASSERT_THAT(symlink(source.c_str(), source_symlink.c_str()), SyscallSucceeds());
+
+  auto link_as_non_owner = [&](const std::string &oldpath, const std::string &name,
+                               int expected_errno) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
+      const std::string target = dir.path() + "/" + name;
+      if (expected_errno == 0) {
+        EXPECT_THAT(link(oldpath.c_str(), target.c_str()), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(link(oldpath.c_str(), target.c_str()), SyscallFailsWithErrno(expected_errno));
+      }
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  };
+
+  auto expect_sysctl_value = [&](const char *expected) {
+    std::string value;
+    ASSERT_TRUE(files::ReadFileToString(kProtectedHardlinks, &value));
+    while (!value.empty() && value.back() == '\n') {
+      value.pop_back();
+    }
+    EXPECT_EQ(value, expected);
+  };
+
+  // Like Linux, only 0 and 1 are accepted.
+  for (const std::string &invalid : {"-1", "2"}) {
+    fbl::unique_fd fd(open(kProtectedHardlinks, O_WRONLY));
+    ASSERT_TRUE(fd.is_valid());
+    EXPECT_THAT(write(fd.get(), invalid.data(), invalid.size()), SyscallFailsWithErrno(EINVAL))
+        << invalid;
+  }
+
+  ASSERT_TRUE(files::WriteFile(kProtectedHardlinks, "0"));
+  expect_sysctl_value("0");
+  link_as_non_owner(source, "unprotected", 0);
+  link_as_non_owner(source_symlink, "unprotected_symlink", 0);
+
+  ASSERT_TRUE(files::WriteFile(kProtectedHardlinks, "1"));
+  expect_sysctl_value("1");
+  link_as_non_owner(source, "protected", EPERM);
+  link_as_non_owner(source_symlink, "protected_symlink", EPERM);
 }
 
 TEST(FsTest, DeepPathLookup) {
@@ -3867,6 +4026,43 @@ TEST(FsTest, Openat2ResolveBeneathAndInRootFailsWithEinval) {
   EXPECT_THAT(Openat2Call(dir_fd.get(), "/", how), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(Openat2Call(dir_fd.get(), "file", how), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(Openat2Call(-1, "", how), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(FsTest, Openat2ModeValidationWithTmpfileFlags) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_DIRECTORY), .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_DIRECTORY), .mode = 0})));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_TMPFILE | O_RDWR), .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }
+  constexpr uint64_t kBareTmpfileRdwr =
+      static_cast<uint64_t>(kRawTmpfileBit) | static_cast<uint64_t>(O_RDWR);
+  {
+    // Pass an invalid dirfd and empty path to isolate openat2's upfront validation before lookup.
+    fbl::unique_fd fd(
+        static_cast<int>(Openat2Call(-1, "", open_how{.flags = kBareTmpfileRdwr, .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(Openat2Call(
+        AT_FDCWD, temp_dir.path().c_str(), open_how{.flags = kBareTmpfileRdwr, .mode = 0})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
 }
 
 TEST(FsTest, OpenatUnterminatedPathAtUnreadableBoundary) {

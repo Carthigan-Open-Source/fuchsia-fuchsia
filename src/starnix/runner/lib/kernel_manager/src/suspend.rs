@@ -1009,7 +1009,10 @@ mod tests {
 
         let suspend_handles = suspend_job(&job).unwrap();
         assert_eq!(suspend_handles.len(), 2);
-        assert!(!is_suspended(&faulting_thread));
+        faulting_thread
+            .wait_one(zx::Signals::THREAD_SUSPENDED, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
         drop(thread_suspend_handles);
         for thread in &threads {
             assert!(is_suspended(thread));

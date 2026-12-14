@@ -100,10 +100,10 @@ fn is_false(b: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use omaha_client::cup_ecdsa::test_support::{
         make_default_json_public_keys_for_test, make_default_public_keys_for_test,
     };
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn not_found_tmp() {

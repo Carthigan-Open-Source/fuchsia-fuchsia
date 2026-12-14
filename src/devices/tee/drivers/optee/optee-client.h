@@ -58,7 +58,11 @@ class OpteeClient final : public fidl::WireServer<fuchsia_tee::Application> {
 
   static constexpr zx::duration kSmcCallDurationThreshold = zx::msec(10);
 
-  zx_status_t CloseSession(uint32_t session_id);
+  // Sends a CloseSession SMC to the TEE for `session_id` without checking `open_sessions_`
+  // ownership, and removes `session_id` from `open_sessions_` on success. Internal callers such as
+  // `OpenSession2` error cleanup may call this for a session not yet inserted into
+  // `open_sessions_`, whereas the FIDL `CloseSession` handler must verify ownership first.
+  zx_status_t CloseSessionUnchecked(uint32_t session_id);
 
   // Attempts to allocate a block of SharedMemory from a designated memory pool.
   //

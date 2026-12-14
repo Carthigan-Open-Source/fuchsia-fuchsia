@@ -3,16 +3,120 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-gpu-dml",
+    dml = "meta/aml-gpu.dml",
+    driver_name = "aml-gpu",
 )
 
+driver_bind_bytecode(
+    name = "aml_gpu_bind",
+    bind_output = "aml-gpu.bindbc",
+    dml = ":aml-gpu-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["aml-gpu.cc"],
+    hdrs = [
+        "aml-gpu.h",
+        "s905d2-gpu.h",
+        "s912-gpu.h",
+        "t931-gpu.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpu.amlogic:fuchsia.hardware.gpu.amlogic_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpu.mali:fuchsia.hardware.gpu.mali_cpp",
+        "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/registers/lib/registers-io",
+        "//src/devices/tee/drivers/optee:tee_smc",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-gpu-driver",
+    output_name = "aml-gpu",
+    deps = [
+        ":common",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+)
+
+driver_component(
+    name = "aml-gpu-component",
+    dml = ":aml-gpu-dml",
+    deps = [
+        ":aml-gpu-driver",
+        ":aml_gpu_bind",
+    ],
+)
+
+# Prebuilt GN package wrapper for board_input_bundles; GN defines
+# fuchsia_driver_package("aml-gpu-package") above the sentinel.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "aml-gpu",
     archive = "@gn_targets//src/graphics/drivers/aml-gpu:aml-gpu-package",
     drivers = [
         "meta/aml-gpu.cm",
     ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-gpu-test-bin",
+    srcs = ["aml-gpu-test.cc"],
+    gn_output_name = "aml-gpu-test",
+    deps = [
+        ":common",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/registers/testing/fake-registers",
+        "//src/devices/registers/testing/mock-registers",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-gpu-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-gpu-test-bin"],
 )

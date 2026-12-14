@@ -1397,7 +1397,7 @@ def TypeValid (env : ExecEnv) (vCounter : Nat) : verifier.Type → Prop
   | .Releasable relId (.PtrToStruct id off sd) =>
       memIdBounded vCounter relId = true ∧
       TypeValid env vCounter (.PtrToStruct id off sd)
-  | .NullOr nullId inner =>
+  | .NullOr nullId inner _ =>
       memIdBounded vCounter nullId = true ∧ NullOrInnerValid inner ∧
       TypeValid env vCounter inner
   | _ => False
@@ -1410,7 +1410,7 @@ theorem TypeValid_mono {env : ExecEnv} {v₁ v₂ : Nat} (hle : v₁ ≤ v₂) {
   | PtrToStruct id off sd => exact ⟨memIdBounded_mono hle h.1, h.2.1, h.2.2⟩
   | PtrToArray id off => exact ⟨memIdBounded_mono hle h.1, h.2⟩
   | PtrToEndArray id => exact memIdBounded_mono hle h
-  | NullOr nullId inner ih => exact ⟨memIdBounded_mono hle h.1, h.2.1, ih h.2.2⟩
+  | NullOr nullId inner _ ih => exact ⟨memIdBounded_mono hle h.1, h.2.1, ih h.2.2⟩
   | Releasable relId inner ih =>
     cases inner <;> try exact False.elim h
     · exact ⟨memIdBounded_mono hle h.1, ih h.2⟩
@@ -1593,9 +1593,10 @@ def TypeRel2 (env : ExecEnv) (ρ : IdRenaming)
         ConcretizesScalar64Rel2 off o o ∧
         v₁ = .structPtr (renameMemId ρ.mem id) (some (renameMemId ρ.mem relId)) o ∧
         v₂ = .structPtr (renameMemId ρ.mem id) (some (renameMemId ρ.mem relId)) o
-  | .NullOr nullId inner, v₁, v₂ =>
+  | .NullOr nullId inner unregisterOnNull, v₁, v₂ =>
       if isNullId (renameMemId ρ.mem nullId) then
-        nullInnerInactive ρ resActive inner ∧ v₁ = .scalar 0#64 ∧ v₂ = .scalar 0#64
+        (if unregisterOnNull then nullInnerInactive ρ resActive inner else True) ∧
+        v₁ = .scalar 0#64 ∧ v₂ = .scalar 0#64
       else
         TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen inner v₁ v₂
   | _, _, _ => False
@@ -1617,9 +1618,9 @@ def StackSlotRel2 (env : ExecEnv) (ρ : IdRenaming)
           ConcretizesScalar64Rel2 d val₁ val₂ ∧
           ConcretizesScalar64Rel2 d (val₁ &&& init₁) (val₁ ||| ~~~init₁) ∧
           ConcretizesScalar64Rel2 d (val₂ &&& init₂) (val₂ ||| ~~~init₂)
-  | .NullOr nullId inner, slot₁, slot₂ =>
+  | .NullOr nullId inner unregisterOnNull, slot₁, slot₂ =>
       if isNullId (renameMemId ρ.mem nullId) then
-        nullInnerInactive ρ resActive inner ∧
+        (if unregisterOnNull then nullInnerInactive ρ resActive inner else True) ∧
         slot₁ = .bytes 0#64 (~~~0#64) ∧ slot₂ = .bytes 0#64 (~~~0#64)
       else
         StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen inner slot₁ slot₂
@@ -1656,7 +1657,7 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hnonnull : match t with
       | .ScalarValue _ => False
-      | .NullOr nullId _ => isNullId (renameMemId ρ.mem nullId) = false
+      | .NullOr nullId _ _ => isNullId (renameMemId ρ.mem nullId) = false
       | _ => True) :
     v₁ = v₂ ∧ v₁.isScalar = false ∧ v₁.toBits layout arrayLen ≠ 0#64 := by
   induction t with
@@ -1702,7 +1703,7 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
       have hb := ValidHostLayout_structBase hlayout (renameMemId ρ.mem id)
       exact ⟨rfl, rfl, (canonical_ptr_add_nonzero hb.1 hb.2 ho).1⟩
     | _ => exact False.elim hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rcases ht with ⟨_, hinnerShape, hinnerValid⟩
     simp only [TypeRel2, hnonnull, Bool.false_eq_true, ↓reduceIte] at hrel
     cases inner <;> try exact False.elim hinnerShape
@@ -1762,21 +1763,25 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
       · rwa [← hres relId hrelB]
       · rwa [← renameMemId_congr hρ hidB, ← renameMemId_congr hρ hrelB]
       · rwa [← renameMemId_congr hρ hidB, ← renameMemId_congr hρ hrelB]
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner unregisterOnNull ih =>
     rcases ht with ⟨hnullB, _, hinnerV⟩
     unfold TypeRel2 at hrel ⊢
     rw [← hnull nullId hnullB]
     by_cases hn : null₁ (renameMemId ρ₁.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel ⊢
       refine ⟨?_, hrel.2⟩
-      cases inner with
-      | Releasable relId sub =>
-        cases sub <;> try exact False.elim hinnerV
-        · rcases hinnerV with ⟨hrelB, _⟩
-          simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
-        · rcases hinnerV with ⟨hrelB, _⟩
-          simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
-      | _ => trivial
+      cases unregisterOnNull with
+      | false => trivial
+      | true =>
+        simp only [↓reduceIte] at hrel ⊢
+        cases inner with
+        | Releasable relId sub =>
+          cases sub <;> try exact False.elim hinnerV
+          · rcases hinnerV with ⟨hrelB, _⟩
+            simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
+          · rcases hinnerV with ⟨hrelB, _⟩
+            simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
+        | _ => trivial
     · simp [hn] at hrel ⊢; exact ih hinnerV hrel
   | _ => exact False.elim ht
 
@@ -1801,21 +1806,25 @@ theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
     StackSlotRel2 env ρ₂ res₂ null₂ ep₂ arr₂ t slot₁ slot₂ := by
   induction t with
   | ScalarValue _ => exact hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner unregisterOnNull ih =>
     rcases ht with ⟨hnullB, _, hinnerV⟩
     unfold StackSlotRel2 at hrel ⊢
     rw [← hnull nullId hnullB]
     by_cases hn : null₁ (renameMemId ρ₁.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel ⊢
       refine ⟨?_, hrel.2⟩
-      cases inner with
-      | Releasable relId sub =>
-        cases sub <;> try exact False.elim hinnerV
-        · rcases hinnerV with ⟨hrelB, _⟩
-          simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
-        · rcases hinnerV with ⟨hrelB, _⟩
-          simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
-      | _ => trivial
+      cases unregisterOnNull with
+      | false => trivial
+      | true =>
+        simp only [↓reduceIte] at hrel ⊢
+        cases inner with
+        | Releasable relId sub =>
+          cases sub <;> try exact False.elim hinnerV
+          · rcases hinnerV with ⟨hrelB, _⟩
+            simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
+          · rcases hinnerV with ⟨hrelB, _⟩
+            simpa [nullInnerInactive, ← hres relId hrelB] using hrel.1
+        | _ => trivial
     · simp [hn] at hrel ⊢; exact ih hinnerV hrel
   | _ =>
     rcases hrel with ⟨cap, hsc, hs1, hs2, htr⟩

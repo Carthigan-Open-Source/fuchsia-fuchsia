@@ -27,17 +27,29 @@
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
 #include <lib/mmio-ptr/fake.h>
+#include <lib/zx/clock.h>
+#include <lib/zx/time.h>
+#include <zircon/errors.h>
 #include <zircon/syscalls.h>
+#include <zircon/types.h>
 
+#include <cstdint>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
+#include <fbl/auto_lock.h>
+#include <fbl/ref_ptr.h>
+#include <gtest/gtest.h>
 #include <usb/descriptors.h>
 
+#include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/tests/test-env.h"
+#include "src/devices/usb/drivers/xhci/xhci-context.h"
+#include "src/devices/usb/drivers/xhci/xhci-device-state.h"
 #include "src/devices/usb/drivers/xhci/xhci-event-ring.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -65,7 +77,8 @@ struct FakeTRB : TRB {
   zx_status_t status;
   zx::time deadline;
   std::optional<HubInfo> hub_info;
-  bool bsr;
+  bool bsr = false;
+  bool existing_context = false;
   static std::unique_ptr<FakeTRB> FromTRB(TRB* trb) {
     return std::unique_ptr<FakeTRB>(static_cast<FakeTRB*>(trb));
   }
@@ -114,6 +127,7 @@ class EnumerationTests : public ::testing::Test {
     std::optional<uint8_t> expected_max_packet_size;
     std::optional<uint8_t> expected_slot;
     std::optional<bool> expected_bsr;
+    std::optional<bool> expected_existing_context;
   };
 
   void SetUp() override {
@@ -132,8 +146,8 @@ class EnumerationTests : public ::testing::Test {
   fdf_testing::ForegroundDriverTest<EmptyTestConfig>& driver_test() { return driver_test_; }
   TestState& state() { return state_; }
 
-  std::optional<HubInfo> TestHubInfo(uint8_t hub_depth, uint8_t hub_slot, uint8_t hub_port,
-                                     usb_speed_t speed, bool multi_tt) {
+  HubInfo TestHubInfo(uint8_t hub_depth, uint8_t hub_slot, uint8_t hub_port, usb_speed_t speed,
+                      bool multi_tt) {
     auto hub_state = fbl::MakeRefCounted<DeviceState>(hub_slot - 1, driver_test().driver());
     {
       fbl::AutoLock _(&hub_state->transaction_lock());
@@ -142,13 +156,39 @@ class EnumerationTests : public ::testing::Test {
     return HubInfo(std::move(hub_state), hub_depth, speed, multi_tt);
   }
 
-  void VerifyHubInfo(std::optional<HubInfo>& hub_info, uint8_t hub_depth, uint8_t hub_slot,
-                     uint8_t hub_port, usb_speed_t speed, bool multi_tt) {
-    ASSERT_EQ(hub_info->hub_depth, hub_depth);
-    ASSERT_EQ(hub_info->hub_state->GetSlot(), hub_slot);
-    ASSERT_EQ(hub_info->hub_state->GetPort(), hub_port);
-    ASSERT_EQ(hub_info->hub_speed, speed);
-    ASSERT_EQ(hub_info->multi_tt, multi_tt);
+  static ::testing::AssertionResult VerifyHubInfo(const std::optional<HubInfo>& hub_info,
+                                                  uint8_t hub_depth, uint8_t hub_slot,
+                                                  uint8_t hub_port, usb_speed_t speed,
+                                                  bool multi_tt) {
+    if (!hub_info.has_value()) {
+      return ::testing::AssertionFailure() << "Expected hub_info to have a value";
+    }
+    if (!hub_info->hub_state) {
+      return ::testing::AssertionFailure() << "Expected non-null hub_state";
+    }
+    if (hub_info->hub_depth != hub_depth) {
+      return ::testing::AssertionFailure() << "Expected hub_depth=" << static_cast<int>(hub_depth)
+                                           << ", got " << static_cast<int>(hub_info->hub_depth);
+    }
+    if (hub_info->hub_state->GetSlot() != hub_slot) {
+      return ::testing::AssertionFailure()
+             << "Expected hub_slot=" << static_cast<int>(hub_slot) << ", got "
+             << static_cast<int>(hub_info->hub_state->GetSlot());
+    }
+    if (hub_info->hub_state->GetPort() != hub_port) {
+      return ::testing::AssertionFailure()
+             << "Expected hub_port=" << static_cast<int>(hub_port) << ", got "
+             << static_cast<int>(hub_info->hub_state->GetPort());
+    }
+    if (hub_info->hub_speed != speed) {
+      return ::testing::AssertionFailure() << "Expected hub_speed=" << static_cast<int>(speed)
+                                           << ", got " << static_cast<int>(hub_info->hub_speed);
+    }
+    if (hub_info->multi_tt != multi_tt) {
+      return ::testing::AssertionFailure()
+             << "Expected multi_tt=" << multi_tt << ", got " << hub_info->multi_tt;
+    }
+    return ::testing::AssertionSuccess();
   }
 
   ::testing::AssertionResult DisconnectSlot(uint8_t slot_id) {
@@ -194,6 +234,12 @@ class EnumerationTests : public ::testing::Test {
     if (expected.expected_bsr.has_value() && trb->bsr != *expected.expected_bsr) {
       return ::testing::AssertionFailure()
              << "Expected bsr=" << *expected.expected_bsr << ", got " << trb->bsr;
+    }
+    if (expected.expected_existing_context.has_value() &&
+        trb->existing_context != *expected.expected_existing_context) {
+      return ::testing::AssertionFailure()
+             << "Expected existing_context=" << *expected.expected_existing_context << ", got "
+             << trb->existing_context;
     }
     dispose_op.cancel();
     *out_op = std::move(op);
@@ -247,7 +293,8 @@ class EnumerationTests : public ::testing::Test {
                         {.expected_slot = expected_slot});
   }
 
-  ::testing::AssertionResult CompleteTimeout() {
+  ::testing::AssertionResult CompleteTimeout(std::optional<zx::time> min_deadline = std::nullopt,
+                                             std::optional<zx::time> max_deadline = std::nullopt) {
     std::unique_ptr<TRBContext> op;
     std::unique_ptr<FakeTRB> trb;
     if (::testing::AssertionResult res = PopPendingOp(FakeTRB::Op::Timeout, &op, &trb); !res) {
@@ -256,6 +303,14 @@ class EnumerationTests : public ::testing::Test {
     auto dispose_op = fit::defer([&] { TestState::DisposeOp(*op); });
     if (!trb->deadline.get()) {
       return ::testing::AssertionFailure() << "Expected Timeout TRB with non-zero deadline";
+    }
+    if (min_deadline.has_value() && trb->deadline < *min_deadline) {
+      return ::testing::AssertionFailure() << "Expected Timeout deadline >= " << min_deadline->get()
+                                           << ", got " << trb->deadline.get();
+    }
+    if (max_deadline.has_value() && trb->deadline > *max_deadline) {
+      return ::testing::AssertionFailure() << "Expected Timeout deadline <= " << max_deadline->get()
+                                           << ", got " << trb->deadline.get();
     }
     if (!op->completer.has_value()) {
       return ::testing::AssertionFailure() << "Expected completer on Timeout";
@@ -302,18 +357,27 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  void ScheduleEnumeration(uint8_t port, zx_status_t* completion_code) {
-    auto task = EnumerateDevice(driver_test_.driver(), port, std::nullopt)
+  using CompletionStatus = std::shared_ptr<std::optional<zx_status_t>>;
+
+  // Schedules EnumerateDevice() and captures its completion status in a
+  // ref-counted cell so a task still pending after an early subcase failure
+  // cannot write through a dangling stack pointer.
+  CompletionStatus ScheduleEnumeration(uint8_t port,
+                                       std::optional<HubInfo> hub_info = std::nullopt) {
+    auto completion_code = std::make_shared<std::optional<zx_status_t>>();
+    auto task = EnumerateDevice(driver_test_.driver(), port, std::move(hub_info))
                     .then([completion_code](fpromise::result<void, zx_status_t>& result) {
                       *completion_code = result.is_ok() ? ZX_OK : result.error();
                       return result;
                     });
     driver_test_.driver()->ScheduleTask(0, std::move(task));
+    driver_test_.driver()->RunUntilIdle(0);
+    return completion_code;
   }
 
   ::testing::AssertionResult StartEnumeration(uint8_t port, uint8_t slot_id,
-                                              zx_status_t* completion_code) {
-    ScheduleEnumeration(port, completion_code);
+                                              CompletionStatus* out_completion_code) {
+    *out_completion_code = ScheduleEnumeration(port);
     if (::testing::AssertionResult res =
             CompletePendingCommand(FakeTRB::Op::EnableSlot, CommandCompletionEvent::Success,
                                    {.completion_slot_id = slot_id});
@@ -323,16 +387,34 @@ class EnumerationTests : public ::testing::Test {
     return PopDeviceInformation(slot_id);
   }
 
+  ::testing::AssertionResult StartEnumerationAndCompleteAddressDevice(
+      uint8_t port, uint8_t slot_id, CompletionStatus* out_completion_code) {
+    if (::testing::AssertionResult res = StartEnumeration(port, slot_id, out_completion_code);
+        !res) {
+      return res;
+    }
+    return CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+                                  {
+                                      .expected_slot = slot_id,
+                                      .expected_bsr = false,
+                                      .expected_existing_context = false,
+                                  });
+  }
+
   ::testing::AssertionResult StartRetryEnumeration(uint8_t port, uint8_t initial_slot,
                                                    uint8_t retry_slot,
-                                                   zx_status_t* completion_code) {
-    if (::testing::AssertionResult res = StartEnumeration(port, initial_slot, completion_code);
+                                                   CompletionStatus* out_completion_code) {
+    if (::testing::AssertionResult res = StartEnumeration(port, initial_slot, out_completion_code);
         !res) {
       return res;
     }
     if (::testing::AssertionResult res = CompletePendingCommand(
             FakeTRB::Op::AddressDevice, CommandCompletionEvent::UsbTransactionError,
-            {.expected_slot = initial_slot});
+            {
+                .expected_slot = initial_slot,
+                .expected_bsr = false,
+                .expected_existing_context = false,
+            });
         !res) {
       return res;
     }
@@ -351,8 +433,9 @@ class EnumerationTests : public ::testing::Test {
     if (::testing::AssertionResult res = PopDeviceInformation(retry_slot); !res) {
       return res;
     }
-    return CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                  {.expected_slot = retry_slot, .expected_bsr = true});
+    return CompletePendingCommand(
+        FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+        {.expected_slot = retry_slot, .expected_bsr = true, .expected_existing_context = false});
   }
 
   struct SpeedMpsCase {
@@ -367,7 +450,10 @@ class EnumerationTests : public ::testing::Test {
   };
 
   ::testing::AssertionResult VerifyDeviceOnline(uint8_t slot_id, uint8_t port, usb_speed_t speed,
-                                                const zx_status_t& completion_code) {
+                                                const CompletionStatus& completion_code) {
+    if (!completion_code) {
+      return ::testing::AssertionFailure() << "Expected non-null completion_code";
+    }
     if (slot_id == 0 || slot_id > std::size(state_.inspect_nodes_created)) {
       return ::testing::AssertionFailure() << "slot_id out of range: " << static_cast<int>(slot_id);
     }
@@ -384,8 +470,11 @@ class EnumerationTests : public ::testing::Test {
              << " speed=" << online_trb->speed;
     }
     driver_test_.driver()->RunUntilIdle(0);
-    if (completion_code != ZX_OK) {
-      return ::testing::AssertionFailure() << "Expected ZX_OK, got " << completion_code;
+    if (!completion_code->has_value()) {
+      return ::testing::AssertionFailure() << "Expected completed enumeration status, got nullopt";
+    }
+    if (**completion_code != ZX_OK) {
+      return ::testing::AssertionFailure() << "Expected ZX_OK, got " << **completion_code;
     }
     if (!state_.inspect_nodes_created[slot_id - 1]) {
       return ::testing::AssertionFailure()
@@ -397,8 +486,8 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult RunBadStateEnableSlot(zx_status_t* completion_code) {
-    ScheduleEnumeration(/*port=*/5, completion_code);
+  ::testing::AssertionResult RunBadStateEnableSlot(CompletionStatus* out_completion_code) {
+    *out_completion_code = ScheduleEnumeration(/*port=*/5);
     return FailPendingCommand(FakeTRB::Op::EnableSlot, ZX_ERR_BAD_STATE);
   }
 
@@ -539,6 +628,7 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id,
   trb->port = port_id;
   trb->hub_info = std::move(hub_info);
   trb->bsr = bsr;
+  trb->existing_context = false;
   // NOTE: The TRB for the purposes of the test is owned by our test harness.
   // In a real environment, this would be owned by the transfer ring (it would be
   // a TRB that would be inside of a DMA buffer, since it is shared between the
@@ -558,6 +648,7 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id) {
   trb->slot = slot_id;
   trb->port = port_id;
   trb->bsr = false;
+  trb->existing_context = true;
   // NOTE: The TRB for the purposes of the test is owned by our test harness.
   // In a real environment, this would be owned by the transfer ring (it would be
   // a TRB that would be inside of a DMA buffer, since it is shared between the
@@ -689,28 +780,20 @@ void UsbXhci::CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_
 zx_status_t TransferRing::DeinitIfActive() { return ZX_OK; }
 
 TEST_F(EnumerationTests, EnableSlotCommandPassesThroughFailureCode) {
-  std::optional<HubInfo> hub_info;
   constexpr uint8_t kPort = 5;
-  auto enumeration_task = EnumerateDevice(driver_test().driver(), kPort, std::move(hub_info));
-  auto enable_slot_task = state().pending_operations.pop_front();
-  auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
-  ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
-  enable_slot_task->completer->complete_error(ZX_ERR_UNAVAILABLE);
-  ASSERT_EQ(driver_test().driver()->RunSynchronously(0, std::move(enumeration_task)),
-            ZX_ERR_UNAVAILABLE);
+  auto completion_code = ScheduleEnumeration(kPort);
+  ASSERT_TRUE(FailPendingCommand(FakeTRB::Op::EnableSlot, ZX_ERR_UNAVAILABLE));
+  ASSERT_EQ(*completion_code, ZX_ERR_UNAVAILABLE);
+  EXPECT_TRUE(state().pending_operations.is_empty());
 }
 
 TEST_F(EnumerationTests, EnableSlotCommandReturnsIOErrorOnFailure) {
-  std::optional<HubInfo> hub_info;
   constexpr uint8_t kPort = 5;
-  auto enumeration_task = EnumerateDevice(driver_test().driver(), kPort, std::move(hub_info));
-  auto enable_slot_task = state().pending_operations.pop_front();
-  auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
-  ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
-  reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())
-      ->set_CompletionCode(CommandCompletionEvent::UndefinedError);
-  enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  ASSERT_EQ(driver_test().driver()->RunSynchronously(0, std::move(enumeration_task)), ZX_ERR_IO);
+  auto completion_code = ScheduleEnumeration(kPort);
+  ASSERT_TRUE(
+      CompletePendingCommand(FakeTRB::Op::EnableSlot, CommandCompletionEvent::UndefinedError));
+  ASSERT_EQ(*completion_code, ZX_ERR_IO);
+  EXPECT_TRUE(state().pending_operations.is_empty());
 }
 
 TEST_F(EnumerationTests, EnableSlotCommandSetsDeviceInformationOnSuccess) {
@@ -733,7 +816,8 @@ TEST_F(EnumerationTests, EnableSlotCommandSetsDeviceInformationOnSuccess) {
   driver_test().driver()->RunUntilIdle(0);
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 1UL);
   driver_test().driver()->RunUntilIdle(0);
@@ -749,18 +833,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandPassesThroughFailureCode) {
   constexpr uint8_t kHubPort = 39;
   constexpr usb_speed_t kSpeed = USB_SPEED_HIGH;
   constexpr bool kMultiTT = false;
-  zx_status_t completion_code = -1;
-  auto enumeration_task =
-      EnumerateDevice(driver_test().driver(), kPort,
-                      TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT))
-          .then([&](fpromise::result<void, zx_status_t>& result) {
-            if (result.is_ok()) {
-              completion_code = ZX_OK;
-            } else {
-              completion_code = result.error();
-            }
-            return result;
-          });
+  auto completion_code =
+      ScheduleEnumeration(kPort, TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   auto enable_slot_task = state().pending_operations.pop_front();
   auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
   ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
@@ -768,11 +842,11 @@ TEST_F(EnumerationTests, AddressDeviceCommandPassesThroughFailureCode) {
       ->set_CompletionCode(CommandCompletionEvent::Success);
   reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())->set_SlotID(1);
   enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  driver_test().driver()->ScheduleTask(0, std::move(enumeration_task));
   driver_test().driver()->RunUntilIdle(0);
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 1UL);
   driver_test().driver()->RunUntilIdle(0);
@@ -783,13 +857,14 @@ TEST_F(EnumerationTests, AddressDeviceCommandPassesThroughFailureCode) {
   ASSERT_EQ(address_device_op->Op, FakeTRB::Op::AddressDevice);
   ASSERT_EQ(address_device_op->slot, 1UL);
   ASSERT_EQ(address_device_op->port, kPort);
-  VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   address_device->completer->complete_error(ZX_ERR_IO_OVERRUN);
   driver_test().driver()->RunUntilIdle(0);
   auto disable_trb = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(disable_trb->Op, FakeTRB::Op::DisableSlot);
   ASSERT_EQ(disable_trb->slot, 1UL);
-  ASSERT_EQ(completion_code, ZX_ERR_IO_OVERRUN);
+  ASSERT_EQ(*completion_code, ZX_ERR_IO_OVERRUN);
 }
 
 TEST_F(EnumerationTests, AddressDeviceCommandReturnsErrorOnFailure) {
@@ -800,18 +875,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandReturnsErrorOnFailure) {
   constexpr uint8_t kHubPort = 39;
   constexpr usb_speed_t kSpeed = USB_SPEED_HIGH;
   constexpr bool kMultiTT = false;
-  zx_status_t completion_code = -1;
-  auto enumeration_task =
-      EnumerateDevice(driver_test().driver(), kPort,
-                      TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT))
-          .then([&](fpromise::result<void, zx_status_t>& result) {
-            if (result.is_ok()) {
-              completion_code = ZX_OK;
-            } else {
-              completion_code = result.error();
-            }
-            return result;
-          });
+  auto completion_code =
+      ScheduleEnumeration(kPort, TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   auto enable_slot_task = state().pending_operations.pop_front();
   auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
   ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
@@ -819,11 +884,11 @@ TEST_F(EnumerationTests, AddressDeviceCommandReturnsErrorOnFailure) {
       ->set_CompletionCode(CommandCompletionEvent::Success);
   reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())->set_SlotID(1);
   enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  driver_test().driver()->ScheduleTask(0, std::move(enumeration_task));
   driver_test().driver()->RunUntilIdle(0);
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 1UL);
   driver_test().driver()->RunUntilIdle(0);
@@ -834,7 +899,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandReturnsErrorOnFailure) {
   ASSERT_EQ(address_device_op->Op, FakeTRB::Op::AddressDevice);
   ASSERT_EQ(address_device_op->slot, 1UL);
   ASSERT_EQ(address_device_op->port, kPort);
-  VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   reinterpret_cast<CommandCompletionEvent*>(address_device_op.get())
       ->set_CompletionCode(CommandCompletionEvent::Stopped);
   address_device->completer->complete_ok(address_device_op.get());
@@ -842,7 +908,7 @@ TEST_F(EnumerationTests, AddressDeviceCommandReturnsErrorOnFailure) {
   auto disable_trb = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(disable_trb->Op, FakeTRB::Op::DisableSlot);
   ASSERT_EQ(disable_trb->slot, 1UL);
-  ASSERT_EQ(completion_code, ZX_ERR_IO);
+  ASSERT_EQ(*completion_code, ZX_ERR_IO);
 }
 
 TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceUponCompletion) {
@@ -854,18 +920,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceUponCompletion) {
   constexpr usb_speed_t kSpeed = USB_SPEED_HIGH;
   constexpr bool kMultiTT = false;
   state().speeds[0] = kSpeed;
-  zx_status_t completion_code = -1;
-  auto enumeration_task =
-      EnumerateDevice(driver_test().driver(), kPort,
-                      TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT))
-          .then([&](fpromise::result<void, zx_status_t>& result) {
-            if (result.is_ok()) {
-              completion_code = ZX_OK;
-            } else {
-              completion_code = result.error();
-            }
-            return result;
-          });
+  auto completion_code =
+      ScheduleEnumeration(kPort, TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   auto enable_slot_task = state().pending_operations.pop_front();
   auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
   ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
@@ -873,11 +929,11 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceUponCompletion) {
       ->set_CompletionCode(CommandCompletionEvent::Success);
   reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())->set_SlotID(1);
   enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  driver_test().driver()->ScheduleTask(0, std::move(enumeration_task));
   driver_test().driver()->RunUntilIdle(0);
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 1UL);
 
@@ -887,7 +943,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceUponCompletion) {
   ASSERT_EQ(address_device_op->Op, FakeTRB::Op::AddressDevice);
   ASSERT_EQ(address_device_op->slot, 1UL);
   ASSERT_EQ(address_device_op->port, kPort);
-  VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   reinterpret_cast<CommandCompletionEvent*>(address_device_op.get())
       ->set_CompletionCode(CommandCompletionEvent::Success);
   address_device->completer->complete_ok(address_device_op.get());
@@ -945,7 +1002,7 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceUponCompletion) {
   ASSERT_EQ(online_trb->port, kPort);
   ASSERT_EQ(online_trb->speed, USB_SPEED_HIGH);
   driver_test().driver()->RunUntilIdle(0UL);
-  ASSERT_EQ(completion_code, ZX_OK);
+  ASSERT_EQ(*completion_code, ZX_OK);
   ASSERT_TRUE(state().pending_operations.is_empty());
 }
 
@@ -959,18 +1016,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   constexpr bool kMultiTT = false;
   state().speeds[0] = kSpeed;
   state().speeds[1] = kSpeed;
-  zx_status_t completion_code = -1;
-  auto enumeration_task =
-      EnumerateDevice(driver_test().driver(), kPort,
-                      TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT))
-          .then([&](fpromise::result<void, zx_status_t>& result) {
-            if (result.is_ok()) {
-              completion_code = ZX_OK;
-            } else {
-              completion_code = result.error();
-            }
-            return result;
-          });
+  auto completion_code =
+      ScheduleEnumeration(kPort, TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   auto enable_slot_task = state().pending_operations.pop_front();
   auto enum_slot_trb = FakeTRB::FromTRB(enable_slot_task->trb);
   ASSERT_EQ(enum_slot_trb->Op, FakeTRB::Op::EnableSlot);
@@ -978,11 +1025,11 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
       ->set_CompletionCode(CommandCompletionEvent::Success);
   reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())->set_SlotID(1);
   enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  driver_test().driver()->ScheduleTask(0, std::move(enumeration_task));
   driver_test().driver()->RunUntilIdle(0);
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 1UL);
 
@@ -992,7 +1039,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   ASSERT_EQ(address_device_op->Op, FakeTRB::Op::AddressDevice);
   ASSERT_EQ(address_device_op->slot, 1UL);
   ASSERT_EQ(address_device_op->port, kPort);
-  VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   reinterpret_cast<CommandCompletionEvent*>(address_device_op.get())
       ->set_CompletionCode(CommandCompletionEvent::UsbTransactionError);
   address_device->completer->complete_ok(address_device_op.get());
@@ -1021,7 +1069,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   // Set device information
   device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(device_information->Op, FakeTRB::Op::SetDeviceInformation);
-  VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(device_information->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   ASSERT_EQ(device_information->port, kPort);
   ASSERT_EQ(device_information->slot, 2UL);
   driver_test().driver()->RunUntilIdle(0);
@@ -1033,7 +1082,8 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   ASSERT_TRUE(address_device_op->bsr);
   ASSERT_EQ(address_device_op->slot, 2UL);
   ASSERT_EQ(address_device_op->port, kPort);
-  VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT);
+  ASSERT_TRUE(
+      VerifyHubInfo(address_device_op->hub_info, kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
   reinterpret_cast<CommandCompletionEvent*>(address_device_op.get())
       ->set_CompletionCode(CommandCompletionEvent::Success);
   address_device->completer->complete_ok(address_device_op.get());
@@ -1146,7 +1196,7 @@ TEST_F(EnumerationTests, AddressDeviceCommandShouldOnlineDeviceAfterSuccessfulRe
   ASSERT_EQ(online_trb->port, 5UL);
   ASSERT_EQ(online_trb->speed, USB_SPEED_FULL);
   driver_test().driver()->RunUntilIdle(0);
-  ASSERT_EQ(completion_code, ZX_OK);
+  ASSERT_EQ(*completion_code, ZX_OK);
   ASSERT_TRUE(state().pending_operations.is_empty());
 }
 
@@ -1158,18 +1208,8 @@ TEST_F(EnumerationTests, DisableSlotAfterFailedRetry) {
   constexpr bool kMultiTT = false;
   state().speeds[0] = kSpeed;
   state().speeds[1] = kSpeed;
-  zx_status_t completion_code = ZX_OK;
-  auto enumeration_task =
-      EnumerateDevice(driver_test().driver(), 5,
-                      TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT))
-          .then([&](fpromise::result<void, zx_status_t>& result) {
-            if (result.is_ok()) {
-              completion_code = ZX_OK;
-            } else {
-              completion_code = result.error();
-            }
-            return result;
-          });
+  auto completion_code =
+      ScheduleEnumeration(5, TestHubInfo(kHubDepth, kHubSlot, kHubPort, kSpeed, kMultiTT));
 
   // Enable slot.
   auto enable_slot_task = state().pending_operations.pop_front();
@@ -1179,7 +1219,6 @@ TEST_F(EnumerationTests, DisableSlotAfterFailedRetry) {
       ->set_CompletionCode(CommandCompletionEvent::Success);
   reinterpret_cast<CommandCompletionEvent*>(enum_slot_trb.get())->set_SlotID(1);
   enable_slot_task->completer->complete_ok(enum_slot_trb.get());
-  driver_test().driver()->ScheduleTask(0, std::move(enumeration_task));
   driver_test().driver()->RunUntilIdle(0);
 
   auto device_information = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
@@ -1232,18 +1271,16 @@ TEST_F(EnumerationTests, DisableSlotAfterFailedRetry) {
   disable_trb = FakeTRB::FromTRB(state().pending_operations.pop_front()->trb);
   ASSERT_EQ(disable_trb->Op, FakeTRB::Op::DisableSlot);
   ASSERT_EQ(disable_trb->slot, 2UL);
-  EXPECT_NE(completion_code, ZX_OK);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO);
 }
 
 namespace {
 
 TEST_F(EnumerationTests, EnumerateFullSpeedFailsAndDisablesSlotWhenSetMaxPacketSizeFails) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
-  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
+  CompletionStatus completion_code;
+  ASSERT_TRUE(
+      StartEnumerationAndCompleteAddressDevice(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(CompleteTimeout());
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
 
@@ -1251,7 +1288,7 @@ TEST_F(EnumerationTests, EnumerateFullSpeedFailsAndDisablesSlotWhenSetMaxPacketS
                                      CommandCompletionEvent::ParameterError,
                                      {.expected_max_packet_size = 32, .expected_slot = 1}));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1264,15 +1301,12 @@ TEST_F(EnumerationTests, EnumerateFullSpeedRejectsInvalidMaxPacketSize0) {
     SCOPED_TRACE(static_cast<int>(bad_mps));
     const uint8_t slot_id = next_slot++;
     state().speeds[slot_id - 1] = USB_SPEED_FULL;
-    zx_status_t completion_code = ZX_ERR_INTERNAL;
-    ASSERT_TRUE(StartEnumeration(/*port=*/5, slot_id, &completion_code));
-
-    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                       {.expected_slot = slot_id}));
+    CompletionStatus completion_code;
+    ASSERT_TRUE(StartEnumerationAndCompleteAddressDevice(/*port=*/5, slot_id, &completion_code));
     ASSERT_TRUE(CompleteTimeout());
     ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
 
-    EXPECT_EQ(completion_code, ZX_ERR_IO);
+    EXPECT_EQ(*completion_code, ZX_ERR_IO);
     ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                        {.expected_slot = slot_id}));
     ASSERT_TRUE(state().pending_operations.is_empty());
@@ -1281,12 +1315,12 @@ TEST_F(EnumerationTests, EnumerateFullSpeedRejectsInvalidMaxPacketSize0) {
 
 TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeTimeout) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1294,10 +1328,9 @@ TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeTimeo
 
 TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeDeviceOnline) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
-  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
+  CompletionStatus completion_code;
+  ASSERT_TRUE(
+      StartEnumerationAndCompleteAddressDevice(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(CompleteTimeout());
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize, CommandCompletionEvent::Success,
@@ -1305,7 +1338,7 @@ TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeDevic
   ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/sizeof(usb_device_descriptor_t),
                                      /*b_max_packet_size0=*/64));
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   EXPECT_FALSE(state().inspect_nodes_created[0]);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
@@ -1315,7 +1348,7 @@ TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDisconnectedBeforeDevic
 TEST_F(EnumerationTests, RetryReturnsIoNotPresentWhenDisconnectedBeforeSpeedCheck) {
   state().speeds[0] = USB_SPEED_FULL;
   state().speeds[1] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(
       StartRetryEnumeration(/*port=*/5, /*initial_slot=*/1, /*retry_slot=*/2, &completion_code));
 
@@ -1323,7 +1356,7 @@ TEST_F(EnumerationTests, RetryReturnsIoNotPresentWhenDisconnectedBeforeSpeedChec
   ASSERT_TRUE(DisconnectSlot(/*slot_id=*/2));
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 2}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1332,7 +1365,7 @@ TEST_F(EnumerationTests, RetryReturnsIoNotPresentWhenDisconnectedBeforeSpeedChec
 TEST_F(EnumerationTests, RetryFullSpeedFailsAndDisablesSlotWhenSetMaxPacketSizeFails) {
   state().speeds[0] = USB_SPEED_FULL;
   state().speeds[1] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(
       StartRetryEnumeration(/*port=*/5, /*initial_slot=*/1, /*retry_slot=*/2, &completion_code));
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
@@ -1341,7 +1374,7 @@ TEST_F(EnumerationTests, RetryFullSpeedFailsAndDisablesSlotWhenSetMaxPacketSizeF
                                      CommandCompletionEvent::ParameterError,
                                      {.expected_max_packet_size = 64, .expected_slot = 2}));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 2}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1356,15 +1389,16 @@ TEST_F(EnumerationTests, RetryNonFullSpeedSkipsSetMaxPacketSizeCommand) {
     state().speeds[initial_slot - 1] = speed;
     state().speeds[retry_slot - 1] = speed;
 
-    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    CompletionStatus completion_code;
     ASSERT_TRUE(StartRetryEnumeration(/*port=*/5, initial_slot, retry_slot, &completion_code));
     ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, mps0));
 
     // Low-Speed (fixed 8 bytes), High-Speed (fixed 64 bytes), and SuperSpeed
     // (exponent bMaxPacketSize0=9 for 512 bytes) skip SetMaxPacketSizeCommand
-    // and proceed straight to BSR=0.
-    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                       {.expected_slot = retry_slot, .expected_bsr = false}));
+    // and proceed straight to BSR=0 on the existing context.
+    ASSERT_TRUE(CompletePendingCommand(
+        FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+        {.expected_slot = retry_slot, .expected_bsr = false, .expected_existing_context = true}));
     if (speed != USB_SPEED_SUPER) {
       ASSERT_TRUE(CompleteTimeout());
     }
@@ -1381,10 +1415,8 @@ TEST_F(EnumerationTests, EnumerateNonFullSpeedSkipsSetMaxPacketSizeCommand) {
     const uint8_t slot_id = slot++;
     state().speeds[slot_id - 1] = speed;
 
-    zx_status_t completion_code = ZX_ERR_INTERNAL;
-    ASSERT_TRUE(StartEnumeration(/*port=*/5, slot_id, &completion_code));
-    ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                       {.expected_slot = slot_id}));
+    CompletionStatus completion_code;
+    ASSERT_TRUE(StartEnumerationAndCompleteAddressDevice(/*port=*/5, slot_id, &completion_code));
     if (speed != USB_SPEED_SUPER) {
       ASSERT_TRUE(CompleteTimeout());
     }
@@ -1398,16 +1430,15 @@ TEST_F(EnumerationTests, EnumerateNonFullSpeedSkipsSetMaxPacketSizeCommand) {
 
 TEST_F(EnumerationTests, EnumerateFullSpeedPropagatesRejectedSetMaxPacketSizePromise) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
-  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
+  CompletionStatus completion_code;
+  ASSERT_TRUE(
+      StartEnumerationAndCompleteAddressDevice(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(CompleteTimeout());
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
   ASSERT_TRUE(FailPendingCommand(FakeTRB::Op::SetMaxPacketSize, ZX_ERR_IO_NOT_PRESENT,
                                  {.expected_max_packet_size = 32, .expected_slot = 1}));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1416,16 +1447,15 @@ TEST_F(EnumerationTests, EnumerateFullSpeedPropagatesRejectedSetMaxPacketSizePro
 TEST_F(EnumerationTests,
        EnumerateReturnsIoNotPresentWhenDisconnectedBeforeUpdateMaxPacketSizeCheck) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
-  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
+  CompletionStatus completion_code;
+  ASSERT_TRUE(
+      StartEnumerationAndCompleteAddressDevice(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(CompleteTimeout());
 
   ASSERT_TRUE(DisconnectSlot(/*slot_id=*/1));
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/64));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1441,11 +1471,11 @@ TEST_F(EnumerationTests, RetryFullSpeedRejectsInvalidMaxPacketSize0) {
     state().speeds[initial_slot - 1] = USB_SPEED_FULL;
     state().speeds[retry_slot - 1] = USB_SPEED_FULL;
 
-    zx_status_t completion_code = ZX_ERR_INTERNAL;
+    CompletionStatus completion_code;
     ASSERT_TRUE(StartRetryEnumeration(/*port=*/5, initial_slot, retry_slot, &completion_code));
     ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, bad_mps));
 
-    EXPECT_EQ(completion_code, ZX_ERR_IO);
+    EXPECT_EQ(*completion_code, ZX_ERR_IO);
     ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                        {.expected_slot = retry_slot}));
     ASSERT_TRUE(state().pending_operations.is_empty());
@@ -1454,11 +1484,14 @@ TEST_F(EnumerationTests, RetryFullSpeedRejectsInvalidMaxPacketSize0) {
 
 TEST_F(EnumerationTests, EnumerateFullSpeedUpdatesMaxPacketSizeAndOnlinesDevice) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
-  ASSERT_TRUE(CompleteTimeout());
+  const zx::time before_timeout = zx::clock::get_monotonic();
+  ASSERT_TRUE(CompletePendingCommand(
+      FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
+      {.expected_slot = 1, .expected_bsr = false, .expected_existing_context = false}));
+  const zx::time after_timeout = zx::clock::get_monotonic();
+  ASSERT_TRUE(CompleteTimeout(before_timeout + zx::msec(10), after_timeout + zx::msec(10)));
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::SetMaxPacketSize, CommandCompletionEvent::Success,
                                      {.expected_max_packet_size = 32, .expected_slot = 1}));
@@ -1469,15 +1502,14 @@ TEST_F(EnumerationTests, EnumerateFullSpeedUpdatesMaxPacketSizeAndOnlinesDevice)
 
 TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDescriptorReadFailsWithIoNotPresent) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
-  ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
-  ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::AddressDevice, CommandCompletionEvent::Success,
-                                     {.expected_slot = 1}));
+  CompletionStatus completion_code;
+  ASSERT_TRUE(
+      StartEnumerationAndCompleteAddressDevice(/*port=*/5, /*slot_id=*/1, &completion_code));
   ASSERT_TRUE(CompleteTimeout());
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/0,
                                      ZX_ERR_IO_NOT_PRESENT));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
@@ -1486,7 +1518,7 @@ TEST_F(EnumerationTests, EnumerateReturnsIoNotPresentWhenDescriptorReadFailsWith
 TEST_F(EnumerationTests,
        EnumerateReturnsIoNotPresentWhenDisconnectedOnAddressDeviceTransactionError) {
   state().speeds[0] = USB_SPEED_FULL;
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(StartEnumeration(/*port=*/5, /*slot_id=*/1, &completion_code));
 
   // Simulate a mid-enumeration root-port unplug where PORTSC.PortSpeed clears
@@ -1496,17 +1528,17 @@ TEST_F(EnumerationTests,
                                      CommandCompletionEvent::UsbTransactionError,
                                      {.expected_slot = 1}));
 
-  EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(*completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
   EXPECT_TRUE(state().pending_operations.is_empty());
 }
 
 TEST_F(EnumerationTests, ScheduledBadStateTaskShutsDownRunningController) {
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(RunBadStateEnableSlot(&completion_code));
 
-  EXPECT_EQ(completion_code, ZX_ERR_BAD_STATE);
+  EXPECT_EQ(*completion_code, ZX_ERR_BAD_STATE);
   EXPECT_FALSE(driver_test().driver()->Running());
   std::unique_ptr<TRBContext> shutdown_op;
   std::unique_ptr<FakeTRB> shutdown_trb;
@@ -1515,18 +1547,18 @@ TEST_F(EnumerationTests, ScheduledBadStateTaskShutsDownRunningController) {
   EXPECT_TRUE(state().pending_operations.is_empty());
 
   // Subsequent fatal errors once Running() is false must not queue duplicate shutdowns.
-  zx_status_t second_completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus second_completion_code;
   ASSERT_TRUE(RunBadStateEnableSlot(&second_completion_code));
-  EXPECT_EQ(second_completion_code, ZX_ERR_BAD_STATE);
+  EXPECT_EQ(*second_completion_code, ZX_ERR_BAD_STATE);
   EXPECT_TRUE(state().pending_operations.is_empty());
 }
 
 TEST_F(EnumerationTests, ScheduledBadStateTaskIgnoredWhenControllerNotRunning) {
   driver_test().driver()->SetRunningForTesting(false);
-  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  CompletionStatus completion_code;
   ASSERT_TRUE(RunBadStateEnableSlot(&completion_code));
 
-  EXPECT_EQ(completion_code, ZX_ERR_BAD_STATE);
+  EXPECT_EQ(*completion_code, ZX_ERR_BAD_STATE);
   EXPECT_TRUE(state().pending_operations.is_empty());
 }
 

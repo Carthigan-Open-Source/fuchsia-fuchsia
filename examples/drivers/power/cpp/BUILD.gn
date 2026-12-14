@@ -37,6 +37,7 @@ fuchsia_cc_driver("driver") {
     "//examples/fidl/fuchsia.examples:fuchsia.examples_cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/power/cpp",
+    "//sdk/lib/fidl/cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
   public_deps = [ ":component-config" ]

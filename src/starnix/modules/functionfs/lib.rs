@@ -13,13 +13,15 @@ use fuchsia_component::client::Service;
 use fuchsia_inspect as inspect;
 use futures::{FutureExt, StreamExt, pin_mut};
 use futures_util as _;
-use starnix_core::power::{create_proxy_for_wake_events_counter_zero, mark_proxy_message_handled};
+use starnix_core::power::{
+    OwnedMessageCounter, OwnedMessageCounterHandle, create_proxy_for_wake_events_counter_zero,
+};
 use starnix_core::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, WaitQueue, Waiter};
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     CacheMode, DirEntry, DirectoryEntryType, FileObject, FileObjectState, FileOps, FileSystem,
     FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeInfo, FsNodeOps, FsStr,
-    InputBuffer, OutputBuffer, fileops_impl_noop_sync, fileops_impl_seekless, fs_args,
+    InputBuffer, OutputBuffer, fileops_impl_noop_sync, fileops_impl_seekless,
     fs_node_impl_dir_readonly, fs_node_impl_not_dir,
 };
 use starnix_logging::{log_info, log_warn, track_stub};
@@ -117,9 +119,21 @@ struct ReadCommand {
     pending: Arc<PendingResult<Vec<u8>>>,
 }
 
+impl Drop for ReadCommand {
+    fn drop(&mut self) {
+        let _ = self.pending.try_deliver(error!(ESHUTDOWN));
+    }
+}
+
 struct WriteCommand {
     data: Vec<u8>,
     pending: Arc<PendingResult<usize>>,
+}
+
+impl Drop for WriteCommand {
+    fn drop(&mut self) {
+        let _ = self.pending.try_deliver(error!(ESHUTDOWN));
+    }
 }
 
 const MAX_INSPECT_EVENTS: usize = 32;
@@ -238,7 +252,7 @@ fn create_lazy_inspect_node(
 /// clearing the proxy signal, but only clearing the kernel signal if we have an outstanding read.
 async fn handle_adb(
     proxy: fadb::UsbAdbImpl_Proxy,
-    message_counter: Option<zx::Counter>,
+    message_counter: Option<OwnedMessageCounterHandle>,
     read_commands: async_channel::Receiver<ReadCommand>,
     write_commands: async_channel::Receiver<WriteCommand>,
     state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
@@ -262,7 +276,7 @@ async fn handle_adb(
     /// closes, we've unbound from the driver, and the module sends a FUNCTIONFS_UNBIND event.
     async fn handle_events(
         mut stream: fadb::UsbAdbImpl_EventStream,
-        message_counter: &Option<zx::Counter>,
+        message_counter: Option<&OwnedMessageCounter>,
         state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
         session_id: u64,
     ) {
@@ -291,7 +305,9 @@ async fn handle_adb(
             // We can simply clear this after getting a response because we care about
             // reads. Allow new FIDL messages to come through and only go to sleep if
             // we have an outstanding read.
-            message_counter.as_ref().map(mark_proxy_message_handled);
+            if let Some(counter) = message_counter {
+                counter.mark_handled();
+            }
         }
 
         let mut state_locked = state.lock();
@@ -321,13 +337,15 @@ async fn handle_adb(
     /// counters.
     async fn handle_idle_timeouts(
         timeouts: async_channel::Receiver<zx::MonotonicInstant>,
-        message_counter: &Option<zx::Counter>,
+        message_counter: Option<&OwnedMessageCounter>,
     ) {
         timeouts
             .for_each(|timeout| async move {
                 use fasync::WakeupTime;
                 timeout.into_timer().await;
-                message_counter.as_ref().map(mark_proxy_message_handled);
+                if let Some(counter) = message_counter {
+                    counter.mark_handled();
+                }
             })
             .await
     }
@@ -341,7 +359,7 @@ async fn handle_adb(
     ) {
         let timeouts_sender = &timeouts_sender;
         commands
-            .for_each(|ReadCommand { pending }| async move {
+            .for_each(|cmd| async move {
                 // Queue up our receive future. We want to do this before we decrement the counter,
                 // which potentially allows the container to suspend.
                 let receive_future = proxy.receive();
@@ -389,7 +407,7 @@ async fn handle_adb(
                     }
                 };
 
-                let _ = pending.try_deliver(response);
+                let _ = cmd.pending.try_deliver(response);
             })
             .await;
     }
@@ -403,8 +421,8 @@ async fn handle_adb(
     ) {
         let timeouts_sender = &timeouts_sender;
         commands
-            .for_each(|WriteCommand { data, pending }| async move {
-                let response = match proxy.queue_tx(&data).await {
+            .for_each(|cmd| async move {
+                let response = match proxy.queue_tx(&cmd.data).await {
                     Err(err) => {
                         if err.is_closed() {
                             log_info!("QueueTx failed due to connection shutdown: {err}");
@@ -432,9 +450,9 @@ async fn handle_adb(
                     Ok(Ok(_)) => {
                         stats
                             .ep2_total_bytes_written
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                            .fetch_add(cmd.data.len() as u64, Ordering::Relaxed);
                         stats.ep2_write_count.fetch_add(1, Ordering::Relaxed);
-                        Ok(data.len())
+                        Ok(cmd.data.len())
                     }
                 };
 
@@ -446,19 +464,24 @@ async fn handle_adb(
                     .await
                     .expect("Should be able to send timeout");
 
-                let _ = pending.try_deliver(response);
+                let _ = cmd.pending.try_deliver(response);
             })
             .await;
     }
 
-    let (timeouts_sender, timeouts_receiver) = async_channel::unbounded();
-    let event_future =
-        handle_events(proxy.take_event_stream(), &message_counter, state, session_id);
-    let write_commands_future =
-        handle_write_commands(&proxy, timeouts_sender.clone(), write_commands, &stats);
-    let read_commands_future = handle_read_commands(&proxy, timeouts_sender, read_commands, &stats);
-    let timeout_future = handle_idle_timeouts(timeouts_receiver, &message_counter);
-    futures::join!(event_future, write_commands_future, read_commands_future, timeout_future);
+    {
+        let (timeouts_sender, timeouts_receiver) = async_channel::unbounded();
+        let event_future =
+            handle_events(proxy.take_event_stream(), message_counter.as_deref(), state, session_id);
+        let write_commands_future =
+            handle_write_commands(&proxy, timeouts_sender.clone(), write_commands, &stats);
+        let read_commands_future =
+            handle_read_commands(&proxy, timeouts_sender, read_commands, &stats);
+        let timeout_future = handle_idle_timeouts(timeouts_receiver, message_counter.as_deref());
+        futures::join!(event_future, write_commands_future, read_commands_future, timeout_future);
+    }
+    drop(proxy);
+    drop(message_counter);
 }
 
 pub struct FunctionFs;
@@ -581,7 +604,10 @@ pub enum AdbProxyMode {
 
 async fn connect_to_device(
     proxy: AdbProxyMode,
-) -> Result<(fadb::DeviceSynchronousProxy, fadb::UsbAdbImpl_Proxy, Option<zx::Counter>), Errno> {
+) -> Result<
+    (fadb::DeviceSynchronousProxy, fadb::UsbAdbImpl_Proxy, Option<OwnedMessageCounterHandle>),
+    Errno,
+> {
     let service = Service::open(fadb::ServiceMarker).map_err(|_| errno!(EINVAL))?;
     let instances = service.enumerate().await.map_err(|_| errno!(EINVAL))?;
 
@@ -599,7 +625,7 @@ async fn connect_to_device(
                     adb_proxy.into_channel(),
                     "adb".to_string(),
                 );
-                (channel, Some(message_counter))
+                (channel, Some(OwnedMessageCounter::new("adb", Some(message_counter))))
             }
         };
 
@@ -867,11 +893,12 @@ impl FunctionFsRootDir {
         }
     }
 
-    fn wait_until_online(
+    fn wait_until_online<T>(
         &self,
         current_task: &CurrentTask,
         file: &FileObject,
-    ) -> Result<(), Errno> {
+        extract: impl Fn(&FunctionFsState) -> Option<T>,
+    ) -> Result<T, Errno> {
         let initial_session_id = self.state.lock().session_id;
         loop {
             let waiter = {
@@ -880,7 +907,14 @@ impl FunctionFsRootDir {
                     return error!(ESHUTDOWN);
                 }
                 if state.is_online {
-                    return Ok(());
+                    return extract(&state).ok_or_else(|| {
+                        log_warn!(
+                            "FunctionFs endpoint I/O called by task {} (pid {}), but command channel is None (ENODEV)",
+                            current_task.command(),
+                            current_task.get_pid(),
+                        );
+                        errno!(ENODEV)
+                    });
                 }
                 if file.flags().contains(OpenFlags::NONBLOCK) {
                     return error!(EAGAIN);
@@ -904,58 +938,39 @@ impl FunctionFsRootDir {
         file: &FileObject,
         data: Vec<u8>,
     ) -> Result<usize, Errno> {
-        self.wait_until_online(current_task, file)?;
+        let write_tx =
+            self.wait_until_online(current_task, file, |s| s.adb_write_channel.clone())?;
 
         let pending = Arc::<PendingResult<usize>>::default();
         let guard = pending.event.begin_wait();
-
-        if let Some(channel) = self.state.lock().adb_write_channel.as_ref() {
-            channel.send_blocking(WriteCommand { data, pending: pending.clone() }).map_err(
-                |err| {
-                    log_warn!(
-                        "FunctionFsRootDir::write (ep2 bulk IN) failed to send command for task {} (pid {}): {err}",
-                        current_task.command(),
-                        current_task.get_pid()
-                    );
-                    errno!(EINVAL)
-                },
-            )?;
-        } else {
+        write_tx.send_blocking(WriteCommand { data, pending: pending.clone() }).map_err(|err| {
             log_warn!(
-                "FunctionFsRootDir::write (ep2 bulk IN) called by task {} (pid {}) with {} bytes, but adb_write_channel is None (ENODEV)",
+                "FunctionFsRootDir::write (ep2 bulk IN) failed to send command for task {} (pid {}): {err}",
                 current_task.command(),
-                current_task.get_pid(),
-                data.len()
+                current_task.get_pid()
             );
-            return error!(ENODEV);
-        }
+            errno!(ESHUTDOWN)
+        })?;
+        drop(write_tx);
 
         let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
         pending.take_or_cancel(wait_result)
     }
 
     fn read(&self, current_task: &CurrentTask, file: &FileObject) -> Result<Vec<u8>, Errno> {
-        self.wait_until_online(current_task, file)?;
+        let read_tx = self.wait_until_online(current_task, file, |s| s.adb_read_channel.clone())?;
 
         let pending = Arc::<PendingResult<Vec<u8>>>::default();
         let guard = pending.event.begin_wait();
-        if let Some(channel) = self.state.lock().adb_read_channel.as_ref() {
-            channel.send_blocking(ReadCommand { pending: pending.clone() }).map_err(|err| {
-                log_warn!(
-                    "FunctionFsRootDir::read (ep1 bulk OUT) failed to send command for task {} (pid {}): {err}",
-                    current_task.command(),
-                    current_task.get_pid()
-                );
-                errno!(EINVAL)
-            })?;
-        } else {
+        read_tx.send_blocking(ReadCommand { pending: pending.clone() }).map_err(|err| {
             log_warn!(
-                "FunctionFsRootDir::read (ep1 bulk OUT) called by task {} (pid {}), but adb_read_channel is None (ENODEV)",
+                "FunctionFsRootDir::read (ep1 bulk OUT) failed to send command for task {} (pid {}): {err}",
                 current_task.command(),
                 current_task.get_pid()
             );
-            return error!(ENODEV);
-        }
+            errno!(ESHUTDOWN)
+        })?;
+        drop(read_tx);
 
         let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
         pending.take_or_cancel(wait_result)
@@ -2027,6 +2042,257 @@ mod tests {
             let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
             handle.join().expect("producer thread joined");
             assert_eq!(notified.take_or_cancel(wait_result), Ok(7));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_command_drop_delivers_eshutdown_and_wait_until_online_extracts_channel() {
+        let pending_read = Arc::<PendingResult<Vec<u8>>>::default();
+        drop(ReadCommand { pending: pending_read.clone() });
+        assert_eq!(pending_read.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+        let pending_write = Arc::<PendingResult<usize>>::default();
+        drop(WriteCommand { data: b"abc".to_vec(), pending: pending_write.clone() });
+        assert_eq!(pending_write.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+
+        // Dropping an `OwnedMessageCounterHandle` zeroes any outstanding wake count on early exit.
+        let counter = zx::Counter::create();
+        let counter_dup =
+            counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate wake counter");
+        counter.add(3).expect("seed wake counter");
+        let handle = OwnedMessageCounter::new("adb-test", Some(counter));
+        assert_eq!(counter_dup.read().expect("read counter"), 3);
+        drop(handle);
+        assert_eq!(counter_dup.read().expect("read zeroed counter"), 0);
+
+        starnix_core::testing::spawn_kernel_and_run_sync(|current_task| {
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                FunctionFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create functionfs");
+            fs.create_root_with_info(
+                ROOT_NODE_ID,
+                FunctionFsRootDir::new(&current_task.kernel().inspect_node),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let rootdir = FunctionFsRootDir::from_fs(&fs);
+            let ep2_node =
+                rootdir.lookup(fs.root(), current_task, INPUT_ENDPOINT.into()).expect("lookup ep2");
+            let ep2_ops =
+                ep2_node.create_file_ops(current_task, OpenFlags::WRONLY).expect("open ep2");
+            let ep2 = FileObject::new_anonymous(current_task, ep2_ops, ep2_node, OpenFlags::WRONLY);
+
+            let (write_tx, write_rx) = async_channel::unbounded();
+            {
+                let mut state = rootdir.state.lock();
+                state.has_input_output_endpoints = true;
+                state.is_online = true;
+                state.adb_write_channel = Some(write_tx);
+            }
+
+            let extracted = rootdir
+                .wait_until_online(current_task, &ep2, |s| s.adb_write_channel.clone())
+                .expect("wait_until_online returns write channel");
+            let pending = Arc::<PendingResult<usize>>::default();
+            extracted
+                .try_send(WriteCommand { data: b"ok".to_vec(), pending })
+                .expect("send on extracted channel");
+            assert_eq!(write_rx.try_recv().expect("recv write").data, b"ok");
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_read_write_return_eshutdown_when_receiver_dropped() {
+        starnix_core::testing::spawn_kernel_and_run_sync(|current_task| {
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                FunctionFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create functionfs");
+            fs.create_root_with_info(
+                ROOT_NODE_ID,
+                FunctionFsRootDir::new(&current_task.kernel().inspect_node),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let rootdir = FunctionFsRootDir::from_fs(&fs);
+
+            let ep1_node = rootdir
+                .lookup(fs.root(), current_task, OUTPUT_ENDPOINT.into())
+                .expect("lookup ep1");
+            let ep1_ops =
+                ep1_node.create_file_ops(current_task, OpenFlags::RDONLY).expect("open ep1");
+            let ep1 = FileObject::new_anonymous(current_task, ep1_ops, ep1_node, OpenFlags::RDONLY);
+
+            let ep2_node =
+                rootdir.lookup(fs.root(), current_task, INPUT_ENDPOINT.into()).expect("lookup ep2");
+            let ep2_ops =
+                ep2_node.create_file_ops(current_task, OpenFlags::WRONLY).expect("open ep2");
+            let ep2 = FileObject::new_anonymous(current_task, ep2_ops, ep2_node, OpenFlags::WRONLY);
+
+            let (read_tx, read_rx) = async_channel::unbounded();
+            let (write_tx, write_rx) = async_channel::unbounded();
+            {
+                let mut state = rootdir.state.lock();
+                state.has_input_output_endpoints = true;
+                state.is_online = true;
+                state.adb_read_channel = Some(read_tx);
+                state.adb_write_channel = Some(write_tx);
+            }
+            drop(read_rx);
+            drop(write_rx);
+
+            assert_eq!(rootdir.read(current_task, &ep1), error!(ESHUTDOWN));
+            assert_eq!(rootdir.write(current_task, &ep2, b"abc".to_vec()), error!(ESHUTDOWN));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_dropping_handle_adb_delivers_eshutdown_to_inflight_and_queued_commands() {
+        starnix_core::testing::spawn_kernel_and_run_sync(|current_task| {
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                FunctionFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create functionfs");
+            fs.create_root_with_info(
+                ROOT_NODE_ID,
+                FunctionFsRootDir::new(&current_task.kernel().inspect_node),
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let rootdir = FunctionFsRootDir::from_fs(&fs);
+
+            let ep1_node = rootdir
+                .lookup(fs.root(), current_task, OUTPUT_ENDPOINT.into())
+                .expect("lookup ep1");
+            let ep1_ops =
+                ep1_node.create_file_ops(current_task, OpenFlags::RDONLY).expect("open ep1");
+            let ep1 = FileObject::new_anonymous(current_task, ep1_ops, ep1_node, OpenFlags::RDONLY);
+
+            let ep2_node =
+                rootdir.lookup(fs.root(), current_task, INPUT_ENDPOINT.into()).expect("lookup ep2");
+            let ep2_ops =
+                ep2_node.create_file_ops(current_task, OpenFlags::WRONLY).expect("open ep2");
+            let ep2 = FileObject::new_anonymous(current_task, ep2_ops, ep2_node, OpenFlags::WRONLY);
+
+            // Verify both write and read paths: an in-flight FIDL command and a queued-but-unpopped
+            // command from `FunctionFsRootDir::{write, read}` both receive `ESHUTDOWN` when
+            // `handle_adb` is dropped, confirming callers drop their cloned sender before blocking.
+            for test_write in [true, false] {
+                let (read_tx, read_rx) = async_channel::unbounded();
+                let (write_tx, write_rx) = async_channel::unbounded();
+                let read_rx_observer = read_rx.clone();
+                let write_rx_observer = write_rx.clone();
+
+                let inflight_read = Arc::<PendingResult<Vec<u8>>>::default();
+                let inflight_write = Arc::<PendingResult<usize>>::default();
+                read_tx
+                    .try_send(ReadCommand { pending: Arc::clone(&inflight_read) })
+                    .expect("enqueue in-flight read");
+                write_tx
+                    .try_send(WriteCommand {
+                        data: b"inflight".to_vec(),
+                        pending: Arc::clone(&inflight_write),
+                    })
+                    .expect("enqueue in-flight write");
+
+                {
+                    let mut state = rootdir.state.lock();
+                    state.session_id += 1;
+                    state.has_input_output_endpoints = true;
+                    state.is_online = true;
+                    state.adb_read_channel = Some(read_tx);
+                    state.adb_write_channel = Some(write_tx);
+                }
+
+                let session_id = rootdir.state.lock().session_id;
+                let state_for_worker = Arc::clone(&rootdir.state);
+                let stats_for_worker = Arc::clone(&rootdir.stats);
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+                let handle = std::thread::spawn(move || {
+                    let mut exec = fasync::TestExecutor::new();
+                    let (proxy, mut stream) =
+                        fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+
+                    let counter = zx::Counter::create();
+                    let counter_dup = counter
+                        .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                        .expect("duplicate wake counter");
+                    counter.add(2).expect("seed wake counter");
+                    let counter_handle = OwnedMessageCounter::new("adb-test", Some(counter));
+
+                    let mut adb_fut = Box::pin(handle_adb(
+                        proxy,
+                        Some(counter_handle),
+                        read_rx,
+                        write_rx,
+                        Arc::clone(&state_for_worker),
+                        stats_for_worker,
+                        session_id,
+                    ));
+                    assert!(exec.run_until_stalled(&mut adb_fut).is_pending());
+
+                    // Hold both in-flight FIDL responders open so subsequent commands stay queued.
+                    let mut held_responders = Vec::new();
+                    for _ in 0..2 {
+                        let req = match exec.run_until_stalled(&mut stream.next()) {
+                            std::task::Poll::Ready(Some(Ok(req))) => req,
+                            other => panic!("expected in-flight FIDL request, got {other:?}"),
+                        };
+                        held_responders.push(req);
+                    }
+                    assert!(read_rx_observer.is_empty() && write_rx_observer.is_empty());
+
+                    ready_tx.send(()).expect("signal caller ready");
+                    if test_write {
+                        while write_rx_observer.is_empty() {
+                            std::thread::yield_now();
+                        }
+                    } else {
+                        while read_rx_observer.is_empty() {
+                            std::thread::yield_now();
+                        }
+                    }
+
+                    // Drop state senders and cancel `handle_adb` while the caller's command is
+                    // still queued.
+                    {
+                        let mut state = state_for_worker.lock();
+                        state.adb_read_channel = None;
+                        state.adb_write_channel = None;
+                    }
+                    drop(adb_fut);
+                    drop(read_rx_observer);
+                    drop(write_rx_observer);
+                    drop(held_responders);
+
+                    assert_eq!(counter_dup.read().expect("read counter"), 0);
+                });
+
+                ready_rx.recv().expect("wait for handle_adb in-flight");
+                if test_write {
+                    assert_eq!(
+                        rootdir.write(current_task, &ep2, b"queued".to_vec()),
+                        error!(ESHUTDOWN)
+                    );
+                } else {
+                    assert_eq!(rootdir.read(current_task, &ep1), error!(ESHUTDOWN));
+                }
+
+                handle.join().expect("worker thread joined");
+                assert_eq!(inflight_read.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+                assert_eq!(inflight_write.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            }
         })
         .await;
     }

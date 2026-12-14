@@ -94,11 +94,11 @@ group("arrayref-0.3.9") {
 }
 
 group("arrayvec") {
-  public_deps = [ ":arrayvec-v0_7_8" ]
+  public_deps = [ ":arrayvec-v0_7_9" ]
 }
 
-group("arrayvec-0.7.8") {
-  public_deps = [ ":arrayvec-v0_7_8" ]
+group("arrayvec-0.7.9") {
+  public_deps = [ ":arrayvec-v0_7_9" ]
 }
 
 group("ash") {
@@ -220,11 +220,11 @@ group("bit-vec-0.10.2") {
 }
 
 group("bitfield") {
-  public_deps = [ ":bitfield-v0_20_0" ]
+  public_deps = [ ":bitfield-v0_21_0" ]
 }
 
-group("bitfield-0.20.0") {
-  public_deps = [ ":bitfield-v0_20_0" ]
+group("bitfield-0.21.0") {
+  public_deps = [ ":bitfield-v0_21_0" ]
 }
 
 group("bitflags") {
@@ -2571,19 +2571,19 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("toml") {
-  public_deps = [ ":toml-v1_2_2+spec-1_1_0" ]
+  public_deps = [ ":toml-v1_2_3+spec-1_1_0" ]
 }
 
-group("toml-1.2.2+spec-1.1.0") {
-  public_deps = [ ":toml-v1_2_2+spec-1_1_0" ]
+group("toml-1.2.3+spec-1.1.0") {
+  public_deps = [ ":toml-v1_2_3+spec-1_1_0" ]
 }
 
 group("toml_edit") {
-  public_deps = [ ":toml_edit-v0_25_20+spec-1_1_0" ]
+  public_deps = [ ":toml_edit-v0_25_21+spec-1_1_0" ]
 }
 
-group("toml_edit-0.25.20+spec-1.1.0") {
-  public_deps = [ ":toml_edit-v0_25_20+spec-1_1_0" ]
+group("toml_edit-0.25.21+spec-1.1.0") {
+  public_deps = [ ":toml_edit-v0_25_21+spec-1_1_0" ]
 }
 
 group("tower-service") {
@@ -2872,11 +2872,11 @@ group("xml-1.4.0") {
 }
 
 group("zerocopy") {
-  public_deps = [ ":zerocopy-v0_8_64" ]
+  public_deps = [ ":zerocopy-v0_8_66" ]
 }
 
-group("zerocopy-0.8.64") {
-  public_deps = [ ":zerocopy-v0_8_64" ]
+group("zerocopy-0.8.66") {
+  public_deps = [ ":zerocopy-v0_8_66" ]
 }
 
 if (current_os == "fuchsia") {
@@ -2905,13 +2905,13 @@ group("zerotrie-0.2.5") {
 
 if (!(current_os == "fuchsia")) {
   group("zip") {
-    public_deps = [ ":zip-v9_8_2" ]
+    public_deps = [ ":zip-v9_9_0" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("zip-9.8.2") {
-    public_deps = [ ":zip-v9_8_2" ]
+  group("zip-9.9.0") {
+    public_deps = [ ":zip-v9_9_0" ]
   }
 }
 
@@ -3166,18 +3166,18 @@ rustc_library("aes-gcm-siv-v0_12_1") {
   applicable_licenses = [ ":aes-gcm-siv-v0_12_1.license" ]
 }
 
-license("ahash-v0_8_13.license") {
+license("ahash-v0_8_14.license") {
   public_package_name = "ahash"
   license_files = [
-    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ahash-0.8.14/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ahash-0.8.14/LICENSE-MIT",
   ]
 }
 
-rustc_library("ahash-v0_8_13") {
+rustc_library("ahash-v0_8_14") {
   crate_name = "ahash"
-  source_root = "//third_party/rust_crates/vendor/ahash-0.8.13/src/lib.rs"
-  output_name = "ahash-67afeb8edb8f1c0"
+  source_root = "//third_party/rust_crates/vendor/ahash-0.8.14/src/lib.rs"
+  output_name = "ahash-7eb712b5b71f05b3"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3187,7 +3187,7 @@ rustc_library("ahash-v0_8_13") {
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":getrandom-v0_4_3" ]
   deps += [ ":serde-v1_0_229" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
   if (!(false && false)) {
     deps += [ ":once_cell-v1_21_4" ]
   }
@@ -3199,21 +3199,22 @@ rustc_library("ahash-v0_8_13") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=67afeb8edb8f1c0",
-    "-Cextra-filename=-67afeb8edb8f1c0",
+    "-Cmetadata=7eb712b5b71f05b3",
+    "-Cextra-filename=-7eb712b5b71f05b3",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"getrandom\"",
     "--cfg=feature=\"runtime-rng\"",
     "--cfg=feature=\"std\"",
+    "--cfg=build_hasher_hash_one",
   ]
   if (current_cpu == "x64" || current_cpu == "arm64" || false || false ||
       false || false) {
-    rustflags += [ "--cfg=feature=\"folded_multiply\"" ]
+    rustflags += [ "--cfg=folded_multiply" ]
   }
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ahash-v0_8_13.license" ]
+  applicable_licenses = [ ":ahash-v0_8_14.license" ]
 }
 
 license("aho-corasick-v1_1_5.license") {
@@ -3700,18 +3701,18 @@ rustc_library("arrayvec-v0_5_2") {
   applicable_licenses = [ ":arrayvec-v0_5_2.license" ]
 }
 
-license("arrayvec-v0_7_8.license") {
+license("arrayvec-v0_7_9.license") {
   public_package_name = "arrayvec"
   license_files = [
-    "//third_party/rust_crates/vendor/arrayvec-0.7.8/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/arrayvec-0.7.8/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/arrayvec-0.7.9/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/arrayvec-0.7.9/LICENSE-MIT",
   ]
 }
 
-rustc_library("arrayvec-v0_7_8") {
+rustc_library("arrayvec-v0_7_9") {
   crate_name = "arrayvec"
-  source_root = "//third_party/rust_crates/vendor/arrayvec-0.7.8/src/lib.rs"
-  output_name = "arrayvec-dfd67b50c6db4dfb"
+  source_root = "//third_party/rust_crates/vendor/arrayvec-0.7.9/src/lib.rs"
+  output_name = "arrayvec-e40c81f9d58483c3"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3723,15 +3724,15 @@ rustc_library("arrayvec-v0_7_8") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=dfd67b50c6db4dfb",
-    "-Cextra-filename=-dfd67b50c6db4dfb",
+    "-Cmetadata=e40c81f9d58483c3",
+    "-Cextra-filename=-e40c81f9d58483c3",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":arrayvec-v0_7_8.license" ]
+  applicable_licenses = [ ":arrayvec-v0_7_9.license" ]
 }
 
 license("ash-v0_38_0+1_3_281.license") {
@@ -4740,52 +4741,52 @@ rustc_library("bit-vec-v0_6_3") {
   applicable_licenses = [ ":bit-vec-v0_6_3.license" ]
 }
 
-license("bitfield-v0_20_0.license") {
+license("bitfield-v0_21_0.license") {
   public_package_name = "bitfield"
   license_files = [
-    "//third_party/rust_crates/vendor/bitfield-0.20.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bitfield-0.20.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bitfield-0.21.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bitfield-0.21.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("bitfield-v0_20_0") {
+rustc_library("bitfield-v0_21_0") {
   crate_name = "bitfield"
-  source_root = "//third_party/rust_crates/vendor/bitfield-0.20.0/src/lib.rs"
-  output_name = "bitfield-4bc21516c6134e61"
+  source_root = "//third_party/rust_crates/vendor/bitfield-0.21.0/src/lib.rs"
+  output_name = "bitfield-b6a277976fc41011"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bitfield-macros-v0_20_0($host_toolchain)" ]
+  deps += [ ":bitfield-macros-v0_21_0($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=4bc21516c6134e61",
-    "-Cextra-filename=-4bc21516c6134e61",
+    "-Cmetadata=b6a277976fc41011",
+    "-Cextra-filename=-b6a277976fc41011",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bitfield-v0_20_0.license" ]
+  applicable_licenses = [ ":bitfield-v0_21_0.license" ]
 }
 
-license("bitfield-macros-v0_20_0.license") {
+license("bitfield-macros-v0_21_0.license") {
   public_package_name = "bitfield_macros"
   license_files = [
-    "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bitfield-macros-0.21.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bitfield-macros-0.21.0/LICENSE-MIT",
   ]
 }
 
-rustc_macro("bitfield-macros-v0_20_0") {
+rustc_macro("bitfield-macros-v0_21_0") {
   crate_name = "bitfield_macros"
   source_root =
-      "//third_party/rust_crates/vendor/bitfield-macros-0.20.0/src/lib.rs"
-  output_name = "bitfield_macros-c031c4f2f9841cd3"
+      "//third_party/rust_crates/vendor/bitfield-macros-0.21.0/src/lib.rs"
+  output_name = "bitfield_macros-b96ec5ceaf761bc7"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -4800,13 +4801,13 @@ rustc_macro("bitfield-macros-v0_20_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c031c4f2f9841cd3",
-    "-Cextra-filename=-c031c4f2f9841cd3",
+    "-Cmetadata=b96ec5ceaf761bc7",
+    "-Cextra-filename=-b96ec5ceaf761bc7",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bitfield-macros-v0_20_0.license" ]
+  applicable_licenses = [ ":bitfield-macros-v0_21_0.license" ]
 }
 
 license("bitflags-v1_3_2.license") {
@@ -9428,7 +9429,7 @@ rustc_library("flyweights-v0_1_5") {
 
   deps = []
   deps += [ ":byteorder-v1_5_0" ]
-  deps += [ ":ahash-v0_8_13" ]
+  deps += [ ":ahash-v0_8_14" ]
   deps += [ ":bstr-v1_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":static_assertions-v1_1_0" ]
@@ -9736,7 +9737,7 @@ rustc_library("fuse3-v0_10_0") {
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tracing-v0_1_44" ]
   deps += [ ":which-v8_0_6" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
 
@@ -10721,7 +10722,7 @@ rustc_library("half-v2_7_1") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
   if (false) {
     deps += [ ":crunchy-v0_2_4" ]
   }
@@ -11046,7 +11047,7 @@ rustc_library("hickory-net-v0_26_3") {
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":hickory-proto-v0_26_3" ]
   deps += [ ":idna-v1_1_0" ]
-  deps += [ ":ipnet-v2_12_2" ]
+  deps += [ ":ipnet-v2_12_3" ]
   deps += [ ":rand-v0_10_4" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
@@ -11090,7 +11091,7 @@ rustc_library("hickory-proto-v0_26_3") {
   deps = []
   deps += [ ":data-encoding-v2_11_1" ]
   deps += [ ":idna-v1_1_0" ]
-  deps += [ ":ipnet-v2_12_2" ]
+  deps += [ ":ipnet-v2_12_3" ]
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":prefix-trie-v0_8_4" ]
   deps += [ ":rand-v0_10_4" ]
@@ -11141,7 +11142,7 @@ rustc_library("hickory-resolver-v0_26_3") {
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":hickory-net-v0_26_3" ]
   deps += [ ":hickory-proto-v0_26_3" ]
-  deps += [ ":ipnet-v2_12_2" ]
+  deps += [ ":ipnet-v2_12_3" ]
   deps += [ ":metrics-v0_24_6" ]
   deps += [ ":moka-v0_12_16" ]
   deps += [ ":once_cell-v1_21_4" ]
@@ -12389,18 +12390,18 @@ rustc_library("iota-v0_2_3") {
   applicable_licenses = [ ":iota-v0_2_3.license" ]
 }
 
-license("ipnet-v2_12_2.license") {
+license("ipnet-v2_12_3.license") {
   public_package_name = "ipnet"
   license_files = [
-    "//third_party/rust_crates/vendor/ipnet-2.12.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ipnet-2.12.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ipnet-2.12.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ipnet-2.12.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("ipnet-v2_12_2") {
+rustc_library("ipnet-v2_12_3") {
   crate_name = "ipnet"
-  source_root = "//third_party/rust_crates/vendor/ipnet-2.12.2/src/lib.rs"
-  output_name = "ipnet-f5aa57e8902acd91"
+  source_root = "//third_party/rust_crates/vendor/ipnet-2.12.3/src/lib.rs"
+  output_name = "ipnet-c9d987d9bf4821db"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -12413,8 +12414,9 @@ rustc_library("ipnet-v2_12_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=f5aa57e8902acd91",
-    "-Cextra-filename=-f5aa57e8902acd91",
+    "-Cmetadata=c9d987d9bf4821db",
+    "-Cextra-filename=-c9d987d9bf4821db",
+    "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"serde\"",
     "--cfg=feature=\"std\"",
@@ -12422,7 +12424,7 @@ rustc_library("ipnet-v2_12_2") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ipnet-v2_12_2.license" ]
+  applicable_licenses = [ ":ipnet-v2_12_3.license" ]
 }
 
 license("itertools-v0_13_0.license") {
@@ -13262,7 +13264,7 @@ rustc_library("magma-gpu-v0_1_90") {
   deps += [ ":remain-v0_2_16($host_toolchain)" ]
   deps += [ ":rustix-v1_1_6" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
   if (false || current_os == "linux") {
     deps += [ ":rustix-v1_1_6" ]
   }
@@ -16591,7 +16593,7 @@ rustc_library("ppv-lite86-v0_2_21") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
 
@@ -16729,7 +16731,7 @@ rustc_library("prefix-trie-v0_8_4") {
 
   deps = []
   deps += [ ":either-v1_19_0" ]
-  deps += [ ":ipnet-v2_12_2" ]
+  deps += [ ":ipnet-v2_12_3" ]
   deps += [ ":num-traits-v0_2_19" ]
 
   rustenv = []
@@ -19480,7 +19482,7 @@ rustc_library("rutabaga_gfx-v0_1_90") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":thiserror-v1_0_69" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
 
@@ -19873,7 +19875,7 @@ rustc_library("sapphire-gatt-v0_1_0") {
   deps += [ ":sapphire-sync-v0_1_0" ]
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
 
@@ -19906,7 +19908,7 @@ rustc_test("sapphire-gatt-v0_1_0.test") {
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":proptest-v1_12_0" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
 
@@ -23339,19 +23341,19 @@ rustc_library("tokio-stream-v0_1_19") {
   applicable_licenses = [ ":tokio-stream-v0_1_19.license" ]
 }
 
-license("toml-v1_2_2+spec-1_1_0.license") {
+license("toml-v1_2_3+spec-1_1_0.license") {
   public_package_name = "toml"
   license_files = [
-    "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml-1.2.3-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml-1.2.3-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml-v1_2_2+spec-1_1_0") {
+rustc_library("toml-v1_2_3+spec-1_1_0") {
   crate_name = "toml"
   source_root =
-      "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0/src/lib.rs"
-  output_name = "toml-7f12e3672e83a08f"
+      "//third_party/rust_crates/vendor/toml-1.2.3-spec-1.1.0/src/lib.rs"
+  output_name = "toml-d32be271f13d975a"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23362,7 +23364,7 @@ rustc_library("toml-v1_2_2+spec-1_1_0") {
   deps += [ ":serde_core-v1_0_229" ]
   deps += [ ":serde_spanned-v1_1_3" ]
   deps += [ ":toml_datetime-v1_1_3+spec-1_1_0" ]
-  deps += [ ":toml_parser-v1_1_6+spec-1_1_0" ]
+  deps += [ ":toml_parser-v1_1_7+spec-1_1_0" ]
   deps += [ ":toml_writer-v1_2_0+spec-1_1_0" ]
   deps += [ ":winnow-v1_0_5" ]
 
@@ -23370,8 +23372,8 @@ rustc_library("toml-v1_2_2+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=7f12e3672e83a08f",
-    "-Cextra-filename=-7f12e3672e83a08f",
+    "-Cmetadata=d32be271f13d975a",
+    "-Cextra-filename=-d32be271f13d975a",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"display\"",
     "--cfg=feature=\"parse\"",
@@ -23381,7 +23383,7 @@ rustc_library("toml-v1_2_2+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml-v1_2_2+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml-v1_2_3+spec-1_1_0.license" ]
 }
 
 license("toml_datetime-v1_1_3+spec-1_1_0.license") {
@@ -23421,19 +23423,19 @@ rustc_library("toml_datetime-v1_1_3+spec-1_1_0") {
   applicable_licenses = [ ":toml_datetime-v1_1_3+spec-1_1_0.license" ]
 }
 
-license("toml_edit-v0_25_20+spec-1_1_0.license") {
+license("toml_edit-v0_25_21+spec-1_1_0.license") {
   public_package_name = "toml_edit"
   license_files = [
-    "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml_edit-0.25.21-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml_edit-0.25.21-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml_edit-v0_25_20+spec-1_1_0") {
+rustc_library("toml_edit-v0_25_21+spec-1_1_0") {
   crate_name = "toml_edit"
   source_root =
-      "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0/src/lib.rs"
-  output_name = "toml_edit-c2f33224d212c01"
+      "//third_party/rust_crates/vendor/toml_edit-0.25.21-spec-1.1.0/src/lib.rs"
+  output_name = "toml_edit-1b0a92795e2356b"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23442,7 +23444,7 @@ rustc_library("toml_edit-v0_25_20+spec-1_1_0") {
   deps = []
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":toml_datetime-v1_1_3+spec-1_1_0" ]
-  deps += [ ":toml_parser-v1_1_6+spec-1_1_0" ]
+  deps += [ ":toml_parser-v1_1_7+spec-1_1_0" ]
   deps += [ ":toml_writer-v1_2_0+spec-1_1_0" ]
   deps += [ ":winnow-v1_0_5" ]
 
@@ -23450,8 +23452,8 @@ rustc_library("toml_edit-v0_25_20+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c2f33224d212c01",
-    "-Cextra-filename=-c2f33224d212c01",
+    "-Cmetadata=1b0a92795e2356b",
+    "-Cextra-filename=-1b0a92795e2356b",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"display\"",
     "--cfg=feature=\"parse\"",
@@ -23459,22 +23461,22 @@ rustc_library("toml_edit-v0_25_20+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml_edit-v0_25_20+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml_edit-v0_25_21+spec-1_1_0.license" ]
 }
 
-license("toml_parser-v1_1_6+spec-1_1_0.license") {
+license("toml_parser-v1_1_7+spec-1_1_0.license") {
   public_package_name = "toml_parser"
   license_files = [
-    "//third_party/rust_crates/vendor/toml_parser-1.1.6-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml_parser-1.1.6-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml_parser-1.1.7-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml_parser-1.1.7-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml_parser-v1_1_6+spec-1_1_0") {
+rustc_library("toml_parser-v1_1_7+spec-1_1_0") {
   crate_name = "toml_parser"
   source_root =
-      "//third_party/rust_crates/vendor/toml_parser-1.1.6-spec-1.1.0/src/lib.rs"
-  output_name = "toml_parser-c99325d1598711cf"
+      "//third_party/rust_crates/vendor/toml_parser-1.1.7-spec-1.1.0/src/lib.rs"
+  output_name = "toml_parser-e71d65868e3731ba"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23487,8 +23489,8 @@ rustc_library("toml_parser-v1_1_6+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c99325d1598711cf",
-    "-Cextra-filename=-c99325d1598711cf",
+    "-Cmetadata=e71d65868e3731ba",
+    "-Cextra-filename=-e71d65868e3731ba",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
@@ -23496,7 +23498,7 @@ rustc_library("toml_parser-v1_1_6+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml_parser-v1_1_6+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml_parser-v1_1_7+spec-1_1_0.license" ]
 }
 
 license("toml_writer-v1_2_0+spec-1_1_0.license") {
@@ -23870,7 +23872,7 @@ rustc_library("trust-dns-proto-v0_22_0") {
   deps += [ ":futures-io-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":idna-v1_1_0" ]
-  deps += [ ":ipnet-v2_12_2" ]
+  deps += [ ":ipnet-v2_12_3" ]
   deps += [ ":lazy_static-v1_5_1" ]
   deps += [ ":rand-v0_10_4" ]
   deps += [ ":smallvec-v1_16_6" ]
@@ -25309,7 +25311,7 @@ rustc_library("vte-v0_15_0") {
 
   deps = []
   deps += [ ":memchr-v2_8_3" ]
-  deps += [ ":arrayvec-v0_7_8" ]
+  deps += [ ":arrayvec-v0_7_9" ]
 
   rustenv = []
 
@@ -26136,19 +26138,19 @@ rustc_macro("yoke-derive-v0_8_4") {
   applicable_licenses = [ ":yoke-derive-v0_8_4.license" ]
 }
 
-license("zerocopy-v0_8_64.license") {
+license("zerocopy-v0_8_66.license") {
   public_package_name = "zerocopy"
   license_files = [
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-BSD",
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.66/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.66/LICENSE-BSD",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.66/LICENSE-MIT",
   ]
 }
 
-rustc_library("zerocopy-v0_8_64") {
+rustc_library("zerocopy-v0_8_66") {
   crate_name = "zerocopy"
-  source_root = "//third_party/rust_crates/vendor/zerocopy-0.8.64/src/lib.rs"
-  output_name = "zerocopy-5b2b33714dc4e832"
+  source_root = "//third_party/rust_crates/vendor/zerocopy-0.8.66/src/lib.rs"
+  output_name = "zerocopy-d895d5f48d56cc85"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26159,17 +26161,17 @@ rustc_library("zerocopy-v0_8_64") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zerocopy-derive-v0_8_64($host_toolchain)" ]
+  deps += [ ":zerocopy-derive-v0_8_66($host_toolchain)" ]
   if (true) {
-    deps += [ ":zerocopy-derive-v0_8_64($host_toolchain)" ]
+    deps += [ ":zerocopy-derive-v0_8_66($host_toolchain)" ]
   }
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5b2b33714dc4e832",
-    "-Cextra-filename=-5b2b33714dc4e832",
+    "-Cmetadata=d895d5f48d56cc85",
+    "-Cextra-filename=-d895d5f48d56cc85",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"zerocopy-derive\"",
     "--cfg=zerocopy_inline_always",
@@ -26184,23 +26186,23 @@ rustc_library("zerocopy-v0_8_64") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerocopy-v0_8_64.license" ]
+  applicable_licenses = [ ":zerocopy-v0_8_66.license" ]
 }
 
-license("zerocopy-derive-v0_8_64.license") {
+license("zerocopy-derive-v0_8_66.license") {
   public_package_name = "zerocopy_derive"
   license_files = [
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-BSD",
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.66/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.66/LICENSE-BSD",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.66/LICENSE-MIT",
   ]
 }
 
-rustc_macro("zerocopy-derive-v0_8_64") {
+rustc_macro("zerocopy-derive-v0_8_66") {
   crate_name = "zerocopy_derive"
   source_root =
-      "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/src/lib.rs"
-  output_name = "zerocopy_derive-47947ba86f290d94"
+      "//third_party/rust_crates/vendor/zerocopy-derive-0.8.66/src/lib.rs"
+  output_name = "zerocopy_derive-9356e4f812f42c9c"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26215,14 +26217,14 @@ rustc_macro("zerocopy-derive-v0_8_64") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=47947ba86f290d94",
-    "-Cextra-filename=-47947ba86f290d94",
+    "-Cmetadata=9356e4f812f42c9c",
+    "-Cextra-filename=-9356e4f812f42c9c",
     "--cfg=zerocopy_derive_union_into_bytes",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerocopy-derive-v0_8_64.license" ]
+  applicable_licenses = [ ":zerocopy-derive-v0_8_66.license" ]
 }
 
 license("zerofrom-v0_1_8.license") {
@@ -26473,15 +26475,15 @@ rustc_macro("zerovec-derive-v0_11_7") {
   applicable_licenses = [ ":zerovec-derive-v0_11_7.license" ]
 }
 
-license("zip-v9_8_2.license") {
+license("zip-v9_9_0.license") {
   public_package_name = "zip"
-  license_files = [ "//third_party/rust_crates/vendor/zip-9.8.2/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/zip-9.9.0/LICENSE" ]
 }
 
-rustc_library("zip-v9_8_2") {
+rustc_library("zip-v9_9_0") {
   crate_name = "zip"
-  source_root = "//third_party/rust_crates/vendor/zip-9.8.2/src/lib.rs"
-  output_name = "zip-3c4bfb789dbfcd9"
+  source_root = "//third_party/rust_crates/vendor/zip-9.9.0/src/lib.rs"
+  output_name = "zip-8f839803b11e1a4c"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -26511,19 +26513,19 @@ rustc_library("zip-v9_8_2") {
     deps += [ ":windows-sys-v0_61_2" ]
   }
 
-  rustenv = [ "CARGO_PKG_VERSION=9.8.2" ]
+  rustenv = [ "CARGO_PKG_VERSION=9.9.0" ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=3c4bfb789dbfcd9",
-    "-Cextra-filename=-3c4bfb789dbfcd9",
+    "-Cmetadata=8f839803b11e1a4c",
+    "-Cextra-filename=-8f839803b11e1a4c",
     "--cfg=feature=\"_deflate-any\"",
     "--cfg=feature=\"deflate-flate2\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zip-v9_8_2.license" ]
+  applicable_licenses = [ ":zip-v9_9_0.license" ]
 }
 
 rustc_library("zlib-rs-v0_6_8") {

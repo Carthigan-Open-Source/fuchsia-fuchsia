@@ -211,12 +211,9 @@ group("input_drivers") {
 
 group("usb_host_drivers") {
   deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/usb:package",
-    "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/asix-88179:package",
     "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-ecm:package",
     "//bundles/assembly/bazel_inputs/src/devices/block/drivers/usb-mass-storage:package",
     "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
-    "//bundles/assembly/bazel_inputs/src/ui/input/drivers/usb-hid:package",
   ]
 }
 
@@ -948,10 +945,7 @@ group("fshost_storage_host_fxfs") {
 }
 
 group("fshost_storage_host_gpt_fvm_minfs") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-    "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package" ]
 }
 
 group("fshost_storage_host_gpt_fvm_f2fs") {
@@ -959,10 +953,7 @@ group("fshost_storage_host_gpt_fvm_f2fs") {
 }
 
 group("fshost_storage_host_fvm_minfs") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-    "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package" ]
 }
 
 group("fshost_fxfs") {
@@ -970,10 +961,7 @@ group("fshost_fxfs") {
 }
 
 group("fshost_gpt_fvm_minfs") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-    "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package" ]
 }
 
 group("fshost_gpt_fvm_f2fs") {
@@ -993,14 +981,11 @@ group("fshost_provision_fxfs") {
 }
 
 group("fshost_fvm_minfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package" ]
+  deps = []
 }
 
 group("fshost_fvm_minfs_migration") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/storage/fxfs:package",
-    "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
 }
 
 group("fshost_fvm_f2fs") {

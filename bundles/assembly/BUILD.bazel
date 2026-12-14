@@ -518,7 +518,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/usb:package",
+            "package_target": "//src/connectivity/bluetooth/hci/transport/usb:package",
             "driver_components": ["meta/bt-transport-usb.cm"],
         },
         {
@@ -553,7 +553,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/usb-hid:package",
+            "package_target": "//src/ui/input/drivers/usb-hid:package",
             "driver_components": ["meta/usb-hid.cm"],
         },
         {
@@ -563,7 +563,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/asix-88179:package",
+            "package_target": "//src/connectivity/ethernet/drivers/asix-88179:package",
             "driver_components": ["meta/asix-88179.cm"],
         },
         {
@@ -3508,7 +3508,7 @@ assembly_input_bundle(
     bootfs_packages = [
         "//src/storage/gpt/component:package",
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-        "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
+        "//src/storage/minfs/bin:package",
         "//src/storage/fvm:package",
     ],
 )
@@ -3592,7 +3592,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-        "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
+        "//src/storage/minfs/bin:package",
         "//src/storage/fvm:package",
     ],
 )
@@ -5261,6 +5261,15 @@ assembly_input_bundle(
                     "source": "@gn_targets//src/cobalt/bin/app:global_metrics_registry_pb",
                     "destination": "global_metrics_registry.pb",
                 },
+            ],
+        },
+    ],
+    shell_commands = [
+        {
+            # Provided by `core_realm_development_access` in utility::{userdebug,eng}.
+            "package": "log_listener_shell",
+            "components": [
+                "logcat",
             ],
         },
     ],

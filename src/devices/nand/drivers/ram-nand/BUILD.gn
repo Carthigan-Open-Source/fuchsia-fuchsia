@@ -62,17 +62,21 @@ source_set("common") {
   ]
   configs += [ "//build/config:Wno-conversion" ]
   deps = [
+    "//sdk/lib/zbi-format",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+    "//src/lib/ddk",
     "//zircon/third_party/ulib/safemath",
   ]
   public_deps = [
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
     "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/metadata/cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/sync",
@@ -109,14 +113,20 @@ cc_test_executable("ram-nand-integration-test-bin") {
   deps = [
     ":common",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+    "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
     "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp_library",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//src/storage/lib/ramdevice_client/cpp",
+    "//zircon/system/ulib/fbl",
   ]
   testonly = true
   emit_tool_path = false
@@ -176,11 +186,16 @@ cc_test_executable("ram-nand-test-bin") {
   deps = [
     ":common",
     "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+    "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
+    "//sdk/lib/stdcompat",
+    "//sdk/lib/zbi-format",
+    "//src/lib/ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
@@ -192,6 +207,7 @@ cc_test_executable("ram-nand-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  deps += [ "//third_party/googletest:gmock" ]
 }
 
 fuchsia_unittest_package("ram-nand-test") {

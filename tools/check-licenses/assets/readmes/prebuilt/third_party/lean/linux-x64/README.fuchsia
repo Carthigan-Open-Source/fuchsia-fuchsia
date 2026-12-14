@@ -1,0 +1,8 @@
+Name: lean linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/lean/linux-amd64
+Revision: git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17
+Security Critical: no
+
+License: Apache-2.0, Apache-2.0-with-LLVM-Exception, BSD-3-Clause, ISC, LGPL-2.1, LGPL-3.0, MIT, NCSA, Spencer-94
+License File: LICENSE
+License File: LICENSES

@@ -152,14 +152,14 @@ alias(
 )
 
 alias(
-    name = "arrayvec-0.7.8",
-    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.8:arrayvec",
+    name = "arrayvec-0.7.9",
+    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.9:arrayvec",
     tags = ["manual"],
 )
 
 alias(
     name = "arrayvec",
-    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.8:arrayvec",
+    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.9:arrayvec",
     tags = ["manual"],
 )
 
@@ -322,14 +322,14 @@ alias(
 )
 
 alias(
-    name = "bitfield-0.20.0",
-    actual = "//third_party/rust_crates/vendor/bitfield-0.20.0:bitfield",
+    name = "bitfield-0.21.0",
+    actual = "//third_party/rust_crates/vendor/bitfield-0.21.0:bitfield",
     tags = ["manual"],
 )
 
 alias(
     name = "bitfield",
-    actual = "//third_party/rust_crates/vendor/bitfield-0.20.0:bitfield",
+    actual = "//third_party/rust_crates/vendor/bitfield-0.21.0:bitfield",
     tags = ["manual"],
 )
 
@@ -3308,26 +3308,26 @@ alias(
 )
 
 alias(
-    name = "toml-1.2.2+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0:toml",
+    name = "toml-1.2.3+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.3-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
     name = "toml",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0:toml",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.3-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
-    name = "toml_edit-0.25.20+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0:toml_edit",
+    name = "toml_edit-0.25.21+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.21-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
 alias(
     name = "toml_edit",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0:toml_edit",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.21-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
@@ -3698,14 +3698,14 @@ alias(
 )
 
 alias(
-    name = "zerocopy-0.8.64",
-    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.64:zerocopy",
+    name = "zerocopy-0.8.66",
+    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.66:zerocopy",
     tags = ["manual"],
 )
 
 alias(
     name = "zerocopy",
-    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.64:zerocopy",
+    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.66:zerocopy",
     tags = ["manual"],
 )
 
@@ -3736,14 +3736,14 @@ alias(
 )
 
 alias(
-    name = "zip-9.8.2",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
+    name = "zip-9.9.0",
+    actual = "//third_party/rust_crates/vendor/zip-9.9.0:zip",
     tags = ["manual"],
 )
 
 alias(
     name = "zip",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
+    actual = "//third_party/rust_crates/vendor/zip-9.9.0:zip",
     tags = ["manual"],
 )
 

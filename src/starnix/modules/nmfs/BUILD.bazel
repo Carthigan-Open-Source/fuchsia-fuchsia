@@ -43,6 +43,7 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/fs_args",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_types",

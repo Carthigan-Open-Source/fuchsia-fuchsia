@@ -339,8 +339,8 @@ mod tests {
     use crate::repository::repo_tests::{self, TestEnv as _};
     use crate::test_utils::make_repo_dir;
     use crate::util::CHUNK_SIZE;
-    use assert_matches::assert_matches;
     use camino::{Utf8Path, Utf8PathBuf};
+    use std::assert_matches;
     use std::fs::File;
 
     const X_GOOG_STORED_CONTENT_LENGTH: &str = "x-goog-stored-content-length";

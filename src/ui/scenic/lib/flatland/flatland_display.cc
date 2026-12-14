@@ -59,9 +59,12 @@ FlatlandDisplay::FlatlandDisplay(
       transform_graph_(session_id),
       root_transform_(transform_graph_.CreateTransform()) {
   FX_DCHECK(session_id_);
+  FX_DCHECK(display_);
   FX_DCHECK(flatland_presenter_);
   FX_DCHECK(link_system_);
   FX_DCHECK(uber_struct_queue_);
+
+  link_system_->UpdateDevicePixelRatio(display_->device_pixel_ratio());
 
   FX_LOGS(INFO) << "FlatlandDisplay NEW session_id=" << session_id_;
 }
@@ -215,6 +218,7 @@ void FlatlandDisplay::SetDevicePixelRatio(fuchsia_math::VecF device_pixel_ratio)
   }
 
   display_->set_device_pixel_ratio({device_pixel_ratio.x(), device_pixel_ratio.y()});
+  link_system_->UpdateDevicePixelRatio(device_pixel_ratio);
 }
 
 }  // namespace flatland

@@ -77,6 +77,29 @@ class VdsoProcTest : public ::testing::Test {
     vvar_size_ = static_cast<size_t>(vvar_mappings_.front().end - vvar_mappings_.front().start);
   }
 
+  static void ExpectSmapsFlag(uintptr_t addr, const char* flag, bool expected,
+                              size_t expected_size = 0) {
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+    auto entry = test_helper::find_memory_mapping_ext(addr, smaps);
+    ASSERT_NE(entry, std::nullopt);
+    if (expected_size != 0) {
+      EXPECT_EQ(entry->end - entry->start, expected_size);
+    }
+    EXPECT_EQ(entry->ContainsFlag(flag), expected)
+        << "flag=" << flag << " addr=0x" << std::hex << addr;
+  }
+
+  static bool ExpectsInitialVvarDontDump() {
+#if defined(__x86_64__)
+    return true;
+#else
+    // Linux arm64 and riscv64 began reporting `dd` on `[vvar]` in 6.15; Starnix sets it on all
+    // architectures.
+    return test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(6, 15);
+#endif
+  }
+
   void* vdso_base_;
   size_t vdso_size_;
 
@@ -459,6 +482,7 @@ TEST_F(VdsoProcTest, VvarAndVdsoHaveCorrectPermissions) {
   EXPECT_TRUE(vdso_smaps->ContainsFlag("mw"));
   EXPECT_TRUE(vdso_smaps->ContainsFlag("me"));
   EXPECT_TRUE(vdso_smaps->ContainsFlag("de"));
+  EXPECT_FALSE(vdso_smaps->ContainsFlag("dd"));
 
   for (const auto& vvar : vvar_mappings_) {
     EXPECT_EQ(vvar.perms, "r--p");
@@ -467,6 +491,9 @@ TEST_F(VdsoProcTest, VvarAndVdsoHaveCorrectPermissions) {
     EXPECT_TRUE(vvar_smaps->ContainsFlag("rd"));
     EXPECT_TRUE(vvar_smaps->ContainsFlag("mr"));
     EXPECT_TRUE(vvar_smaps->ContainsFlag("de"));
+    if (ExpectsInitialVvarDontDump()) {
+      EXPECT_TRUE(vvar_smaps->ContainsFlag("dd"));
+    }
     EXPECT_FALSE(vvar_smaps->ContainsFlag("mw"));
     EXPECT_FALSE(vvar_smaps->ContainsFlag("me"));
   }
@@ -598,6 +625,9 @@ TEST_F(VdsoProcTest, VvarCanBeRemappedMovedAndForked) {
           test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(moved), smaps);
       ASSERT_NE(moved_smaps, std::nullopt);
       EXPECT_TRUE(moved_smaps->ContainsFlag("de"));
+      if (ExpectsInitialVvarDontDump()) {
+        EXPECT_TRUE(moved_smaps->ContainsFlag("dd"));
+      }
     });
     EXPECT_TRUE(moved_child_helper.WaitForChildren());
 
@@ -611,6 +641,103 @@ TEST_F(VdsoProcTest, VvarCanBeRemappedMovedAndForked) {
                 std::nullopt);
     });
     EXPECT_TRUE(unmapped_child_helper.WaitForChildren());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(VdsoProcTest, MadvisePartialSplitRejected) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  // Run in a forked child so setting `dc` on `[vvar]` and `[vdso]` does not leak to other tests.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    auto check_split_rejected = [&](uintptr_t start_addr, size_t size, bool check_dofork) {
+      void* start = reinterpret_cast<void*>(start_addr);
+      if (size > page_size) {
+        EXPECT_THAT(madvise(start, page_size, MADV_DONTFORK), SyscallFailsWithErrno(EINVAL));
+        ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", false, size));
+      }
+      ASSERT_THAT(madvise(start, size, MADV_DONTFORK), SyscallSucceeds());
+      if (size > page_size) {
+        EXPECT_THAT(madvise(start, page_size, MADV_DONTFORK), SyscallSucceeds());
+      }
+      ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", true, size));
+      if (check_dofork) {
+        // MADV_DOFORK is rejected on non-expandable special mappings (`[vvar]` and, on Starnix
+        // and newer Linux kernels, `[vdso]`).
+        EXPECT_THAT(madvise(start, size, MADV_DOFORK), SyscallFailsWithErrno(EINVAL));
+        ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", true, size));
+      }
+    };
+
+    for (const auto& vvar : vvar_mappings_) {
+      ASSERT_NO_FATAL_FAILURE(check_split_rejected(
+          vvar.start, static_cast<size_t>(vvar.end - vvar.start), /*check_dofork=*/true));
+    }
+
+    // Older Linux kernels (e.g. 6.6) allow MADV_DOFORK on `[vdso]`; Starnix rejects it on all
+    // `DONT_EXPAND` mappings.
+    ASSERT_NO_FATAL_FAILURE(check_split_rejected(reinterpret_cast<uintptr_t>(vdso_base_),
+                                                 vdso_size_,
+                                                 /*check_dofork=*/test_helper::IsStarnix()));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(VdsoProcTest, MadviseDontDumpAndDoDump) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  // Run in a forked child so setting `dd` on `[vdso]` does not leak to other tests.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    for (const auto& vvar : vvar_mappings_) {
+      void* start = reinterpret_cast<void*>(vvar.start);
+      const size_t size = static_cast<size_t>(vvar.end - vvar.start);
+
+      EXPECT_THAT(madvise(start, 0, MADV_DODUMP), SyscallSucceeds());
+      EXPECT_THAT(madvise(start, size, MADV_DODUMP), SyscallFailsWithErrno(EINVAL));
+      EXPECT_THAT(madvise(start, size, MADV_DONTDUMP), SyscallSucceeds());
+      if (size > page_size) {
+        EXPECT_THAT(madvise(start, page_size, MADV_DONTDUMP), SyscallSucceeds());
+        EXPECT_THAT(madvise(start, page_size, MADV_DODUMP), SyscallFailsWithErrno(EINVAL));
+      }
+      ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(vvar.start, "dd", true, size));
+    }
+
+    // Fresh `[vdso]` rejects MADV_DODUMP and rejects partial MADV_DONTDUMP (cannot be split).
+    EXPECT_THAT(madvise(vdso_base_, 0, MADV_DODUMP), SyscallSucceeds());
+    EXPECT_THAT(madvise(vdso_base_, vdso_size_, MADV_DODUMP), SyscallFailsWithErrno(EINVAL));
+    if (vdso_size_ > page_size) {
+      EXPECT_THAT(madvise(vdso_base_, page_size, MADV_DONTDUMP), SyscallFailsWithErrno(EINVAL));
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectSmapsFlag(reinterpret_cast<uintptr_t>(vdso_base_), "dd", false, vdso_size_));
+    }
+
+    // Full MADV_DONTDUMP succeeds, subsequent partial MADV_DONTDUMP is a no-op, and MADV_DODUMP
+    // remains rejected.
+    ASSERT_THAT(madvise(vdso_base_, vdso_size_, MADV_DONTDUMP), SyscallSucceeds());
+    if (vdso_size_ > page_size) {
+      EXPECT_THAT(madvise(vdso_base_, page_size, MADV_DONTDUMP), SyscallSucceeds());
+    }
+    EXPECT_THAT(madvise(vdso_base_, vdso_size_, MADV_DODUMP), SyscallFailsWithErrno(EINVAL));
+
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSmapsFlag(reinterpret_cast<uintptr_t>(vdso_base_), "dd", true, vdso_size_));
+
+    // MADV_DODUMP spanning a normal mapping + `[vvar]` clears `dd` on the normal mapping before
+    // failing with EINVAL on `[vvar]`.
+    const auto& last_vvar = vvar_mappings_.back();
+    const size_t last_vvar_size = static_cast<size_t>(last_vvar.end - last_vvar.start);
+    auto span = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size + last_vvar_size, PROT_READ | PROT_WRITE));
+    void* moved = mremap(reinterpret_cast<void*>(last_vvar.start), last_vvar_size, last_vvar_size,
+                         MREMAP_MAYMOVE | MREMAP_FIXED, span.at(page_size));
+    ASSERT_EQ(moved, span.at(page_size)) << strerror(errno);
+
+    ASSERT_THAT(madvise(span.at(0), page_size, MADV_DONTDUMP), SyscallSucceeds());
+    EXPECT_THAT(madvise(span.at(0), page_size + last_vvar_size, MADV_DODUMP),
+                SyscallFailsWithErrno(EINVAL));
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(span.address(), "dd", false));
   });
   EXPECT_TRUE(helper.WaitForChildren());
 }

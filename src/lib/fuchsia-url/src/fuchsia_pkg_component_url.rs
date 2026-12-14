@@ -106,7 +106,7 @@ impl<'de> serde::Deserialize<'de> for FuchsiaPkgComponentUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
     use std::convert::TryFrom as _;
 
     #[test]
@@ -131,7 +131,9 @@ mod tests {
             assert_matches!(url.parse::<FuchsiaPkgComponentUrl>(), Err(_), "the url {:?}", url);
             assert_matches!(FuchsiaPkgComponentUrl::try_from(url), Err(_), "the url {:?}", url);
             assert_matches!(
-                serde_json::from_str::<FuchsiaPkgComponentUrl>(url),
+                serde_json::from_str::<FuchsiaPkgComponentUrl>(
+                    &serde_json::to_string(url).unwrap(),
+                ),
                 Err(_),
                 "the url {:?}",
                 url

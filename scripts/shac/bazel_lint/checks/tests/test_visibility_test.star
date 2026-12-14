@@ -74,7 +74,24 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
     for name in ["first_test", "second_test"]
 ]
 """,
+        "src/bootfs_disallowed/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+fx_bootfs_test(
+    name = "broad_bootfs_test",
+    visibility = ["//:__subpackages__"],
+)
+""",
     })
+    bootfs_error_msg = (
+        "Don't set broad `visibility` on `fx_bootfs_test()` targets. " +
+        "`fx_bootfs_test()` targets may only be private or visible to " +
+        '`["//src/bringup/tests:__pkg__"]` so `fx_bootfs_files_package(resources = [...])` ' +
+        "can consume them. Remove `visibility`, use " +
+        '`["//src/bringup/tests:__pkg__"]`, or use `["//visibility:private"]` ' +
+        "if the package sets `default_visibility`. " +
+        "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#target-names-and-visibility."
+    )
     asserts.eq(res.findings, (
         testing.finding(
             level = "error",
@@ -103,6 +120,14 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
         ),
         testing.finding(
             level = "error",
+            message = bootfs_error_msg,
+            filepath = "src/bootfs_disallowed/BUILD.bazel",
+            line = 6,
+            col = 5,
+            end_col = 40,
+        ),
+        testing.finding(
+            level = "error",
             message = _ERROR_MSG,
             filepath = "src/foo/BUILD.bazel",
             line = 6,
@@ -113,6 +138,14 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 
 def test_allowed_test_visibility():
     res = _run_test_visibility_test({
+        "src/bootfs/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+fx_bootfs_test(
+    name = "bootfs_test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+""",
         "src/foo/BUILD.bazel": """
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
@@ -172,6 +205,97 @@ host_test(
 """,
     })
     asserts.eq(res.findings, ())
+
+_EXPECTED_INHERITED_MSG = (
+    "Bazel test targets should not inherit a package " +
+    "`default_visibility` override. `fx gen` discovers tests through `bazel_test_suite()` " +
+    "patterns in GN and builds them as top-level targets, so they don't need " +
+    'to be visible to other packages. Set `visibility = ["//visibility:private"]` ' +
+    "on this test target (or remove `default_visibility` from `package()`). " +
+    "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#target-names-and-visibility."
+)
+
+_EXPECTED_BOOTFS_INHERITED_MSG = (
+    "`fx_bootfs_test()` targets should not inherit a package " +
+    "`default_visibility` override. Set " +
+    '`visibility = ["//visibility:private"]` or ' +
+    '`visibility = ["//src/bringup/tests:__pkg__"]` ' +
+    "on this test target (or remove `default_visibility` from `package()`). " +
+    "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#target-names-and-visibility."
+)
+
+def test_inherited_package_default_visibility():
+    res = _run_test_visibility_test({
+        "src/bootfs_inherited/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_visibility = ["//src/bootfs_inherited:__subpackages__"])
+
+fx_bootfs_test(
+    name = "omitted_bootfs_vis_test",
+)
+""",
+        "src/inherited/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_visibility = ["//src/inherited:__subpackages__"])
+
+fx_test(
+    name = "omitted_vis_test",
+)
+
+fx_test(
+    name = "none_vis_test",
+    visibility = None,
+)
+""",
+        "src/private_default/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_visibility = ["//visibility:private"])
+
+fx_test(
+    name = "omitted_vis_private_default",
+)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_BOOTFS_INHERITED_MSG,
+            filepath = "src/bootfs_inherited/BUILD.bazel",
+            line = 6,
+            end_line = 8,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/inherited/BUILD.bazel",
+            line = 6,
+            end_line = 8,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/inherited/BUILD.bazel",
+            line = 12,
+            col = 5,
+            end_col = 22,
+        ),
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/private_default/BUILD.bazel",
+            line = 6,
+            end_line = 8,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
 
 def test_policy_exempt_paths():
     res = _run_test_visibility_test({

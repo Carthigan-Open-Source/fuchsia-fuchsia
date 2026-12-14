@@ -1,0 +1,21 @@
+# Verify releasing the original resource after releasing it through the pointer returned by a
+# helper with ArgParameter is rejected as double-release.
+-- asm
+call 203
+jeq %r0, 0, +12
+mov %r6, %r0
+mov %r1, %r6
+call 204
+mov %r7, %r0
+jeq %r7, 0, +5
+mov %r1, %r7
+call 104
+mov %r1, %r6
+call 104
+ja +2
+mov %r1, %r6
+call 104
+mov %r0, 0
+exit
+-- error
+resource already released

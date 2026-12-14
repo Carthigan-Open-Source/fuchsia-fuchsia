@@ -55,12 +55,8 @@ pub fn dispatch_syscall(
     syscall: &Syscall,
 ) -> Result<SyscallResult, Errno> {
     use starnix_core::bpf::syscalls::sys_bpf;
-    use starnix_core::signals::syscalls::{
-        sys_kill, sys_pidfd_send_signal, sys_restart_syscall, sys_rt_sigaction, sys_rt_sigpending,
-        sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend,
-        sys_rt_sigtimedwait, sys_rt_tgsigqueueinfo, sys_sigaltstack, sys_signalfd4, sys_tgkill,
-        sys_tkill, sys_wait4, sys_waitid,
-    };
+    use starnix_core::signals::signal_handling::sys_restart_syscall;
+    use starnix_core::signals::syscalls::sys_signalfd4;
     use starnix_core::syscalls::time::{
         sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
         sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
@@ -120,6 +116,11 @@ pub fn dispatch_syscall(
         sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
     use starnix_modules_syscalls::reboot::sys_reboot;
+    use starnix_modules_syscalls::signals::{
+        sys_kill, sys_pidfd_send_signal, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
+        sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend, sys_rt_sigtimedwait,
+        sys_rt_tgsigqueueinfo, sys_sigaltstack, sys_tgkill, sys_tkill, sys_wait4, sys_waitid,
+    };
     use starnix_modules_userfaultfd::syscalls::sys_userfaultfd;
 
     #[cfg(target_arch = "aarch64")]
@@ -134,9 +135,9 @@ pub fn dispatch_syscall(
             sys_readlink, sys_rename, sys_renameat, sys_rmdir, sys_signalfd, sys_stat, sys_symlink,
             sys_time, sys_unlink, sys_vfork,
         };
-        pub use starnix_core::signals::syscalls::sys_pause;
         pub use starnix_core::vfs::syscalls::sys_select;
         pub use starnix_modules_inotify::syscalls::sys_inotify_init;
+        pub use starnix_modules_syscalls::signals::sys_pause;
     }
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::wildcard_imports)]

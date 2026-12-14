@@ -13,13 +13,14 @@ import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
-_DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
-
 from build.auth import auth_env
 from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import casfs
 from build.resultstore import related_invocations as rel_inv
 from build.resultstore import rs_profile
+from build.scripts import luci
+
+_DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
 build_config_option = bazel_inv.build_config_option
 
@@ -193,7 +194,7 @@ def generate_invocation(
     """
     effective_env = dict(env)
     uuid = env.get(rel_inv.ENV_FX_BUILD_UUID)
-    bbid = env.get(rel_inv.ENV_BUILDBUCKET_ID)
+    bbid = luci.buildbucket_id(env)
     if (uuid or bbid) and rel_inv.ENV_RESULTS_URL not in effective_env:
         try:
             profile = rs_profile.load(_DEFAULT_FUCHSIA_DIR, env)

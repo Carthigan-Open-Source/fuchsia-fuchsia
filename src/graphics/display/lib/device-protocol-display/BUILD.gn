@@ -31,7 +31,6 @@ library_headers("device-protocol-display") {
   public = [ "include/lib/device-protocol/display-panel.h" ]
   visibility = [
     ":*",
-    "//sdk/lib/driver/devicetree/visitors/drivers/display/display-panel:*",
     "//src/devices/board/drivers/*",
     "//src/graphics/display/drivers/amlogic-display:*",
     "//src/ui/backlight/drivers/ti-lp8556:*",

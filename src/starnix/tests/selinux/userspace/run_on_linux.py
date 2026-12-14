@@ -276,6 +276,7 @@ class TestSestarnixUserspaceOnLinux(unittest.TestCase):
         update_audit_expectations=False,
         skip_audit=False,
         kernel=None,
+        no_kvm=False,
     )
     new_audit_expectations: list[dict[str, Any]] = []
 
@@ -359,10 +360,15 @@ class TestSestarnixUserspaceOnLinux(unittest.TestCase):
             "virtconsole,chardev=char0",
             "-m",
             "1G",
-            "-enable-kvm",
-            "-append",
-            append_args,
         ]
+        if not self.args.no_kvm:
+            qemu_args.append("-enable-kvm")
+        qemu_args.extend(
+            [
+                "-append",
+                append_args,
+            ]
+        )
         print(f"Running QEMU command: {' '.join(qemu_args)}", flush=True)
 
         result = subprocess.run(
@@ -475,6 +481,11 @@ else:
     parser.add_argument(
         "--skip-audit",
         help="Skip audit log checks in the test.",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--no-kvm",
+        help="Run QEMU without KVM acceleration.",
         action="store_true",
     )
 

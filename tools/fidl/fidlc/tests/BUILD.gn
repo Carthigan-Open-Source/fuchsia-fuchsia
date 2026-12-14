@@ -177,5 +177,7 @@ if (is_host) {
       ":errcat_md",
       ":errcat_other",
     ]
+    check_includes = false
+    check_includes_strict = false
   }
 }

@@ -237,7 +237,6 @@ if (is_host) {
     group("host_test_data_bazel_inputs") {
       public_deps = [
         ":test_data.bazel_input",
-        "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_test_data.bazel_input",
         "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data.bazel_input",
       ]
     }

@@ -374,6 +374,7 @@ pub struct BoardKernelConfig {
     /// When enabled, each ARM cpu will enable an event stream generator, which
     /// per-cpu sets the hidden event flag at a particular rate. This has the
     /// effect of kicking cpus out of any WFE states they may be sitting in.
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub arm64_event_stream_enable: bool,
 
     /// This controls what serial port is used.  If provided, it overrides the
@@ -543,23 +544,67 @@ mod test {
 
     #[test]
     fn test_board_default_serialization() {
-        let value: BoardConfig = serde_json::from_str("{\"name\": \"foo\", \"arch\": \"x64\", \"release_info\": {\"info\": { \"name\": \"\", \"repository\": \"\", \"version\": \"\" }, \"bib_sets\": [] }}").unwrap();
-        crate::common::tests::value_serialization_helper(value);
+        let expected = serde_json::json!({
+            "name": "foo",
+            "arch": "x64",
+            "release_info": {
+                "info": { "name": "", "repository": "", "version": "" },
+                "bib_sets": [],
+            },
+        });
+        let value: BoardConfig = serde_json::from_value(expected.clone()).unwrap();
+        crate::common::tests::assert_default_fields_omitted_from_serialization(value, expected);
     }
 
     #[test]
     fn test_bib_default_serialization() {
-        crate::common::tests::default_serialization_helper::<BoardInputBundle>();
+        crate::common::tests::assert_default_fields_omitted_from_serialization(
+            BoardInputBundle::default(),
+            serde_json::json!({
+                "name": "",
+                "release_info": { "name": "", "repository": "", "version": "" },
+            }),
+        );
     }
 
     #[test]
-    fn test_board_provided_config_default_serialization() {
-        crate::common::tests::default_serialization_helper::<BoardProvidedConfig>();
+    fn test_default_serialization_hardware_info() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HardwareInfo>();
     }
 
     #[test]
-    fn test_board_kernel_config_default_serialization() {
-        crate::common::tests::default_serialization_helper::<BoardKernelConfig>();
+    fn test_default_serialization_board_kernel_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BoardKernelConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_platform_settings() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformSettings>();
+    }
+
+    #[test]
+    fn test_default_serialization_connectivity_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ConnectivityConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_development_support_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DevelopmentSupportConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_network_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<NetworkConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_graphics_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<GraphicsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_display_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DisplayConfig>();
     }
 
     #[test]

@@ -1,0 +1,18 @@
+# Verify null-checking and using a pointer returned by a helper with ArgParameter
+# after releasing the original resource is rejected as use-after-release.
+-- asm
+call 203
+jeq %r0, 0, +9
+mov %r6, %r0
+mov %r1, %r6
+call 204
+mov %r7, %r0
+mov %r1, %r6
+call 104
+jeq %r7, 0, +2
+ldxw %r0, [%r7+16]
+exit
+mov %r0, 0
+exit
+-- error
+access to released resource

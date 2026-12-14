@@ -11,7 +11,7 @@ mod usb_plat;
 pub mod bulk_interface;
 
 pub use usb_plat::{
-    BulkInEndpoint, BulkOutEndpoint, ControlEndpoint, Interface, InterruptEndpoint,
+    BulkInEndpoint, BulkOutEndpoint, ControlEndpoint, DeviceNodeId, Interface, InterruptEndpoint,
     IsochronousEndpoint,
 };
 
@@ -67,6 +67,16 @@ impl DeviceHandle {
     /// Returns the negotiated USB connection speed for this device, if available from sysfs.
     pub fn speed(&self) -> Option<UsbSpeed> {
         self.0.speed()
+    }
+
+    /// Returns an opaque identity for the underlying device node, or `None` if the node no longer
+    /// exists.
+    ///
+    /// If the device is physically unplugged and later replaced by another device at the same
+    /// path, this value changes. If the existing device is deconfigured in place (for example via
+    /// sysfs `authorized`), this value remains unchanged.
+    pub fn device_node_id(&self) -> Option<DeviceNodeId> {
+        self.0.device_node_id()
     }
 }
 

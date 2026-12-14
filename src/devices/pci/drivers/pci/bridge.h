@@ -36,18 +36,18 @@ class Bridge : public pci::Device, public UpstreamNode {
   Bridge& operator=(Bridge&&) = delete;
 
   // UpstreamNode overrides
-  PciAllocator& mmio_regions() final { return mmio_regions_; }
-  PciAllocator& pf_mmio_regions() final { return pf_mmio_regions_; }
-  PciAllocator& pio_regions() final { return pio_regions_; }
+  PciAllocator& mmio32_regions() final { return mmio32_regions_; }
+  PciAllocator& mmio64_regions() final { return mmio64_regions_; }
+  PciAllocator& io_regions() final { return io_regions_; }
 
   // Property accessors
-  uint64_t pf_mem_base() const { return pf_mem_base_; }
-  uint64_t pf_mem_limit() const { return pf_mem_limit_; }
-  uint32_t mem_base() const { return mem_base_; }
-  uint32_t mem_limit() const { return mem_limit_; }
+  uint64_t mmio64_base() const { return mmio64_base_; }
+  uint64_t mmio64_limit() const { return mmio64_limit_; }
+  uint32_t mmio32_base() const { return mmio32_base_; }
+  uint32_t mmio32_limit() const { return mmio32_limit_; }
   uint32_t io_base() const { return io_base_; }
   uint32_t io_limit() const { return io_limit_; }
-  bool supports_32bit_pio() const { return supports_32bit_pio_; }
+  bool supports_32bit_io() const { return supports_32bit_io_; }
 
   // Device overrides
   void Unplug() final __TA_EXCLUDES(dev_lock_);
@@ -65,18 +65,18 @@ class Bridge : public pci::Device, public UpstreamNode {
 
   zx_status_t ParseBusWindowsLocked() __TA_REQUIRES(dev_lock_);
 
-  PciRegionAllocator mmio_regions_;
-  PciRegionAllocator pf_mmio_regions_;
-  PciRegionAllocator pio_regions_;
+  PciRegionAllocator mmio32_regions_;
+  PciRegionAllocator mmio64_regions_;
+  PciRegionAllocator io_regions_;
 
-  uint64_t pf_mem_base_ = 0;
-  uint64_t pf_mem_limit_ = 0;
-  uint32_t mem_base_ = 0;
-  uint32_t mem_limit_ = 0;
+  uint64_t mmio64_base_ = 0;
+  uint64_t mmio64_limit_ = 0;
+  uint32_t mmio32_base_ = 0;
+  uint32_t mmio32_limit_ = 0;
   uint32_t io_base_ = 0;
   uint32_t io_limit_ = 0;
   uint32_t downstream_bus_mastering_cnt_ = 0;
-  bool supports_32bit_pio_ = false;
+  bool supports_32bit_io_ = false;
 };
 
 }  // namespace pci

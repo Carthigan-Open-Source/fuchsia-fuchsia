@@ -7,7 +7,6 @@
 #![cfg(test)]
 
 use anyhow::anyhow;
-use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::TreeAssertion;
@@ -39,6 +38,7 @@ use futures::prelude::*;
 use mock_health_verification::MockHealthVerificationService;
 use mock_metrics::MockMetricEventLoggerFactory;
 use mock_paver::{MockPaverService, MockPaverServiceBuilder};
+use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
 use vfs::directory::helper::DirectlyMutable as _;
@@ -584,6 +584,20 @@ where
 
     fn add_bootfs_blob(mut self, hash: Hash, contents: Vec<u8>) -> Self {
         assert_matches!(self.bootfs_blobs.insert(hash, contents), None);
+        self
+    }
+
+    fn add_bootfs_package(mut self, pkg: &Package) -> Self {
+        let (meta_far, _) = pkg.contents();
+        if let Some(existing) = self.bootfs_blobs.insert(meta_far.merkle, meta_far.contents.clone())
+        {
+            assert_eq!(existing, meta_far.contents);
+        }
+        for (hash, contents) in pkg.content_and_subpackage_blobs().unwrap() {
+            if let Some(existing) = self.bootfs_blobs.insert(hash, contents.clone()) {
+                assert_eq!(existing, contents);
+            }
+        }
         self
     }
 

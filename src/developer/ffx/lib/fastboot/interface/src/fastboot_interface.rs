@@ -58,6 +58,13 @@ pub trait Fastboot: Send {
 
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>>;
 
+    /// Continues booting and waits up to `timeout` for a target reply, returning timeout errors
+    /// instead of treating them as success.
+    fn continue_boot_and_wait(
+        &mut self,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), FastbootError>>;
+
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>>;
 
     fn stage<'a>(
@@ -163,6 +170,13 @@ impl<F: Fastboot + ?Sized> Fastboot for Box<F> {
 
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>> {
         (**self).continue_boot()
+    }
+
+    fn continue_boot_and_wait(
+        &mut self,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        (**self).continue_boot_and_wait(timeout)
     }
 
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>> {
@@ -274,6 +288,13 @@ impl<F: Fastboot + ?Sized> Fastboot for &mut F {
 
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>> {
         (**self).continue_boot()
+    }
+
+    fn continue_boot_and_wait(
+        &mut self,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        (**self).continue_boot_and_wait(timeout)
     }
 
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>> {

@@ -78,7 +78,7 @@ pub enum ContextAuthenticatorError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     fn hash() -> fuchsia_hash::Hash {
         [0; 32].into()

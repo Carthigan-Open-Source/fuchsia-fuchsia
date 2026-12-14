@@ -218,6 +218,29 @@ impl BindManagerBridge for DriverRunnerBridge {
         }
     }
 
+    fn match_parent_specs(&self, node: &Rc<Node>) -> Vec<fdf::CompositeParent> {
+        let Some(runner) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        if *node.node_type() != driver_manager_types::NodeType::Normal {
+            return Vec::new();
+        }
+        let properties = node.get_node_properties(None).unwrap_or_default();
+        runner.match_parent_specs(&properties)
+    }
+
+    fn node_matches_any_parent_spec(
+        &self,
+        node: &Rc<Node>,
+        parent_specs: &[fdf::ParentSpec2],
+    ) -> bool {
+        if *node.node_type() != driver_manager_types::NodeType::Normal {
+            return false;
+        }
+        let properties = node.get_node_properties(None).unwrap_or_default();
+        driver_manager_composite::any_parent_spec_matches(parent_specs, &properties)
+    }
+
     fn bind_to_parent_spec(
         &self,
         parents: &[fdf::CompositeParent],
@@ -244,36 +267,135 @@ impl CompositeManagerBridge for DriverRunnerBridge {
         }
     }
 
-    async fn add_spec_to_driver_index(
-        &self,
-        spec: fidl_fuchsia_driver_framework::CompositeNodeSpec,
-    ) -> Result<(), zx::Status> {
+    async fn bind_nodes_for_parent_specs(&self, parent_specs: &[fdf::ParentSpec2]) {
         if let Some(runner) = self.0.upgrade() {
-            runner
-                .driver_index
-                .add_composite_node_spec(&spec)
-                .await
-                .map_err(|_| zx::Status::INTERNAL)?
-                .map_err(zx::Status::err_from_raw)
-        } else {
-            Err(zx::Status::INTERNAL)
+            runner.bind_manager.try_bind_for_parent_specs(parent_specs).await;
         }
     }
 
-    async fn request_rebind_from_driver_index(
+    async fn match_composite_node_spec(
         &self,
-        spec: String,
-        driver_url_suffix: Option<String>,
-    ) -> Result<(), zx::Status> {
-        if let Some(runner) = self.0.upgrade() {
-            runner
-                .driver_index
-                .rebind_composite_node_spec(&spec, driver_url_suffix.as_deref())
-                .await
-                .map_err(|_| zx::Status::INTERNAL)?
-                .map_err(zx::Status::err_from_raw)
-        } else {
-            Err(zx::Status::INTERNAL)
+        name: &str,
+        parent_properties: &[Vec<fdf::NodeProperty2>],
+        driver_url_suffix: Option<&str>,
+    ) -> Result<Option<fdf::CompositeDriverMatch>, zx::Status> {
+        let Some(runner) = self.0.upgrade() else {
+            return Err(zx::Status::INTERNAL);
+        };
+        let args = fdi::MatchCompositeNodeSpecArgs {
+            name: Some(name.to_string()),
+            parent_properties: Some(parent_properties.to_vec()),
+            driver_url_suffix: driver_url_suffix.map(str::to_string),
+            ..Default::default()
+        };
+        match runner.driver_index.match_composite_node_spec(&args).await {
+            Ok(Ok(res)) => Ok(res.driver),
+            Ok(Err(raw)) => match zx::Status::ok(raw) {
+                Err(zx::Status::NOT_FOUND) | Ok(()) => Ok(None),
+                Err(status) => Err(status),
+            },
+            Err(_) => Err(zx::Status::INTERNAL),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::offer_injection::{OfferInjector, PowerOffersConfig};
+    use crate::testing::MockNodeManager;
+    use driver_manager_devfs::Devfs;
+    use fidl_fuchsia_component as fcomponent;
+    use fidl_fuchsia_component_runtime as fruntime;
+    use futures::channel::mpsc;
+
+    fn parent_spec(bind_rules: Vec<fdf::BindRule2>) -> fdf::ParentSpec2 {
+        fdf::ParentSpec2 { bind_rules, properties: vec![] }
+    }
+
+    #[fuchsia::test]
+    async fn test_node_matches_any_parent_spec() {
+        let (realm, _) = fidl::endpoints::create_proxy::<fcomponent::RealmMarker>();
+        let (introspector, _) = fidl::endpoints::create_proxy::<fcomponent::IntrospectorMarker>();
+        let (driver_index, _) = fidl::endpoints::create_proxy::<fdi::DriverIndexMarker>();
+        let (capabilities, _) = fidl::endpoints::create_proxy::<fruntime::CapabilitiesMarker>();
+        let (loader_service_factory, _) = mpsc::unbounded();
+
+        let driver_runner = DriverRunner::new(
+            realm,
+            introspector,
+            DictionaryUtil::new(capabilities),
+            driver_index,
+            loader_service_factory,
+            false,
+            OfferInjector::new(PowerOffersConfig {
+                power_inject_offer: false,
+                power_suspend_enabled: false,
+            }),
+            Devfs::new(mpsc::unbounded().0),
+        );
+        let bridge = DriverRunnerBridge(Rc::downgrade(&driver_runner));
+
+        let accept_k_1 = parent_spec(vec![fdf::BindRule2 {
+            key: "k".to_string(),
+            condition: fdf::Condition::Accept,
+            values: vec![fdf::NodePropertyValue::IntValue(1)],
+        }]);
+        let accept_k_2 = parent_spec(vec![fdf::BindRule2 {
+            key: "k".to_string(),
+            condition: fdf::Condition::Accept,
+            values: vec![fdf::NodePropertyValue::IntValue(2)],
+        }]);
+        let accept_absent_false = parent_spec(vec![fdf::BindRule2 {
+            key: "flag".to_string(),
+            condition: fdf::Condition::Accept,
+            values: vec![fdf::NodePropertyValue::BoolValue(false)],
+        }]);
+
+        // Normal node with properties matches second spec.
+        let (_node_client, node_server) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let child_with_props = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("with_props".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(2),
+                    }]),
+                    ..Default::default()
+                },
+                None,
+                Some(node_server),
+            )
+            .await
+            .unwrap();
+        assert!(bridge.node_matches_any_parent_spec(
+            &child_with_props,
+            &[accept_k_1.clone(), accept_k_2],
+        ));
+        assert!(!bridge.node_matches_any_parent_spec(
+            &child_with_props,
+            std::slice::from_ref(&accept_k_1),
+        ));
+
+        // Normal node with get_node_properties(None) == None treats properties as empty.
+        let no_props_node = Node::new("no_props", Weak::new(), Box::new(MockNodeManager));
+        assert_eq!(no_props_node.get_node_properties(None), None);
+        assert!(!bridge.node_matches_any_parent_spec(&no_props_node, &[accept_k_1]));
+        assert!(bridge.node_matches_any_parent_spec(
+            &no_props_node,
+            std::slice::from_ref(&accept_absent_false),
+        ));
+
+        // Non-Normal (Composite) node returns false even when rules match empty properties.
+        let composite_node = Node::new_composite(
+            "composite",
+            vec![Rc::downgrade(&no_props_node)],
+            vec!["parent0".to_string()],
+            0,
+            Box::new(MockNodeManager),
+        );
+        assert!(!bridge.node_matches_any_parent_spec(&composite_node, &[accept_absent_false]));
     }
 }

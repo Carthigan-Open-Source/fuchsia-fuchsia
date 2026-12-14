@@ -2,10 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
+
 group("tests") {
   testonly = true
-  public_deps = [
-    "smoke_test:smoke_test($host_toolchain)",
-    "test_honeydew_integration:test_honeydew_integration($host_toolchain)",
-  ]
+  public_deps = [ ":bazel_tests" ]
+}
+
+# Mobly E2E tests that run against a Fuchsia device. They're excluded from
+# //src/testing:bazel_tests, so that they're only included where GN Mobly E2E
+# tests are, through //src/testing:e2e_tests.
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/testing/end_to_end/mobly_driver/tests/functional_tests/..." ]
 }

@@ -3,36 +3,41 @@
 // found in the LICENSE file.
 
 use crate::security;
-use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{
-    CurrentTask, EventHandler, Kernel, ThreadLockupDetector, WaitCallback, WaitCanceler, WaitQueue,
-    Waiter,
+    CurrentTask, EventHandler, Kernel, WaitCallback, WaitCanceler, WaitQueue, Waiter,
 };
 use crate::vfs::OutputBuffer;
 use diagnostics_data::Severity;
 use diagnostics_log_encoding::{
-    Argument, FXT_HEADER_SIZE, Header, LOG_CONTROL_BIT, MONIKER, TRACING_FORMAT_LOG_RECORD_TYPE,
-    Value,
+    Argument, Header, LOG_CONTROL_BIT, MONIKER, TRACING_FORMAT_LOG_RECORD_TYPE, Value,
 };
 use estimate_timeline::{DefaultFetcher, TimeFetcher, TimelineEstimator};
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_inspect::Inspector;
-use futures::FutureExt;
+use futures::FutureExt as _;
+use futures::future::{AbortHandle, AbortRegistration, Abortable};
 use smallvec::SmallVec;
 use starnix_sync::{LockDepMutex, SyslogStateLock, SyslogSubscriptionLock};
 use starnix_uapi::auth::CAP_SYSLOG;
 use starnix_uapi::errors::{EAGAIN, Errno, errno, error};
 use starnix_uapi::syslog::SyslogAction;
 use starnix_uapi::vfs::FdEvents;
-use std::cmp;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
+use std::task::{Poll, Waker};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 const BUFFER_SIZE: i32 = 1_049_000;
+const MAX_CONSECUTIVE_READER_ERRORS: usize = 16;
+const MAX_RETAINED_VMO_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Bounded timeout for synchronous Archivist FIDL operations on Linux syscall threads
+/// (`lseek` and `syslog(SYSLOG_ACTION_READ_ALL)`).
+const ARCHIVIST_SYNC_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 
 const NANOS_PER_MICROSECOND: u64 = 1_000;
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -44,7 +49,7 @@ type TestAccessorSender = futures::channel::mpsc::UnboundedSender<
 
 #[derive(Default)]
 pub struct Syslog {
-    syscall_subscription: OnceLock<LockDepMutex<LogSubscription, SyslogSubscriptionLock>>,
+    syscall_subscription: OnceLock<LogSubscription>,
     state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
     #[cfg(test)]
     test_accessor_sender: starnix_sync::Mutex<Option<TestAccessorSender>>,
@@ -74,8 +79,10 @@ impl Syslog {
             .boxed()
         });
 
-        let subscription = LogSubscription::snapshot_then_subscribe(kernel)?;
-        self.syscall_subscription.set(subscription.into()).expect("syslog inititialized once");
+        // Use an asynchronous `SnapshotThenSubscribe` stream so container startup never blocks
+        // waiting for Archivist to become ready or deliver the initial snapshot.
+        let subscription = LogSubscription::new_async_snapshot_then_subscribe(kernel)?;
+        self.syscall_subscription.set(subscription).expect("syslog initialized once");
         Ok(())
     }
 
@@ -117,7 +124,7 @@ impl Syslog {
     }
 
     pub fn snapshot_then_subscribe(kernel: &Kernel) -> Result<LogSubscription, Errno> {
-        LogSubscription::snapshot_then_subscribe(kernel)
+        LogSubscription::new_async_snapshot_then_subscribe(kernel)
     }
 
     pub fn subscribe(kernel: &Kernel) -> Result<LogSubscription, Errno> {
@@ -143,31 +150,25 @@ impl Syslog {
             .map_err(|_| errno!(ENOENT, "Failed to connect to ArchiveAccessor"))
     }
 
-    fn subscription(
-        &self,
-    ) -> Result<&LockDepMutex<LogSubscription, SyslogSubscriptionLock>, Errno> {
+    fn subscription(&self) -> Result<&LogSubscription, Errno> {
         self.syscall_subscription.get().ok_or_else(|| errno!(ENOENT))
     }
 }
 
 pub struct GrantedSyslog<'a> {
-    syscall_subscription: &'a LockDepMutex<LogSubscription, SyslogSubscriptionLock>,
+    syscall_subscription: &'a LogSubscription,
 }
 
 impl GrantedSyslog<'_> {
     pub fn read(&self, out: &mut dyn OutputBuffer) -> Result<i32, Errno> {
-        let mut subscription = self.syscall_subscription.lock();
-        if let Some(record) = subscription.try_next()? {
-            let log = record.format_syslog_line();
-            let size_to_write = cmp::min(log.len(), out.available() as usize);
-            out.write(&log[..size_to_write])?;
-            return Ok(size_to_write as i32);
+        match self.syscall_subscription.try_next()? {
+            Some(record) => Ok(out.write(&record.format_syslog_line())? as i32),
+            None => Ok(0),
         }
-        Ok(0)
     }
 
     pub fn wait(&self, waiter: &Waiter, events: FdEvents, handler: EventHandler) -> WaitCanceler {
-        self.syscall_subscription.lock().wait(waiter, events, handler)
+        self.syscall_subscription.wait(waiter, events, handler)
     }
 
     pub fn blocking_read(
@@ -175,38 +176,32 @@ impl GrantedSyslog<'_> {
         current_task: &CurrentTask,
         out: &mut dyn OutputBuffer,
     ) -> Result<i32, Errno> {
-        let mut write_log = |record: SyslogRecord| {
-            let log = record.format_syslog_line();
-            let size_to_write = cmp::min(log.len(), out.available() as usize);
-            out.write(&log[..size_to_write])?;
-            Ok(size_to_write as i32)
-        };
-        match self.syscall_subscription.lock().try_next() {
+        match self.read(out) {
             Err(errno) if errno == EAGAIN => {}
-            Err(errno) => return Err(errno),
-            Ok(Some(log)) => return write_log(log),
-            Ok(None) => return Ok(0),
+            result => return result,
         }
         let waiter = Waiter::new();
         loop {
-            let mut subscription = self.syscall_subscription.lock();
-            subscription.wait(&waiter, FdEvents::POLLIN | FdEvents::POLLHUP, WaitCallback::none());
-            match subscription.try_next() {
+            let canceler =
+                self.wait(&waiter, FdEvents::POLLIN | FdEvents::POLLHUP, WaitCallback::none());
+            match self.read(out) {
                 Err(errno) if errno == EAGAIN => {}
-                Err(errno) => return Err(errno),
-                Ok(Some(log)) => return write_log(log),
-                Ok(None) => return Ok(0),
+                result => {
+                    canceler.cancel();
+                    return result;
+                }
             }
-            // Drop the subscription lock to avoid holding a lock while waiting.
-            std::mem::drop(subscription);
-            waiter.wait(current_task)?;
+            let wait_res = waiter.wait(current_task);
+            canceler.cancel();
+            wait_res?;
         }
     }
 
     pub fn read_all(&self, kernel: &Kernel, out: &mut dyn OutputBuffer) -> Result<i32, Errno> {
-        let mut subscription = LogSubscription::snapshot(kernel)?;
         let mut buffer = ResultBuffer::new(out.available());
-        while let Some(log_result) = subscription.next() {
+        for log_result in
+            LogIterator::new(&kernel.syslog, zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT))?
+        {
             buffer.push(log_result?.format_syslog_line());
         }
         let result: Vec<u8> = buffer.into();
@@ -215,8 +210,13 @@ impl GrantedSyslog<'_> {
     }
 
     pub fn size_unread(&self) -> Result<i32, Errno> {
-        let mut subscription = self.syscall_subscription.lock();
-        Ok(subscription.available()?.try_into().unwrap_or(i32::MAX))
+        Ok(self.syscall_subscription.available()?.try_into().unwrap_or(i32::MAX))
+    }
+
+    /// Returns ready `FdEvents` on the kernel syslog stream without consuming queued records or
+    /// errors.
+    pub fn peek_events(&self) -> FdEvents {
+        self.syscall_subscription.peek_events()
     }
 
     pub fn size_buffer(&self) -> Result<i32, Errno> {
@@ -258,152 +258,350 @@ impl SyslogRecord {
     }
 }
 
+#[derive(Debug, Default)]
+struct SubscriptionState {
+    /// Single-slot buffer for the next live record or terminal stream error.
+    live: Option<Result<SyslogRecord, Errno>>,
+    /// True once the active listener stream has terminated cleanly or after a terminal error.
+    stream_closed: bool,
+    /// Monotonic generation bumped on drop (or replacement) to fence stale listeners.
+    generation: u64,
+    /// Waker for a listener task paused on backpressure while `live` is occupied.
+    producer_waker: Option<Waker>,
+    /// Waiters registered via `wait()` / `poll()` / `epoll()`.
+    waiters: WaitQueue,
+    /// Cancellation handle for the active async listener task.
+    abort_handle: Option<AbortHandle>,
+}
+
+impl SubscriptionState {
+    /// Bumps generation to fence any in-flight listener and detaches active stream resources so
+    /// the caller can abort and drop them outside `SyslogSubscriptionLock`.
+    fn detach(
+        &mut self,
+    ) -> (Option<AbortHandle>, Option<Waker>, Option<Result<SyslogRecord, Errno>>) {
+        self.generation = self.generation.wrapping_add(1);
+        (self.abort_handle.take(), self.producer_waker.take(), self.live.take())
+    }
+}
+
 #[derive(Debug)]
 pub struct LogSubscription {
-    pending: Option<SyslogRecord>,
-    receiver: mpsc::Receiver<Result<SyslogRecord, Errno>>,
-    waiters: Arc<WaitQueue>,
+    state: Arc<LockDepMutex<SubscriptionState, SyslogSubscriptionLock>>,
+}
+
+impl Drop for LogSubscription {
+    fn drop(&mut self) {
+        let (abort_handle, producer_waker, live) = self.state.lock().detach();
+        if let Some(handle) = abort_handle {
+            handle.abort();
+        }
+        drop(producer_waker);
+        drop(live);
+    }
 }
 
 impl LogSubscription {
     pub fn wait(&self, waiter: &Waiter, events: FdEvents, handler: EventHandler) -> WaitCanceler {
-        self.waiters.wait_async_fd_events(waiter, events, handler)
+        self.state.lock().waiters.wait_async_fd_events(waiter, events, handler)
     }
 
-    pub fn available(&mut self) -> Result<usize, Errno> {
-        if let Some(record) = &self.pending {
-            return Ok(record.syslog_line_len());
-        }
-        match self.try_next() {
-            Err(err) if err == EAGAIN => Ok(0),
-            Err(err) => Err(err),
-            Ok(Some(record)) => {
-                let size = record.syslog_line_len();
-                self.pending.replace(record);
-                return Ok(size);
-            }
-            Ok(None) => Ok(0),
+    pub fn available(&self) -> Result<usize, Errno> {
+        let guard = self.state.lock();
+        match &guard.live {
+            Some(Ok(record)) => Ok(record.syslog_line_len()),
+            Some(Err(err)) => Err(err.clone()),
+            None => Ok(0),
         }
     }
 
-    fn snapshot(kernel: &Kernel) -> Result<LogIterator, Errno> {
-        LogIterator::new(&kernel.syslog, fdiagnostics::StreamMode::Snapshot)
+    /// Returns currently ready `FdEvents` without consuming queued records or errors.
+    pub fn peek_events(&self) -> FdEvents {
+        let guard = self.state.lock();
+        if guard.live.is_some() { FdEvents::POLLIN } else { FdEvents::empty() }
     }
 
     fn subscribe(kernel: &Kernel) -> Result<Self, Errno> {
-        Self::new_listening(kernel, fdiagnostics::StreamMode::Subscribe)
+        let accessor = kernel.syslog.connect_archive_accessor()?;
+        let channel = open_subscribe_iterator_on(
+            &accessor,
+            zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT),
+        )?;
+        Ok(Self::from_channel(kernel, channel))
     }
 
-    fn snapshot_then_subscribe(kernel: &Kernel) -> Result<Self, Errno> {
-        Self::new_listening(kernel, fdiagnostics::StreamMode::SnapshotThenSubscribe)
+    fn new_async_snapshot_then_subscribe(kernel: &Kernel) -> Result<Self, Errno> {
+        let accessor = kernel.syslog.connect_archive_accessor()?;
+        let channel =
+            open_batch_iterator_on(&accessor, fdiagnostics::StreamMode::SnapshotThenSubscribe)?;
+        Ok(Self::from_channel(kernel, channel))
     }
 
-    fn new_listening(kernel: &Kernel, mode: fdiagnostics::StreamMode) -> Result<Self, Errno> {
-        let iterator = LogIterator::new(&kernel.syslog, mode)?;
-        let (snd, receiver) = mpsc::sync_channel(1);
-        let waiters = Arc::new(WaitQueue::default());
-        let waiters_clone = waiters.clone();
-        let closure = move |_: &CurrentTask| {
-            scopeguard::defer! {
-                waiters_clone.notify_fd_events(FdEvents::POLLHUP);
-            };
-            for log in iterator {
-                let send_result = {
-                    let _waiting_guard = ThreadLockupDetector::pause_tracking();
-                    snd.send(log)
+    fn from_channel(kernel: &Kernel, channel: zx::Channel) -> Self {
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        let generation = 0;
+        let state = Arc::new(LockDepMutex::new(SubscriptionState {
+            generation,
+            abort_handle: Some(abort_handle),
+            ..SubscriptionState::default()
+        }));
+        Self::spawn_listener(kernel, channel, state.clone(), generation, abort_registration);
+        Self { state }
+    }
+
+    async fn run_subscription_listener(
+        iterator: fdiagnostics::BatchIteratorProxy,
+        mut decoder: LogBatchDecoder,
+        state: Arc<LockDepMutex<SubscriptionState, SyslogSubscriptionLock>>,
+        generation: u64,
+    ) {
+        while let Some(log) = decoder.next_async(&iterator).await {
+            let is_terminal = decoder.is_closed();
+            let mut pending = Some(log);
+            let pushed = futures::future::poll_fn(|cx| {
+                let mut guard = state.lock();
+                if guard.generation != generation {
+                    return Poll::Ready(false);
+                }
+                if guard.live.is_some() {
+                    guard.producer_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                guard.live = pending.take();
+                if is_terminal {
+                    guard.stream_closed = true;
+                    guard.abort_handle = None;
+                    guard.waiters.notify_fd_events(FdEvents::POLLIN | FdEvents::POLLHUP);
+                } else {
+                    guard.waiters.notify_fd_events(FdEvents::POLLIN);
+                }
+                Poll::Ready(true)
+            })
+            .await;
+            if !pushed || is_terminal {
+                return;
+            }
+        }
+        let mut guard = state.lock();
+        if guard.generation == generation {
+            guard.stream_closed = true;
+            guard.waiters.notify_fd_events(FdEvents::POLLHUP);
+            guard.abort_handle = None;
+        }
+    }
+
+    fn spawn_listener(
+        kernel: &Kernel,
+        channel: zx::Channel,
+        state: Arc<LockDepMutex<SubscriptionState, SyslogSubscriptionLock>>,
+        generation: u64,
+        abort_registration: AbortRegistration,
+    ) {
+        let timeline_state = kernel.syslog.state.clone();
+        kernel.kthreads.spawn_future(
+            move || async move {
+                let listener = async move {
+                    let iterator = fdiagnostics::BatchIteratorProxy::new(
+                        fidl::AsyncChannel::from_channel(channel),
+                    );
+                    let decoder =
+                        LogBatchDecoder::new(timeline_state, BatchErrorPolicy::Subscription);
+                    Self::run_subscription_listener(iterator, decoder, state, generation).await;
                 };
-                if send_result.is_err() {
-                    break;
-                };
-                waiters_clone.notify_fd_events(FdEvents::POLLIN);
+                let _ = Abortable::new(listener, abort_registration).await;
+            },
+            "syslog-listener",
+        );
+    }
+
+    /// Returns the next live log record, `Ok(None)` at clean EOF, `Err(EAGAIN)` when no record is
+    /// immediately available, or a queued stream error such as `EIO`.
+    pub(crate) fn try_next(&self) -> Result<Option<SyslogRecord>, Errno> {
+        let (result, producer_waker) = {
+            let mut guard = self.state.lock();
+            if let Some(item) = guard.live.take() {
+                (item.map(Some), guard.producer_waker.take())
+            } else if guard.stream_closed {
+                (Ok(None), None)
+            } else {
+                (error!(EAGAIN), None)
             }
         };
-        let req = SpawnRequestBuilder::new()
-            .with_debug_name("syslog-listener")
-            .with_sync_closure(closure)
-            .build();
-        kernel.kthreads.spawner().spawn_from_request(req);
-
-        Ok(Self { receiver, waiters, pending: Default::default() })
-    }
-
-    pub(crate) fn try_next(&mut self) -> Result<Option<SyslogRecord>, Errno> {
-        if let Some(value) = self.pending.take() {
-            return Ok(Some(value));
+        if let Some(waker) = producer_waker {
+            waker.wake();
         }
-        match self.receiver.try_recv() {
-            // We got the next log.
-            Ok(Ok(log)) => Ok(Some(log)),
-            // An error happened attempting to get the next log.
-            Ok(Err(err)) => Err(err),
-            // The channel was closed and there's no more messages in the queue.
-            Err(mpsc::TryRecvError::Disconnected) => Ok(None),
-            // No messages available but the channel hasn't closed.
-            Err(mpsc::TryRecvError::Empty) => error!(EAGAIN),
-        }
+        result
     }
 }
 
-struct LogIterator {
-    iterator: fdiagnostics::BatchIteratorSynchronousProxy,
+fn open_batch_iterator_on(
+    accessor: &fdiagnostics::ArchiveAccessorSynchronousProxy,
+    stream_mode: fdiagnostics::StreamMode,
+) -> Result<zx::Channel, Errno> {
+    let stream_parameters = fdiagnostics::StreamParameters {
+        stream_mode: Some(stream_mode),
+        data_type: Some(fdiagnostics::DataType::Logs),
+        format: Some(fdiagnostics::Format::Fxt),
+        client_selector_configuration: Some(fdiagnostics::ClientSelectorConfiguration::SelectAll(
+            true,
+        )),
+        ..fdiagnostics::StreamParameters::default()
+    };
+    let (client_end, server_end) =
+        fidl::endpoints::create_endpoints::<fdiagnostics::BatchIteratorMarker>();
+    accessor
+        .stream_diagnostics(&stream_parameters, server_end)
+        .map_err(|err| errno!(EIO, format!("ArchiveAccessor/StreamDiagnostics failed: {err}")))?;
+    Ok(client_end.into_channel())
+}
+
+fn open_subscribe_iterator_on(
+    accessor: &fdiagnostics::ArchiveAccessorSynchronousProxy,
+    deadline: zx::MonotonicInstant,
+) -> Result<zx::Channel, Errno> {
+    let channel = open_batch_iterator_on(accessor, fdiagnostics::StreamMode::Subscribe)?;
+    let iterator = fdiagnostics::BatchIteratorSynchronousProxy::new(channel);
+    // Runs on the caller's synchronous Linux syscall thread (`lseek`), so enforce a finite
+    // deadline rather than `INFINITE`.
+    let () = iterator.wait_for_ready(deadline).map_err(|err| {
+        errno!(EIO, format!("Failed to wait for BatchIterator being ready: {err}"))
+    })?;
+    Ok(iterator.into_channel())
+}
+
+#[derive(Clone, Copy)]
+enum BatchErrorPolicy {
+    Snapshot,
+    Subscription,
+}
+
+struct LogBatchDecoder {
     pending_formatted_contents: VecDeque<fdiagnostics::FormattedContent>,
     vmo_buf: Vec<u8>,
     vmo_offset: usize,
     vmo_len: usize,
     state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
     tags: std::collections::HashMap<u64, String>,
+    policy: BatchErrorPolicy,
+    closed: bool,
+    consecutive_reader_errors: usize,
 }
 
-impl LogIterator {
-    fn new(syslog: &Syslog, mode: fdiagnostics::StreamMode) -> Result<Self, Errno> {
-        let accessor = syslog.connect_archive_accessor()?;
-        let is_subscribe = matches!(mode, fdiagnostics::StreamMode::Subscribe);
-        let stream_parameters = fdiagnostics::StreamParameters {
-            stream_mode: Some(mode),
-            data_type: Some(fdiagnostics::DataType::Logs),
-            format: Some(fdiagnostics::Format::Fxt),
-            client_selector_configuration: Some(
-                fdiagnostics::ClientSelectorConfiguration::SelectAll(true),
-            ),
-            ..fdiagnostics::StreamParameters::default()
-        };
-        let (client_end, server_end) =
-            fidl::endpoints::create_endpoints::<fdiagnostics::BatchIteratorMarker>();
-        accessor.stream_diagnostics(&stream_parameters, server_end).map_err(|err| {
-            errno!(EIO, format!("ArchiveAccessor/StreamDiagnostics failed: {err}"))
-        })?;
-        let iterator = fdiagnostics::BatchIteratorSynchronousProxy::new(client_end.into_channel());
-        if is_subscribe {
-            let () = iterator.wait_for_ready(zx::MonotonicInstant::INFINITE).map_err(|err| {
-                errno!(EIO, format!("Failed to wait for BatchIterator being ready: {err}"))
-            })?;
-        }
-        Ok(Self {
-            iterator,
+impl LogBatchDecoder {
+    fn new(
+        state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
+        policy: BatchErrorPolicy,
+    ) -> Self {
+        Self {
             pending_formatted_contents: VecDeque::new(),
             vmo_buf: Vec::new(),
             vmo_offset: 0,
             vmo_len: 0,
-            state: syslog.state.clone(),
+            state,
             tags: std::collections::HashMap::new(),
-        })
+            policy,
+            closed: false,
+            consecutive_reader_errors: 0,
+        }
     }
 
-    fn get_next(&mut self) -> Result<Option<SyslogRecord>, Errno> {
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.pending_formatted_contents.clear();
+        self.vmo_buf = Vec::new();
+        self.vmo_offset = 0;
+        self.vmo_len = 0;
+    }
+
+    fn push_batch(&mut self, batch: Vec<fdiagnostics::FormattedContent>) {
+        if !self.closed {
+            self.pending_formatted_contents.extend(batch);
+        }
+    }
+
+    /// Releases oversized scratch buffers once no unread bytes or pending VMOs remain so
+    /// long-lived listeners do not retain peak-sized allocations while parked on backpressure.
+    fn release_oversized_vmo_buf(&mut self) {
+        if self.vmo_offset >= self.vmo_len
+            && self.pending_formatted_contents.is_empty()
+            && self.vmo_buf.capacity() > MAX_RETAINED_VMO_BUF_CAPACITY
+        {
+            self.vmo_buf = Vec::new();
+            self.vmo_offset = 0;
+            self.vmo_len = 0;
+        }
+    }
+
+    fn handle_batch_result(
+        &mut self,
+        result: Result<
+            Result<Vec<fdiagnostics::FormattedContent>, fdiagnostics::ReaderError>,
+            fidl::Error,
+        >,
+    ) -> ControlFlow<Option<Errno>> {
+        if self.closed {
+            return ControlFlow::Break(None);
+        }
+        match result {
+            Ok(Ok(batch)) if batch.is_empty() => {
+                self.close();
+                ControlFlow::Break(None)
+            }
+            Ok(Ok(batch)) => {
+                self.consecutive_reader_errors = 0;
+                self.push_batch(batch);
+                ControlFlow::Continue(())
+            }
+            // Per `fuchsia.diagnostics/BatchIterator.GetNext`, `ReaderError` drops only the failed
+            // batch while subsequent calls continue yielding remaining batches. Bound consecutive
+            // retries so a misbehaving server cannot spin indefinitely.
+            Ok(Err(err)) => {
+                self.consecutive_reader_errors += 1;
+                if self.consecutive_reader_errors >= MAX_CONSECUTIVE_READER_ERRORS {
+                    self.close();
+                    ControlFlow::Break(Some(errno!(
+                        EIO,
+                        format!("BatchIterator GetNext failed with ReaderError: {err:?}")
+                    )))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            // Subscription streams end cleanly when Archivist closes the channel without an error
+            // epitaph; snapshot streams require an empty batch for clean EOF.
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::PeerClosed | fidl::Epitaph::Explicit(Ok(())),
+                ..
+            }) if matches!(self.policy, BatchErrorPolicy::Subscription) => {
+                self.close();
+                ControlFlow::Break(None)
+            }
+            Err(err) => {
+                self.close();
+                ControlFlow::Break(Some(errno!(
+                    EIO,
+                    format!("BatchIterator GetNext failed: {err}")
+                )))
+            }
+        }
+    }
+
+    fn next_record(&mut self) -> Option<SyslogRecord> {
+        if self.closed {
+            return None;
+        }
         loop {
             // Process remaining FXT records in the current VMO buffer.
             while self.vmo_offset < self.vmo_len {
                 let current_slice = &self.vmo_buf[self.vmo_offset..self.vmo_len];
-                if current_slice.len() < FXT_HEADER_SIZE {
+                let Ok((header, after_header)) = Header::read_from_prefix(current_slice) else {
                     self.vmo_offset = self.vmo_len;
                     break;
-                }
-
-                let (header, after_header) =
-                    Header::read_from_prefix(current_slice).map_err(|_| {
-                        self.vmo_offset = self.vmo_len;
-                        errno!(EIO, "Invalid FXT header")
-                    })?;
+                };
 
                 let record_size_words = header.size_words() as usize;
                 let record_len = record_size_words * 8;
@@ -424,28 +622,30 @@ impl LogIterator {
                 let actual_tag = (tag & !LOG_CONTROL_BIT) as u64;
 
                 let (timestamp_raw, _) = i64::read_from_prefix(after_header)
-                    .map_err(|_| errno!(EIO, "Invalid FXT timestamp"))?;
+                    .expect("record_len >= 16 guarantees 8-byte timestamp");
                 let timestamp = zx::BootInstant::from_nanos(timestamp_raw);
 
                 let arguments_buffer = &record_bytes[16..];
 
                 if is_manifest {
-                    let mut moniker_str = None;
+                    let mut moniker = None;
                     let mut args_slice = arguments_buffer;
                     while !args_slice.is_empty() {
-                        let (arg, rem) =
+                        let Ok((arg, rem)) =
                             diagnostics_log_encoding::parse::parse_argument(args_slice)
-                                .map_err(|_| errno!(EIO, "Error parsing FXT argument"))?;
+                        else {
+                            moniker = None;
+                            break;
+                        };
                         args_slice = rem;
-                        if arg.name() == MONIKER {
-                            if let Value::Text(t) = arg.value() {
-                                moniker_str = Some(t.into_owned());
-                            }
+                        if let Argument::Other { name, value: Value::Text(t) } = arg
+                            && name == MONIKER
+                        {
+                            moniker = Some(t);
                         }
                     }
-                    if let Some(m) = moniker_str {
-                        let comp_name = moniker_to_component_name(&m);
-                        self.tags.insert(actual_tag, comp_name);
+                    if let Some(m) = moniker {
+                        self.tags.insert(actual_tag, moniker_to_component_name(&m));
                     }
                     continue;
                 }
@@ -460,55 +660,90 @@ impl LogIterator {
                     arguments_buffer,
                     &self.state,
                 ) {
-                    return Ok(Some(record));
+                    self.release_oversized_vmo_buf();
+                    return Some(record);
                 }
             }
 
             // Need more data from pending VMO batch contents.
-            if let Some(formatted_content) = self.pending_formatted_contents.pop_front() {
-                match formatted_content {
-                    fdiagnostics::FormattedContent::Fxt(data) => {
-                        let content_size = data
-                            .get_content_size()
-                            .map_err(|a| errno!(EIO, format!("Error {a} getting VMO size")))?
-                            as usize;
-                        if self.vmo_buf.len() < content_size {
-                            self.vmo_buf.resize(content_size, 0);
-                        }
-                        data.read(&mut self.vmo_buf[..content_size], 0).map_err(|err| {
-                            errno!(EIO, format!("failed to read logs vmo: {err}"))
-                        })?;
-                        self.vmo_offset = 0;
-                        self.vmo_len = content_size;
-                        continue;
-                    }
-                    format => {
-                        unreachable!("we only request and expect FXT format. Got: {format:?}")
-                    }
-                }
-            }
-
-            // Fetch next batch from BatchIterator.
-            let next_batch = {
-                let _waiting_guard = ThreadLockupDetector::pause_tracking();
-                self.iterator
-                    .get_next(zx::MonotonicInstant::INFINITE)
-                    .map_err(|_| errno!(ENOENT))?
-                    .map_err(|_| errno!(ENOENT))?
+            let Some(formatted_content) = self.pending_formatted_contents.pop_front() else {
+                self.release_oversized_vmo_buf();
+                return None;
             };
-            if next_batch.is_empty() {
-                return Ok(None);
+            if let fdiagnostics::FormattedContent::Fxt(data) = formatted_content {
+                let Ok(content_size) = data.get_content_size().map(|size| size as usize) else {
+                    continue;
+                };
+                if self.vmo_buf.len() < content_size {
+                    self.vmo_buf.resize(content_size, 0);
+                }
+                if data.read(&mut self.vmo_buf[..content_size], 0).is_err() {
+                    continue;
+                }
+                self.vmo_offset = 0;
+                self.vmo_len = content_size;
             }
-            self.pending_formatted_contents = VecDeque::from(next_batch);
         }
+    }
+
+    async fn next_async(
+        &mut self,
+        iterator: &fdiagnostics::BatchIteratorProxy,
+    ) -> Option<Result<SyslogRecord, Errno>> {
+        if self.is_closed() {
+            return None;
+        }
+        loop {
+            if let Some(record) = self.next_record() {
+                return Some(Ok(record));
+            }
+            let result = iterator.get_next().await;
+            if let ControlFlow::Break(err) = self.handle_batch_result(result) {
+                return err.map(Err);
+            }
+        }
+    }
+}
+
+/// Synchronous `StreamMode::Snapshot` iterator enforcing a finite overall deadline.
+struct LogIterator {
+    iterator: fdiagnostics::BatchIteratorSynchronousProxy,
+    decoder: LogBatchDecoder,
+    deadline: zx::MonotonicInstant,
+}
+
+impl LogIterator {
+    fn new(syslog: &Syslog, deadline: zx::MonotonicInstant) -> Result<Self, Errno> {
+        let accessor = syslog.connect_archive_accessor()?;
+        let channel = open_batch_iterator_on(&accessor, fdiagnostics::StreamMode::Snapshot)?;
+        Ok(Self {
+            iterator: fdiagnostics::BatchIteratorSynchronousProxy::new(channel),
+            decoder: LogBatchDecoder::new(syslog.state.clone(), BatchErrorPolicy::Snapshot),
+            deadline,
+        })
     }
 }
 
 impl Iterator for LogIterator {
     type Item = Result<SyslogRecord, Errno>;
 
-    fn next(&mut self) -> Option<Result<SyslogRecord, Errno>> {
-        self.get_next().transpose()
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.decoder.is_closed() {
+            return None;
+        }
+        loop {
+            if let Some(record) = self.decoder.next_record() {
+                return Some(Ok(record));
+            }
+            if zx::MonotonicInstant::get() >= self.deadline {
+                self.decoder.close();
+                return Some(error!(EIO, "BatchIterator GetNext timed out"));
+            }
+            let result = self.iterator.get_next(self.deadline);
+            if let ControlFlow::Break(err) = self.decoder.handle_batch_result(result) {
+                return err.map(Err);
+            }
+        }
     }
 }
 
@@ -797,6 +1032,7 @@ pub(crate) mod test_support {
         snapshot_batches: Vec<MockSnapshotBatch>,
         live_senders: Vec<futures_mpsc::UnboundedSender<MockFxtRecord>>,
         closed: bool,
+        stream_modes: Vec<fdiagnostics::StreamMode>,
         stream_handlers: VecDeque<(fdiagnostics::StreamMode, StreamHandler)>,
     }
 
@@ -805,6 +1041,18 @@ pub(crate) mod test_support {
             .chunks(fdiagnostics::MAXIMUM_ENTRIES_PER_BATCH as usize)
             .map(|chunk| MockSnapshotBatch::Records(chunk.to_vec()))
             .collect()
+    }
+
+    pub(crate) async fn handle_wait_for_ready(
+        batch_stream: &mut fdiagnostics::BatchIteratorRequestStream,
+    ) -> bool {
+        let Some(Ok(fdiagnostics::BatchIteratorRequest::WaitForReady { responder })) =
+            batch_stream.next().await
+        else {
+            return false;
+        };
+        let _ = responder.send();
+        true
     }
 
     async fn serve_snapshot_batches(
@@ -940,6 +1188,7 @@ pub(crate) mod test_support {
                                     let mode = stream_parameters.stream_mode.expect("stream_mode");
                                     let intercepted = {
                                         let mut guard = state.lock();
+                                        guard.stream_modes.push(mode);
                                         guard
                                             .stream_handlers
                                             .iter()
@@ -963,6 +1212,21 @@ pub(crate) mod test_support {
             });
             *syslog.test_accessor_sender.lock() = Some(conn_tx);
             Self { state, shutdown: Some(shutdown_tx), server_thread: Some(server_thread) }
+        }
+
+        pub(crate) fn push_live(&self, record: MockFxtRecord) {
+            let mut guard = self.state.lock();
+            guard.live_senders.retain(|tx| tx.unbounded_send(record.clone()).is_ok());
+        }
+
+        pub(crate) fn close_live(&self) {
+            let mut guard = self.state.lock();
+            guard.closed = true;
+            guard.live_senders.clear();
+        }
+
+        pub(crate) fn stream_modes(&self) -> Vec<fdiagnostics::StreamMode> {
+            self.state.lock().stream_modes.clone()
         }
 
         /// Intercepts the next `StreamDiagnostics` request for `mode` with a custom handler.
@@ -1001,12 +1265,23 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{
         MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, encode_fxt_record,
+        fxt_bytes_to_content, handle_wait_for_ready,
     };
     use super::*;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::buffers::VecOutputBuffer;
     use diagnostics_log_encoding::Record;
+    use fidl::endpoints::{ControlHandle as _, RequestStream as _};
     use futures::StreamExt as _;
+
+    fn wait_for_condition(timeout: std::time::Duration, mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for test condition");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn test_result_buffer() {
@@ -1243,22 +1518,247 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_mock_archive_accessor_serves_snapshot_and_intercepts() {
-        spawn_kernel_and_run(async |current_task| {
-            let mock = MockArchiveAccessor::install(
-                &current_task.kernel().syslog,
-                vec![MockFxtRecord::plain("snap_1")],
+    fn test_log_batch_decoder_handle_batch_result_policies() {
+        let new_decoder = |policy| {
+            LogBatchDecoder::new(Arc::new(LockDepMutex::new(TimelineEstimator::default())), policy)
+        };
+        let both_policies = [BatchErrorPolicy::Snapshot, BatchErrorPolicy::Subscription];
+
+        // Empty batch marks closed, clears queued contents, and yields clean EOF under both
+        // policies. Subsequent batches or errors are ignored once closed.
+        for policy in both_policies {
+            let mut dec = new_decoder(policy);
+            dec.push_batch(vec![MockFxtRecord::plain("queued").encode_fxt_vmo()]);
+            assert_eq!(dec.handle_batch_result(Ok(Ok(Vec::new()))), ControlFlow::Break(None));
+            assert!(dec.is_closed());
+            assert_eq!(dec.next_record(), None);
+            assert_eq!(
+                dec.handle_batch_result(Ok(Ok(vec![
+                    MockFxtRecord::plain("late").encode_fxt_vmo()
+                ]))),
+                ControlFlow::Break(None)
             );
+            assert_eq!(dec.next_record(), None);
+        }
+
+        // Consecutive `ReaderError`s retry up to `MAX_CONSECUTIVE_READER_ERRORS` then fail `EIO`.
+        // A non-empty batch resets the consecutive error counter.
+        for policy in both_policies {
+            let mut dec = new_decoder(policy);
+            for _ in 0..MAX_CONSECUTIVE_READER_ERRORS - 1 {
+                assert_eq!(
+                    dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                    ControlFlow::Continue(())
+                );
+                assert!(!dec.is_closed());
+            }
+            assert_eq!(
+                dec.handle_batch_result(Ok(Ok(vec![MockFxtRecord::plain("ok").encode_fxt_vmo()]))),
+                ControlFlow::Continue(())
+            );
+            assert!(!dec.is_closed());
+            assert!(dec.next_record().is_some());
+            for _ in 0..MAX_CONSECUTIVE_READER_ERRORS - 1 {
+                assert_eq!(
+                    dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                    ControlFlow::Continue(())
+                );
+                assert!(!dec.is_closed());
+            }
+            assert_eq!(
+                dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+        }
+
+        // Clean channel close (`PeerClosed` and `Explicit(Ok(()))`) is EOF on Subscription, `EIO`
+        // on Snapshot.
+        for epitaph in [fidl::Epitaph::PeerClosed, fidl::Epitaph::Explicit(Ok(()))] {
+            let err =
+                || fidl::Error::ClientChannelClosed { protocol_name: "BatchIterator", epitaph };
+            let mut sub_dec = new_decoder(BatchErrorPolicy::Subscription);
+            assert_eq!(sub_dec.handle_batch_result(Err(err())), ControlFlow::Break(None));
+            assert!(sub_dec.is_closed());
+
+            let mut snap_dec = new_decoder(BatchErrorPolicy::Snapshot);
+            assert_eq!(
+                snap_dec.handle_batch_result(Err(err())),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(snap_dec.is_closed());
+        }
+
+        // Explicit error epitaphs and non-closed FIDL transport errors report `EIO` under both.
+        for policy in both_policies {
+            let epitaph_err = fidl::Error::ClientChannelClosed {
+                protocol_name: "BatchIterator",
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INVALID_ARGS)),
+            };
+            let mut dec = new_decoder(policy);
+            assert_eq!(
+                dec.handle_batch_result(Err(epitaph_err)),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+
+            let mut dec = new_decoder(policy);
+            assert_eq!(
+                dec.handle_batch_result(Err(fidl::Error::InvalidHeader)),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_log_batch_decoder_skips_bad_contents() {
+        let state = Arc::new(LockDepMutex::new(TimelineEstimator::default()));
+        let mut decoder = LogBatchDecoder::new(state, BatchErrorPolicy::Subscription);
+
+        // Non-FXT content, VMO handles without READ/GET_PROPERTY rights, truncated/non-log FXT
+        // framing, and malformed manifest/log arguments are skipped without losing valid records.
+        let non_fxt = fdiagnostics::FormattedContent::Cbor(zx::Vmo::create(0).expect("cbor vmo"));
+        let raw_vmo = zx::Vmo::create(16).expect("raw vmo");
+        raw_vmo.set_content_size(&16).expect("content size");
+        let no_prop_vmo = raw_vmo.duplicate_handle(zx::Rights::NONE).expect("no prop vmo");
+        let no_read_vmo = raw_vmo.duplicate_handle(zx::Rights::GET_PROPERTY).expect("no read vmo");
+        let valid_fxt = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::message("valid")],
+        });
+        let mut malformed_fxt = valid_fxt.clone();
+        malformed_fxt[16..].fill(0xff);
+
+        let mut short_len_header = Header(0);
+        short_len_header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        short_len_header.set_size_words(1);
+        let truncated_fxt = &valid_fxt[..valid_fxt.len() - 8];
+
+        let mut non_log_header = Header(0);
+        non_log_header.set_type(0);
+        non_log_header.set_size_words(2);
+        let non_log_then_valid = [non_log_header.as_bytes(), &[0u8; 8], &valid_fxt].concat();
+
+        // Include a valid `MONIKER` argument before malformed trailing bytes so manifest parsing
+        // discards the partial moniker instead of caching it for tag 7.
+        let moniker_record = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::other(MONIKER, "bad_comp")],
+        });
+        let bad_manifest_args = [&moniker_record[16..], &[0xffu8; 8]].concat();
+        let mut bad_manifest_header = Header(0);
+        bad_manifest_header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        bad_manifest_header.set_size_words(((16 + bad_manifest_args.len()) / 8) as u16);
+        bad_manifest_header.set_tag(LOG_CONTROL_BIT | 7);
+        let mut tagged_valid_fxt = valid_fxt.clone();
+        let mut tagged_header = Header::read_from_prefix(&tagged_valid_fxt).unwrap().0;
+        tagged_header.set_tag(7);
+        tagged_valid_fxt[..8].copy_from_slice(tagged_header.as_bytes());
+        let bad_manifest_then_valid =
+            [bad_manifest_header.as_bytes(), &[0u8; 8], &bad_manifest_args, &tagged_valid_fxt]
+                .concat();
+
+        decoder.push_batch(vec![
+            non_fxt,
+            fdiagnostics::FormattedContent::Fxt(no_prop_vmo),
+            fdiagnostics::FormattedContent::Fxt(no_read_vmo),
+            fxt_bytes_to_content(&[0u8; 4]),
+            fxt_bytes_to_content(&malformed_fxt),
+            fxt_bytes_to_content(short_len_header.as_bytes()),
+            fxt_bytes_to_content(truncated_fxt),
+            fxt_bytes_to_content(&non_log_then_valid),
+            fxt_bytes_to_content(&bad_manifest_then_valid),
+        ]);
+        assert!(decoder.next_record().expect("record after non-log").message.ends_with(b"valid"));
+        let after_bad_manifest = decoder.next_record().expect("record after bad manifest");
+        assert!(after_bad_manifest.message.ends_with(b"valid"));
+        assert!(
+            after_bad_manifest.message.starts_with(b"unknown"),
+            "expected unknown component name, got {:?}",
+            String::from_utf8_lossy(&after_bad_manifest.message)
+        );
+        assert_eq!(decoder.next_record(), None);
+    }
+
+    #[::fuchsia::test]
+    fn test_log_batch_decoder_releases_oversized_vmo_buf() {
+        let state = Arc::new(LockDepMutex::new(TimelineEstimator::default()));
+        let mut decoder = LogBatchDecoder::new(state, BatchErrorPolicy::Subscription);
+
+        // Buffers at or below `MAX_RETAINED_VMO_BUF_CAPACITY` are retained for reuse.
+        decoder.push_batch(vec![MockFxtRecord::plain("small").encode_fxt_vmo()]);
+        assert!(decoder.next_record().expect("small record").message.ends_with(b"small"));
+        assert!(decoder.vmo_buf.capacity() > 0);
+        assert!(decoder.vmo_buf.capacity() <= MAX_RETAINED_VMO_BUF_CAPACITY);
+
+        // Oversized (> 64 KiB) VMO scratch buffers are released immediately when the final record
+        // in the batch is returned rather than staying pinned while blocked on backpressure.
+        let chunk = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::message(&"x".repeat(4000))],
+        });
+        let count = (MAX_RETAINED_VMO_BUF_CAPACITY / chunk.len()) + 1;
+        let oversized_vmo = chunk.repeat(count);
+        assert!(oversized_vmo.len() > MAX_RETAINED_VMO_BUF_CAPACITY);
+
+        decoder.push_batch(vec![fxt_bytes_to_content(&oversized_vmo)]);
+        for _ in 0..count - 1 {
+            assert!(decoder.next_record().is_some());
+            assert!(decoder.vmo_buf.capacity() > MAX_RETAINED_VMO_BUF_CAPACITY);
+        }
+        assert!(decoder.next_record().is_some());
+        assert_eq!(decoder.vmo_buf.capacity(), 0);
+        assert_eq!(decoder.next_record(), None);
+    }
+
+    #[::fuchsia::test]
+    async fn test_log_iterator_and_subscription_skip_reader_error() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install_batches(
+                &current_task.kernel().syslog,
+                vec![
+                    MockSnapshotBatch::Records(vec![MockFxtRecord::plain("snap_1")]),
+                    MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io),
+                    MockSnapshotBatch::Records(vec![MockFxtRecord::plain("snap_2")]),
+                ],
+            );
+
             current_task.kernel().syslog.init(current_task.kernel()).expect("Syslog::init");
             let granted = current_task
                 .kernel()
                 .syslog
                 .access(&current_task, SyslogAccess::Syscall(SyslogAction::ReadAll))
                 .expect("ReadAll access");
-
             let mut out = VecOutputBuffer::new(4096);
             assert!(granted.read_all(current_task.kernel(), &mut out).expect("read_all") > 0);
-            assert!(String::from_utf8_lossy(out.data()).contains("snap_1\n"));
+            let output = String::from_utf8_lossy(out.data());
+            assert!(output.contains("snap_1\n"), "missing snap_1 in {output:?}");
+            assert!(output.contains("snap_2\n"), "missing snap_2 in {output:?}");
+
+            for expected in ["snap_1\n", "snap_2\n"] {
+                let mut line_out = VecOutputBuffer::new(4096);
+                assert!(
+                    granted.blocking_read(&current_task, &mut line_out).expect("blocking_read") > 0
+                );
+                let line = String::from_utf8_lossy(line_out.data());
+                assert!(line.ends_with(expected), "expected {expected:?} suffix in {line:?}");
+            }
+
+            // Premature channel closure (both immediate and mid-stream without the terminating
+            // empty batch) fails `SYSLOG_ACTION_READ_ALL` with `EIO` and leaves `out` empty.
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, |server_end| {
+                async move {
+                    drop(server_end);
+                }
+                .boxed()
+            });
+            let mut closed_out = VecOutputBuffer::new(4096);
+            assert_eq!(granted.read_all(current_task.kernel(), &mut closed_out), error!(EIO));
+            assert!(closed_out.data().is_empty());
 
             mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, |server_end| {
                 async move {
@@ -1267,30 +1767,352 @@ mod tests {
                         stream.next().await
                     {
                         let _ = responder
-                            .send(Ok(vec![MockFxtRecord::plain("intercepted").encode_fxt_vmo()]));
+                            .send(Ok(vec![MockFxtRecord::plain("snap_1").encode_fxt_vmo()]));
+                    }
+                    // Wait for the client's next `GetNext` (or close) before dropping so the first
+                    // batch has been consumed when the channel closes without an empty batch.
+                    let _ = stream.next().await;
+                }
+                .boxed()
+            });
+            let mut truncated_out = VecOutputBuffer::new(4096);
+            assert_eq!(granted.read_all(current_task.kernel(), &mut truncated_out), error!(EIO));
+            assert!(truncated_out.data().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_log_subscription_clean_close_returns_eof() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock =
+                MockArchiveAccessor::install_batches(&current_task.kernel().syslog, Vec::new());
+
+            let sub = LogSubscription::subscribe(current_task.kernel())
+                .expect("LogSubscription::subscribe");
+            let in_waiter = Waiter::new();
+            let _in_canceler = sub.wait(&in_waiter, FdEvents::POLLIN, EventHandler::None);
+            let hup_waiter = Waiter::new();
+            let _hup_canceler = sub.wait(&hup_waiter, FdEvents::POLLHUP, EventHandler::None);
+
+            mock.push_live(MockFxtRecord::plain("live_before_close"));
+            assert_eq!(
+                in_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            assert_eq!(sub.peek_events(), FdEvents::POLLIN);
+            let record = sub.try_next().expect("live ok").expect("live record");
+            assert!(record.message.ends_with(b"live_before_close"));
+            assert_eq!(sub.try_next(), error!(EAGAIN));
+
+            mock.close_live();
+            assert_eq!(
+                hup_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            assert_eq!(sub.peek_events(), FdEvents::empty());
+            assert_eq!(sub.try_next(), Ok(None));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_log_subscription_error_epitaph_returns_single_shot_eio() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock =
+                MockArchiveAccessor::install_batches(&current_task.kernel().syslog, Vec::new());
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                |server_end| {
+                    async move {
+                        let _ = release_rx.await;
+                        server_end
+                            .into_stream()
+                            .control_handle()
+                            .shutdown_with_epitaph(zx::Status::INVALID_ARGS);
+                    }
+                    .boxed()
+                },
+            );
+
+            let sub = LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
+                .expect("new_async_snapshot_then_subscribe");
+            let in_waiter = Waiter::new();
+            let _in_canceler = sub.wait(&in_waiter, FdEvents::POLLIN, EventHandler::None);
+            let hup_waiter = Waiter::new();
+            let _hup_canceler = sub.wait(&hup_waiter, FdEvents::POLLHUP, EventHandler::None);
+            let _ = release_tx.send(());
+
+            assert_eq!(
+                in_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            assert_eq!(sub.peek_events(), FdEvents::POLLIN);
+            assert_eq!(sub.available(), error!(EIO));
+            assert_eq!(sub.available(), error!(EIO));
+            assert_eq!(sub.try_next(), error!(EIO));
+            assert_eq!(
+                hup_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            assert_eq!(sub.peek_events(), FdEvents::empty());
+            assert_eq!(sub.try_next(), Ok(None));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dropped_subscription_cancels_listener() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let (get_next_tx, get_next_rx) = std::sync::mpsc::channel();
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, move |server_end| {
+                async move {
+                    let mut batch_stream = server_end.into_stream();
+                    if !handle_wait_for_ready(&mut batch_stream).await {
+                        return;
                     }
                     if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
-                        stream.next().await
+                        batch_stream.next().await
                     {
-                        let _ = responder.send(Ok(Vec::new()));
+                        let _ = get_next_tx.send(());
+                        let _ = batch_stream.control_handle().on_closed().await;
+                        drop(responder);
+                        let _ = closed_tx.send(());
                     }
                 }
                 .boxed()
             });
-            let mut intercepted_out = VecOutputBuffer::new(4096);
-            assert!(
-                granted.read_all(current_task.kernel(), &mut intercepted_out).expect("intercepted")
-                    > 0
-            );
-            assert!(String::from_utf8_lossy(intercepted_out.data()).contains("intercepted\n"));
 
-            let _err_mock = MockArchiveAccessor::install_batches(
-                &current_task.kernel().syslog,
-                vec![MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io)],
+            let sub = LogSubscription::subscribe(current_task.kernel())
+                .expect("LogSubscription::subscribe");
+            get_next_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("listener must issue live GetNext");
+            drop(sub);
+            closed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping LogSubscription must close BatchIterator channel");
+
+            // Dropping while parked on backpressure (an unread `live` record with another decoded
+            // record waiting) must also immediately close the `BatchIterator` channel.
+            let (bp_release_tx, bp_release_rx) = futures::channel::oneshot::channel::<()>();
+            let (bp_closed_tx, bp_closed_rx) = std::sync::mpsc::channel();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                move |server_end| {
+                    async move {
+                        let mut batch_stream = server_end.into_stream();
+                        if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
+                            batch_stream.next().await
+                        {
+                            let _ = bp_release_rx.await;
+                            let _ = responder.send(Ok(vec![
+                                MockFxtRecord::plain("bp_first").encode_fxt_vmo(),
+                                MockFxtRecord::plain("bp_second").encode_fxt_vmo(),
+                            ]));
+                            let _ = batch_stream.control_handle().on_closed().await;
+                            let _ = bp_closed_tx.send(());
+                        }
+                    }
+                    .boxed()
+                },
+            );
+            let bp_sub = LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
+                .expect("new_async_snapshot_then_subscribe");
+            let bp_waiter = Waiter::new();
+            let _bp_canceler = bp_sub.wait(&bp_waiter, FdEvents::POLLIN, EventHandler::None);
+            let _ = bp_release_tx.send(());
+            assert_eq!(
+                bp_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                bp_sub.state.lock().producer_waker.is_some()
+            });
+            drop(bp_sub);
+            bp_closed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping backpressured LogSubscription must close BatchIterator channel");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_granted_syslog_blocking_read_closure_and_epitaph() {
+        fn run_blocking_read(
+            kernel: &Kernel,
+            sub: &Arc<LogSubscription>,
+            trigger: impl FnOnce(),
+        ) -> Result<i32, Errno> {
+            let reader_sub = Arc::clone(sub);
+            let (join, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    let granted = GrantedSyslog { syscall_subscription: &reader_sub };
+                    let mut out = VecOutputBuffer::new(256);
+                    granted.blocking_read(worker_task, &mut out)
+                })
+                .build_with_sync_result();
+            kernel.kthreads.spawner().spawn_from_request(req);
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                !sub.state.lock().waiters.is_empty()
+            });
+            trigger();
+            let res = join().expect("reader thread");
+            assert!(sub.state.lock().waiters.is_empty());
+            res
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mock = MockArchiveAccessor::install(&kernel.syslog, Vec::new());
+
+            let close_sub =
+                Arc::new(LogSubscription::subscribe(kernel).expect("LogSubscription::subscribe"));
+            assert_eq!(run_blocking_read(kernel, &close_sub, || mock.close_live()), Ok(0));
+
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                |server_end| {
+                    async move {
+                        let _ = release_rx.await;
+                        server_end
+                            .into_stream()
+                            .control_handle()
+                            .shutdown_with_epitaph(zx::Status::INVALID_ARGS);
+                    }
+                    .boxed()
+                },
+            );
+            let err_sub = Arc::new(
+                LogSubscription::new_async_snapshot_then_subscribe(kernel)
+                    .expect("new_async_snapshot_then_subscribe"),
+            );
+            assert_eq!(
+                run_blocking_read(kernel, &err_sub, move || {
+                    let _ = release_tx.send(());
+                }),
+                error!(EIO)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_syslog_init_does_not_block_on_archivist() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                move |server_end| {
+                    async move {
+                        let mut batch_stream = server_end.into_stream();
+                        let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
+                            batch_stream.next().await
+                        else {
+                            return;
+                        };
+                        let _ = release_rx.await;
+                        let _ = responder
+                            .send(Ok(vec![MockFxtRecord::plain("pre_init_boot").encode_fxt_vmo()]));
+                        let _ = batch_stream.next().await;
+                    }
+                    .boxed()
+                },
+            );
+
+            current_task.kernel().syslog.init(current_task.kernel()).expect("Syslog::init");
+            release_tx.send(()).expect("signal init returned");
+
+            let granted = current_task
+                .kernel()
+                .syslog
+                .access(&current_task, SyslogAccess::ProcKmsg(SyslogAction::Open))
+                .expect("ProcKmsg access");
+            let mut init_out = VecOutputBuffer::new(256);
+            assert!(
+                granted.blocking_read(&current_task, &mut init_out).expect("blocking_read") > 0
             );
             assert!(
-                granted.read_all(current_task.kernel(), &mut VecOutputBuffer::new(4096)).is_err()
+                init_out.data().windows(b"pre_init_boot\n".len()).any(|w| w == b"pre_init_boot\n"),
+                "expected pre_init_boot in {:?}",
+                String::from_utf8_lossy(init_out.data())
             );
+            assert_eq!(mock.stream_modes(), vec![fdiagnostics::StreamMode::SnapshotThenSubscribe]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_archivist_sync_operations_enforce_deadlines() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let stall_stream = |server_end: fidl::endpoints::ServerEnd<
+                fdiagnostics::BatchIteratorMarker,
+            >| {
+                async move {
+                    let chan = server_end.into_channel();
+                    let _ = fuchsia_async::OnSignals::new(&chan, zx::Signals::CHANNEL_PEER_CLOSED)
+                        .await;
+                }
+                .boxed()
+            };
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, stall_stream);
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, stall_stream);
+
+            let short_timeout = zx::MonotonicDuration::from_millis(20);
+            let accessor = current_task
+                .kernel()
+                .syslog
+                .connect_archive_accessor()
+                .expect("connect mock accessor");
+            assert_eq!(
+                open_subscribe_iterator_on(&accessor, zx::MonotonicInstant::after(short_timeout))
+                    .err(),
+                Some(errno!(EIO))
+            );
+            assert!(
+                open_subscribe_iterator_on(
+                    &accessor,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                )
+                .is_ok()
+            );
+
+            let mut snap_timeout_iter = LogIterator::new(
+                &current_task.kernel().syslog,
+                zx::MonotonicInstant::after(short_timeout),
+            )
+            .expect("create stalled snapshot iterator");
+            assert_eq!(snap_timeout_iter.next(), Some(Err(errno!(EIO))));
+            assert_eq!(snap_timeout_iter.next(), None);
+
+            let mut expired_iter = LogIterator::new(
+                &current_task.kernel().syslog,
+                zx::MonotonicInstant::INFINITE_PAST,
+            )
+            .expect("create expired snapshot iterator");
+            assert_eq!(expired_iter.next(), Some(Err(errno!(EIO))));
+            assert_eq!(expired_iter.next(), None);
         })
         .await;
     }

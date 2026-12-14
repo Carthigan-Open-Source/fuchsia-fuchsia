@@ -69,6 +69,16 @@ static tee_thread_config_t tee_thread_cfg[] = {
          {0xe043cde0, 0x61d0, 0x11e5, {0x9c, 0x26, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}}  // widevine
      }}};
 
+// TAs reachable by peer drivers over fuchsia.hardware.tee/DriverService
+// (aml-securemem, amlogic_decoder).
+static constexpr fidl_metadata::tee::raw_uuid_t kDriverAllowedTrustedApps[] = {
+    {0x2c1a33c0, 0x44cc, 0x11e5, {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}},  // secmem
+    {0x526fc4fc,
+     0x7ee6,
+     0x4a12,
+     {0x96, 0xe3, 0x83, 0xda, 0x95, 0x65, 0xbc, 0xe8}},  // video_firmware
+};
+
 const std::vector<fuchsia_driver_framework::BindRule2> kRpmbRules =
     std::vector{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.rpmb.Service")};
 
@@ -81,7 +91,8 @@ const std::vector<fuchsia_driver_framework::ParentSpec2> kTeeCompositeParents = 
 zx_status_t Sherlock::TeeInit() {
   zx::result tee_metadata = fidl_metadata::tee::TeeMetadataToFidl(
       SHERLOCK_OPTEE_DEFAULT_THREAD_COUNT,
-      cpp20::span<const tee_thread_config_t>(tee_thread_cfg, std::size(tee_thread_cfg)));
+      cpp20::span<const tee_thread_config_t>(tee_thread_cfg, std::size(tee_thread_cfg)),
+      kDriverAllowedTrustedApps);
   if (!tee_metadata.is_ok()) {
     zxlogf(ERROR, "Failed to create tee metadata: %s", tee_metadata.status_string());
     return tee_metadata.status_value();
@@ -100,10 +111,9 @@ zx_status_t Sherlock::TeeInit() {
       .bti = sherlock_tee_btis,
       .smc = sherlock_tee_smcs,
       .metadata = std::move(metadata),
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
+      },
   }};
 
   fidl::Arena<> fidl_arena;

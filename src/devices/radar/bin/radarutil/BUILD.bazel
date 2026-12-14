@@ -21,6 +21,8 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "radarutil-bin",
     srcs = [
@@ -33,8 +35,10 @@ fx_cc_binary(
     tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+        "//sdk/lib/async",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
         "//zircon/system/ulib/fbl",
     ],
 )
@@ -63,6 +67,8 @@ fx_component(
     deps = [":radarutil_packaged_bin"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "radarutil-test-bin",
     srcs = [
@@ -74,8 +80,10 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+        "//sdk/lib/async",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zxtest",
     ],

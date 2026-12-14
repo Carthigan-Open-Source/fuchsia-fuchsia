@@ -202,14 +202,14 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
  private:
   zx_status_t InitializeSlotBuffer(const UsbXhci& hci, uint8_t slot_id, uint8_t port_id,
                                    const std::optional<HubInfo>& hub_info,
+                                   uint16_t interrupter_target,
                                    std::unique_ptr<dma_buffer::PagedBuffer>* out);
 
   zx_status_t InitializeEndpointContext(const UsbXhci& hci, uint8_t slot_id, uint8_t port_id,
                                         std::optional<HubInfo>& hub_info,
                                         dma_buffer::PagedBuffer* slot_context_buffer)
       __TA_REQUIRES(transaction_lock_);
-  zx_status_t InitializeOutputContextBuffer(const UsbXhci& hci, uint8_t slot_id, uint8_t port_id,
-                                            const std::optional<HubInfo>& hub_info, uint64_t* dcbaa,
+  zx_status_t InitializeOutputContextBuffer(const UsbXhci& hci, uint8_t slot_id, uint64_t* dcbaa,
                                             std::unique_ptr<dma_buffer::PagedBuffer>* out)
       __TA_REQUIRES(transaction_lock_);
 
@@ -223,7 +223,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   UsbXhci* const hci_;
   uint8_t slot_ = 0;
   uint8_t port_ = 0;
-  uint16_t interrupter_target_;
+  uint16_t interrupter_target_ = 0;
   fbl::Mutex transaction_lock_;
   std::optional<HubInfo> hub_ __TA_GUARDED(transaction_lock_);
   bool disconnecting_ __TA_GUARDED(transaction_lock_) = false;

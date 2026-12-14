@@ -378,8 +378,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_default_serialization_platform_settings() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformSettings>();
+    }
+
+    #[test]
     pub fn test_default_serialization() {
         let value: PlatformSettings = serde_json::from_str("{\"build_type\": \"eng\"}").unwrap();
-        crate::common::tests::value_serialization_helper(value);
+        crate::common::tests::assert_serialization_round_trips(value);
     }
 }

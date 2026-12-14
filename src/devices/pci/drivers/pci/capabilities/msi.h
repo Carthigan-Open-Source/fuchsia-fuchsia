@@ -26,24 +26,25 @@ struct MsiControlReg : public hwreg::RegisterBase<MsiControlReg, uint16_t> {
   DEF_BIT(10, ext_msg_data_enable);
 };
 
-struct MsiTargetAddrReg : public hwreg::RegisterBase<MsiTargetAddrReg, uint32_t> {};
+// PCIe Base Spec r7.0, Sections 7.7.1.3-7.7.1.5.
+struct MsiMessageAddrReg : public hwreg::RegisterBase<MsiMessageAddrReg, uint32_t> {};
 
-struct MsiTargetAddrUpperReg : public hwreg::RegisterBase<MsiTargetAddrUpperReg, uint32_t> {};
+struct MsiMessageAddrUpperReg : public hwreg::RegisterBase<MsiMessageAddrUpperReg, uint32_t> {};
 
-struct MsiTargetDataReg : public hwreg::RegisterBase<MsiTargetDataReg, uint16_t> {};
+struct MsiMessageDataReg : public hwreg::RegisterBase<MsiMessageDataReg, uint16_t> {};
 
 struct MsiMaskBitsReg : public hwreg::RegisterBase<MsiMaskBitsReg, uint32_t> {};
 
 struct MsiPendingBitsReg : public hwreg::RegisterBase<MsiPendingBitsReg, uint32_t> {};
 
-// PCI Local Bus Spec 6.8.1: MSI Capability Structure.
+// PCIe Base Spec r7.0, Section 7.7.1: MSI Capability Structures.
 class MsiCapability : public Capability {
  public:
   static constexpr size_t kMaxMsiVectors = 32u;
   // These methods convert from the mm_capable register values to irq count and
   // back. The register stores the nth power of two rather than the count itself
   // to save bits, but it's easier to lean on the compiler here than use pow()
-  // methods. PCI Local Bus Specification v3.0 section 6.8.1.3.
+  // methods. PCIe Base Spec r7.0, Section 7.7.1.2, Table 7-41.
   static constexpr uint8_t MmcToCount(uint16_t reg_value) {
     switch (reg_value) {
       case 0x000:
@@ -87,9 +88,9 @@ class MsiCapability : public Capability {
   MsiCapability(const Config& cfg, uint8_t base)
       : Capability(std::to_underlying(Capability::Id::kMsi), base, cfg.addr()),
         ctrl_(static_cast<uint16_t>(base + 0x2)),
-        tgt_addr_(static_cast<uint16_t>(base + 0x4)),
+        msg_addr_(static_cast<uint16_t>(base + 0x4)),
         // In all 64 bit layouts the upper address bits are at base + 0x8
-        tgt_addr_upper_(static_cast<uint16_t>(base + 0x8)) {
+        msg_addr_upper_(static_cast<uint16_t>(base + 0x8)) {
     // MSI has a structure layout that varies based on whether it supports
     // 64 bit address writes and per vector masking. Since there are four
     // possible layouts we need to determine the register offsets via probing.
@@ -99,13 +100,13 @@ class MsiCapability : public Capability {
     is_64bit_ = ctrl.is_64bit_capable();
 
     if (is_64bit_) {
-      tgt_data_addr_ = static_cast<uint16_t>(base + 0xC);
+      msg_data_addr_ = static_cast<uint16_t>(base + 0xC);
       if (supports_pvm_) {
         mask_bits_addr_ = static_cast<uint16_t>(base + 0x10);
         pending_bits_addr_ = static_cast<uint16_t>(base + 0x14);
       }
     } else {
-      tgt_data_addr_ = static_cast<uint16_t>(base + 0x8);
+      msg_data_addr_ = static_cast<uint16_t>(base + 0x8);
       if (supports_pvm_) {
         mask_bits_addr_ = static_cast<uint16_t>(base + 0xC);
         pending_bits_addr_ = static_cast<uint16_t>(base + 0x10);
@@ -114,13 +115,13 @@ class MsiCapability : public Capability {
   }
 
   hwreg::RegisterAddr<MsiControlReg> ctrl() const { return ctrl_; }
-  hwreg::RegisterAddr<MsiTargetAddrReg> tgt_addr() const { return tgt_addr_; }
-  hwreg::RegisterAddr<MsiTargetAddrUpperReg> tgt_addr_upper() const {
+  hwreg::RegisterAddr<MsiMessageAddrReg> msg_addr() const { return msg_addr_; }
+  hwreg::RegisterAddr<MsiMessageAddrUpperReg> msg_addr_upper() const {
     ZX_DEBUG_ASSERT(is_64bit_);
-    return tgt_addr_upper_;
+    return msg_addr_upper_;
   }
-  hwreg::RegisterAddr<MsiTargetDataReg> tgt_data() const {
-    return hwreg::RegisterAddr<MsiTargetDataReg>(tgt_data_addr_);
+  hwreg::RegisterAddr<MsiMessageDataReg> msg_data() const {
+    return hwreg::RegisterAddr<MsiMessageDataReg>(msg_data_addr_);
   }
 
   hwreg::RegisterAddr<MsiMaskBitsReg> mask_bits() const {
@@ -139,10 +140,10 @@ class MsiCapability : public Capability {
 
  private:
   const hwreg::RegisterAddr<MsiControlReg> ctrl_;
-  const hwreg::RegisterAddr<MsiTargetAddrReg> tgt_addr_;
-  const hwreg::RegisterAddr<MsiTargetAddrUpperReg> tgt_addr_upper_;
+  const hwreg::RegisterAddr<MsiMessageAddrReg> msg_addr_;
+  const hwreg::RegisterAddr<MsiMessageAddrUpperReg> msg_addr_upper_;
   // These values can only be determined at runtime based on the capability layout.
-  uint16_t tgt_data_addr_ = 0;
+  uint16_t msg_data_addr_ = 0;
   uint16_t mask_bits_addr_ = 0;
   uint16_t pending_bits_addr_ = 0;
   uint8_t vectors_avail_ = 0;

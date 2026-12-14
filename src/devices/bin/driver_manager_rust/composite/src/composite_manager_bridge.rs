@@ -11,14 +11,12 @@ pub trait CompositeManagerBridge {
 
     async fn bind_nodes_for_composite_node_spec(&self);
 
-    async fn add_spec_to_driver_index(
-        &self,
-        spec: fdf::CompositeNodeSpec,
-    ) -> Result<(), zx::Status>;
+    async fn bind_nodes_for_parent_specs(&self, parent_specs: &[fdf::ParentSpec2]);
 
-    async fn request_rebind_from_driver_index(
+    async fn match_composite_node_spec(
         &self,
-        spec: String,
-        driver_url_suffix: Option<String>,
-    ) -> Result<(), zx::Status>;
+        name: &str,
+        parent_properties: &[Vec<fdf::NodeProperty2>],
+        driver_url_suffix: Option<&str>,
+    ) -> Result<Option<fdf::CompositeDriverMatch>, zx::Status>;
 }

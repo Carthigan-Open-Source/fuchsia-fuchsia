@@ -617,11 +617,14 @@ inductive HelperPtrReturnKind where
 /--
 **Informal**: Postcondition contract for the return value (`r0`) of an external
 eBPF helper function: either an initialized/uninitialized scalar (`void` helpers
-leave `r0` uninitialized) or a (possibly nullable, possibly releasable) pointer.
+leave `r0` uninitialized), a (possibly nullable, possibly releasable) pointer,
+or a (possibly nullable) return of the exact runtime value passed in 0-based
+helper argument `argIdx`.
 -/
 inductive HelperReturnSpec where
   | scalar (initialized : Bool)
   | pointer (nullable : Bool) (releasableSchema : Option MemoryId) (inner : HelperPtrReturnKind)
+  | arg (nullable : Bool) (argIdx : Nat)
   deriving DecidableEq
 
 /--
@@ -791,6 +794,10 @@ def ReturnTypeMatches (env : ExecEnv) :
   | .ScalarValue d, .scalar false =>
       d.value.bv = 0#64 ∧ d.unknown_mask.bv = ~~~0#64 ∧ d.unwritten_mask.bv = ~~~0#64 ∧
       d.urange.min.bv = 0#64 ∧ d.urange.max.bv = ~~~0#64
+  | .NullOrParameter (.ArgParameter argIdx), .arg true argIdx' =>
+      argIdx.val = argIdx'
+  | .ArgParameter argIdx, .arg false argIdx' =>
+      argIdx.val = argIdx'
   | .NullOrParameter (.ReleasableParameter relId innerT),
     .pointer true (some relId') innerS =>
       relId = relId' ∧ memoryIdNoVerif relId = true ∧
@@ -819,18 +826,21 @@ def HelperParamIndexValid (numArgs : Nat) : HelperParamSpec → Prop
 /--
 **Informal**: Structural well-formedness of a `HelperReturnSpec` in a helper
 signature of `numArgs` arguments (matching `Type::assert_valid_signature_type`
-enforced by `FunctionSignatureBuilder::build`): any cross-argument map or
-buffer-size reference targets an in-range parameter index `< numArgs`.
+enforced by `FunctionSignatureBuilder::build`): any cross-argument map,
+buffer-size, or `.arg` argument-return index reference targets an in-range
+parameter index `< numArgs`.
 -/
 def HelperReturnIndexValid (numArgs : Nat) : HelperReturnSpec → Prop
   | .pointer _ _ (.mapValue idx) => idx < numArgs
   | .pointer _ _ (.allocMemory (.fromArg idx)) => idx < numArgs
+  | .arg _ idx => idx < numArgs
   | _ => True
 
 /--
 **Informal**: Correspondence between a verifier `FunctionSignature` and its
-runtime `HelperSpec` in `ExecEnv` (including the parameter-index bounds enforced
-by `FunctionSignatureBuilder::build`).
+runtime `HelperSpec` in `ExecEnv` (including the parameter-index bounds and
+`ArgParameter` target-argument constraints enforced by
+`FunctionSignatureBuilder::build`).
 -/
 def HelperSigMatches (env : ExecEnv)
     (sig : ebpf_core.verifier.FunctionSignature) (spec : HelperSpec) : Prop :=
@@ -839,7 +849,11 @@ def HelperSigMatches (env : ExecEnv)
   (∀ p ∈ spec.args, HelperParamIndexValid spec.args.length p) ∧
   ReturnTypeMatches env sig.return_value spec.ret ∧
   HelperReturnIndexValid spec.args.length spec.ret ∧
-  sig.invalidate_array_bounds = spec.invalidateArrayBounds
+  sig.invalidate_array_bounds = spec.invalidateArrayBounds ∧
+  (∀ nullable idx, spec.ret = .arg nullable idx →
+    match spec.args[idx]? with
+    | some (.structArg _) => True
+    | _ => False)
 
 /--
 **Informal**: Conformance between a verifier entry argument `Type` in

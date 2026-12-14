@@ -13,23 +13,11 @@ group("tests") {
   deps = [ ":driver-host-unittests" ]
 }
 
-# `package` and `package_with_heapdump` are kept in GN until all Astro
-# bootfs libvfs users switch to Bazel together: Bazel- and GN-built
-# libvfs dylibs don't dedupe, and two copies overflow Astro's zircon_a
-# partition (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "driver_host"
   deps = [
     ":component",
     ":next_component",
-  ]
-}
-
-fuchsia_package("package_with_heapdump") {
-  package_name = "driver_host"
-  deps = [
-    ":component_with_heapdump",
-    ":next_component_with_heapdump",
   ]
 }
 

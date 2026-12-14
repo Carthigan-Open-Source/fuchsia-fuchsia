@@ -44,9 +44,6 @@ class Display {
   VsyncCallbackId AddVsyncCallback(VsyncCallback callback);
   void RemoveVsyncCallback(VsyncCallbackId id);
 
-  using DPRCallback = fit::function<void(const glm::vec2& dpr)>;
-  void SetDPRCallback(DPRCallback callback) { dpr_callback_ = std::move(callback); }
-
   std::shared_ptr<const scheduling::VsyncTiming> vsync_timing() const { return vsync_timing_; }
 
   // Claiming a display means that no other display renderer can use it.
@@ -55,11 +52,11 @@ class Display {
   void Unclaim();
 
   // Sets the device_pixel ratio that should be used for this specific display.
+  //
+  // Called on a `FlatlandDisplay` thread while the main thread uses this object, so it must only
+  // touch the atomic `device_pixel_ratio_`.
   void set_device_pixel_ratio(const glm::vec2& device_pixel_ratio) {
     device_pixel_ratio_.store(device_pixel_ratio);
-    if (dpr_callback_) {
-      dpr_callback_(device_pixel_ratio);
-    }
   }
 
   const WireDisplayMode& Mode() const { return mode_; }
@@ -103,7 +100,6 @@ class Display {
 
   VsyncCallbackId next_vsync_callback_id_ = 0;
   std::unordered_map<VsyncCallbackId, VsyncCallback> vsync_callbacks_;
-  DPRCallback dpr_callback_;
 
   // The maximum vsync interval we would ever expect on a fixed-rate or emulator display.
   static constexpr zx::duration kMaximumVsyncInterval = zx::msec(100);

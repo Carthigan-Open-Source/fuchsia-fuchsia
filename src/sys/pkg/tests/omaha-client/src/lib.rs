@@ -5,7 +5,6 @@
 #![allow(clippy::let_unit_value)]
 #![cfg(test)]
 use anyhow::anyhow;
-use assert_matches::assert_matches;
 use diagnostics_assertions::{AnyProperty, TreeAssertion, assert_data_tree, tree_assertion};
 use diagnostics_hierarchy::DiagnosticsHierarchy;
 use diagnostics_reader::ArchiveReader;
@@ -51,6 +50,7 @@ use omaha_client::cup_ecdsa::test_support::{
     RAW_PUBLIC_KEY_FOR_TEST, make_default_private_key_for_test,
 };
 use serde_json::json;
+use std::assert_matches;
 use std::collections::HashMap;
 use std::fs::{self, create_dir};
 use std::path::PathBuf;
@@ -2125,7 +2125,7 @@ async fn test_omaha_client_policy_config_inspect() {
 
 /// Verifies the signature of the CrashReport is what's expected.
 fn assert_signature(report: CrashReport, expected_signature: &str) {
-    assert_matches::assert_matches!(
+    assert_matches!(
         report,
         CrashReport {
             crash_signature: Some(signature),

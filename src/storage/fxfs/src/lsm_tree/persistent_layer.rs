@@ -73,14 +73,14 @@ use crate::serialized_types::serialized_key::{KeyDeserializer, compare_keys};
 use crate::serialized_types::{
     LATEST_VERSION, OLD_KEY_SERIALIZATION_VERSION, Version, Versioned, VersionedLatest,
 };
-use anyhow::{Context, Error, anyhow, ensure};
+use anyhow::{Context, Error, anyhow, bail, ensure};
 use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt, WriteBytesExt};
 use fprint::TypeFingerprint;
 use fuchsia_sync::Mutex;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, TryStreamExt};
-use fxfs_crypto::{Crypt, FxfsCipher, UnwrappedKey, WrappedKey};
+use fxfs_crypto::{Crypt, FxfsCipher, KeyType, UnwrappedKey, WrappedKey, XtsKey};
 use serde::{Deserialize, Serialize};
 use static_assertions::const_assert;
 use std::cmp::Ordering;
@@ -1242,14 +1242,21 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
         handle: DataObjectHandle<ObjectStore>,
         unwrapped_key: Option<UnwrappedKey>,
     ) -> Result<Arc<dyn Layer<K, V>>, Error> {
+        let xts_key = unwrapped_key
+            .as_ref()
+            .map(XtsKey::try_from)
+            .transpose()
+            .map_err(|_| anyhow!(FxfsError::Inconsistent))?;
+        drop(unwrapped_key);
         let layer_object: Arc<dyn LayerObject> = if let Some(driver_pager) =
             handle.store().filesystem().driver_pager()
-            && let Some(paged) = driver_pager.open_layer(&handle, unwrapped_key.as_ref()).await?
+            && let Some(paged) = driver_pager.open_layer(&handle, xts_key.as_ref()).await?
         {
-            drop(unwrapped_key);
+            drop(xts_key);
             paged
-        } else if let Some(unwrapped_key) = unwrapped_key {
-            Arc::new(EncryptedLayerObject { handle, cipher: FxfsCipher::new(&unwrapped_key) })
+        } else if let Some(xts_key) = xts_key {
+            let cipher = FxfsCipher::from(&xts_key);
+            Arc::new(EncryptedLayerObject { handle, cipher })
         } else {
             Arc::new(handle)
         };
@@ -1292,12 +1299,12 @@ impl<K: Key, V: LayerValue> SyncPersistentLayer<K, V> {
     }
 }
 
-/// Unwraps the encryption key for layer file `object_id`.
+/// Unwraps the encryption key and key type for layer file `object_id`.
 async fn unwrap_layer_key(
     store: &ObjectStore,
     object_id: u64,
     crypt: &dyn Crypt,
-) -> Result<UnwrappedKey, Error> {
+) -> Result<(KeyType, UnwrappedKey), Error> {
     let keys = store
         .get_keys(object_id)
         .await
@@ -1306,11 +1313,13 @@ async fn unwrap_layer_key(
         .get(VOLUME_DATA_KEY_ID)
         .ok_or_else(|| anyhow!(FxfsError::Inconsistent))
         .with_context(|| format!("Missing key for encrypted layer file {object_id}"))?;
+    let key_type = KeyType::from(key);
     let wrapped_key = WrappedKey::from(key.clone());
-    crypt
+    let unwrapped = crypt
         .unwrap_key(&wrapped_key, object_id)
         .await
-        .with_context(|| format!("Failed to unwrap key for layer file {object_id}"))
+        .with_context(|| format!("Failed to unwrap key for layer file {object_id}"))?;
+    Ok((key_type, unwrapped))
 }
 
 /// Opens a persistent layer from a newly created or existing `DataObjectHandle`.
@@ -1340,12 +1349,23 @@ pub async fn open_layers<K: Key, V: LayerValue>(
             .await
             .with_context(|| format!("Failed to open layer file {object_id}"))?;
         total_size += handle.get_size();
-        let unwrapped_key = if let Some(crypt) = &crypt {
-            Some(unwrap_layer_key(store, object_id, crypt.as_ref()).await?)
+        let layer = if let Some(crypt) = &crypt {
+            let (key_type, unwrapped_key) =
+                unwrap_layer_key(store, object_id, crypt.as_ref()).await?;
+            match key_type {
+                KeyType::Fxfs => PersistentLayer::open_handle(handle, Some(unwrapped_key)).await?,
+                KeyType::FxfsSingleKey => {
+                    let cipher = FxfsCipher::try_new_single_key(&unwrapped_key)
+                        .map_err(|_| anyhow!(FxfsError::Inconsistent))?;
+                    PersistentLayer::open_layer(Arc::new(EncryptedLayerObject { handle, cipher }))
+                        .await?
+                }
+                _ => bail!(FxfsError::Inconsistent),
+            }
         } else {
-            None
+            PersistentLayer::open_handle(handle, None).await?
         };
-        layers.push(PersistentLayer::open_handle(handle, unwrapped_key).await?);
+        layers.push(layer);
     }
     Ok((layers, total_size))
 }
@@ -1848,7 +1868,7 @@ mod tests {
     use async_trait::async_trait;
     use fuchsia_inspect::{Inspector, reader};
     use fuchsia_sync::Mutex;
-    use fxfs_crypto::{FxfsCipher, UnwrappedKey};
+    use fxfs_crypto::{FxfsCipher, UnwrappedKey, XtsKey};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::fmt::Debug;
     use std::ops::{Bound, Range};
@@ -3259,7 +3279,7 @@ mod tests {
         async fn open_layer(
             &self,
             handle: &DataObjectHandle<ObjectStore>,
-            unwrapped_key: Option<&UnwrappedKey>,
+            unwrapped_key: Option<&XtsKey>,
         ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
             self.calls.lock().push((handle.object_id(), unwrapped_key.is_some()));
             if !self.return_paged.load(Ordering::Relaxed) {
@@ -3270,7 +3290,7 @@ mod tests {
             let aligned_size = handle.block_size().align_up(size).unwrap() as usize;
             let mut buf = handle.allocate_buffer(aligned_size).await;
             let read = if let Some(key) = unwrapped_key {
-                let cipher = FxfsCipher::new(key);
+                let cipher = FxfsCipher::from(key);
                 handle.read_aligned_with_cipher(0, buf.as_mut(), &cipher).await?
             } else {
                 handle.read_aligned(0, buf.as_mut()).await?
@@ -3353,6 +3373,23 @@ mod tests {
 
         store.tree().clear_cache();
         assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
+
+        // `open_handle` must reject an invalid two-key XTS key (e.g. identical 32-byte halves)
+        // synchronously before delegating to `DriverPager::open_layer`.
+        pager.return_paged.store(true, Ordering::Relaxed);
+        let layer_handle =
+            ObjectStore::open_object(&root_store, layer_oid, HandleOptions::default())
+                .await
+                .expect("open_object failed");
+        let err = PersistentLayer::<ObjectKey, ObjectValue>::open_handle(
+            layer_handle,
+            Some(UnwrappedKey::new(vec![0x42; fxfs_crypto::FXFS_XTS_KEY_SIZE])),
+        )
+        .await
+        .err()
+        .expect("expected invalid XTS key to be rejected");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        assert!(pager.take_calls().is_empty(), "driver pager should not be called for invalid key");
 
         fs.close().await.expect("close failed");
     }

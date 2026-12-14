@@ -20,7 +20,6 @@
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
 #include <usb/peripheral.h>
-#include <usb/usb.h>
 
 namespace usb_peripheral {
 

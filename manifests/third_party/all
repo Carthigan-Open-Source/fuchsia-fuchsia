@@ -31,7 +31,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="a334c65a5b362d6ea5f1d2fc55243ab1e4e36e70"/>
     <project name="third_party/android/platform/external/aac"
-             path="third_party/android/platform/external/aac"
+             path="third_party/android/platform/external/aac/src"
              remote="https://fuchsia.googlesource.com/third_party/android/platform/external/aac"
              revision="dab6322079437f9a20fbc4cc061ca915efa45ba4"/>
     <project name="third_party/android/platform/external/avb"
@@ -108,7 +108,7 @@
     <project name="third_party/crashpad"
              path="third_party/crashpad/src"
              remote="https://fuchsia.googlesource.com/third_party/crashpad"
-             revision="36cad3aa9022e59a30ef1012f71e9d3c25cd876b"
+             revision="fb7e175a5eeb105d241dc5d73f3c9575be200c22"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="chromium/mini_chromium"
              path="third_party/mini_chromium/src"
@@ -174,7 +174,7 @@
              path="third_party/shac-project/generic-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/generic-checks"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="e9675b4736134026a39ccc26e407e03734161f19"/>
+             revision="e0b5f7c18286739809636e0fbb74bbadcc49d1de"/>
     <project name="third_party/shac-project/fuchsia-checks"
              path="third_party/shac-project/fuchsia-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/fuchsia-checks"
@@ -191,7 +191,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="0a49ef0a00baa3ab520ddc452f0e3b1e099c5589"/>
     <project name="third_party/github.com/ARM-software/HWCPipe"
-             path="third_party/github.com/ARM-software/HWCPipe"
+             path="third_party/github.com/ARM-software/HWCPipe/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe"
              revision="94b0784edae07fc80d03567bb2c5addde397e184"/>
     <project name="external/github.com/g-truc/glm"
@@ -296,7 +296,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="310c4ef1b68fe3b54b0aeb0c0c10a4d912a2bf65"/>
+             revision="6759b443a56bf668ecd7338ca3eee363e8476320"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -411,12 +411,12 @@
              path="third_party/perfetto"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="b829597a1d5e58e5fdd713043c4ae2c1328b1306" />
+             revision="9f8ad07b47360da22d4d41a6d78c0e5263382710" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="51cfd9153db29f6872df9de986d8729ffd6afd5f"/>
+             revision="33d735794671e427fdb7aca620519180009cb0a9"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"
@@ -466,7 +466,7 @@
     <project name="scudo"
              path="third_party/scudo/src"
              remote="https://llvm.googlesource.com/scudo"
-             revision="cc6168e84a7835e90915b747470a43c5bfcd174d"/>
+             revision="3b0ff6d8f21ef4da9101f75fee2541792e298c9f"/>
     <project name="gwp-asan"
              path="third_party/scudo/gwp_asan"
              remote="https://llvm.googlesource.com/gwp-asan"

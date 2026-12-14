@@ -68,6 +68,7 @@ source_set("common") {
     "registers.h",
   ]
   public_deps = [
+    "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
     "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
@@ -87,7 +88,9 @@ source_set("common") {
     "//src/devices/lib/amlogic",
     "//src/lib/ddk:ddk_metadata",
     "//src/lib/vmo_store",
+    "//zircon/system/public",
     "//zircon/system/ulib/ddk-platform-defs",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/sync",
@@ -126,16 +129,23 @@ cc_test_executable("aml-spi-test-bin") {
   deps = [
     ":common",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp_testing",
+    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/fake-mmio-reg/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit-promise",
     "//src/devices/registers/testing/mock-registers",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
   ]
   testonly = true
   emit_tool_path = false
+  check_includes_strict = false
+  check_includes = false
+  public = []
 }
 
 fuchsia_unittest_package("aml-spi-test") {

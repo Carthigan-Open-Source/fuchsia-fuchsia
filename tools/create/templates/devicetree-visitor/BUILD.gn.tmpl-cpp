@@ -21,8 +21,8 @@ source_set("{{PROJECT_NAME}}-impl") {
     "{{PROJECT_NAME}}.cc",
     "{{PROJECT_NAME}}.h",
   ]
+  public_deps = [ "//sdk/lib/driver/devicetree/manager" ]
   deps = [
-    "//sdk/lib/driver/devicetree/manager",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
   ]

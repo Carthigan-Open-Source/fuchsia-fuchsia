@@ -175,6 +175,9 @@ impl Graveyard {
             return Ok(0);
         }
         let mut count = 0;
+        let mut tombstones = 0usize;
+        let mut attributes = 0usize;
+        let mut trims = 0usize;
         let layer_set = store.tree().layer_set();
         let mut merger = layer_set.merger();
         let graveyard_object_id = store.graveyard_directory_object_id();
@@ -188,6 +191,7 @@ impl Graveyard {
                 (GraveyardEntryKind::Object, ObjectValue::Some) => {
                     queued_objects.insert((store_id, object_id));
                     self.queue_tombstone_object(store_id, object_id);
+                    tombstones += 1;
                 }
                 (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Some) => {
                     // If the object is already queued for tombstone, don't queue any attributes
@@ -195,12 +199,14 @@ impl Graveyard {
                     // as their graveyard entries.
                     if !queued_objects.contains(&(store_id, object_id)) {
                         self.queue_tombstone_attribute(store_id, object_id, attribute_id);
+                        attributes += 1;
                     }
                 }
                 (GraveyardEntryKind::Trim, ObjectValue::Some)
                 | (GraveyardEntryKind::Object, ObjectValue::Trim) => {
                     if !queued_objects.contains(&(store_id, object_id)) {
                         self.queue_trim(store_id, object_id);
+                        trims += 1;
                     }
                 }
                 (GraveyardEntryKind::Attribute(_), ObjectValue::Trim) => {
@@ -210,6 +216,16 @@ impl Graveyard {
             }
             count += 1;
             iter.advance().await?;
+        }
+        if count > 0 {
+            info!(
+                store_id,
+                entries = count,
+                tombstones,
+                attributes,
+                trims;
+                "Graveyard initial reap queued"
+            );
         }
         Ok(count)
     }

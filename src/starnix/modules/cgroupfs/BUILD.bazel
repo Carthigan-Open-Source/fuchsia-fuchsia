@@ -55,7 +55,10 @@ rustc_test(
         "hwasan",
     ],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/starnix/lib/fs_args",
+    ],
 )
 
 fx_packaged_binary(

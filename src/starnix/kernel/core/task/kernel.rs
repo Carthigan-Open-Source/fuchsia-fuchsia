@@ -12,7 +12,6 @@ use crate::task::container_namespace::{
     ContainerNamespace, NamespaceNodePurpose, NsMountLease, check_ns_dir_path,
 };
 use crate::task::limits::SystemLimits;
-use crate::task::memory_attribution::MemoryAttributionManager;
 use crate::task::net::NetstackDevices;
 use crate::task::tracing::TracePerformanceEventManager;
 use crate::task::{
@@ -22,7 +21,6 @@ use crate::task::{
 };
 use crate::time::{HrTimerManager, HrTimerManagerHandle};
 use crate::vdso::vdso_loader::Vdso;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::socket::{
     GenericMessage, GenericNetlink, NetlinkAccessControl, NetlinkContextImpl,
     NetlinkProtocolRegistry, NetlinkToClientSender, SocketAddress, SocketTokensStore,
@@ -34,10 +32,10 @@ use expando::Expando;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, ProtocolMarker, create_endpoints};
 use fidl_fuchsia_component_runner::{ComponentControllerControlHandle, ComponentStopInfo};
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_net_power as fnet_power;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_time_external::AdjustSynchronousProxy;
+use fs_args::MountParams;
 use fuchsia_async as fasync;
 use fuchsia_inspect::ArrayProperty;
 use fuchsia_rcu::RcuReadScope;
@@ -443,9 +441,6 @@ pub struct Kernel {
     /// The manager for creating and managing high-resolution timers.
     pub hrtimer_manager: HrTimerManagerHandle,
 
-    /// The manager for monitoring and reporting resources used by the kernel.
-    pub memory_attribution_manager: MemoryAttributionManager,
-
     /// When this kernel started shutting down, if it has. See `run_shutdown()`.
     shutdown_start: OnceLock<zx::MonotonicInstant>,
 
@@ -633,7 +628,6 @@ impl Kernel {
             syslog: Default::default(),
             mounts: Mounts::new(),
             hrtimer_manager,
-            memory_attribution_manager: MemoryAttributionManager::new(kernel.clone()),
             shutdown_start: OnceLock::new(),
             container_control_handle: Default::default(),
             ebpf_state: Default::default(),
@@ -1172,13 +1166,6 @@ impl Kernel {
         thread_groups.record_child("memory_managers", |node| mm_summary.record(node));
 
         inspector
-    }
-
-    pub fn new_memory_attribution_observer(
-        &self,
-        control_handle: fattribution::ProviderControlHandle,
-    ) -> attribution_server::Observer {
-        self.memory_attribution_manager.new_observer(control_handle)
     }
 
     /// Opens a directory from the container's namespace at `path` for `purpose`.

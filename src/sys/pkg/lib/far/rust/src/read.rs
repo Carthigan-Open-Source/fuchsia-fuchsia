@@ -188,7 +188,7 @@ where
 mod tests {
     use super::*;
     use crate::tests::example_archive;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
     use std::io::Cursor;
 
     #[test]

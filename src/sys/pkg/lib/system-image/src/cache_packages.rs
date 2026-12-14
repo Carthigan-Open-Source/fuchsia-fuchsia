@@ -125,8 +125,8 @@ fn parse_json(contents: &[u8]) -> Result<Vec<PinnedAbsolutePackageUrl>, CachePac
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
+    use std::assert_matches;
 
     #[test]
     fn populate_from_valid_json() {

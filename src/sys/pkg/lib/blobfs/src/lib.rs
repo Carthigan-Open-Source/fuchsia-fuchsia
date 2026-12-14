@@ -10,7 +10,6 @@ use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fuchsia_hash::{Hash, ParseHashError};
-use futures::{StreamExt as _, stream};
 use log::{error, info};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -405,39 +404,6 @@ impl Client {
         }
     }
 
-    /// Determines which blobs of `candidates` are missing from blobfs.
-    /// TODO(https://fxbug.dev/338477132) This fn is used during resolves after a meta.far is
-    /// fetched to determine which content blobs and subpackage meta.fars need to be fetched.
-    /// On c++blobfs, opening a partially written blob keeps that blob alive, creating the
-    /// following race condition:
-    /// 1. blob is partially written by resolve A
-    /// 2. blob is opened by this fn to check for presence by concurrent resolve B
-    /// 3. resolve A encounters an error and retries the fetch, which attempts to open the blob for
-    ///    write, which collides with the partially written blob from (1) that is being kept alive
-    ///    by (2) and so fails
-    pub async fn filter_to_missing_blobs(
-        &self,
-        candidates: impl IntoIterator<Item = Hash>,
-    ) -> HashSet<Hash> {
-        // Attempt to open each blob instead of using ReadDirents to catch more forms of filesystem
-        // metadata corruption.
-        // We don't use ReadDirents even as a pre-filter because emulator testing suggests
-        // ReadDirents on an fxblob with 1,000 blobs takes as long as ~60 sequential has_blob calls
-        // on missing blobs, and it's about 5x worse on c++blobfs (on which both ReadDirents is
-        // slower and has_blob is faster). The minor speedup on packages with a great number of
-        // missing blobs is not worth a rarely taken branch deep within package resolution.
-        stream::iter(candidates)
-            .map(move |blob| async move {
-                if self.blob_present_and_up_to_date(&blob).await { None } else { Some(blob) }
-            })
-            // Emulator testing suggests both c++blobfs and fxblob show diminishing returns after
-            // even three concurrent `has_blob` calls.
-            .buffer_unordered(10)
-            .filter_map(|blob| async move { blob })
-            .collect()
-            .await
-    }
-
     /// Call fuchsia.io/Node.Sync on the blobfs directory.
     pub async fn sync(&self) -> Result<(), BlobfsError> {
         let dir = self.dir.as_ref().ok_or(BlobfsError::DirectoryNotConfigured)?;
@@ -526,11 +492,12 @@ impl Client {
 #[allow(clippy::bool_assert_comparison)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use blobfs_ramdisk::BlobfsRamdisk;
     use delivery_blob::DeliveryBlobType;
     use fuchsia_async as fasync;
+    use futures::StreamExt as _;
     use futures::stream::TryStreamExt as _;
+    use std::assert_matches;
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -688,34 +655,6 @@ mod tests {
         hash
     }
 
-    #[test_case(blobfs_ramdisk::Implementation::CppBlobfs; "cpp_blobfs")]
-    #[test_case(blobfs_ramdisk::Implementation::Fxblob; "fxblob")]
-    #[fuchsia::test]
-    async fn filter_to_missing_blobs(blob_impl: blobfs_ramdisk::Implementation) {
-        let blobfs = BlobfsRamdisk::builder().implementation(blob_impl).start().await.unwrap();
-        let client = Client::for_ramdisk(&blobfs);
-
-        let missing_hash0 = Hash::from([0; 32]);
-        let missing_hash1 = Hash::from([1; 32]);
-
-        let present_blob0 = fully_write_blob(&client, &[2; 1024]).await;
-        let present_blob1 = fully_write_blob(&client, &[3; 1024]).await;
-
-        assert_eq!(
-            client
-                .filter_to_missing_blobs([
-                    missing_hash0,
-                    missing_hash1,
-                    present_blob0,
-                    present_blob1
-                ])
-                .await,
-            HashSet::from([missing_hash0, missing_hash1])
-        );
-
-        blobfs.stop().await.unwrap();
-    }
-
     #[fuchsia::test]
     async fn sync() {
         let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -772,7 +711,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn concurrent_list_known_blobs_all_return_full_contents() {
-        use futures::StreamExt;
         let blobfs = BlobfsRamdisk::builder().start().await.unwrap();
         let client = Client::for_ramdisk(&blobfs);
 

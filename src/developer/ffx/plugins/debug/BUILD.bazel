@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
+load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+
+package(default_applicable_licenses = ["//:license"])
+
+ffx_plugin(
+    name = "ffx_debug_plugin",
+    args_deps = [
+        "//src/developer/ffx/core:lib",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+    args_srcs = ["src/args.rs"],
+    edition = "2024",
+    plugin_deps = [
+        "//src/developer/ffx/plugins/debug/connect:ffx_debug_connect",
+        "//src/developer/ffx/plugins/debug/core:ffx_debug_core",
+        "//src/developer/ffx/plugins/debug/crash:ffx_debug_crash",
+        "//src/developer/ffx/plugins/debug/dump:ffx_debug_dump",
+        "//src/developer/ffx/plugins/debug/fidlcat:ffx_debug_fidlcat",
+        "//src/developer/ffx/plugins/debug/limbo:ffx_debug_limbo",
+        "//src/developer/ffx/plugins/debug/symbol-index:ffx_debug_symbol_index",
+        "//src/developer/ffx/plugins/debug/symbolize:ffx_debug_symbolize",
+    ],
+    sdk_category = "not-yet-specified",
+)
+
+# LINT.IfChange(ffx_debug_plugin_tool)
+idk_ffx_tool(
+    name = "ffx_debug_plugin_tool",
+    srcs = ["src/main.rs"],
+    category = "partner",
+    description = "Start a debugging session.",
+    edition = "2024",
+    idk_name = "ffx-debug",
+    visibility = ["//src/developer/ffx:__pkg__"],
+    deps = [
+        ":ffx_debug_plugin_suite",
+        "//src/lib/fuchsia-async",
+    ],
+)
+# LINT.ThenChange(//src/developer/ffx/plugins/debug/BUILD.gn:ffx_debug_plugin_tool)

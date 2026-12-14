@@ -1035,19 +1035,17 @@ zx::result<BindSpecResult> DriverRunner::BindToParentSpec(fidl::AnyArena& arena,
 void DriverRunner::CreatePowerElement(
     std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
     std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-    std::vector<fuchsia_power_broker::DependencyToken> deps,
-    fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
+    std::vector<fuchsia_power_broker::LevelDependency> deps, Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
     std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-    fit::callback<void(zx::result<bool>)> cb) {
+    fit::callback<void(zx::result<std::optional<PowerElementEndpoints>>)> cb) {
   if (power_manager_) {
     power_manager_->CreatePowerElement(
-        std::move(topology_client), name, std::move(element_token), std::move(deps),
-        std::move(control), std::move(runner), for_collection, std::move(cpu_token_override),
-        std::move(initial_lease_token), is_hermetic_power_test, std::move(cb));
+        std::move(topology_client), name, std::move(element_token), std::move(deps), for_collection,
+        std::move(cpu_token_override), std::move(initial_lease_token), is_hermetic_power_test,
+        std::move(cb));
   } else {
-    cb(zx::ok(false));
+    cb(zx::ok(std::nullopt));
   }
 }
 
@@ -1489,6 +1487,7 @@ void DriverRunner::RestartWithDictionaryAndPowerDependencies(
             .dependent_level = dep.dependent_level().value(),
             .requires_token = std::move(clone),
             .requires_level_by_preference = dep.requires_level_by_preference().value(),
+            .remove_with_required_element = dep.remove_with_required_element(),
         }});
       }
       current->SetPowerDependencyOverrides(std::move(deps));

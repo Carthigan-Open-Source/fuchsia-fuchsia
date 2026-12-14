@@ -60,6 +60,7 @@ fuchsia_cc_driver("test-power-integration-board-driver") {
   output_name = "power-integration-board"
   deps = [
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+    "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
@@ -67,6 +68,7 @@ fuchsia_cc_driver("test-power-integration-board-driver") {
     "//tools/power_config/lib/cpp",
     "//zircon/system/ulib/fbl",
   ]
+  public = []
 }
 
 fuchsia_driver_component("test-power-integration-board") {
@@ -107,6 +109,7 @@ fuchsia_cc_driver("test-power-parent-driver") {
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
+  public = []
 }
 
 driver_bind_rules("test-power-child-bind") {
@@ -130,6 +133,7 @@ fuchsia_cc_driver("test-power-child-driver") {
     "//sdk/lib/driver/power/cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
+  public = []
 }
 
 fuchsia_driver_component("test-power-child") {
@@ -207,6 +211,7 @@ cc_test_executable("power-integration-test-test") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//zircon/system/ulib/fbl",
   ]
   testonly = true
   emit_tool_path = false

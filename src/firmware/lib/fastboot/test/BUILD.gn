@@ -14,6 +14,7 @@ source_set("utils") {
   public = [ "../include/lib/fastboot/test/test-transport.h" ]
   sources = [ "test-transport.cc" ]
   public_configs = [ "..:include" ]
+  public_deps = [ "//src/firmware/lib/fastboot:fastboot-base" ]
   deps = [ "//zircon/system/ulib/zx" ]
 }
 

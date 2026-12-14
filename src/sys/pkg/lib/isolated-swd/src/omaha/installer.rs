@@ -181,8 +181,8 @@ fn try_create_install_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use omaha_client::protocol::response::{App, Manifest, Package, Packages, UpdateCheck};
+    use std::assert_matches;
 
     const TEST_URL_BASE: &str = "fuchsia-pkg://fuchsia.com/";
     const TEST_PACKAGE_NAME: &str =

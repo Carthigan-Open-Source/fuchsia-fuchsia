@@ -51,10 +51,10 @@ async fn handle_channel_cmd_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_update_channelcontrol::ChannelControlRequest;
     use futures::prelude::*;
+    use std::assert_matches;
 
     async fn perform_channel_test<PV, CV>(
         argument: args::channel::Command,

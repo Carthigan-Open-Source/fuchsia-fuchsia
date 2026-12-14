@@ -86,6 +86,7 @@ fuchsia_driver_component("usb-composite") {
   dml_label = ":usb-composite-dml"
   visibility = [
     ":*",
+    "//src/camera/*",
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",

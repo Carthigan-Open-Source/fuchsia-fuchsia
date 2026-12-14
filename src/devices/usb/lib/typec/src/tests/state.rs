@@ -1735,7 +1735,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     assert!(machine.hold_source_partner(HoldReason::VbusFault));
     assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
     assert_eq!(machine.cc_status, src_cc1);
-    assert!(machine.is_held_for(HoldReason::VbusFault));
+    assert_eq!(machine.hold_reason(), Some(HoldReason::VbusFault));
     assert_eq!(machine.partner_held_reason(), "vbus_fault");
     assert!(!machine.has_faultable_source_session());
     assert!(!machine.needs_vsafe0v_bound());
@@ -1761,7 +1761,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     );
     assert!(machine.needs_vsafe0v_bound());
     assert!(machine.rehold_waiting_source(HoldReason::SupplyLost));
-    assert!(machine.is_held_for(HoldReason::SupplyLost));
+    assert_eq!(machine.hold_reason(), Some(HoldReason::SupplyLost));
     assert!(!machine.rehold_waiting_source(HoldReason::SupplyLost));
 
     // Holding a detached Source after a failed `FORCE_OPEN` disable tags `DisableFailed`, which
@@ -1770,7 +1770,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     disable_held.phase = Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false };
     disable_held.cc_status = src_cc1;
     disable_held.hold_detached_source();
-    assert!(disable_held.is_held_for(HoldReason::DisableFailed));
+    assert_eq!(disable_held.hold_reason(), Some(HoldReason::DisableFailed));
     assert_eq!(disable_held.partner_held_reason(), "disable_failed");
     assert!(!disable_held.has_faultable_source_session());
     assert_eq!(disable_held.retry_held_source_attach(), None);
@@ -1810,7 +1810,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     dt_held.phase =
         Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus };
     assert!(!dt_held.hold_source_partner(HoldReason::DischargeTimeout));
-    assert!(dt_held.is_held_for(HoldReason::DischargeTimeout));
+    assert_eq!(dt_held.hold_reason(), Some(HoldReason::DischargeTimeout));
     assert_eq!(dt_held.partner_held_reason(), "discharge_timeout");
     assert!(!dt_held.has_faultable_source_session());
     assert_eq!(dt_held.retry_held_source_attach(), None);
@@ -1830,7 +1830,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     let step = machine.transition(Event::CcChanged(src_ra_ra), NOW);
     assert_eq!(step, Step::Advanced(None));
     assert_eq!(machine.cc_status, src_ra_ra);
-    assert!(machine.is_held_for(HoldReason::UnsupportedAccessory));
+    assert_eq!(machine.hold_reason(), Some(HoldReason::UnsupportedAccessory));
 
     let mut machine = drp_machine();
     machine.cc_status = src_cc1;
@@ -2424,5 +2424,29 @@ fn test_try_wait_src_transition_table_arms() {
             machine.cc_status, case.expected_cc,
             "TryWait.SRC case {idx} cc_status mismatch"
         );
+    }
+}
+
+/// Verifies that every `HoldReason` maps to its Inspect label string and `"none"` when unheld.
+#[fuchsia::test]
+fn test_hold_reason_inspect_labels() {
+    let mut machine = drp_machine();
+    assert_eq!(machine.hold_reason(), None);
+    assert_eq!(machine.partner_held_reason(), "none");
+
+    for (reason, label) in [
+        (HoldReason::UnsupportedAccessory, "unsupported_accessory"),
+        (HoldReason::AttachFailed, "attach_failed"),
+        (HoldReason::DisableFailed, "disable_failed"),
+        (HoldReason::VbusFault, "vbus_fault"),
+        (HoldReason::SupplyLost, "supply_lost"),
+        (HoldReason::DischargeTimeout, "discharge_timeout"),
+    ] {
+        machine.set_phase(Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::Held(reason),
+        });
+        assert_eq!(machine.hold_reason(), Some(reason));
+        assert_eq!(machine.partner_held_reason(), label);
     }
 }

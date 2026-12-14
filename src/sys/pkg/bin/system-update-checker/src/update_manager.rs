@@ -683,11 +683,11 @@ impl CommitQuerier for RealCommitQuerier {
 pub(crate) mod tests {
     use super::*;
     use crate::errors;
-    use assert_matches::assert_matches;
     use event_queue::{ClosedClient, Notify};
     use fidl_fuchsia_update_ext::AttemptOptions;
     use fuchsia_async::{DurationExt, TimeoutExt};
     use fuchsia_sync::Mutex;
+    use std::assert_matches;
 
     use futures::channel::mpsc::{Receiver, Sender, channel};
     use futures::lock::Mutex as AsyncMutex;

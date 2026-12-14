@@ -86,6 +86,7 @@ if (is_fuchsia) {
     public_configs = [ ":enable_dfv2_compat_logging" ]
     visibility = [
       ":*",
+      "//src/camera/*",
       "//src/devices/*",
       "//src/ui/*",
     ]

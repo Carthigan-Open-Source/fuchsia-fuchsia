@@ -83,7 +83,11 @@ rustc_test("starnix_modules_cgroupfs_lib_test") {
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_types",
            "//src/starnix/lib/starnix_uapi",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//src/lib/fuchsia",
+           "//src/starnix/lib/fs_args",
+         ]
   exclude_toolchain_tags = [
     "asan",
     "hwasan",

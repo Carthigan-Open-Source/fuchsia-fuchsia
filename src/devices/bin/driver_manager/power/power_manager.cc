@@ -14,6 +14,35 @@ namespace driver_manager {
 
 namespace {
 
+zx_status_t AddElementErrorToStatus(
+    const fidl::ErrorsIn<fuchsia_power_broker::Topology::AddElement>& error) {
+  if (error.is_framework_error()) {
+    return error.framework_error().status();
+  }
+  switch (error.domain_error()) {
+    case fuchsia_power_broker::AddElementError::kInvalid:
+      return ZX_ERR_INVALID_ARGS;
+    case fuchsia_power_broker::AddElementError::kNotAuthorized:
+      return ZX_ERR_ACCESS_DENIED;
+    default:
+      return ZX_ERR_INTERNAL;
+  }
+}
+
+zx_status_t RegisterDependencyTokenErrorToStatus(
+    const fidl::ErrorsIn<fuchsia_power_broker::ElementControl::RegisterDependencyToken>& error) {
+  if (error.is_framework_error()) {
+    return error.framework_error().status();
+  }
+  switch (error.domain_error()) {
+    case fuchsia_power_broker::RegisterDependencyTokenError::kAlreadyInUse:
+      return ZX_ERR_ALREADY_EXISTS;
+    case fuchsia_power_broker::RegisterDependencyTokenError::kInternal:
+    default:
+      return ZX_ERR_INTERNAL;
+  }
+}
+
 fuchsia_power_broker::ElementSchema CreateElementSchema(
     std::string_view name, fuchsia_power_broker::PowerLevel initial_level,
     std::vector<fuchsia_power_broker::PowerLevel> valid_levels,
@@ -158,7 +187,7 @@ void PowerManager::CreateStoragePowerElement(fuchsia_power_broker::DependencyTok
           fdf_log::error("Could not create storage power element, FIDL error: {}",
                          add_result.error_value().FormatDescription());
         } else if (add_result.is_error()) {
-          fdf_log::error("Could not create storage power element, protocol error: ",
+          fdf_log::error("Could not create storage power element, protocol error: {}",
                          static_cast<uint32_t>(add_result.error_value().domain_error()));
         } else {
           storage_control_ = std::move(element_control_client);
@@ -508,40 +537,42 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
       });
 }
 
-void PowerManager::CreatePowerElement(
-    std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
-    std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-    std::vector<fuchsia_power_broker::DependencyToken> deps,
-    fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
+void PowerManager::ResolvePowerDependencies(
+    bool has_topology_override, std::vector<fuchsia_power_broker::LevelDependency> deps,
+    Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
-    std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-    fit::callback<void(zx::result<bool>)> cb) {
-  if (!SuspendEnabled() && !topology_client.has_value()) {
-    cb(zx::ok(false));
+    bool is_hermetic_power_test,
+    fit::callback<
+        void(zx::result<std::optional<std::vector<fuchsia_power_broker::LevelDependency>>>)>
+        cb) {
+  if (!SuspendEnabled() && !has_topology_override) {
+    cb(zx::ok(std::nullopt));
     return;
   }
 
   std::optional<fuchsia_power_broker::DependencyToken> final_cpu_token;
   if (cpu_token_override.has_value()) {
     fuchsia_power_broker::DependencyToken clone;
-    zx_status_t dupe_result =
-        cpu_token_override->duplicate(ZX_RIGHT_SAME_RIGHTS, (zx::event*)&clone);
-    ZX_ASSERT(dupe_result == ZX_OK);
+    if (zx_status_t status = cpu_token_override->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
+        status != ZX_OK) {
+      cb(zx::error(status));
+      return;
+    }
     final_cpu_token = std::move(clone);
   } else if (SuspendEnabled() && !is_hermetic_power_test) {
     auto cpu_token = GetCpuToken();
     if (!cpu_token.has_value()) {
-      GetCpuToken([this, topology_client = std::move(topology_client), name = std::string(name),
-                   element_token = std::move(element_token), deps = std::move(deps),
-                   control = std::move(control), runner = std::move(runner), for_collection,
-                   cpu_token_override = std::move(cpu_token_override),
-                   initial_lease_token = std::move(initial_lease_token), is_hermetic_power_test,
+      GetCpuToken([this, weak_alive = std::weak_ptr<bool>(alive_), has_topology_override,
+                   deps = std::move(deps), for_collection,
+                   cpu_token_override = std::move(cpu_token_override), is_hermetic_power_test,
                    cb = std::move(cb)]() mutable {
-        CreatePowerElement(std::move(topology_client), name, std::move(element_token),
-                           std::move(deps), std::move(control), std::move(runner), for_collection,
-                           std::move(cpu_token_override), std::move(initial_lease_token),
-                           is_hermetic_power_test, std::move(cb));
+        if (weak_alive.expired()) {
+          cb(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
+        ResolvePowerDependencies(has_topology_override, std::move(deps), for_collection,
+                                 std::move(cpu_token_override), is_hermetic_power_test,
+                                 std::move(cb));
       });
       return;
     }
@@ -552,16 +583,17 @@ void PowerManager::CreatePowerElement(
   if (for_collection != Collection::kBoot && SuspendEnabled() && !is_hermetic_power_test) {
     auto storage_token = GetStorageToken();
     if (!storage_token.has_value()) {
-      GetStorageToken([this, topology_client = std::move(topology_client), name = std::string(name),
-                       element_token = std::move(element_token), deps = std::move(deps),
-                       control = std::move(control), runner = std::move(runner), for_collection,
-                       cpu_token_override = std::move(cpu_token_override),
-                       initial_lease_token = std::move(initial_lease_token), is_hermetic_power_test,
+      GetStorageToken([this, weak_alive = std::weak_ptr<bool>(alive_), has_topology_override,
+                       deps = std::move(deps), for_collection,
+                       cpu_token_override = std::move(cpu_token_override), is_hermetic_power_test,
                        cb = std::move(cb)]() mutable {
-        CreatePowerElement(std::move(topology_client), name, std::move(element_token),
-                           std::move(deps), std::move(control), std::move(runner), for_collection,
-                           std::move(cpu_token_override), std::move(initial_lease_token),
-                           is_hermetic_power_test, std::move(cb));
+        if (weak_alive.expired()) {
+          cb(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
+        ResolvePowerDependencies(has_topology_override, std::move(deps), for_collection,
+                                 std::move(cpu_token_override), is_hermetic_power_test,
+                                 std::move(cb));
       });
       return;
     }
@@ -569,59 +601,168 @@ void PowerManager::CreatePowerElement(
   }
 
   std::vector<fuchsia_power_broker::LevelDependency> level_deps;
-  for (fuchsia_power_broker::DependencyToken& dep : deps) {
-    fuchsia_power_broker::DependencyToken clone;
-    zx_status_t dupe_result = dep.duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-    if (dupe_result != ZX_OK) {
-      cb(zx::error(dupe_result));
+  level_deps.reserve(deps.size() + 2);
+  for (fuchsia_power_broker::LevelDependency& dep : deps) {
+    if (const auto& token = dep.requires_token(); !token.has_value() || !token->is_valid()) {
+      cb(zx::error(ZX_ERR_BAD_HANDLE));
       return;
     }
-
-    level_deps.push_back(CreateLevelDependency(1, std::move(clone), {1}));
+    if (!dep.dependent_level().has_value()) {
+      dep.dependent_level(1);
+    }
+    if (const auto& prefs = dep.requires_level_by_preference();
+        !prefs.has_value() || prefs->empty()) {
+      dep.requires_level_by_preference(std::vector<fuchsia_power_broker::PowerLevel>{1});
+    }
+    level_deps.push_back(std::move(dep));
   }
 
   if (final_cpu_token.has_value()) {
-    level_deps.push_back(CreateLevelDependency(1, std::move(final_cpu_token.value()), {1}));
+    level_deps.push_back(CreateLevelDependency(1, std::move(*final_cpu_token), {1}));
   }
-
   if (final_storage_token.has_value()) {
-    level_deps.push_back(CreateLevelDependency(1, std::move(final_storage_token.value()), {1}));
+    level_deps.push_back(CreateLevelDependency(1, std::move(*final_storage_token), {1}));
   }
 
-  fuchsia_power_broker::ElementSchema schema =
-      CreateElementSchema(name, /* initial_current_level */ 1, {0, 1}, std::move(control),
-                          std::move(runner), std::move(level_deps), std::move(initial_lease_token));
+  cb(zx::ok(std::move(level_deps)));
+}
 
-  fidl::Client<fuchsia_power_broker::Topology>* topology_to_use = &power_topology_;
-  std::shared_ptr<fidl::Client<fuchsia_power_broker::Topology>> driver_specific_topology;
-  if (topology_client.has_value()) {
-    driver_specific_topology = std::make_shared<fidl::Client<fuchsia_power_broker::Topology>>(
-        std::move(topology_client.value()), dispatcher_);
-    topology_to_use = driver_specific_topology.get();
+void PowerManager::CreateAndRegisterElement(
+    std::shared_ptr<fidl::Client<fuchsia_power_broker::Topology>> driver_topology, ElementSpec spec,
+    fit::callback<void(zx::result<PowerElementEndpoints>)> cb) {
+  fidl::Client<fuchsia_power_broker::Topology>* topology =
+      driver_topology ? driver_topology.get() : &power_topology_;
+  if (!topology->is_valid()) {
+    cb(zx::error(ZX_ERR_CANCELED));
+    return;
   }
 
-  (*topology_to_use)
+  if (!spec.token.is_valid()) {
+    cb(zx::error(ZX_ERR_BAD_HANDLE));
+    return;
+  }
+  fuchsia_power_broker::DependencyToken token_for_reg;
+  if (zx_status_t status = spec.token.duplicate(ZX_RIGHT_SAME_RIGHTS, &token_for_reg);
+      status != ZX_OK) {
+    cb(zx::error(status));
+    return;
+  }
+
+  auto [control_client, control_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+  auto [runner_client, runner_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+
+  fuchsia_power_broker::ElementSchema schema = CreateElementSchema(
+      spec.name, spec.initial_level, std::move(spec.valid_levels), std::move(control_server),
+      std::move(runner_client), std::move(spec.dependencies), std::move(spec.initial_lease_token));
+
+  (*topology)
       ->AddElement(std::move(schema))
-      .Then([cb = std::move(cb), topology_client = driver_specific_topology](
+      .Then([dispatcher = dispatcher_, weak_alive = std::weak_ptr<bool>(alive_),
+             driver_topology = std::move(driver_topology),
+             control_client = std::move(control_client), runner_server = std::move(runner_server),
+             token_for_args = std::move(spec.token), token_for_reg = std::move(token_for_reg),
+             cb = std::move(cb)](
                 fidl::Result<fuchsia_power_broker::Topology::AddElement>& add_result) mutable {
-        if (add_result.is_error() && add_result.error_value().is_framework_error()) {
-          cb(zx::error(add_result.error_value().framework_error().status()));
+        if (weak_alive.expired()) {
+          control_client.reset();
+          cb(zx::error(ZX_ERR_CANCELED));
           return;
         }
         if (add_result.is_error()) {
-          switch (add_result.error_value().domain_error()) {
-            case fuchsia_power_broker::AddElementError::kInvalid:
-              cb(zx::error(ZX_ERR_INVALID_ARGS));
-              return;
-            case fuchsia_power_broker::AddElementError::kNotAuthorized:
-              cb(zx::error(ZX_ERR_ACCESS_DENIED));
-              return;
-            default:
-              cb(zx::error(ZX_ERR_INTERNAL));
-              return;
-          }
+          control_client.reset();
+          cb(zx::error(AddElementErrorToStatus(add_result.error_value())));
+          return;
         }
-        cb(zx::ok(true));
+
+        auto control = std::make_shared<fidl::Client<fuchsia_power_broker::ElementControl>>(
+            std::move(control_client), dispatcher);
+        (*control)
+            ->RegisterDependencyToken({{.token = std::move(token_for_reg)}})
+            .Then([weak_alive, control, runner_server = std::move(runner_server),
+                   token_for_args = std::move(token_for_args), cb = std::move(cb)](
+                      fidl::Result<fuchsia_power_broker::ElementControl::RegisterDependencyToken>&
+                          reg_result) mutable {
+              if (weak_alive.expired()) {
+                *control = {};
+                cb(zx::error(ZX_ERR_CANCELED));
+                return;
+              }
+              if (reg_result.is_error()) {
+                *control = {};
+                cb(zx::error(RegisterDependencyTokenErrorToStatus(reg_result.error_value())));
+                return;
+              }
+
+              auto control_end = control->UnbindMaybeGetEndpoint();
+              if (control_end.is_error()) {
+                zx_status_t status = control_end.error_value().status();
+                *control = {};
+                cb(zx::error(status != ZX_OK ? status : ZX_ERR_INTERNAL));
+                return;
+              }
+
+              cb(zx::ok(PowerElementEndpoints{
+                  .element_control = std::move(*control_end),
+                  .element_runner = std::move(runner_server),
+                  .power_element_token = std::move(token_for_args),
+              }));
+            });
+      });
+}
+
+void PowerManager::CreatePowerElement(
+    std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
+    std::string_view name, fuchsia_power_broker::DependencyToken element_token,
+    std::vector<fuchsia_power_broker::LevelDependency> deps, Collection for_collection,
+    std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
+    std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
+    fit::callback<void(zx::result<std::optional<PowerElementEndpoints>>)> cb) {
+  ResolvePowerDependencies(
+      topology_client.has_value(), std::move(deps), for_collection, std::move(cpu_token_override),
+      is_hermetic_power_test,
+      [this, weak_alive = std::weak_ptr<bool>(alive_), topology_client = std::move(topology_client),
+       name = std::string(name), element_token = std::move(element_token),
+       initial_lease_token = std::move(initial_lease_token), cb = std::move(cb)](
+          zx::result<std::optional<std::vector<fuchsia_power_broker::LevelDependency>>>
+              deps_result) mutable {
+        if (deps_result.is_error()) {
+          cb(deps_result.take_error());
+          return;
+        }
+        if (!deps_result.value().has_value()) {
+          cb(zx::ok(std::nullopt));
+          return;
+        }
+        if (weak_alive.expired()) {
+          cb(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
+
+        std::shared_ptr<fidl::Client<fuchsia_power_broker::Topology>> driver_topology;
+        if (topology_client.has_value()) {
+          driver_topology = std::make_shared<fidl::Client<fuchsia_power_broker::Topology>>(
+              std::move(*topology_client), dispatcher_);
+        }
+
+        CreateAndRegisterElement(
+            std::move(driver_topology),
+            ElementSpec{
+                .name = std::move(name),
+                .initial_level = 1,
+                .valid_levels = {0, 1},
+                .token = std::move(element_token),
+                .dependencies = std::move(*deps_result.value()),
+                .initial_lease_token = std::move(initial_lease_token),
+            },
+            [cb = std::move(cb)](zx::result<PowerElementEndpoints> result) mutable {
+              if (result.is_error()) {
+                cb(result.take_error());
+                return;
+              }
+              cb(zx::ok(std::make_optional(std::move(result.value()))));
+            });
       });
 }
 

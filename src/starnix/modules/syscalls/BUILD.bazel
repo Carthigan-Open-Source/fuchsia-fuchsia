@@ -25,6 +25,7 @@ rustc_library(
         "misc.rs",
         "mm.rs",
         "reboot.rs",
+        "signals.rs",
     ],
     crate_name = "starnix_modules_syscalls",
     crate_root = "lib.rs",
@@ -36,6 +37,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
         "//sdk/rust/zx",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-rcu",
         "//src/lib/fuchsia-runtime",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
@@ -60,7 +62,7 @@ rustc_test(
         "asan",
         "hwasan",
     ],
-    lint_config = "//src/starnix/build:kernel_library_config",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fuchsia",
     ],
@@ -105,5 +107,7 @@ fx_package(
 
 fx_test(
     name = "starnix-syscalls-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
     package = ":starnix-syscalls-tests-package",
 )

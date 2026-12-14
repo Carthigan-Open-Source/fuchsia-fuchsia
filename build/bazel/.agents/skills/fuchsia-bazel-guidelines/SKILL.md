@@ -34,12 +34,18 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
   3.  `package(default_applicable_licenses = ["//:license"])` (required per
       [build_bazel_header_template.md][header-template])
   4.  Production and package-private `*_test` target declarations
-- **Keep `BUILD.bazel` DAMP and avoid top-level comprehensions:** Declare
-  targets explicitly rather than generating targets with top-level `[... for
-  ...]` comprehensions so engineers, `bazel query`, and `bazel2gn` can inspect
-  targets directly. Never modify shared `.bzl` rules or macros inside a target
-  migration CL; land `.bzl` rule/macro changes in a separate `[bazel][<area>]`
-  CL reviewed by `//build/bazel/BAZEL_OWNERS`.
+- **Keep `BUILD.bazel` DAMP and avoid target-generating comprehensions:**
+  Declare targets explicitly with literal `name` and label strings rather than
+  generating targets with `[... for ...]` list comprehensions or computed
+  name/label expressions so engineers, `bazel query`, and `bazel2gn` can inspect
+  targets directly (see [avoid list comprehensions for generating
+  targets][bazel-list-comprehensions], [prefer literal strings for target names
+  and labels][bazel-literal-strings], and [prefer literal strings for
+  labels][bazel-common-literal-strings]). List comprehensions are still allowed
+  when computing values for local variables or non-label target attributes.
+  Never modify shared `.bzl` rules or macros inside a target migration CL; land
+  `.bzl` rule/macro changes in a separate `[bazel][<area>]` CL reviewed by
+  `//build/bazel/BAZEL_OWNERS`.
 - **Never use `glob()` or recursive globs (`**`):** List source and data files
   explicitly (SHAC error). Because `fx build` invokes Bazel from Ninja actions,
   Ninja cannot detect newly added files that match an existing `glob()`, causing
@@ -121,8 +127,11 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     instead.)
   - **Rust:** Load `rustc_*()` from `//build/bazel/rules/rust/...`, never
     `rust_*` from `@rules_rust//`.
-  - **Go and Python:** Fuchsia has no custom wrappers; load directly from
-    `@io_bazel_rules_go//go...` and `@rules_python//python...`.
+  - **Host tests:** Load `host_go_test()`, `host_py_test()`, and `host_test()`
+    from `//build/bazel/rules/host_tests/...`, never `go_test()`, `py_test()`,
+    or `sh_test()`.
+  - **Non-test Go and Python rules:** Fuchsia has no custom wrappers; load
+    directly from `@io_bazel_rules_go//go...` and `@rules_python//python...`.
 - **Python Pyrefly checks (`no-pyrefly` policy):** `pyrefly_aspect`
   (`//build/bazel/aspects/pyrefly.bzl`) automatically type-checks first-party
   Bazel Python targets against `//:pyproject.toml`. Declare direct Python
@@ -233,6 +242,17 @@ Checks `INFO`), respecting documented SHAC exemptions:
     silently drop tests (`bazel_test_suite()` not wired into a reachable GN
     `group("tests")`, a needed test left out by `exclude_tests` or a forwarded
     `"manual"` tag, or a new package with no area `tests` pattern covering it).
+  - List comprehensions generating targets in `BUILD.bazel` files (`[... for
+    ...]` instead of explicit target declarations with literal `name` strings;
+    see [avoid list comprehensions for generating
+    targets][bazel-list-comprehensions]).
+  - Computed or non-literal target `name` attributes in `BUILD.bazel` files, and
+    split or dynamically constructed label strings in `BUILD.bazel` or `.bzl`
+    files (such as `name = "%s_lib" % _NAME`, `_PKG + ":bar"`, or splitting a
+    long label across lines with `+`, except computed names or labels inside
+    `.bzl` macros derived from macro parameters; see [prefer literal
+    strings][bazel-literal-strings] and [prefer literal strings for
+    labels][bazel-common-literal-strings]).
   - Constraint or architectural errors (accidentally narrowing multi-platform
     libraries, or exposing internal targets across GN `assert_no_deps`
     boundaries).
@@ -269,7 +289,8 @@ fx build
 ## Quick review checklist
 
 - [ ] `package(default_applicable_licenses = ["//:license"])` follows `load()`;
-  no `glob()`, recursive `**` globs, top-level comprehensions,
+  no `glob()`, recursive `**` globs, list comprehensions generating targets,
+  non-literal target `name` or split/computed label strings,
   workspace-root-relative `//:dir/foo` labels (except `"//:prebuilt/..."`), or
   `//pkg:a/b` colon-slash labels.
 - [ ] No `"//visibility:public"`, broad `default_visibility`, or disallowed
@@ -293,8 +314,11 @@ fx build
 
 [bazel-style]: /docs/development/languages/bazel/style/README.md
 [bazel-common]: /docs/development/languages/bazel/style/common.md
+[bazel-common-literal-strings]: /docs/development/languages/bazel/style/common.md#prefer-literal-strings
 [bazel-visibility]: /docs/development/languages/bazel/style/common.md#visibility
 [bazel-build]: /docs/development/languages/bazel/style/build_files.md
+[bazel-list-comprehensions]: /docs/development/languages/bazel/style/build_files.md#avoid-list-comprehensions
+[bazel-literal-strings]: /docs/development/languages/bazel/style/build_files.md#prefer-literal-strings
 [bazel-target-compat]: /docs/development/languages/bazel/style/build_files.md#target-compatible-with
 [bazel-tests]: /docs/development/languages/bazel/style/tests.md
 [header-template]: /build/bazel/references/build_bazel_header_template.md

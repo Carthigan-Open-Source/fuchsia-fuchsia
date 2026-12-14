@@ -45,6 +45,7 @@ driver_component(
     visibility = [
         "//examples/drivers:__subpackages__",
         "//sdk/lib/driver_test_realm:__subpackages__",
+        "//sdk/lib/fdio/tests:__pkg__",
         "//src/connectivity/wlan/tests/helpers:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/diagnostics/validator/logs/ddk:__pkg__",
@@ -66,6 +67,7 @@ alias(
     visibility = [
         "//examples/drivers:__subpackages__",
         "//sdk/lib/driver_test_realm:__subpackages__",
+        "//sdk/lib/fdio/tests:__pkg__",
         "//src/connectivity/wlan/tests/helpers:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/diagnostics/validator/logs/ddk:__pkg__",

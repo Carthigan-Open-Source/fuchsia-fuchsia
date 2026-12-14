@@ -1,0 +1,153 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Unit tests are defined separately in `:fastboot_tcp_bin_test` (formerly
+# GN `with_unit_tests = true` generating `bin_test` / `fastboot_tcp_bin_test`).
+rustc_binary(
+    name = "bin",
+    srcs = [
+        "src/fastboot.rs",
+        "src/fastboot/fastboot_c.rs",
+        "src/main.rs",
+    ],
+    binary_name = "fastboot-tcp",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "fastboot_tcp",
+    edition = "2024",
+    link_deps = [":fastboot-shared-lib"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "fastboot-tcp",
+    tags = ["manual"],
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    component_name = "fastboot_tcp",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fastboot_tcp.cml",
+    tags = ["manual"],
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    tags = ["manual"],
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "fastboot-tcp",
+    components = [":component"],
+)
+
+rustc_test(
+    name = "fastboot_tcp_bin_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_component(
+    name = "fastboot-tcp-unittests_component",
+    binary = ":fastboot_tcp_bin_test",
+    component_name = "fastboot-tcp-unittests",
+    tags = ["manual"],
+)
+
+# Include `:component` so CQ's bazel_tests suite builds the production binary
+# and manifest alongside the unit tests (previously wired via :package in
+# fastboot-tcp:tests).
+fx_package(
+    name = "fastboot-tcp-unittests_package",
+    package_name = "fastboot-tcp-unittests",
+    components = [":component"],
+    tags = ["manual"],
+    test_components = [":fastboot-tcp-unittests_component"],
+)
+
+# Run with `fx test fastboot-tcp-unittests`.
+# TODO(https://fxbug.dev/318877902): fastboot-tcp-unittests failed in
+# core.x64-thinlto builder.
+fx_test(
+    name = "fastboot-tcp-unittests",
+    package = ":fastboot-tcp-unittests_package",
+    target_compatible_with = select({
+        "//build/bazel/config/variant_features:thinlto_true": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+# GN `:exclude-libs` (`-Wl,--exclude-libs=ALL`) is omitted because
+# `fx_cc_shared_library()` links its own `srcs` via an archive, so
+# `--exclude-libs=ALL` hides `__EXPORT fastboot_process`.
+fx_cc_shared_library(
+    name = "fastboot-shared-lib",
+    srcs = [
+        "src/cpp/fastboot.cc",
+        "src/cpp/fastboot.h",
+        "src/cpp/transport.h",
+    ],
+    tags = ["manual"],
+    deps = ["//src/firmware/lib/fastboot"],
+)
+
+fx_cc_test_binary(
+    name = "fastboot_shared_lib_test",
+    srcs = [
+        "src/cpp/transport.h",
+        "src/cpp/transport-test.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//src/firmware/lib/fastboot",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fastboot-shared-lib-test",
+    unit_tests = [":fastboot_shared_lib_test"],
+)

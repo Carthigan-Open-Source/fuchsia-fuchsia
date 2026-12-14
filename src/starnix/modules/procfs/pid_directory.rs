@@ -2373,17 +2373,19 @@ mod tests {
         spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
     };
     use assert_matches::assert_matches;
+    use fs_args::MountParams;
     use starnix_core::device::terminal::{TerminalSide, TtyState};
     use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
-    use starnix_core::signals::syscalls::{RUsagePtr, sys_wait4};
+    use starnix_core::signals::WaitingOptions;
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
-    use starnix_core::task::{ExitStatus, KernelFeatures, TaskStateCode};
+    use starnix_core::task::{
+        ExitStatus, KernelFeatures, ProcessSelector, TaskStateCode, wait_on_pid,
+    };
     use starnix_core::testing::{
         anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run,
     };
     use starnix_core::vfs::aio::AioContext;
-    use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::{
         AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecInputBuffer,
         VecOutputBuffer, new_memfd,
@@ -2396,7 +2398,6 @@ mod tests {
     use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGCHLD;
-    use starnix_uapi::user_address::UserRef;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
     use test_case::test_case;
 
@@ -4626,12 +4627,14 @@ mod tests {
                 .expect("read unreaped zombie oom_adj");
             assert_eq!(&adj_buf.data()[..adj_n], b"-8\n");
 
-            // Reaping the zombie via wait4 removes it from PidTable.
-            let null_rusage = RUsagePtr::default();
-            assert_eq!(
-                sys_wait4(&mut parent, child_pid, UserRef::default(), 0, null_rusage),
-                Ok(child_pid)
-            );
+            // Reaping the zombie removes it from PidTable.
+            let selector =
+                ProcessSelector::Pid(parent.kernel().pids.get(child_pid).expect("child pid"));
+            let options = WaitingOptions::new_for_wait4(0).expect("WaitingOptions");
+            let reaped = wait_on_pid(&mut parent, &selector, &options)
+                .expect("wait_on_pid")
+                .expect("reaped child");
+            assert_eq!(reaped.pid.id, child_pid);
             let mut reaped_buf = VecOutputBuffer::new(64);
             assert_eq!(zombie_score_file.read_at(current_task, 0, &mut reaped_buf), error!(ESRCH));
             assert_eq!(zombie_adj_file.read_at(current_task, 0, &mut reaped_buf), error!(ESRCH));

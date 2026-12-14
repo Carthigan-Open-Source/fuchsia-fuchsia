@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 23,
+    "version": 24,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -1285,6 +1285,18 @@
                         "default": false,
                         "title": "Connect",
                         "type": "boolean"
+                    },
+                    "core_file": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Core File"
                     }
                 },
                 "title": "StartRequest",

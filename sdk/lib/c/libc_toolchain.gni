@@ -11,6 +11,7 @@
 # For more details, see the extensive TECHNICAL NOTE in the comments at
 # the end of this file.
 
+import("//build/config/fuchsia/target_api_level.gni")
 import("//build/toolchain/zircon/clang.gni")
 
 # The C library's own GN target label, without a toolchain
@@ -19,7 +20,18 @@ sysroot_libc_label = "//sdk/lib/c"
 # The base toolchain used to build the C library. This is the toolchain that is
 # used when no variant is selected by the user through `select_variant` in
 # args.gn.
-sysroot_libc_base_toolchain = "//sdk/lib/c:user.libc_$target_cpu"
+if (current_build_target_api_level == "PLATFORM") {
+  _libc_api_suffix = ""
+} else {
+  _libc_api_suffix = "_api${current_build_target_api_level}"
+}
+if (is_fuchsia) {
+  sysroot_libc_base_toolchain =
+      "//sdk/lib/c:user.libc_${current_cpu}${_libc_api_suffix}"
+} else {
+  sysroot_libc_base_toolchain =
+      "//sdk/lib/c:user.libc_${target_cpu}${_libc_api_suffix}"
+}
 
 # The variant selector fields corresponding to the C library.
 # Keep it in sync with the definitions of user.libc_${target_cpu}

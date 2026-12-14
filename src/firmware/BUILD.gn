@@ -9,7 +9,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "drivers/usb-fastboot-function:tests",
-    "fastboot-tcp:tests",
     "fastboot-usb:tests",
     "gigaboot/cpp/tests",
     "gigaboot/src:tests",
@@ -27,9 +26,4 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/firmware/..." ]
-  exclude_tests = [
-    # Hardware-specific Nelson partition mapping test; was never wired into
-    # //src/firmware:tests in GN.
-    "//src/firmware/tests/nelson-partition-mapping:partition-mapping-test",
-  ]
 }

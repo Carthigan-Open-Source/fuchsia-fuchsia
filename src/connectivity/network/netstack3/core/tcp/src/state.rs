@@ -38,7 +38,7 @@ use crate::internal::congestion::{
     NewDataLimit,
 };
 use crate::internal::counters::TcpCountersRefs;
-use crate::internal::drs::SendDrs;
+use crate::internal::drs::{RecvDrs, SendDrs};
 use crate::internal::rtt::{Estimator, MeasuredSampler, Rto, SamplingStrategy};
 use crate::internal::settings::TcpSettings;
 use crate::internal::timestamp::{TimestampOptionNegotiationState, TimestampOptionState};
@@ -212,6 +212,7 @@ impl Closed<Initial> {
             ip_options: _,
             user_mss,
             send_drs_enabled: _,
+            receive_drs_enabled: _,
         }: &SocketOptions,
     ) -> (SynSent<I, ActiveOpen>, Segment<()>) {
         let device_mss = user_mss.map_or(device_mss, |user_mss| device_mss.min(user_mss));
@@ -274,6 +275,7 @@ impl Closed<Initial> {
             ip_options: _,
             user_mss,
             send_drs_enabled: _,
+            receive_drs_enabled: _,
         }: &SocketOptions,
     ) -> Listen {
         let device_mss = user_mss.map_or(device_mss, |user_mss| device_mss.min(user_mss));
@@ -655,6 +657,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                 .window_scale()
                                 .map(|snd_wnd_scale| (*rcv_wnd_scale, snd_wnd_scale))
                                 .unwrap_or_default();
+                            let initial_rcv_rtt = rtt_estimator.srtt();
                             let next = *iss + 1;
                             let established = Established {
                                 snd: Send(SendInner {
@@ -693,6 +696,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                     last_window_update: (initial_ack_sent, buffer_sizes.rwnd()),
                                     sack_permitted,
                                     ts_opt,
+                                    drs: RecvDrs::new(now, initial_rcv_rtt),
                                 }
                                 .into(),
                             };
@@ -1220,6 +1224,8 @@ pub(crate) struct Recv<I, R> {
     // Buffer may be closed once receive is shutdown (e.g. with `shutdown(SHUT_RD)`).
     buffer: RecvBufferState<R>,
     ts_opt: TimestampOptionState<I>,
+    #[derivative(PartialEq = "ignore")]
+    drs: RecvDrs<I>,
 }
 
 impl<I> Recv<I, ()> {
@@ -1234,6 +1240,7 @@ impl<I> Recv<I, ()> {
             last_segment_at,
             sack_permitted,
             ts_opt,
+            drs,
         } = self;
         let nxt = match old_buffer {
             RecvBufferState::Open { assembler, .. } => assembler.nxt(),
@@ -1249,6 +1256,7 @@ impl<I> Recv<I, ()> {
             buffer: RecvBufferState::Open { buffer, assembler: Assembler::new(nxt) },
             sack_permitted,
             ts_opt,
+            drs,
         }
     }
 }
@@ -1306,6 +1314,7 @@ impl<I: Instant, R: ReceiveBuffer> Recv<I, R> {
             last_segment_at: _,
             sack_permitted: _,
             ts_opt: _,
+            drs: _,
         } = self;
 
         // Per RFC 9293 Section 3.8.6.2.2:
@@ -1463,6 +1472,7 @@ impl<I: Instant, R: ReceiveBuffer> Recv<I, R> {
             last_segment_at: _,
             sack_permitted: _,
             ts_opt: _,
+            drs: _,
         } = self;
         let new_remaining = quickack_counter(buffer.limits(), *mss);
         // Update if we increased the number of quick acks.
@@ -1784,6 +1794,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             ip_options: _,
             user_mss: _,
             send_drs_enabled: _,
+            receive_drs_enabled: _,
         }: &SocketOptions,
         gso: Gso,
     ) -> Option<TxSegment<S::Payload<'_>>> {
@@ -2116,6 +2127,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             ip_options: _,
             user_mss: _,
             send_drs_enabled,
+            receive_drs_enabled: _,
         }: &SocketOptions,
         settings: &TcpSettings,
     ) -> (Option<Segment<()>>, DataAcked) {
@@ -2889,11 +2901,21 @@ impl<'a, T> TakeableRef<'a, T> {
     }
 }
 
+/// Indicates whether a state transition moved a connection into the `Closed`
+/// state.
 #[must_use = "must check to determine if the socket needs to be removed from the demux state"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewlyClosed {
+    /// The connection did not newly enter `Closed` (either it is not in
+    /// `Closed` or it was already `Closed`).
     No,
-    Yes,
+    /// The connection transitioned from a non-`Closed` state into `Closed`.
+    Yes {
+        /// True if the previous state was `TimeWait`. A `TimeWait` connection
+        /// may have already been removed from the demux map by concurrent
+        /// TIME-WAIT reuse.
+        from_time_wait: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -2913,16 +2935,18 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
     ) -> NewlyClosed {
         log::debug!("transition to state {} => {}", self, new_state);
         let newly_closed = if let State::Closed(Closed { reason }) = &new_state {
-            let (was_established, was_closed) = match self {
-                State::Closed(_) => (false, true),
-                State::Listen(_) | State::SynRcvd(_) | State::SynSent(_) => (false, false),
+            let (was_established, newly_closed) = match self {
+                State::Closed(_) => (false, NewlyClosed::No),
+                State::Listen(_) | State::SynRcvd(_) | State::SynSent(_) => {
+                    (false, NewlyClosed::Yes { from_time_wait: false })
+                }
                 State::Established(_)
                 | State::CloseWait(_)
                 | State::LastAck(_)
                 | State::FinWait1(_)
                 | State::FinWait2(_)
-                | State::Closing(_)
-                | State::TimeWait(_) => (true, false),
+                | State::Closing(_) => (true, NewlyClosed::Yes { from_time_wait: false }),
+                State::TimeWait(_) => (true, NewlyClosed::Yes { from_time_wait: true }),
             };
             if was_established {
                 counters.increment(|c| &c.established_closed);
@@ -2937,7 +2961,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     _ => {}
                 }
             }
-            (!was_closed).then_some(NewlyClosed::Yes).unwrap_or(NewlyClosed::No)
+            newly_closed
         } else {
             NewlyClosed::No
         };
@@ -2966,6 +2990,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             ip_options: _,
             user_mss: _,
             send_drs_enabled: _,
+            receive_drs_enabled,
         }: &SocketOptions,
         settings: &TcpSettings,
         defunct: bool,
@@ -3075,9 +3100,9 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         SynSentOnSegmentDisposition::EnterClosed(closed) => {
                             assert_eq!(
                                 self.transition_to_state(counters, State::Closed(closed)),
-                                NewlyClosed::Yes,
+                                NewlyClosed::Yes { from_time_wait: false },
                             );
-                            (None, NewlyClosed::Yes)
+                            (None, NewlyClosed::Yes { from_time_wait: false })
                         }
                         SynSentOnSegmentDisposition::Ignore => (None, NewlyClosed::No),
                     };
@@ -3326,6 +3351,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             let (snd_wnd_scale, rcv_wnd_scale) = snd_wnd_scale
                                 .map(|snd_wnd_scale| (snd_wnd_scale, *rcv_wnd_scale))
                                 .unwrap_or_default();
+                            let initial_rcv_rtt = rtt_estimator.srtt();
                             let established = Established {
                                 snd: Send(SendInner {
                                     nxt: snd_next,
@@ -3362,6 +3388,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                     last_window_update: (rcv_next, buffer_sizes.rwnd()),
                                     sack_permitted: *sack_permitted,
                                     ts_opt: rcv.ts_opt.clone(),
+                                    drs: RecvDrs::new(now, initial_rcv_rtt),
                                 }
                                 .into(),
                             };
@@ -3559,112 +3586,138 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             //     <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
             //   This acknowledgment should be piggybacked on a segment being
             //   transmitted if possible without incurring undue delay.
-            let maybe_ack_to_text = |rcv: &mut Recv<I, R>, rto: Rto| {
-                if !needs_ack {
-                    return (None, rcv.nxt());
-                }
-
-                // Record timestamp of last data segment and reset quickacks if
-                // it's above RTO in case the sender has entered slow start
-                // again.
-                if let Some(last) = rcv.last_segment_at.replace(now) {
-                    if now.saturating_duration_since(last) >= rto.get() {
-                        rcv.reset_quickacks();
+            let maybe_ack_to_text =
+                |rcv: &mut Recv<I, R>, rto: Rto, fresh_srtt: Option<Duration>| {
+                    if !needs_ack {
+                        return (None, rcv.nxt());
                     }
-                }
 
-                // Write the segment data in the buffer and keep track if it fills
-                // any hole in the assembler.
-                let had_out_of_order = rcv.buffer.has_out_of_order();
-                if data.len() > 0 {
-                    let offset = usize::try_from(seg_seq - rcv.nxt()).unwrap_or_else(|TryFromIntError {..}| {
-                                panic!("The segment was trimmed to fit the window, thus seg.seq({:?}) must not come before rcv.nxt({:?})", seg_seq, rcv.nxt());
-                            });
-                    match &mut rcv.buffer {
-                        RecvBufferState::Open { buffer, assembler } => {
-                            let nwritten = buffer.write_at(offset, &data);
-                            let readable = assembler.insert(seg_seq..seg_seq + nwritten);
-                            buffer.make_readable(readable, assembler.has_outstanding());
+                    // Record timestamp of last data segment and reset quickacks if
+                    // it's above RTO in case the sender has entered slow start
+                    // again.
+                    if let Some(last) = rcv.last_segment_at.replace(now) {
+                        if now.saturating_duration_since(last) >= rto.get() {
+                            rcv.reset_quickacks();
                         }
-                        RecvBufferState::Closed { nxt, .. } => *nxt = seg_seq + data.len(),
                     }
-                }
-                let immediate_ack = !*delayed_ack
-                    // Per RFC 5681 Section 4.2:
-                    //  Out-of-order data segments SHOULD be acknowledged
-                    //  immediately, ...  the receiver SHOULD send an
-                    //  immediate ACK when it receives a data segment that
-                    //  fills in all or part of a gap in the sequence space.
-                    || had_out_of_order
-                    || rcv.buffer.has_out_of_order()
-                    // Always send immediate ACKS if we're in a quickack period.
-                    || rcv.remaining_quickacks != 0
-                    // Per RFC 5681 Section 4.2:
-                    //  An implementation is deemed to comply with this
-                    //  requirement if it sends at least one acknowledgment
-                    //  every time it receives 2*RMSS bytes of new data from the
-                    //  sender. [...]
-                    //  The sender may be forced to use a segment size less than
-                    //  RMSS due to the maximum transmission unit (MTU), the
-                    //  path MTU discovery algorithm or other factors.  For
-                    //  instance, consider the case when the receiver announces
-                    //  an RMSS of X bytes but the sender ends up using a
-                    //  segment size of Y bytes (Y < X) due to path MTU
-                    //  discovery (or the sender's MTU size).  The receiver will
-                    //  generate stretch ACKs if it waits for 2*X bytes to
-                    //  arrive before an ACK is sent.  Clearly this will take
-                    //  more than 2 segments of size Y bytes. Therefore, while a
-                    //  specific algorithm is not defined, it is desirable for
-                    //  receivers to attempt to prevent this situation, for
-                    //  example, by acknowledging at least every second segment,
-                    //  regardless of size.
-                    //
-                    // To avoid having to keep track of an estimated rmss from
-                    // the sender's perspective, we follow the simplified
-                    // guidance from the RFC and always acknowledge every other
-                    // segment, giving up on the timer if it is set.
-                    || rcv.timer.is_some()
-                    // GRO may coalesce multiple MSS worth of data into a single
-                    // segment. Delaying the ACK for such a segment stalls a
-                    // sender that is limited by its congestion window until the
-                    // delayed ACK timer fires.
-                    //
-                    // Like Linux (`__tcp_ack_snd_check`), ACK as soon as more
-                    // than one full MSS is unacknowledged rather than waiting
-                    // for 2*MSS. With full-sized segments this is equivalent to
-                    // acknowledging every other segment, and it also covers a
-                    // coalesced segment of one MSS plus a short tail (e.g. the
-                    // end of an application write).
-                    || rcv.unacked_bytes() > usize::from(rcv.mss);
 
-                if immediate_ack {
-                    rcv.timer = None;
-                } else {
-                    rcv.timer = Some(ReceiveTimer::DelayedAck {
-                        at: now.panicking_add(ACK_DELAY_THRESHOLD),
-                    });
-                }
-                let segment =
-                    (!matches!(rcv.timer, Some(ReceiveTimer::DelayedAck { .. }))).then(|| {
-                        rcv.remaining_quickacks = rcv.remaining_quickacks.saturating_sub(1);
-                        RecvSegmentArgumentsProvider::Recv(rcv).make_ack(snd_max, now)
-                    });
-                (segment, rcv.nxt())
-            };
+                    // Write the segment data in the buffer and keep track if it fills
+                    // any hole in the assembler.
+                    let had_out_of_order = rcv.buffer.has_out_of_order();
+                    let mut rcv_buffer_resized = false;
+                    if data.len() > 0 {
+                        let offset = usize::try_from(seg_seq - rcv.nxt()).unwrap_or_else(|TryFromIntError {..}| {
+                                    panic!("The segment was trimmed to fit the window, thus seg.seq({:?}) must not come before rcv.nxt({:?})", seg_seq, rcv.nxt());
+                                });
+                        match &mut rcv.buffer {
+                            RecvBufferState::Open { buffer, assembler } => {
+                                let nwritten = buffer.write_at(offset, &data);
+                                let readable = assembler.insert(seg_seq..seg_seq + nwritten);
+                                buffer.make_readable(readable, assembler.has_outstanding());
+                                if *receive_drs_enabled {
+                                    let ts_rtt_sample = rcv.ts_opt.rtt_sample(
+                                        now,
+                                        seg_options.timestamp().map(RxTimestampOption::from),
+                                    );
+                                    rcv_buffer_resized = rcv.drs.on_data_received(
+                                        now,
+                                        assembler.nxt(),
+                                        readable > 0,
+                                        rcv.wnd_scale,
+                                        buffer,
+                                        fresh_srtt,
+                                        ts_rtt_sample,
+                                        &settings.receive_buffer,
+                                    );
+                                }
+                            }
+                            RecvBufferState::Closed { nxt, .. } => *nxt = seg_seq + data.len(),
+                        }
+                    }
+                    let immediate_ack = !*delayed_ack
+                        // Per RFC 5681 Section 4.2:
+                        //  Out-of-order data segments SHOULD be acknowledged
+                        //  immediately, ...  the receiver SHOULD send an
+                        //  immediate ACK when it receives a data segment that
+                        //  fills in all or part of a gap in the sequence space.
+                        || had_out_of_order
+                        || rcv.buffer.has_out_of_order()
+                        // Always send immediate ACKS if we're in a quickack period.
+                        || rcv.remaining_quickacks != 0
+                        // Send an immediate ACK if DRS just grew the receive
+                        // buffer so the sender learns about the larger window
+                        // without waiting for delayed ACK.
+                        || rcv_buffer_resized
+                        // Per RFC 5681 Section 4.2:
+                        //  An implementation is deemed to comply with this
+                        //  requirement if it sends at least one acknowledgment
+                        //  every time it receives 2*RMSS bytes of new data from the
+                        //  sender. [...]
+                        //  The sender may be forced to use a segment size less than
+                        //  RMSS due to the maximum transmission unit (MTU), the
+                        //  path MTU discovery algorithm or other factors.  For
+                        //  instance, consider the case when the receiver announces
+                        //  an RMSS of X bytes but the sender ends up using a
+                        //  segment size of Y bytes (Y < X) due to path MTU
+                        //  discovery (or the sender's MTU size).  The receiver will
+                        //  generate stretch ACKs if it waits for 2*X bytes to
+                        //  arrive before an ACK is sent.  Clearly this will take
+                        //  more than 2 segments of size Y bytes. Therefore, while a
+                        //  specific algorithm is not defined, it is desirable for
+                        //  receivers to attempt to prevent this situation, for
+                        //  example, by acknowledging at least every second segment,
+                        //  regardless of size.
+                        //
+                        // To avoid having to keep track of an estimated rmss from
+                        // the sender's perspective, we follow the simplified
+                        // guidance from the RFC and always acknowledge every other
+                        // segment, giving up on the timer if it is set.
+                        || rcv.timer.is_some()
+                        // GRO may coalesce multiple MSS worth of data into a single
+                        // segment. Delaying the ACK for such a segment stalls a
+                        // sender that is limited by its congestion window until the
+                        // delayed ACK timer fires.
+                        //
+                        // Like Linux (`__tcp_ack_snd_check`), ACK as soon as more
+                        // than one full MSS is unacknowledged rather than waiting
+                        // for 2*MSS. With full-sized segments this is equivalent to
+                        // acknowledging every other segment, and it also covers a
+                        // coalesced segment of one MSS plus a short tail (e.g. the
+                        // end of an application write).
+                        || rcv.unacked_bytes() > usize::from(rcv.mss);
+
+                    if immediate_ack {
+                        rcv.timer = None;
+                    } else {
+                        rcv.timer = Some(ReceiveTimer::DelayedAck {
+                            at: now.panicking_add(ACK_DELAY_THRESHOLD),
+                        });
+                    }
+                    let segment = (!matches!(rcv.timer, Some(ReceiveTimer::DelayedAck { .. })))
+                        .then(|| {
+                            rcv.remaining_quickacks = rcv.remaining_quickacks.saturating_sub(1);
+                            RecvSegmentArgumentsProvider::Recv(rcv).make_ack(snd_max, now)
+                        });
+                    (segment, rcv.nxt())
+                };
 
             let (ack_to_text, rcv_nxt) = match self {
                 State::Closed(_) | State::Listen(_) | State::SynRcvd(_) | State::SynSent(_) => {
                     // This unreachable assert is justified by note (1) and (2).
                     unreachable!("encountered an already-handled state: {:?}", self)
                 }
-                State::Established(Established { snd, rcv }) => {
-                    maybe_ack_to_text(rcv.get_mut(), snd.rtt_estimator.rto())
-                }
-                State::FinWait1(FinWait1 { snd, rcv }) => {
-                    maybe_ack_to_text(rcv.get_mut(), snd.rtt_estimator.rto())
-                }
+                State::Established(Established { snd, rcv }) => maybe_ack_to_text(
+                    rcv.get_mut(),
+                    snd.rtt_estimator.rto(),
+                    snd.rtt_estimator.fresh_srtt(now),
+                ),
+                State::FinWait1(FinWait1 { snd, rcv }) => maybe_ack_to_text(
+                    rcv.get_mut(),
+                    snd.rtt_estimator.rto(),
+                    snd.rtt_estimator.fresh_srtt(now),
+                ),
                 State::FinWait2(FinWait2 { last_seq: _, rcv, timeout_at: _, snd_info: _ }) => {
-                    maybe_ack_to_text(rcv, Rto::DEFAULT)
+                    maybe_ack_to_text(rcv, Rto::DEFAULT, None)
                 }
                 State::CloseWait(CloseWait { closed_rcv, .. })
                 | State::LastAck(LastAck { closed_rcv, .. })
@@ -3955,6 +4008,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             ip_options: _,
             user_mss: _,
             send_drs_enabled: _,
+            receive_drs_enabled: _,
         }: &SocketOptions,
     ) -> NewlyClosed {
         let timed_out = match self {
@@ -4132,6 +4186,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         last_window_update: (*irs + 1, buffer_sizes.rwnd()),
                         sack_permitted: *sack_permitted,
                         ts_opt: ts_opt.clone(),
+                        drs: RecvDrs::default(),
                     }
                     .into(),
                 };
@@ -4870,6 +4925,7 @@ mod test {
                 ),
                 sack_permitted: SACK_PERMITTED,
                 ts_opt: default_ts_opt_state(seq),
+                drs: RecvDrs::default(),
             }
         }
 
@@ -5266,7 +5322,7 @@ mod test {
         let mut state = State::new_syn_rcvd(clock.now());
         let segment = assert_matches!(
             state.abort(&counters.refs(), clock.now(), ConnectionError::ConnectionReset),
-            (Some(seg), NewlyClosed::Yes) => seg
+            (Some(seg), NewlyClosed::Yes { from_time_wait: false }) => seg
         );
         assert_eq!(segment.header().control, Some(Control::RST));
         assert_eq!(segment.header().seq, TEST_ISS + 1);
@@ -7534,7 +7590,7 @@ mod test {
                     Gso::Disabled,
                 )
                 .map(|tx| tx.segment),
-            Err(NewlyClosed::Yes),
+            Err(NewlyClosed::Yes { from_time_wait: false }),
         );
         assert_eq!(state, State::Closed(Closed { reason: Some(ConnectionError::TimedOut) }));
         CounterExpectations {
@@ -10113,7 +10169,21 @@ mod test {
             rcv_wnd_scale: WindowScale::default(),
             ts_opt: default_ts_opt_negotiation_state(),
         }),
-        State::Closed(Closed { reason: None }) => NewlyClosed::Yes; "non-closed to closed")]
+        State::Closed(Closed { reason: None }) => NewlyClosed::Yes { from_time_wait: false }; "non-closed to closed")]
+    #[test_case(
+        State::TimeWait(TimeWait {
+            last_seq: TEST_ISS + 2,
+            closed_rcv: RecvParams {
+                ack: TEST_IRS + 2,
+                wnd: WindowSize::DEFAULT,
+                wnd_scale: WindowScale::default(),
+                ts_opt: default_ts_opt_state(TEST_IRS + 1),
+                last_ack_recv: None,
+            },
+            expiry: new_time_wait_expiry(FakeInstant::default()),
+            snd_info: SendInfo::default(),
+        }),
+        State::Closed(Closed { reason: None }) => NewlyClosed::Yes { from_time_wait: true }; "time wait to closed")]
     #[test_case(
         State::SynSent(SynSent {
                 iss: TEST_ISS,

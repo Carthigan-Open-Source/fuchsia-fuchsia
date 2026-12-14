@@ -68,11 +68,18 @@ test("pciroot-banjo-adapter-test-bin") {
     "adapter-test.cc",
     "fake_pciroot.h",
   ]
+  public = []
+  public_deps = [
+    "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+  ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+    "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/pci/drivers/pci/test:fakes",
     "//src/devices/testing/fake-bti",
     "//src/devices/testing/fake-msi",
@@ -80,6 +87,7 @@ test("pciroot-banjo-adapter-test-bin") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
     "//zircon/system/ulib/zx",
   ]
 }

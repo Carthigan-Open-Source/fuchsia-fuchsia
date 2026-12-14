@@ -5,7 +5,6 @@
 #![allow(clippy::let_unit_value)]
 #![cfg(test)]
 use anyhow::anyhow;
-use assert_matches::assert_matches;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_paver as fpaver;
 use fidl_fuchsia_pkg as fpkg;
@@ -34,6 +33,7 @@ use mock_paver::{MockPaverService, MockPaverServiceBuilder, PaverEvent, hooks as
 use mock_resolver::MockResolverService;
 use mock_space::MockSpaceService;
 use pretty_assertions::assert_eq;
+use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tempfile::TempDir;

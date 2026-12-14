@@ -2,145 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net, //src/developer/forensics/feedback_data:data_provider migrate
-source_set("crash_reporter") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "crash_reporter.cc",
-    "crash_reporter.h",
-    "product_quotas.cc",
-    "product_quotas.h",
-  ]
-
-  public_deps = [
-    ":crash_register",
-    ":crash_reporter_internal",
-    ":crash_server",
-    ":filing_result",
-    ":log_tags",
-    ":product",
-    ":queue",
-    ":report_id",
-    ":report_util",
-    ":reporting_policy_watcher",
-    ":snapshot_collector",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/lib/async",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/sys/cpp",
-    "//src/developer/forensics/crash_reports/info",
-    "//src/developer/forensics/feedback:config",
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/utils:errors",
-    "//src/developer/forensics/utils:utc_clock_ready_watcher",
-    "//src/developer/forensics/utils:utc_time_provider",
-    "//src/lib/timekeeper",
-  ]
-
-  deps = [
-    ":constants",
-    "//sdk/lib/fit",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/utils/cobalt",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net migrate
-source_set("crash_server") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "crash_server.cc",
-    "crash_server.h",
-  ]
-
-  public_deps = [
-    ":log_tags",
-    ":report",
-    ":sized_data_reader",
-    ":snapshot",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
-    "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl",
-    "//third_party/crashpad/src/util:net",
-    "//third_party/mini_chromium/src/base",
-  ]
-
-  deps = [
-    "//src/developer/forensics/feedback:constants",
-    "//src/developer/forensics/utils:sized_data",
-    "//src/lib/fsl",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net migrate
-source_set("queue") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "queue.cc",
-    "queue.h",
-  ]
-
-  public_deps = [
-    ":crash_server",
-    ":filing_result",
-    ":log_tags",
-    ":report_id",
-    ":reporting_policy_watcher",
-    ":store",
-    "//sdk/lib/async",
-    "//src/developer/forensics/crash_reports/info",
-    "//src/lib/backoff",
-    "//src/lib/fxl",
-  ]
-
-  deps = [
-    ":constants",
-    ":report",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net, //src/developer/forensics/feedback_data:data_provider migrate
-source_set("snapshot_collector") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "snapshot_collector.cc",
-    "snapshot_collector.h",
-  ]
-
-  public_deps = [
-    ":annotation_map",
-    ":constants",
-    ":queue",
-    ":store",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/lib/async",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/sys/cpp",
-    "//src/developer/forensics/feedback_data:data_provider",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/lib/timekeeper",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":errors",
-    ":report_util",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/uuid",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -216,6 +77,52 @@ source_set("crash_register") {
   ]
 }
 
+source_set("crash_reporter") {
+  sources = [
+    "crash_reporter.cc",
+    "product_quotas.cc",
+  ]
+  public = [
+    "crash_reporter.h",
+    "product_quotas.h",
+  ]
+  deps = [
+    ":constants",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/utils/cobalt",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":crash_register",
+    ":crash_reporter_internal",
+    ":crash_server",
+    ":filing_result",
+    ":log_tags",
+    ":product",
+    ":queue",
+    ":report_id",
+    ":report_util",
+    ":reporting_policy_watcher",
+    ":snapshot_collector",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/sys/cpp",
+    "//src/developer/forensics/crash_reports/info",
+    "//src/developer/forensics/feedback:config",
+    "//src/developer/forensics/feedback/annotations",
+    "//src/developer/forensics/utils:errors",
+    "//src/developer/forensics/utils:utc_clock_ready_watcher",
+    "//src/developer/forensics/utils:utc_time_provider",
+    "//src/lib/timekeeper",
+  ]
+}
+
 source_set("crash_reporter_internal") {
   public = [ "crash_reporter_internal.h" ]
   visibility = [
@@ -225,6 +132,32 @@ source_set("crash_reporter_internal") {
   public_deps = [
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/fit",
+  ]
+}
+
+source_set("crash_server") {
+  sources = [ "crash_server.cc" ]
+  public = [ "crash_server.h" ]
+  deps = [
+    "//src/developer/forensics/feedback:constants",
+    "//src/developer/forensics/utils:sized_data",
+    "//src/lib/fsl",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":log_tags",
+    ":report",
+    ":sized_data_reader",
+    ":snapshot",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+    "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl",
+    "//third_party/crashpad/src/util:net",
+    "//third_party/mini_chromium/src/base",
   ]
 }
 
@@ -293,6 +226,33 @@ source_set("program_shortname") {
   visibility = [
     ":*",
     "//src/developer/forensics/*",
+  ]
+}
+
+source_set("queue") {
+  sources = [ "queue.cc" ]
+  public = [ "queue.h" ]
+  deps = [
+    ":constants",
+    "//sdk/lib/syslog/cpp",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":crash_server",
+    ":filing_result",
+    ":log_tags",
+    ":report",
+    ":report_id",
+    ":reporting_policy_watcher",
+    ":store",
+    "//sdk/lib/async",
+    "//sdk/lib/async:async-cpp",
+    "//src/developer/forensics/crash_reports/info",
+    "//src/lib/backoff",
+    "//src/lib/fxl",
   ]
 }
 
@@ -406,6 +366,35 @@ source_set("snapshot") {
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//src/developer/forensics/feedback/annotations",
     "//src/developer/forensics/utils:sized_data",
+  ]
+}
+
+source_set("snapshot_collector") {
+  sources = [ "snapshot_collector.cc" ]
+  public = [ "snapshot_collector.h" ]
+  deps = [
+    ":errors",
+    ":report_util",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/uuid",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":annotation_map",
+    ":constants",
+    ":queue",
+    ":store",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/sys/cpp",
+    "//src/developer/forensics/feedback_data:data_provider",
+    "//src/developer/forensics/utils:storage_size",
+    "//src/lib/timekeeper",
+    "//zircon/system/ulib/zx",
   ]
 }
 

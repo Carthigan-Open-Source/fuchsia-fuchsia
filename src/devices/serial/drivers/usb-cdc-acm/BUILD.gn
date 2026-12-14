@@ -116,8 +116,10 @@ test("usb-cdc-acm-integration") {
   sources = [ "usb-cdc-acm-test.cc" ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
@@ -162,6 +164,8 @@ test("usb-cdc-acm-unittest-bin") {
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/usb/lib/usb:descriptors",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",

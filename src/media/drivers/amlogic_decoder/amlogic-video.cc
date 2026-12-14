@@ -343,9 +343,8 @@ zx_status_t AmlogicVideo::ConnectToTrustedApp(const fuchsia_tee::wire::Uuid& app
     return tee_endpoints.status_value();
   }
 
-  auto result = tee_proto_client_->ConnectToApplication(
-      application_uuid, fidl::ClientEnd<::fuchsia_tee_manager::Provider>(),
-      std::move(tee_endpoints->server));
+  auto result =
+      tee_proto_client_->ConnectToApplication(application_uuid, std::move(tee_endpoints->server));
   if (!result.ok()) {
     LOG(ERROR, "amlogic-video: tee_client_.ConnectToApplication() failed - status: %d",
         result.status());
@@ -1030,30 +1029,30 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   clocks_[static_cast<int>(ClockType::kClkDos)].Bind(std::move(*clock_client));
 
   // If tee is available as a fragment, we require that we can connect to
-  // fuchsia.hardware.tee.Service.  It'd be nice
+  // fuchsia.hardware.tee.DriverService.  It'd be nice
   // if there were a less fragile way to detect this.  Passing in driver metadata for this doesn't
   // seem worthwhile so far.  There's no tee on vim2.
 
-  auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_tee::DeviceConnector>();
+  auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_tee::DriverConnector>();
   if (endpoints.is_error()) {
     LOG(ERROR, "fidl::CreateEndpoints failed - status: %d", endpoints.status_value());
     return endpoints.status_value();
   }
-  zx_status_t status =
-      device_connect_fragment_fidl_protocol(parent, "tee", fuchsia_hardware_tee::Service::Name,
-                                            fuchsia_hardware_tee::Service::DeviceConnector::Name,
-                                            endpoints->server.TakeChannel().release());
+  zx_status_t status = device_connect_fragment_fidl_protocol(
+      parent, "tee", fuchsia_hardware_tee::DriverService::Name,
+      fuchsia_hardware_tee::DriverService::DriverConnector::Name,
+      endpoints->server.TakeChannel().release());
   is_tee_available_ = (status == ZX_OK);
 
   if (is_tee_available_) {
     tee_proto_client_.Bind(std::move(endpoints->client));
     // TODO(https://fxbug.dev/42115709): remove log spam once we're loading firmware via
     // video_firmware TA
-    LOG(INFO, "Got fuchsia.hardware.tee.Service");
+    LOG(INFO, "Got fuchsia.hardware.tee.DriverService");
   } else {
     // TODO(https://fxbug.dev/42115709): remove log spam once we're loading firmware via
     // video_firmware TA
-    LOG(INFO, "Skipped fuchsia.hardware.tee.Service");
+    LOG(INFO, "Skipped fuchsia.hardware.tee.DriverService");
   }
 
   static constexpr uint32_t kTrustedOsSmcIndex = 0;

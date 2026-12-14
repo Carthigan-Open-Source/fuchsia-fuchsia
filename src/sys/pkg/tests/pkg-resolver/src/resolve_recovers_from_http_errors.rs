@@ -6,7 +6,6 @@
 /// state (successfully handles retries) when the TUF server errors while
 /// servicing fuchsia.pkg.PackageResolver.Resolve FIDL requests.
 use {
-    assert_matches::assert_matches,
     fuchsia_pkg_testing::{
         Package, PackageBuilder, RepositoryBuilder,
         serve::{HttpResponder, responder},
@@ -15,6 +14,7 @@ use {
         EMPTY_REPO_PATH, FILE_SIZE_LARGE_ENOUGH_TO_TRIGGER_HYPER_BATCHING, TestEnvBuilder,
         extra_blob_contents, make_pkg_with_extra_blobs,
     },
+    std::assert_matches,
     std::sync::Arc,
 };
 

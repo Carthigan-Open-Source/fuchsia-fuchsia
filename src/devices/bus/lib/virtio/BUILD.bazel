@@ -31,6 +31,7 @@ fx_cc_library_headers(
         "//sdk/lib/memory_barriers",
         "//src/devices/lib/dma-buffer",
         "//src/devices/pci/lib/cpp:headers",
+        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/virtio",
         "//zircon/system/ulib/zircon-internal",
@@ -50,8 +51,17 @@ fx_cc_library(
     ],
     build_flags = ["//build/config:all_source"],
     implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/memory_barriers",
         "//sdk/lib/stdcompat",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/virtio",
+        "//zircon/system/ulib/zx",
     ],
     visibility = ["//visibility:private"],
     deps = [
@@ -65,7 +75,10 @@ fx_cc_library(
 fx_cc_library(
     name = "virtio-dfv1",
     srcs = ["driver_utils_dfv1.cc"],
-    implementation_deps = ["//src/lib/ddktl"],
+    implementation_deps = [
+        "//src/lib/ddktl",
+        "//zircon/system/public",
+    ],
     # To trim this list:
     # $ build/bazel/scripts/trim_visibility.py --target="//src/devices/bus/lib/virtio:virtio-dfv1"
     visibility = [
@@ -101,15 +114,21 @@ fx_cc_test_binary(
     srcs = ["backend_tests.cc"],
     deps = [
         ":virtio-dfv1",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async_patterns/testing/cpp",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/mmio/cpp",
         "//src/devices/pci/testing:pci-protocol-fake",
         "//src/devices/testing/mock-ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/virtio",
         "//zircon/system/ulib/zxtest",
     ],
 )

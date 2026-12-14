@@ -42,7 +42,22 @@ class TestStartAndStopSchemas(ProtocolTestCase):
         )
         self.assertEqual(req.port, 15678)
         self.assertTrue(req.connect)
+        self.assertIsNone(req.core_file)
         self.assertEqual(StartRequest.response_type, dict[str, Any])
+
+    def test_parse_start_core_file(self) -> None:
+        req = self.assert_request_parses(
+            {"command": "start", "core_file": "/tmp/crash.a.zst"},
+            StartRequest,
+        )
+        self.assertFalse(req.connect)
+        self.assertEqual(req.core_file, "/tmp/crash.a.zst")
+
+        with self.assertRaises(ValidationError):
+            StartRequest(connect=True, core_file="/tmp/crash.a.zst")
+
+        with self.assertRaises(ValidationError):
+            StartRequest(core_file="   ")
 
     def test_parse_stop(self) -> None:
         req = self.assert_request_parses(

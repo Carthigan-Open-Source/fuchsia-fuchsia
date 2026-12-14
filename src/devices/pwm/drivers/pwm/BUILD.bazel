@@ -39,6 +39,7 @@ fx_cc_library(
     hdrs = ["pwm.h"],
     implementation_deps = [
         ":pwm-metadata",
+        "//sdk/lib/driver/metadata/cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
     ],
     deps = [
@@ -91,6 +92,7 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":common",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
         "//sdk/fidl/fuchsia.hardware.pwmimpl:fuchsia.hardware.pwmimpl_cpp_testing",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/testing/cpp",

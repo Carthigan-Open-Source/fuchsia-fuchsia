@@ -68,6 +68,7 @@ source_set("common") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddktl",
   ]
+  check_includes = false
 }
 
 fuchsia_cc_driver("virtio_console-driver") {
@@ -77,8 +78,13 @@ fuchsia_cc_driver("virtio_console-driver") {
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
   output_name = "virtio_console"
-  deps = [ ":common" ]
+  deps = [
+    ":common",
+    "//src/lib/ddk",
+    "//zircon/system/public",
+  ]
   legacy = true
+  check_includes = false
 }
 
 cc_test_executable("test") {

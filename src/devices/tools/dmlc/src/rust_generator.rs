@@ -22,7 +22,7 @@ pub fn generate_rust_parser(
 
 #![allow(dead_code, unused_imports, non_camel_case_types)]
 
-use fidl_fuchsia_driver_metadata as fdr;
+use fidl_fuchsia_driver_metadata_common as fdr;
 
 "
     ));

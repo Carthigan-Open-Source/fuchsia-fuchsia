@@ -92,13 +92,14 @@ root:
       commands:
         "0":
           @time
-          direction = sent
+          direction = (sent / received)
           channel = (control / browse)
-          kind = (passthrough / vendor_dependent)   # control channel only
+          kind = (passthrough / vendor_dependent)   # control channel only (`other` if unexpected opcode)
           command_type = (Control / Status / Notify / SpecificInquiry / GeneralInquiry) # vendor_dependent only
           command = <AvcPanelCommand | PduId | Unknown(0xXX)>
           pressed = (true / false)                  # passthrough only
-          event_id = <NotificationEventId>          # Notify RegisterNotification only
+          event_id = <NotificationEventId | Unknown(0xXX)> # Notify RegisterNotification only
+          error = <decode error name>               # malformed incoming commands only (omits command/command_type/pressed/event_id)
   metrics:
     distinct_peers
     control_connections
@@ -118,14 +119,16 @@ root:
 One peer child exists in the hierarchy for each peer that has been discovered regardless of its
 current connection status.
 
-`commands` is a bounded list keeping the last 20 commands sent to the peer, tagged with
-`direction = sent` and a boot-clock `@time` timestamp (nanoseconds, matching
-`target_info`/`controller_info` via `inspect_log!`; `last_connected` uses the monotonic clock).
-High-frequency polling and framing commands (`Status` `GetPlayStatus`, `Control`
+`commands` is a bounded list keeping the last 20 commands sent to or received from the peer in
+chronological order, tagged with `direction = (sent / received)` and a boot-clock `@time` timestamp
+(nanoseconds, matching `target_info`/`controller_info` via `inspect_log!`; `last_connected` uses the
+monotonic clock). High-frequency polling and framing commands (`Status` `GetPlayStatus`, `Control`
 `RequestContinuingResponse` and `AbortContinuingResponse`, and `Notify` `RegisterNotification` for
 `EventPlaybackPosChanged`) are omitted so user actions remain visible. `event_id` is omitted for
-non-`Notify` `RegisterNotification` commands. No raw packet payloads or media metadata strings are
-recorded.
+truncated or non-`Notify` `RegisterNotification` commands. Malformed incoming entries contain only
+`@time`, `direction = received`, `channel`, optional `kind` (for the control channel), and `error`
+(`UnitInfo`/`SubUnitInfo` frames are handled inside `bt-avctp` and do not normally reach the
+stream). No raw packet payloads or media metadata strings are recorded.
 
 ## Code Layout
 

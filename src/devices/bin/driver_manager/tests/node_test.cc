@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cctype>
 
+#include "src/devices/bin/driver_manager/bind/bind_manager.h"
+#include "src/devices/bin/driver_manager/bootup_tracker.h"
 #include "src/devices/bin/driver_manager/driver_host.h"
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/bin/driver_manager/tests/driver_manager_test_base.h"
@@ -94,25 +96,35 @@ class FakeDriverHost : public driver_manager::DriverHost {
              fuchsia_component_runner::wire::ComponentStartInfo start_info, zx::event node_token,
              fidl::ServerEnd<fuchsia_driver_host::Driver> driver,
              driver_manager::PowerElementStartArgs power_element_args, StartCallback cb) override {
+    start_calls_++;
     drivers_[node_name] = std::move(driver);
     clients_[node_name] = std::move(client_end);
     if (defer_start_) {
-      pending_start_callbacks_[node_name] = std::move(cb);
+      pending_start_callbacks_.emplace_back(node_name, std::move(cb));
       return;
     }
     cb(zx::ok());
   }
 
+  int start_calls() const { return start_calls_; }
   void set_defer_start(bool defer) { defer_start_ = defer; }
 
   void CompletePendingStart(const std::string& node_name, zx::result<> result) {
-    auto it = pending_start_callbacks_.find(node_name);
+    auto it = std::find_if(pending_start_callbacks_.begin(), pending_start_callbacks_.end(),
+                           [&](const auto& entry) { return entry.first == node_name; });
     ASSERT_NE(it, pending_start_callbacks_.end());
     auto cb = std::move(it->second);
     pending_start_callbacks_.erase(it);
     cb(result);
   }
 
+  void CompletePendingStarts(zx::result<> result = zx::ok()) {
+    auto callbacks = std::move(pending_start_callbacks_);
+    pending_start_callbacks_.clear();
+    for (auto& [_, cb] : callbacks) {
+      cb(result);
+    }
+  }
   zx::result<uint64_t> GetMainThreadKoid() const override {
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
@@ -157,8 +169,9 @@ class FakeDriverHost : public driver_manager::DriverHost {
   }
 
  private:
+  int start_calls_ = 0;
   bool defer_start_ = false;
-  std::unordered_map<std::string, StartCallback> pending_start_callbacks_;
+  std::vector<std::pair<std::string, StartCallback>> pending_start_callbacks_;
   bool defer_process_koid_async_ = false;
   mutable std::vector<fit::callback<void(zx::result<uint64_t>)>> pending_process_koid_callbacks_;
   std::unordered_map<std::string, fidl::ServerEnd<fuchsia_driver_host::Driver>> drivers_;
@@ -293,29 +306,56 @@ class FakeNodeManager : public TestNodeManagerBase {
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
+      std::vector<fuchsia_power_broker::LevelDependency> deps,
       driver_manager::Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb) override {
+      fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)> cb)
+      override {
     create_power_element_calls_++;
     last_topology_client_ = std::move(topology_client);
     last_element_token_ = std::move(element_token);
     last_deps_ = std::move(deps);
     last_cpu_token_override_ = std::move(cpu_token_override);
-    element_controls_.AddBinding(dispatcher_, std::move(control), &fake_element_control_,
-                                 fidl::kIgnoreBindingClosure);
-    runners_.push_back(std::move(runner));
+    last_initial_lease_ = std::move(initial_lease_token);
     if (defer_power_element_creation_) {
       power_element_callbacks_.push_back(std::move(cb));
       return;
     }
-    cb(zx::ok(true));
+    CompletePowerElementCreation(std::move(cb));
+  }
+
+  void CompletePowerElementCreation(
+      fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)> cb) {
+    if (create_power_element_error_.has_value()) {
+      cb(zx::error(*create_power_element_error_));
+      return;
+    }
+    auto [control_client, control_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+    auto [runner_client, runner_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+    element_controls_.AddBinding(dispatcher_, std::move(control_server), &fake_element_control_,
+                                 fidl::kIgnoreBindingClosure);
+    runners_.push_back(std::move(runner_client));
+    zx::event token_copy;
+    if (last_element_token_.has_value() && last_element_token_->is_valid()) {
+      ZX_ASSERT(last_element_token_->duplicate(ZX_RIGHT_SAME_RIGHTS, &token_copy) == ZX_OK);
+    } else {
+      ZX_ASSERT(zx::event::create(0, &token_copy) == ZX_OK);
+    }
+    cb(zx::ok(driver_manager::PowerElementEndpoints{
+        .element_control = std::move(control_client),
+        .element_runner = std::move(runner_server),
+        .power_element_token = std::move(token_copy),
+    }));
   }
 
   int create_power_element_calls() const { return create_power_element_calls_; }
+  void set_create_power_element_error(std::optional<zx_status_t> error) {
+    create_power_element_error_ = error;
+  }
+  std::optional<zx::eventpair>& last_initial_lease() { return last_initial_lease_; }
 
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>& last_topology_client() {
     return last_topology_client_;
@@ -325,7 +365,7 @@ class FakeNodeManager : public TestNodeManagerBase {
     return last_element_token_;
   }
 
-  const std::vector<fuchsia_power_broker::DependencyToken>& last_deps() const { return last_deps_; }
+  const std::vector<fuchsia_power_broker::LevelDependency>& last_deps() const { return last_deps_; }
 
   const std::optional<fuchsia_power_broker::DependencyToken>& last_cpu_token_override() const {
     return last_cpu_token_override_;
@@ -364,11 +404,66 @@ class FakeNodeManager : public TestNodeManagerBase {
   bool SuspendEnabled() override { return suspend_enabled_; }
   void set_suspend_enabled(bool enabled) { suspend_enabled_ = enabled; }
 
-  void RunPendingPowerElementCallbacks() {
-    for (auto& cb : power_element_callbacks_) {
-      cb(zx::ok(true));
+  void BindToUrl(driver_manager::Node& node, std::string_view driver_url_suffix,
+                 std::shared_ptr<driver_manager::BindResultTracker> result_tracker) override {
+    if (bind_to_url_handler_) {
+      bind_to_url_handler_(node, driver_url_suffix, std::move(result_tracker));
+      return;
     }
+    if (result_tracker) {
+      result_tracker->ReportNoBind();
+    }
+  }
+
+  zx::result<> StartDriver(driver_manager::Node& node, std::string_view url,
+                           fuchsia_driver_framework::DriverPackageType package_type) override {
+    if (start_driver_handler_) {
+      return start_driver_handler_(node, url, package_type);
+    }
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void set_bind_to_url_handler(
+      fit::function<void(driver_manager::Node&, std::string_view,
+                         std::shared_ptr<driver_manager::BindResultTracker>)>
+          handler) {
+    bind_to_url_handler_ = std::move(handler);
+  }
+
+  void set_start_driver_handler(
+      fit::function<zx::result<>(driver_manager::Node&, std::string_view,
+                                 fuchsia_driver_framework::DriverPackageType)>
+          handler) {
+    start_driver_handler_ = std::move(handler);
+  }
+
+  void set_defer_component_start(bool defer) { defer_component_start_ = defer; }
+  bool defer_component_start() const { return defer_component_start_; }
+  void DeferComponentStart(
+      fidl::WireServer<fuchsia_component::Controller>::StartCompleter::Async completer) {
+    pending_component_starts_.push_back(std::move(completer));
+  }
+  size_t pending_component_starts_count() const { return pending_component_starts_.size(); }
+  void ReplyFirstComponentStartError(fuchsia_component::Error error) {
+    ASSERT_FALSE(pending_component_starts_.empty());
+    auto completer = std::move(pending_component_starts_.front());
+    pending_component_starts_.erase(pending_component_starts_.begin());
+    completer.ReplyError(error);
+  }
+
+  void RunFirstPendingPowerElementCallback() {
+    ASSERT_FALSE(power_element_callbacks_.empty());
+    auto cb = std::move(power_element_callbacks_.front());
+    power_element_callbacks_.erase(power_element_callbacks_.begin());
+    CompletePowerElementCreation(std::move(cb));
+  }
+
+  void RunPendingPowerElementCallbacks() {
+    auto callbacks = std::move(power_element_callbacks_);
     power_element_callbacks_.clear();
+    for (auto& cb : callbacks) {
+      CompletePowerElementCreation(std::move(cb));
+    }
   }
 
  private:
@@ -386,14 +481,26 @@ class FakeNodeManager : public TestNodeManagerBase {
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> runners_;
   std::unordered_map<std::string, driver_manager::DriverHost*> hosts_;
   bool defer_power_element_creation_ = false;
+  std::optional<zx_status_t> create_power_element_error_;
   std::optional<fuchsia_component::Error> start_error_;
   int start_calls_ = 0;
+  bool defer_component_start_ = false;
   bool suspend_enabled_ = false;
-  std::vector<fit::callback<void(zx::result<bool>)>> power_element_callbacks_;
+  std::vector<fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)>>
+      power_element_callbacks_;
+  std::vector<fidl::WireServer<fuchsia_component::Controller>::StartCompleter::Async>
+      pending_component_starts_;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> last_topology_client_;
   std::optional<fuchsia_power_broker::DependencyToken> last_element_token_;
-  std::vector<fuchsia_power_broker::DependencyToken> last_deps_;
+  std::vector<fuchsia_power_broker::LevelDependency> last_deps_;
   std::optional<fuchsia_power_broker::DependencyToken> last_cpu_token_override_;
+  std::optional<zx::eventpair> last_initial_lease_;
+  fit::function<void(driver_manager::Node&, std::string_view,
+                     std::shared_ptr<driver_manager::BindResultTracker>)>
+      bind_to_url_handler_;
+  fit::function<zx::result<>(driver_manager::Node&, std::string_view,
+                             fuchsia_driver_framework::DriverPackageType)>
+      start_driver_handler_;
 };
 
 void TestController::Destroy(DestroyCompleter::Sync& completer) {
@@ -406,6 +513,10 @@ void TestController::Destroy(DestroyCompleter::Sync& completer) {
 
 void TestController::Start(StartRequestView request, StartCompleter::Sync& completer) {
   parent_->RecordStartCall();
+  if (parent_->defer_component_start()) {
+    parent_->DeferComponentStart(completer.ToAsync());
+    return;
+  }
   if (auto error = parent_->start_error(); error.has_value()) {
     completer.ReplyError(*error);
     return;
@@ -518,8 +629,8 @@ class Dfv2NodeTest : public DriverManagerTestBase {
     DriverManagerTestBase::SetUp();
   }
 
-  void StartTestDriver(std::shared_ptr<driver_manager::Node> node,
-                       StartDriverOptions options = {}) {
+  std::optional<zx::result<>> StartTestDriverWithResult(std::shared_ptr<driver_manager::Node> node,
+                                                        StartDriverOptions options = {}) {
     std::vector<fuchsia_data::DictionaryEntry> program_entries = {
         {{
             .key = "binary",
@@ -569,18 +680,138 @@ class Dfv2NodeTest : public DriverManagerTestBase {
         fidl::Endpoints<fuchsia_component_runner::ComponentController>::Create();
     node_manager->AddClient(node->name(), std::move(component_controller_endpoints.client));
 
-    auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
-    node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
-    node->SetController(std::move(controller_endpoints.client));
+    if (!node->HasDriverComponentController()) {
+      auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
+      node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
+      node->SetController(std::move(controller_endpoints.client));
+    }
 
+    auto start_result = std::make_shared<std::optional<zx::result<>>>();
     fidl::Arena arena;
     node->StartDriver(fidl::ToWire(arena, std::move(start_info)),
                       std::move(component_controller_endpoints.server),
-                      [node](zx::result<> result) { node->CompleteBind(result); });
+                      [node, start_result](zx::result<> result) {
+                        *start_result = result;
+                        node->CompleteBind(result);
+                      });
     RunLoopUntilIdle();
+    return *start_result;
+  }
+
+  void StartTestDriver(std::shared_ptr<driver_manager::Node> node,
+                       StartDriverOptions options = {}) {
+    (void)StartTestDriverWithResult(std::move(node), std::move(options));
   }
 
  protected:
+  class TestBootupTracker : public driver_manager::BootupTracker {
+   public:
+    TestBootupTracker(driver_manager::BindManager* manager, async_dispatcher_t* dispatcher)
+        : BootupTracker(manager, dispatcher) {}
+    void ResetBootupTimer() override {}
+    bool IsUpdateDeadlineExceeded() const override { return false; }
+
+    static std::shared_ptr<TestBootupTracker> Create(driver_manager::BindManager* manager,
+                                                     async_dispatcher_t* dispatcher) {
+      auto tracker = std::make_shared<TestBootupTracker>(manager, dispatcher);
+      tracker->Start();
+      tracker->WaitForBootup([weak = std::weak_ptr(tracker)]() {
+        if (auto t = weak.lock()) {
+          t->bootup_done_ = true;
+        }
+      });
+      return tracker;
+    }
+
+    bool CheckBootupDone() {
+      OnBootupTimeout();
+      return bootup_done_;
+    }
+
+   private:
+    bool bootup_done_ = false;
+  };
+
+  static bool IsPeerClosed(const zx::eventpair& peer) {
+    zx_signals_t observed = 0;
+    return peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed) == ZX_OK &&
+           (observed & ZX_EVENTPAIR_PEER_CLOSED) != 0;
+  }
+
+  void AttachComponentController(const std::shared_ptr<driver_manager::Node>& node) {
+    auto endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
+    node_manager->StoreComponentHandle(node->name(), std::move(endpoints.server));
+    node->SetController(std::move(endpoints.client));
+  }
+
+  static fuchsia_component_runner::ComponentStartInfo MakeComponentStartInfo(
+      std::string_view url = "fuchsia-boot:///#meta/test-driver.cm", bool suspend_enabled = true) {
+    std::vector<fuchsia_data::DictionaryEntry> program_entries = {
+        {{
+            .key = "binary",
+            .value = std::make_unique<fuchsia_data::DictionaryValue>(
+                fuchsia_data::DictionaryValue::WithStr("driver/library.so")),
+        }},
+    };
+    if (suspend_enabled) {
+      program_entries.push_back({{
+          .key = "suspend_enabled",
+          .value = std::make_unique<fuchsia_data::DictionaryValue>(
+              fuchsia_data::DictionaryValue::WithStr("true")),
+      }});
+    }
+    auto [_, outgoing_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    return fuchsia_component_runner::ComponentStartInfo{{
+        .resolved_url = std::string(url),
+        .program = fuchsia_data::Dictionary{{.entries = std::move(program_entries)}},
+        .outgoing_dir = std::move(outgoing_server),
+    }};
+  }
+
+  void StartViaComponentRunner(const std::shared_ptr<driver_manager::Node>& node,
+                               const std::shared_ptr<TestBootupTracker>& tracker,
+                               std::string_view url = "fuchsia-boot:///#meta/test-driver.cm") {
+    std::string moniker = node->MakeComponentMoniker();
+    tracker->NotifyNewStartRequest(moniker, std::string(url), node);
+    auto cc_endpoints = fidl::Endpoints<fuchsia_component_runner::ComponentController>::Create();
+    node_manager->AddClient(node->name(), std::move(cc_endpoints.client));
+    driver_manager::StartedComponent started{
+        .info = MakeComponentStartInfo(url),
+        .component_controller = std::move(cc_endpoints.server),
+    };
+    node->OnComponentStarted(tracker, moniker, zx::ok(std::move(started)));
+  }
+
+  void RequestStartComponentForTest(
+      const std::shared_ptr<driver_manager::Node>& node,
+      const std::weak_ptr<driver_manager::BootupTracker>& tracker = {}, uint32_t handle_id = 1) {
+    zx::event token;
+    ASSERT_EQ(ZX_OK, zx::event::create(0, &token));
+    node->RequestStartComponent({.handle = std::move(token), .id = handle_id},
+                                node->MakeComponentMoniker(), tracker);
+    RunLoopUntilIdle();
+  }
+
+  fidl::WireClient<fuchsia_device::Controller> StartPendingBind(
+      const std::shared_ptr<driver_manager::Node>& node, std::optional<zx_status_t>& bind_status) {
+    AttachComponentController(node);
+    node_manager->set_bind_to_url_handler(
+        [moniker = node->MakeComponentMoniker()](
+            driver_manager::Node&, std::string_view,
+            std::shared_ptr<driver_manager::BindResultTracker> result_tracker) {
+          result_tracker->ReportSuccessfulBind(moniker, "fuchsia-boot:///#meta/test-driver.cm");
+        });
+    auto device_controller = ConnectToDeviceController(node);
+    device_controller->Bind("test-driver")
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<fuchsia_device::Controller::Bind>& result) {
+          ASSERT_TRUE(result.ok());
+          bind_status = result->is_ok() ? ZX_OK : result->error_value();
+        });
+    RunLoopUntilIdle();
+    EXPECT_FALSE(bind_status.has_value());
+    return device_controller;
+  }
+
   fidl::WireClient<fuchsia_device::Controller> ConnectToDeviceController(
       std::shared_ptr<driver_manager::Node> node) {
     zx::result device_controller_endpoints = fidl::CreateEndpoints<fuchsia_device::Controller>();
@@ -597,9 +828,11 @@ class Dfv2NodeTest : public DriverManagerTestBase {
         fidl::Endpoints<fuchsia_component_runner::ComponentController>::Create();
     node_manager->AddClient(node->name(), std::move(component_controller_endpoints.client));
 
-    auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
-    node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
-    node->SetController(std::move(controller_endpoints.client));
+    if (!node->HasDriverComponentController()) {
+      auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
+      node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
+      node->SetController(std::move(controller_endpoints.client));
+    }
 
     node->StartDriver(std::move(start_info), std::move(component_controller_endpoints.server),
                       [node](zx::result<> result) { node->CompleteBind(result); });
@@ -682,9 +915,12 @@ TEST_F(Dfv2NodeTest, StartDriverWithPowerDependencyOverrides) {
   ASSERT_TRUE(node->HasActivePowerElement());
 
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info,
+                                                                    sizeof(info), nullptr, nullptr),
             ZX_OK);
   zx_info_handle_basic_t expected_info;
   ASSERT_EQ(dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info), nullptr,
@@ -1918,37 +2154,34 @@ TEST_F(Dfv2NodeTest, RunHealthCheckCachesRecordAndTimeout) {
           return fit::error(fuchsia_driver_framework::HealthCheckError::kNotSupported);
         }
         return fit::ok(fuchsia_driver_framework::HealthCheckResponse{{
-            .diagnostics =
-                std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
-                    {{.key = "str_k",
-                      .value =
-                          fuchsia_driver_framework::HealthDiagnosticValue::WithStringValue("val")}},
-                    {{.key = "int_k",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithIntValue(-3)}},
-                    {{.key = "uint_k",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithUintValue(7u)}},
-                    {{.key = "bool_k",
-                      .value =
-                          fuchsia_driver_framework::HealthDiagnosticValue::WithBoolValue(true)}},
-                    {{.key = "ts_k",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithTimestamp(
-                          zx::time_boot(1234))}},
-                },
-            .conditions =
-                std::vector<fuchsia_driver_framework::HealthCondition>{
-                    {{
-                        .status = fuchsia_driver_framework::HealthStatus::kDegraded,
-                        .reason_code = "CACHE_WARN",
-                        .message = "Cached warning",
-                        .first_observed = zx::time_boot(10),
-                        .last_observed = zx::time_boot(20),
-                        .occurrence_count = 2,
-                    }},
-                    {{
-                        .status = fuchsia_driver_framework::HealthStatus::kOk,
-                        .reason_code = "CACHE_INFO",
-                    }},
-                },
+            .diagnostics = std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
+                {{.key = "str_k",
+                  .value =
+                      fuchsia_driver_framework::HealthDiagnosticValue::WithStringValue("val")}},
+                {{.key = "int_k",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithIntValue(-3)}},
+                {{.key = "uint_k",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithUintValue(7u)}},
+                {{.key = "bool_k",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithBoolValue(true)}},
+                {{.key = "ts_k",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithTimestamp(
+                      zx::time_boot(1234))}},
+            },
+            .conditions = std::vector<fuchsia_driver_framework::HealthCondition>{
+                {{
+                    .status = fuchsia_driver_framework::HealthStatus::kDegraded,
+                    .reason_code = "CACHE_WARN",
+                    .message = "Cached warning",
+                    .first_observed = zx::time_boot(10),
+                    .last_observed = zx::time_boot(20),
+                    .occurrence_count = 2,
+                }},
+                {{
+                    .status = fuchsia_driver_framework::HealthStatus::kOk,
+                    .reason_code = "CACHE_INFO",
+                }},
+            },
         }});
       });
 
@@ -3104,9 +3337,12 @@ TEST_F(Dfv2NodeTest, AncestorPowerDependencySkipsNonPowerEnabledNodes) {
 
   // Child's power dependencies should contain grandparent's token, skipping parent.
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t child_dep_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &child_dep_info,
-                                                  sizeof(child_dep_info), nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &child_dep_info, sizeof(child_dep_info), nullptr, nullptr),
             ZX_OK);
   EXPECT_EQ(child_dep_info.koid, gp_token_info.koid);
 
@@ -3138,8 +3374,13 @@ TEST_F(Dfv2NodeTest, AncestorPowerDependencySkipsNonPowerEnabledNodes) {
 
   std::set<zx_koid_t> dep_koids;
   for (const auto& dep : node_manager->last_deps()) {
+    ASSERT_TRUE(dep.requires_token().has_value());
+    EXPECT_EQ(1u, dep.dependent_level());
+    EXPECT_EQ((std::vector<uint8_t>{1}), dep.requires_level_by_preference());
     zx_info_handle_basic_t info;
-    ASSERT_EQ(dep.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+    ASSERT_EQ(
+        dep.requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr),
+        ZX_OK);
     dep_koids.insert(info.koid);
   }
   EXPECT_TRUE(dep_koids.count(comp_gp1_info.koid));
@@ -3186,10 +3427,13 @@ TEST_F(Dfv2NodeTest, RestartFamilyRootWithoutPowerElementPropagatesOverridesToDe
   // Child should have inherited both the power_dependency_overrides_ and cpu_token_override_
   // from family_root since family_root has no power element of its own.
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t info;
   zx_info_handle_basic_t expected_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info,
+                                                                    sizeof(info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info), nullptr,
                                nullptr),
@@ -3242,11 +3486,13 @@ TEST_F(Dfv2NodeTest, IsHermeticPowerTestCompositeAndDiamondAncestors) {
   ASSERT_FALSE(node_manager->SuspendEnabled());
   ASSERT_TRUE(composite->HasActivePowerElement());
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
 
   zx_info_handle_basic_t dep_info;
   zx_info_handle_basic_t expected_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(parent_a_dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info),
                                         nullptr, nullptr),
@@ -3287,13 +3533,73 @@ TEST_F(Dfv2NodeTest, IsHermeticPowerTestCompositeAndDiamondAncestors) {
   ASSERT_FALSE(node_manager->SuspendEnabled());
   ASSERT_TRUE(diamond_composite->HasActivePowerElement());
   ASSERT_EQ(1u, node_manager->last_deps().size());
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info),
-                                                  nullptr, nullptr),
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(diamond_dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info),
                                        nullptr, nullptr),
             ZX_OK);
   EXPECT_EQ(dep_info.koid, expected_info.koid);
+}
+
+TEST_F(Dfv2NodeTest, PowerDependencyOverridesPreserveLevelsAndFallbackToDefault) {
+  // 1. Direct overrides preserve non-empty requires_level_by_preference and dependent_level,
+  //    while empty/unset preferences fall back to {1}.
+  auto direct_node = CreateNode("direct_override");
+  zx::event custom_token, empty_pref_token;
+  ASSERT_EQ(zx::event::create(0, &custom_token), ZX_OK);
+  ASSERT_EQ(zx::event::create(0, &empty_pref_token), ZX_OK);
+
+  zx::event custom_copy, empty_pref_copy;
+  ASSERT_EQ(custom_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &custom_copy), ZX_OK);
+  ASSERT_EQ(empty_pref_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &empty_pref_copy), ZX_OK);
+
+  std::vector<fuchsia_power_broker::LevelDependency> overrides;
+  overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .dependent_level = 2,
+      .requires_token = std::move(custom_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{3, 1},
+      .remove_with_required_element = true,
+  }});
+  overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .requires_token = std::move(empty_pref_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{},
+  }});
+  direct_node->SetPowerDependencyOverrides(std::move(overrides));
+
+  StartTestDriver(direct_node, {.suspend_enabled = true});
+  ASSERT_EQ(2u, node_manager->last_deps().size());
+  EXPECT_EQ(2u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{3, 1}),
+            node_manager->last_deps()[0].requires_level_by_preference());
+  EXPECT_EQ(true, node_manager->last_deps()[0].remove_with_required_element());
+
+  EXPECT_EQ(1u, node_manager->last_deps()[1].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[1].requires_level_by_preference());
+
+  // 2. Non-PE ancestor override also preserves non-empty requires_level_by_preference on
+  // descendants.
+  auto ancestor = CreateNode("override_ancestor");
+  zx::event inherited_token, inherited_copy;
+  ASSERT_EQ(zx::event::create(0, &inherited_token), ZX_OK);
+  ASSERT_EQ(inherited_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &inherited_copy), ZX_OK);
+  std::vector<fuchsia_power_broker::LevelDependency> ancestor_overrides;
+  ancestor_overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .dependent_level = 1,
+      .requires_token = std::move(inherited_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{2},
+  }});
+  ancestor->SetPowerDependencyOverrides(std::move(ancestor_overrides));
+  StartTestDriver(ancestor);
+  ASSERT_FALSE(ancestor->HasActivePowerElement());
+
+  auto descendant = CreateNode("override_descendant", ancestor);
+  StartTestDriver(descendant, {.suspend_enabled = true});
+  ASSERT_EQ(1u, node_manager->last_deps().size());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{2}), node_manager->last_deps()[0].requires_level_by_preference());
 }
 
 TEST_F(Dfv2NodeTest, MakeDisambiguatorDeterministicAndDistinct) {
@@ -3437,50 +3743,53 @@ TEST_F(Dfv2NodeTest, RequestStartComponentAlreadyStartedDoesNotQuarantine) {
   node_manager->driver_host().set_defer_start(true);
   auto node = CreateNode("already_started_node");
 
-  // Simulate an external Runner::Start (e.g., Component Manager starting the driver when a client
-  // watches an exposed FIDL service) putting the node into DriverComponent (kBinding) before
-  // Controller::Start completes.
-  StartTestDriver(node);
-  ASSERT_TRUE(node->HasDriverComponent());
-  ASSERT_FALSE(node->quarantined());
-  ASSERT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+  // Attach the component controller while unbound and initiate a pending bind before
+  // Runner::Start arrives. Component Manager returning kInstanceAlreadyStarted (e.g., because an
+  // external client started the component) must not fail the pending bind or quarantine the node.
+  std::optional<zx_status_t> bind_status;
+  auto device_controller = StartPendingBind(node, bind_status);
 
   node_manager->set_start_error(fuchsia_component::Error::kInstanceAlreadyStarted);
-  zx::event token;
-  ASSERT_EQ(ZX_OK, zx::event::create(0, &token));
-  node->RequestStartComponent({.handle = std::move(token), .id = 0}, node->MakeComponentMoniker(),
-                              {});
-  RunLoopUntilIdle();
+  ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, {}, 0));
 
   EXPECT_EQ(1, node_manager->start_calls());
-  EXPECT_TRUE(node->HasDriverComponent());
+  EXPECT_FALSE(bind_status.has_value());
   EXPECT_FALSE(node->quarantined());
   EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
 
-  // The in-flight external driver start should still complete cleanly.
+  // The external driver start arriving via Runner::Start should still complete cleanly.
+  StartTestDriver(node);
+  ASSERT_TRUE(node->HasDriverComponent());
   node_manager->driver_host().CompletePendingStart("already_started_node", zx::ok());
   RunLoopUntilIdle();
   EXPECT_TRUE(node->HasDriverComponent());
   EXPECT_FALSE(node->quarantined());
   EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+  ASSERT_TRUE(bind_status.has_value());
+  EXPECT_EQ(ZX_OK, *bind_status);
+
+  device_controller = {};
+  RunLoopUntilIdle();
+  node_manager->set_bind_to_url_handler(nullptr);
 }
 
-TEST_F(Dfv2NodeTest, RequestStartComponentErrorQuarantinesNode) {
-  node_manager->driver_host().set_defer_start(true);
+TEST_F(Dfv2NodeTest, RequestStartComponentErrorFailsPendingBind) {
   auto node = CreateNode("start_error_node");
-  StartTestDriver(node);
-  ASSERT_TRUE(node->HasDriverComponent());
+  std::optional<zx_status_t> bind_status;
+  auto device_controller = StartPendingBind(node, bind_status);
 
   node_manager->set_start_error(fuchsia_component::Error::kInstanceCannotStart);
-  zx::event token;
-  ASSERT_EQ(ZX_OK, zx::event::create(0, &token));
-  node->RequestStartComponent({.handle = std::move(token), .id = 0}, node->MakeComponentMoniker(),
-                              {});
-  RunLoopUntilIdle();
+  ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, {}, 0));
 
   EXPECT_EQ(1, node_manager->start_calls());
   EXPECT_FALSE(node->HasDriverComponent());
-  EXPECT_TRUE(node->quarantined());
+  EXPECT_FALSE(node->quarantined());
+  ASSERT_TRUE(bind_status.has_value());
+  EXPECT_EQ(ZX_ERR_INTERNAL, *bind_status);
+
+  device_controller = {};
+  RunLoopUntilIdle();
+  node_manager->set_bind_to_url_handler(nullptr);
 }
 
 TEST_F(Dfv2NodeTest, CompleteBindErrorWhenAlreadyQuarantinedDoesNotCrash) {
@@ -3502,4 +3811,498 @@ TEST_F(Dfv2NodeTest, CompleteBindErrorWhenAlreadyQuarantinedDoesNotCrash) {
   EXPECT_TRUE(node->quarantined());
   EXPECT_FALSE(node->HasDriverComponent());
   EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+}
+
+TEST_F(Dfv2NodeTest, RegisterDependencyTokenFailurePreservesPowerTokenAcrossRestart) {
+  node_manager->set_suspend_enabled(true);
+  auto node = CreateNode("reg_fail");
+
+  node_manager->set_create_power_element_error(ZX_ERR_INTERNAL);
+  auto res1 = StartTestDriverWithResult(node, {.suspend_enabled = true});
+  ASSERT_TRUE(res1.has_value());
+  EXPECT_EQ(ZX_ERR_INTERNAL, res1->status_value());
+  EXPECT_FALSE(node->HasActivePowerElement());
+  EXPECT_TRUE(node->DuplicatePowerToken().is_valid());
+
+  // Clearing the error and starting again must succeed without asserting on an invalid token.
+  node_manager->set_create_power_element_error(std::nullopt);
+  auto res2 = StartTestDriverWithResult(node, {.suspend_enabled = true});
+  ASSERT_TRUE(res2.has_value());
+  EXPECT_EQ(ZX_OK, res2->status_value());
+  EXPECT_TRUE(node->HasActivePowerElement());
+}
+
+TEST_F(Dfv2NodeTest, CompleteBindResetsPowerHandlesOnClosedDriverChannelAndStoppedState) {
+  node_manager->set_suspend_enabled(true);
+  node_manager->driver_host().set_defer_start(true);
+
+  // Case 1: driver host channel closes during binding with host_restart_on_crash=true
+  // (!driver_component->driver branch in CompleteBind). Setting a ComponentController keeps
+  // FinishRestart asynchronous so CompleteBind's own ResetPowerHandles() is verified directly.
+  auto node1 = CreateNode("closed_during_bind");
+  StartTestDriver(node1, {.host_restart_on_crash = true, .suspend_enabled = true});
+
+  ASSERT_TRUE(node_manager->last_initial_lease().has_value());
+  zx::eventpair sys_peer1 = std::move(*node_manager->last_initial_lease());
+
+  // Close the driver channel before DriverHost::Start replies ok.
+  node_manager->CloseDriverForNode("closed_during_bind", ZX_ERR_PEER_CLOSED);
+  RunLoopUntilIdle();
+  EXPECT_FALSE(IsPeerClosed(sys_peer1));
+
+  // CompleteBind synchronously resets power handles before FinishRestart can run.
+  node_manager->driver_host().CompletePendingStarts(zx::ok());
+
+  EXPECT_FALSE(node1->HasActivePowerElement());
+  EXPECT_TRUE(IsPeerClosed(sys_peer1));
+  RunLoopUntilIdle();
+
+  // Case 2: runner ComponentController closes while DriverHost::Start is pending, transitioning
+  // driver_component->state to DriverState::kStopped while the driver channel stays open.
+  auto node2 = CreateNode("stopped_during_bind");
+  auto cc_endpoints2 = fidl::Endpoints<fuchsia_component_runner::ComponentController>::Create();
+  {
+    fidl::Arena arena;
+    node2->StartDriver(fidl::ToWire(arena, MakeComponentStartInfo()),
+                       std::move(cc_endpoints2.server),
+                       [node2](zx::result<> result) { node2->CompleteBind(result); });
+    RunLoopUntilIdle();
+  }
+
+  ASSERT_TRUE(node_manager->last_initial_lease().has_value());
+  zx::eventpair sys_peer2 = std::move(*node_manager->last_initial_lease());
+
+  // Close the runner ComponentController channel so driver_component->state becomes kStopped while
+  // the node remains blocked in kWaitingOnDriver (driver channel still open in FakeDriverHost).
+  cc_endpoints2.client.reset();
+  RunLoopUntilIdle();
+  EXPECT_FALSE(IsPeerClosed(sys_peer2));
+
+  node_manager->driver_host().CompletePendingStarts(zx::ok());
+
+  EXPECT_FALSE(node2->HasActivePowerElement());
+  EXPECT_TRUE(IsPeerClosed(sys_peer2));
+  node_manager->CloseDriverForNode("stopped_during_bind", ZX_OK);
+  RunLoopUntilIdle();
+}
+
+TEST_F(Dfv2NodeTest, StaleStartCallbacksDoNotCorruptOrQuarantineRestartedDriver) {
+  node_manager->set_suspend_enabled(true);
+
+  // 1. Stale Attempt 1 callback arrives while Attempt 2 is still in Starting: Attempt 1 must be
+  //    ignored without starting a driver or clobbering Attempt 2's handles/leases.
+  auto node1 = CreateNode("stale_while_starting");
+  node_manager->set_defer_power_element_creation(true);
+  EXPECT_FALSE(StartTestDriverWithResult(node1, {.suspend_enabled = true}).has_value());
+  EXPECT_FALSE(StartTestDriverWithResult(node1, {.suspend_enabled = true}).has_value());
+  ASSERT_EQ(2, node_manager->create_power_element_calls());
+  ASSERT_TRUE(node_manager->last_initial_lease().has_value());
+  zx::eventpair attempt2_lease_peer = std::move(*node_manager->last_initial_lease());
+
+  // Fire Attempt 1's stale callback first.
+  node_manager->RunFirstPendingPowerElementCallback();
+  RunLoopUntilIdle();
+  EXPECT_EQ(0, node_manager->driver_host().start_calls());
+  EXPECT_FALSE(node1->quarantined());
+  EXPECT_FALSE(IsPeerClosed(attempt2_lease_peer));
+
+  // Firing Attempt 2's callback starts the driver cleanly.
+  node_manager->RunPendingPowerElementCallbacks();
+  RunLoopUntilIdle();
+  EXPECT_EQ(1, node_manager->driver_host().start_calls());
+  EXPECT_TRUE(node1->is_bound());
+  EXPECT_TRUE(node1->HasActivePowerElement());
+  EXPECT_FALSE(node1->quarantined());
+
+  // 2. Stale Attempt 1 callback arrives after Attempt 2 is already bound: Attempt 2 must stay
+  //    bound with its power handles intact and must not be quarantined.
+  auto node2 = CreateNode("stale_after_bound");
+  node_manager->set_defer_power_element_creation(true);
+  EXPECT_FALSE(StartTestDriverWithResult(node2, {.suspend_enabled = true}).has_value());
+
+  node_manager->set_defer_power_element_creation(false);
+  auto res2 = StartTestDriverWithResult(node2, {.suspend_enabled = true});
+  ASSERT_TRUE(res2.has_value());
+  ASSERT_EQ(ZX_OK, res2->status_value());
+  ASSERT_TRUE(node_manager->last_initial_lease().has_value());
+  zx::eventpair live_lease_peer = std::move(*node_manager->last_initial_lease());
+  ASSERT_EQ(2, node_manager->driver_host().start_calls());
+
+  // Fire Attempt 1's stale callback while Attempt 2 is live.
+  node_manager->RunPendingPowerElementCallbacks();
+  RunLoopUntilIdle();
+  EXPECT_EQ(2, node_manager->driver_host().start_calls());
+  EXPECT_TRUE(node2->is_bound());
+  EXPECT_TRUE(node2->HasActivePowerElement());
+  EXPECT_FALSE(node2->quarantined());
+  EXPECT_FALSE(IsPeerClosed(live_lease_peer));
+
+  driver_manager::BindManager bind_manager(nullptr, node_manager.get(), dispatcher());
+
+  // 3a. No replacement (RestartNodeWithRematch matches 0 drivers): FinishRestart must flush
+  //     Attempt 1's BootupTracker entry so bootup completes instead of hanging forever.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_no_replacement_rematch");
+    node_manager->set_defer_power_element_creation(true);
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    std::optional<zx::result<>> rematch_result;
+    node->RestartNodeWithRematch("no-match", [&](zx::result<> res) { rematch_result = res; });
+    RunLoopUntilIdle();
+    ASSERT_TRUE(rematch_result.has_value());
+    EXPECT_EQ(ZX_ERR_NOT_FOUND, rematch_result->status_value());
+
+    // Attempt 1's stale callback arrives and is ignored; BootupTracker must complete.
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    EXPECT_FALSE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+  }
+
+  // 3b. No replacement (RestartNode where NodeManager::StartDriver returns an error):
+  //     FinishRestart must likewise flush Attempt 1's BootupTracker entry.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_no_replacement_start_err");
+    node_manager->set_defer_power_element_creation(true);
+    node_manager->set_start_driver_handler(nullptr);
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    node->RestartNode();
+    RunLoopUntilIdle();
+
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    EXPECT_FALSE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+  }
+
+  // 4. Replacement in flight: FinishRestart flushes Attempt 1 before Attempt 2 registers its own
+  //    moniker entry; Attempt 1's stale callback must not erase Attempt 2's live entry.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_replacement_in_flight");
+    node_manager->set_defer_power_element_creation(true);
+    node_manager->set_start_driver_handler(
+        [&](driver_manager::Node& target, std::string_view url,
+            fuchsia_driver_framework::DriverPackageType) -> zx::result<> {
+          StartViaComponentRunner(target.shared_from_this(), tracker, url);
+          return zx::ok();
+        });
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+
+    node->RestartNode();
+    RunLoopUntilIdle();
+
+    // Fire Attempt 1's stale callback while Attempt 2 is still parked: bootup must NOT complete.
+    node_manager->RunFirstPendingPowerElementCallback();
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Completing Attempt 2 completes bootup cleanly.
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    EXPECT_TRUE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+    node_manager->set_start_driver_handler(nullptr);
+  }
+
+  // 5. Replacement already finished: Attempt 2 completes bootup before Attempt 1's stale callback
+  //    arrives; Attempt 1 leaves Attempt 2 bound and BootupTracker complete.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_replacement_finished");
+    node_manager->set_defer_power_element_creation(true);
+    node_manager->set_start_driver_handler(
+        [&](driver_manager::Node& target, std::string_view url,
+            fuchsia_driver_framework::DriverPackageType) -> zx::result<> {
+          node_manager->set_defer_power_element_creation(false);
+          StartViaComponentRunner(target.shared_from_this(), tracker, url);
+          return zx::ok();
+        });
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+
+    node->RestartNode();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    EXPECT_TRUE(node->is_bound());
+
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(node->is_bound());
+    EXPECT_TRUE(node->HasActivePowerElement());
+    EXPECT_FALSE(node->quarantined());
+    node_manager->set_start_driver_handler(nullptr);
+  }
+
+  // 6. Node removal while StartDriver is parked: FinishShutdown must flush BootupTracker
+  //    immediately so (a) bootup does not wedge if the cancelled callback never runs, and (b)
+  //    after the removed node is destroyed and a replacement child with the same moniker starts,
+  //    the old node's late callback cannot erase the replacement's live BootupTracker entry.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto parent = CreateNode("removal_parent");
+    auto child1 = CreateNode("reused_moniker", parent);
+    const std::string moniker = child1->MakeComponentMoniker();
+    node_manager->set_defer_power_element_creation(true);
+    StartViaComponentRunner(child1, tracker);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Removing child1 flushes its BootupTracker entry synchronously in FinishShutdown.
+    child1->Remove(driver_manager::RemovalSet::kAll, nullptr);
+    RunLoopUntilIdle();
+    child1.reset();
+
+    // Add a replacement child with the exact same moniker before child1's parked callback runs.
+    auto child2 = CreateNode("reused_moniker", parent);
+    ASSERT_EQ(moniker, child2->MakeComponentMoniker());
+    StartViaComponentRunner(child2, tracker);
+    RunLoopUntilIdle();
+
+    // Firing child1's stale callback after child1 is destroyed must NOT erase child2's entry.
+    node_manager->RunFirstPendingPowerElementCallback();
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Completing child2's callback completes bootup cleanly.
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    EXPECT_TRUE(child2->is_bound());
+  }
+
+  // 7. Overlapping OnComponentStarted(error) while Attempt 1 is parked: must bump
+  //    start_generation_ so Attempt 1's late callback is ignored instead of re-quarantining an
+  //    already-quarantined node, and must notify BootupTracker before CompleteBind so a
+  //    synchronous retry registered from pending_bind_completer_ is preserved.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_overlap_error");
+    const std::string moniker = node->MakeComponentMoniker();
+    node_manager->set_defer_power_element_creation(true);
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+
+    // Overlapping second start fails before StartDriver.
+    tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/test-driver.cm", node);
+    node->OnComponentStarted(tracker, moniker, zx::error(ZX_ERR_INTERNAL));
+    RunLoopUntilIdle();
+    EXPECT_TRUE(node->quarantined());
+    EXPECT_TRUE(tracker->CheckBootupDone());
+
+    // Attempt 1's parked callback must be ignored (no ZX_ASSERT crash in QuarantineNode).
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(node->quarantined());
+  }
+
+  // 7b. OnComponentStarted(error) notifies BootupTracker before CompleteBind so a synchronous
+  //     retry triggered from pending_bind_completer_ keeps its newly registered moniker entry.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("error_notify_order");
+    const std::string moniker = node->MakeComponentMoniker();
+    node_manager->set_defer_power_element_creation(true);
+    StartViaComponentRunner(node, tracker);
+    RunLoopUntilIdle();
+
+    // Trigger RestartNodeWithRematch so pending_bind_completer_ is armed; BindToUrl invokes
+    // OnComponentStarted(error) whose CompleteBind fires the completer synchronously.
+    node_manager->set_bind_to_url_handler([&](driver_manager::Node& target, std::string_view,
+                                              std::shared_ptr<driver_manager::BindResultTracker>) {
+      tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/test-driver.cm",
+                                     target.shared_from_this());
+      target.OnComponentStarted(tracker, moniker, zx::error(ZX_ERR_INTERNAL));
+    });
+
+    bool completer_ran = false;
+    node->RestartNodeWithRematch("retry-err", [&](zx::result<> res) {
+      completer_ran = true;
+      EXPECT_EQ(ZX_ERR_INTERNAL, res.status_value());
+      // Simulate a synchronous retry registering a fresh start request for the same moniker.
+      tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/retry.cm", node);
+    });
+    RunLoopUntilIdle();
+    EXPECT_TRUE(completer_ran);
+
+    // The retry's moniker entry must still be live (not erased after CompleteBind returned).
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    tracker->NotifyStartComplete(moniker);
+    EXPECT_TRUE(tracker->CheckBootupDone());
+    node_manager->set_bind_to_url_handler(nullptr);
+  }
+}
+
+TEST_F(Dfv2NodeTest, StaleRequestStartComponentFailureDoesNotCorruptActiveStart) {
+  driver_manager::BindManager bind_manager(nullptr, node_manager.get(), dispatcher());
+  node_manager->set_defer_component_start(true);
+
+  // 1. A late Controller::Start failure after a newer start attempt has already bound a driver
+  //    must be ignored instead of quarantining the active driver.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_request_start_bound");
+    AttachComponentController(node);
+
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+    ASSERT_EQ(1u, node_manager->pending_component_starts_count());
+
+    auto start_res = StartTestDriverWithResult(node);
+    ASSERT_TRUE(start_res.has_value());
+    ASSERT_EQ(ZX_OK, start_res->status_value());
+    ASSERT_TRUE(node->is_bound());
+    ASSERT_FALSE(node->quarantined());
+
+    node_manager->ReplyFirstComponentStartError(fuchsia_component::Error::kInternal);
+    RunLoopUntilIdle();
+    EXPECT_TRUE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+  }
+
+  // 2. A Controller::Start failure on the current generation still notifies BootupTracker.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("request_start_error_current");
+    AttachComponentController(node);
+    tracker->NotifyNewStartRequest(node->MakeComponentMoniker(),
+                                   "fuchsia-boot:///#meta/test-driver.cm", node);
+
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+    ASSERT_EQ(1u, node_manager->pending_component_starts_count());
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    node_manager->ReplyFirstComponentStartError(fuchsia_component::Error::kInternal);
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+  }
+
+  // 3. When a second RequestStartComponent supersedes an in-flight first request, the first
+  //    request's error reply must not erase the second request's BootupTracker entry.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("stale_request_start_overlap");
+    AttachComponentController(node);
+    const std::string moniker = node->MakeComponentMoniker();
+    tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/attempt1.cm", node);
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+
+    tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/attempt2.cm", node);
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+    ASSERT_EQ(2u, node_manager->pending_component_starts_count());
+
+    // First attempt's stale error is ignored; attempt 2 remains tracked.
+    node_manager->ReplyFirstComponentStartError(fuchsia_component::Error::kInternal);
+    RunLoopUntilIdle();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Second attempt's error matches the active generation and completes bootup.
+    node_manager->ReplyFirstComponentStartError(fuchsia_component::Error::kInternal);
+    RunLoopUntilIdle();
+    EXPECT_TRUE(tracker->CheckBootupDone());
+  }
+
+  // 4. A late RequestStartComponent (e.g. from a delayed PrepareDictionary or CreateChild
+  //    callback) arriving while a newer StartDriver is parked in Starting or already bound in
+  //    DriverComponent must not bump start_generation_ or send a redundant Controller::Start, so
+  //    the live StartDriver completion (BootupTracker and pending_bind_completer_) and any
+  //    in-flight start_generation() consumer stay valid.
+  {
+    node_manager->set_suspend_enabled(true);
+    node_manager->set_defer_power_element_creation(true);
+
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("late_request_start_while_live");
+    AttachComponentController(node);
+    const std::string moniker = node->MakeComponentMoniker();
+
+    node_manager->set_bind_to_url_handler(
+        [&](driver_manager::Node& target, std::string_view,
+            std::shared_ptr<driver_manager::BindResultTracker> result_tracker) {
+          result_tracker->ReportSuccessfulBind(moniker, "fuchsia-boot:///#meta/attempt2.cm");
+          StartViaComponentRunner(target.shared_from_this(), tracker,
+                                  "fuchsia-boot:///#meta/attempt2.cm");
+        });
+
+    auto device_controller = ConnectToDeviceController(node);
+    std::optional<zx_status_t> bind_status;
+    device_controller->Bind("attempt2")
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<fuchsia_device::Controller::Bind>& result) {
+          ASSERT_TRUE(result.ok());
+          bind_status = result->is_ok() ? ZX_OK : result->error_value();
+        });
+    RunLoopUntilIdle();
+    ASSERT_FALSE(node->is_bound());
+    ASSERT_FALSE(bind_status.has_value());
+    const uint64_t live_generation = node->start_generation();
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Late RequestStartComponent while Attempt 2 is parked in Starting: must neither bump
+    // start_generation_ nor clear Attempt 2's active BootupTracker entry while
+    // pending_start_bootup_notify_ is armed.
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+    EXPECT_EQ(live_generation, node->start_generation());
+    EXPECT_EQ(0u, node_manager->pending_component_starts_count());
+    EXPECT_FALSE(tracker->CheckBootupDone());
+
+    // Attempt 2's live StartDriver completion binds the node, runs pending_bind_completer_, and
+    // notifies BootupTracker.
+    node_manager->RunPendingPowerElementCallbacks();
+    RunLoopUntilIdle();
+    EXPECT_TRUE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+    ASSERT_TRUE(bind_status.has_value());
+    EXPECT_EQ(ZX_OK, *bind_status);
+    EXPECT_TRUE(tracker->CheckBootupDone());
+
+    // Late MatchDriver completing after Attempt 2 already bound re-inserts `moniker` into
+    // BootupTracker before reaching RequestStartComponent. Because pending_start_bootup_notify_
+    // was already consumed, the early return must flush BootupTracker while still leaving
+    // start_generation_ and the bound driver intact.
+    auto late_tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    late_tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/late-match.cm", node);
+    ASSERT_FALSE(late_tracker->CheckBootupDone());
+
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, late_tracker));
+    EXPECT_EQ(live_generation, node->start_generation());
+    EXPECT_EQ(0u, node_manager->pending_component_starts_count());
+    EXPECT_TRUE(node->is_bound());
+    EXPECT_FALSE(node->quarantined());
+    EXPECT_TRUE(late_tracker->CheckBootupDone());
+
+    device_controller = {};
+    RunLoopUntilIdle();
+    node_manager->set_bind_to_url_handler(nullptr);
+    node_manager->set_defer_power_element_creation(false);
+    node_manager->set_suspend_enabled(false);
+  }
+
+  // 5. A late RequestStartComponent arriving after the component controller has been torn down
+  //    must return cleanly without dereferencing an invalid client and flush BootupTracker.
+  {
+    auto tracker = TestBootupTracker::Create(&bind_manager, dispatcher());
+    auto node = CreateNode("unbound_without_controller");
+    const std::string moniker = node->MakeComponentMoniker();
+    tracker->NotifyNewStartRequest(moniker, "fuchsia-boot:///#meta/test-driver.cm", node);
+    ASSERT_FALSE(tracker->CheckBootupDone());
+
+    ASSERT_NO_FATAL_FAILURE(RequestStartComponentForTest(node, tracker));
+    EXPECT_EQ(0u, node_manager->pending_component_starts_count());
+    EXPECT_TRUE(tracker->CheckBootupDone());
+  }
+
+  node_manager->set_defer_component_start(false);
 }

@@ -223,10 +223,10 @@ where
 mod tests {
     use super::*;
     use crate::test::*;
-    use assert_matches::assert_matches;
     use fuchsia_url::ResourcePathError;
     use fuchsia_url::test::*;
     use proptest::prelude::*;
+    use std::assert_matches;
     use std::collections::HashMap;
 
     fn zeros_hash() -> Hash {

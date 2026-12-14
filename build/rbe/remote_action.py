@@ -371,61 +371,6 @@ def rewrite_depfile(
     output.write_text(new_deps, encoding="utf-8", errors="surrogateescape")
 
 
-def _normalize_link_dep_path(
-    raw_path: str,
-    working_dir_abs: str,
-    exec_root_abs: str,
-    transform: Callable[[str], str],
-) -> str:
-    """Unescapes, transforms, and relativizes a linker depfile path."""
-    transformed = transform(depfile.unescape_path(raw_path))
-    dep_abs = os.path.abspath(os.path.join(working_dir_abs, transformed))
-    for root in (working_dir_abs, exec_root_abs):
-        if os.path.commonpath((root, dep_abs)) == root:
-            return os.path.relpath(dep_abs, working_dir_abs)
-    return posixpath.normpath(transformed)
-
-
-def _filter_persistent_link_deps(
-    src: Path,
-    dst: Path,
-    working_dir: Path,
-    exec_root: Path,
-    transform: Callable[[str], str],
-) -> None:
-    """Writes a normalized linker depfile keeping only deps that exist on disk."""
-    working_dir_abs = os.path.abspath(working_dir)
-    exec_root_abs = os.path.abspath(exec_root)
-    lines = []
-    for rule in depfile.parse_lines(
-        src.read_text(encoding="utf-8", errors="surrogateescape").splitlines(
-            keepends=True
-        )
-    ):
-        if rule.is_phony:
-            continue
-        targets = " ".join(
-            depfile.escape_path(
-                _normalize_link_dep_path(
-                    t.text, working_dir_abs, exec_root_abs, transform
-                )
-            )
-            for t in rule.targets
-        )
-        persistent = " ".join(
-            depfile.escape_path(dep)
-            for dep in (
-                _normalize_link_dep_path(
-                    d.text, working_dir_abs, exec_root_abs, transform
-                )
-                for d in rule.deps
-            )
-            if (working_dir / dep).exists()
-        )
-        lines.append(f"{targets}: {persistent}\n")
-    dst.write_text("".join(lines), encoding="utf-8", errors="surrogateescape")
-
-
 def _matches_file_not_found(line: str) -> bool:
     return "fatal error:" in line and "file not found" in line
 
@@ -1406,6 +1351,8 @@ class RemoteAction(object):
         determinism_attempts: int = 1,
         miscomparison_export_dir: Path | None = None,
         post_remote_run_success_action: Callable[[], int] | None = None,
+        compare_output_filter: Callable[[Path, Path, Path, Path], bool]
+        | None = None,
         remote_debug_command: Sequence[str] | None = None,
         use_xattr: bool = _CAN_HAVE_XATTR,
         casfs_virtualize: bool = False,
@@ -1469,6 +1416,10 @@ class RemoteAction(object):
               reclient input processing.
           diagnose_nonzero: if True, attempt to examine logs and determine
             a cause of error.
+          compare_output_filter: optional callback invoked before built-in
+            comparison filters with (local_file, local_file_filtered,
+            remote_file, remote_file_filtered), returning True if it wrote
+            filtered views.
           remote_debug_command: if True, run different command remotely instead of
             the original command, for debugging the remote inputs setup.
           use_xattr: if True, use xattrs to record artifact digests.
@@ -1500,6 +1451,7 @@ class RemoteAction(object):
         self._miscomparison_export_dir = miscomparison_export_dir
         self._options = options or []
         self._post_remote_run_success_action = post_remote_run_success_action
+        self._compare_output_filter = compare_output_filter
         self._remote_debug_command = remote_debug_command or []
         self._use_xattr = use_xattr and not casfs_virtualize
 
@@ -2725,7 +2677,17 @@ exec "${{cmd[@]}}"
         Returns:
           True if transformed filtered views were written.
         """
-        # TODO: support passing in filters from application-specific code.
+        if (
+            self._compare_output_filter is not None
+            and self._compare_output_filter(
+                local_file,
+                local_file_filtered,
+                remote_file,
+                remote_file_filtered,
+            )
+        ):
+            return True
+
         if local_file.suffix == ".map":  # intended for linker map files
             # Workaround https://fxbug.dev/42170565: relative-ize absolute path of
             # current working directory in linker map files.
@@ -2742,33 +2704,6 @@ exec "${{cmd[@]}}"
                 remote_file_filtered,
                 lambda line: line.replace(
                     str(_REMOTE_PROJECT_ROOT), str(self.exec_root_rel)
-                ),
-            )
-            return True
-
-        if local_file.name.endswith(".link.d"):
-            # Raw linker depfiles from rustc may contain ephemeral temp
-            # paths (e.g., /tmp/rustcXXXXXX/* or *.rcgu.o) whose names
-            # differ between local and remote runs; compare only persistent
-            # dependencies that exist in the working directory.
-            _filter_persistent_link_deps(
-                local_file,
-                local_file_filtered,
-                self.working_dir,
-                self.exec_root,
-                functools.partial(
-                    self._relativize_remote_or_local_deps,
-                    quiet_unrelativizable=True,
-                ),
-            )
-            _filter_persistent_link_deps(
-                remote_file,
-                remote_file_filtered,
-                self.working_dir,
-                self.exec_root,
-                functools.partial(
-                    self._relativize_remote_deps,
-                    quiet_unrelativizable=True,
                 ),
             )
             return True

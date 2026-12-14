@@ -55,11 +55,16 @@ fx_cc_library(
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/devfs/cpp",
         "//src/devices/i2c/lib/hwreg-i2c",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/inspect",
     ],
 )
 
+# @bazel2gn:raw_attribute:deps += [ "//zircon/system/public" ]
 cc_driver(
     name = "fusb302-driver",
     srcs = [
@@ -85,7 +90,18 @@ cc_driver(
     output_name = "fusb302",
     deps = [
         ":common",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/stdcompat",
         "//src/devices/lib/driver:driver_runtime",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
     ],
 )
 
@@ -100,6 +116,7 @@ driver_component(
     ],
 )
 
+# @bazel2gn:raw_attribute:deps += [ "//zircon/system/public" ]
 fx_cc_test_binary(
     name = "fusb302-test-bin",
     srcs = [
@@ -141,12 +158,22 @@ fx_cc_test_binary(
         ":common",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit-promise",
         "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/stdcompat",
         "//src/devices/bin/driver_runtime",
         "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
         "@com_google_googletest//:gtest",
     ],
 )

@@ -83,9 +83,11 @@ source_set("common") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
     "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/mmio/cpp",
-    "//zircon/system/ulib/hwreg",
+    "//zircon/system/public",
+    "//zircon/system/ulib/hwreg:headers",
     "//zircon/system/ulib/zx",
   ]
 }

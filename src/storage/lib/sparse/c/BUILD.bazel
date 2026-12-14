@@ -17,6 +17,7 @@ fx_cc_library(
     name = "sparse",
     srcs = ["sparse.c"],
     hdrs = ["sparse.h"],
+    visibility = ["//src/firmware/lib/fastboot:__pkg__"],
     deps = ["//third_party/android/platform/system:sparse_format"],
 )
 # LINT.ThenChange(//src/storage/lib/sparse/c/BUILD.gn:sparse)

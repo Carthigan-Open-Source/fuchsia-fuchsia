@@ -17,11 +17,13 @@ fx_cc_library(
     ],
     implementation_deps = select({
         "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
             "//sdk/lib/async-default",
             "//sdk/lib/driver/runtime:driver_runtime_cpp",
             "//src/devices/bin/driver_runtime",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
             "@fuchsia_sdk//pkg/async-default",
             "@fuchsia_sdk//pkg/driver_runtime",
             "@fuchsia_sdk//pkg/driver_runtime_cpp",
@@ -33,9 +35,12 @@ fx_cc_library(
     deps = select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+            "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
             "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
         ],
         "//conditions:default": [],
     }),

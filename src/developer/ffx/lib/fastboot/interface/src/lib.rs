@@ -42,6 +42,8 @@ pub mod test {
         pub fastboot_reboots: usize,
         pub boots: usize,
         pub continue_boots: usize,
+        /// Explicit timeouts passed to `continue_boot_and_wait`.
+        pub continue_boot_timeouts: Vec<Duration>,
         pub set_actives: Vec<String>,
         /// Variable => (Option(Value), Call Count)
         variables: HashMap<String, (Option<String>, u32)>,
@@ -284,6 +286,18 @@ pub mod test {
             Box::pin(async move {
                 let mut state = self.state.lock().unwrap();
                 state.continue_boots += 1;
+                Ok(())
+            })
+        }
+
+        fn continue_boot_and_wait(
+            &mut self,
+            timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), FastbootError>> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                state.continue_boots += 1;
+                state.continue_boot_timeouts.push(timeout);
                 Ok(())
             })
         }

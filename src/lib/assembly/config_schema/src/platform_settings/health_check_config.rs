@@ -36,3 +36,13 @@ impl VerifyComponent {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HealthCheckConfig>();
+    }
+}

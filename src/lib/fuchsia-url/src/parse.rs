@@ -226,7 +226,7 @@ mod test_validate_package_path_segment {
 #[cfg(test)]
 mod test_package_name {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn from_str_rejects_invalid() {

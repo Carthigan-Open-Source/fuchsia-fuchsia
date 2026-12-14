@@ -13,16 +13,13 @@
             "additional_serial_log_components": [
                 "/core/session-manager",
                 "/core/session-manager/session:session"
-            ],
-            "no_console": false
+            ]
         },
         "ui": {
-            "pointer_auto_focus": true,
             "supported_input_devices": [
                 "button",
                 "keyboard"
-            ],
-            "attach_a11y_view": true
+            ]
         }
     },
     "product": {

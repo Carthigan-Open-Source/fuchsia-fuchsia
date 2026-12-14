@@ -165,9 +165,19 @@ class PciAllocator {
 // for a PciRoot to implement the UpstreamNode interface.
 class PciRootAllocator final : public PciAllocator {
  public:
+  enum class WindowType : uint8_t {
+    kIo,
+    kMmio32,
+    kMmio64,
+  };
+
   PciRootAllocator(const fidl::WireSyncClient<fuchsia_hardware_pci_root::Root>& root,
-                   fuchsia_hardware_pci_root::AddressSpace type, bool low)
-      : PciAllocator(type), root_(root), low_(low) {}
+                   WindowType window_type)
+      : PciAllocator(window_type == WindowType::kIo
+                         ? fuchsia_hardware_pci_root::AddressSpace::kIo
+                         : fuchsia_hardware_pci_root::AddressSpace::kMemory),
+        root_(root),
+        window_type_(window_type) {}
   ~PciRootAllocator() final = default;
   zx::result<std::unique_ptr<PciAllocation>> Allocate(std::optional<zx_paddr_t> base,
                                                       size_t size) final;
@@ -175,9 +185,7 @@ class PciRootAllocator final : public PciAllocator {
  private:
   // The bus driver outlives allocator objects.
   const fidl::WireSyncClient<fuchsia_hardware_pci_root::Root>& root_;
-  // This denotes whether this allocator requests memory < 4GB. More detail
-  // can be found in the explanation for mmio in root.h.
-  const bool low_;
+  const WindowType window_type_;
 };
 
 // PciRegionAllocators are a wrapper around RegionAllocators to allow Bridge

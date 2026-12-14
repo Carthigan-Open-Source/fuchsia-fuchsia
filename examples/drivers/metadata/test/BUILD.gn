@@ -14,6 +14,7 @@ test("metadata-example-test") {
   deps = [
     "//examples/drivers/metadata/fuchsia.examples.metadata:fuchsia.examples.metadata_cpp",
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",

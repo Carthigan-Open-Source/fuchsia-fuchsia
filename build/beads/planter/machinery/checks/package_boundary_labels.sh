@@ -32,27 +32,40 @@ if script_dir and os.path.isdir(script_dir) and script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 try:
     import planter_check_lib as pcl
-
-    change_base = pcl.resolve_change_base(workdir)
 except Exception:
+    pcl = None
+
+if pcl is not None:
+    git_root, repo_prefix = pcl.resolve_git_context(workdir)
+    change_base = pcl.resolve_change_base(workdir)
+else:
+    git_root, repo_prefix = workdir, ""
     change_base = os.environ.get("PLANTER_CHANGE_BASE", "").strip() or "HEAD"
 
 
 def git(args):
+    if pcl is not None:
+        return pcl.git_output(git_root, args, default="")
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
         return ""
 
 
+def git_ws_lines(args):
+    if pcl is not None:
+        return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+    return [l.strip() for l in git(args).splitlines() if l.strip()]
+
+
 # Collect BUILD.bazel files that are new in this change (added or untracked).
 def new_bazel_packages():
-    added = git(["diff", "--name-only", "--diff-filter=A", change_base]).splitlines()
-    added += git(["ls-files", "--others", "--exclude-standard"]).splitlines()
+    added = git_ws_lines(["diff", "--name-only", "--diff-filter=A", change_base])
+    added += git_ws_lines(["ls-files", "--others", "--exclude-standard"])
     return sorted(
-        {os.path.dirname(p.strip()) for p in added if os.path.basename(p.strip()) == "BUILD.bazel"}
+        {os.path.dirname(p) for p in added if os.path.basename(p) == "BUILD.bazel"}
     )
 
 
@@ -304,21 +317,27 @@ for pkg in new_bazel_packages():
             caller_files = []
             if sub_file:
                 old_lbl = f"//{anc}:{value}"
-                grep_out = git(
-                    [
-                        "grep",
-                        "-l",
-                        "--fixed-strings",
-                        old_lbl,
-                        "--",
-                        "BUILD.bazel",
-                        "*/BUILD.bazel",
-                        "*.bzl",
-                    ]
-                )
-                caller_files = [
-                    c.strip() for c in grep_out.splitlines() if c.strip()
+                grep_args = [
+                    "-l",
+                    "--fixed-strings",
+                    old_lbl,
+                    "--",
+                    "BUILD.bazel",
+                    "*/BUILD.bazel",
+                    "*.bzl",
                 ]
+                if pcl is not None:
+                    caller_files = pcl.git_grep_ws_files(
+                        workdir,
+                        grep_args,
+                        git_root=git_root,
+                        repo_prefix=repo_prefix,
+                    )
+                else:
+                    grep_out = git(["grep"] + grep_args)
+                    caller_files = [
+                        c.strip() for c in grep_out.splitlines() if c.strip()
+                    ]
             caller_note = (
                 f" Also update external reference(s) to `//{anc}:{value}` in "
                 + ", ".join(f"'{c}'" for c in caller_files)

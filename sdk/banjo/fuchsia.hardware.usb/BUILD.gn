@@ -39,6 +39,7 @@ fidl("fuchsia.hardware.usb") {
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/bluetooth/hci/vendor/intel:*",
     "//src/connectivity/ethernet/drivers/*",
+    "//src/devices/block/drivers/usb-mass-storage:*",
     "//src/devices/serial/drivers/*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",

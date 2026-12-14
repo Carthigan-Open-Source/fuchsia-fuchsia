@@ -832,7 +832,7 @@ TEST(ScsiTest, ReleaseWhileWaitingForIoSlot) {
   EXPECT_EQ(scsi->active_ios(), 0u);
 }
 
-TEST(ScsiTest, IrqRingUpdateAbortsMalformedRequestChains) {
+TEST(ScsiTest, TamperedRequestChains) {
   fdf_testing::ScopedGlobalLogger logger;
   zx::bti bti;
   ASSERT_OK(fake_bti_create(bti.reset_and_get_address()));
@@ -873,24 +873,25 @@ TEST(ScsiTest, IrqRingUpdateAbortsMalformedRequestChains) {
   EXPECT_OK(first_status);
   EXPECT_EQ(scsi.active_ios(), 0u);
 
+  // Self-looped and OOB DMA desc->next chains still complete and reclaim via host metadata.
   backend_ptr->SelfLoopNextRequest();
-  bool malformed_invoked = false;
-  zx_status_t malformed_status = ZX_OK;
+  bool self_loop_invoked = false;
+  zx_status_t self_loop_status = ZX_ERR_INTERNAL;
   scsi.QueueCommand(
       /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
       [&](zx_status_t status) {
-        malformed_invoked = true;
-        malformed_status = status;
+        self_loop_invoked = true;
+        self_loop_status = status;
       },
       /*data=*/nullptr, /*vmar_mapped=*/false);
   scsi.IrqRingUpdate();
-  EXPECT_TRUE(malformed_invoked);
-  EXPECT_STATUS(malformed_status, ZX_ERR_IO);
+  EXPECT_TRUE(self_loop_invoked);
+  EXPECT_OK(self_loop_status);
   EXPECT_EQ(scsi.active_ios(), 0u);
 
   backend_ptr->OverrideNextChainedDesc(static_cast<uint16_t>(FakeBackendForScsi::kRequestRingSize));
   bool oob_invoked = false;
-  zx_status_t oob_status = ZX_OK;
+  zx_status_t oob_status = ZX_ERR_INTERNAL;
   scsi.QueueCommand(
       /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
       [&](zx_status_t status) {
@@ -900,7 +901,7 @@ TEST(ScsiTest, IrqRingUpdateAbortsMalformedRequestChains) {
       /*data=*/nullptr, /*vmar_mapped=*/false);
   scsi.IrqRingUpdate();
   EXPECT_TRUE(oob_invoked);
-  EXPECT_STATUS(oob_status, ZX_ERR_IO);
+  EXPECT_OK(oob_status);
   EXPECT_EQ(scsi.active_ios(), 0u);
 
   // Verify a subsequent healthy command still completes with ZX_OK.

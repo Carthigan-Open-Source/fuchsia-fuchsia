@@ -688,9 +688,9 @@ static BPF_HELPERS_DEFINITIONS: LazyLock<Vec<(BpfTypeFilter, HelperDefinition)>>
                     name: "sk_fullsock",
                     signature: FunctionSignatureBuilder {
                         args: vec![Type::StructParameter { id: BPF_SOCK_ID.clone() }],
-                        return_value: Type::NullOrParameter(Box::new(ptr_to_mem_type::<bpf_sock>(
-                            BPF_SOCK_ID.clone(),
-                        ))),
+                        return_value: Type::NullOrParameter(Box::new(Type::ArgParameter {
+                            arg_index: 0,
+                        })),
                         invalidate_array_bounds: false,
                     }
                     .build(),
@@ -1986,10 +1986,11 @@ pub const SOCKET_FILTER_CBPF_CONFIG: CbpfConfig = CbpfConfig {
 mod tests {
     use super::*;
     use ebpf::{
-        BPF_ALU64, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JEQ, BPF_JMP, BPF_LDDW, BPF_LDX, BPF_MEM,
-        BPF_MOV, BPF_PSEUDO_MAP_IDX, BPF_SRC_IMM, BPF_W, EbpfInstruction, MapFlags,
-        NullVerifierLogger, verify_program,
+        BPF_ADD, BPF_ALU64, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_JA, BPF_JEQ, BPF_JMP, BPF_LDDW,
+        BPF_LDX, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_IDX, BPF_SRC_IMM, BPF_SRC_REG, BPF_ST, BPF_W,
+        EbpfInstruction, MapFlags, NullVerifierLogger, VerifierErrorKind, verify_program,
     };
+    use linux_uapi::bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1;
 
     #[test]
     fn test_invalid_program_type() {
@@ -2153,6 +2154,181 @@ mod tests {
                 .is_err(),
                 "{prog_type:?} BPF_W load across tstamp_type padding hole should fail verification"
             );
+        }
+    }
+
+    fn mov_reg(dst: u8, src: u8) -> EbpfInstruction {
+        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_REG, dst, src, 0, 0)
+    }
+
+    fn mov_imm(dst: u8, imm: i32) -> EbpfInstruction {
+        EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_SRC_IMM, dst, 0, 0, imm)
+    }
+
+    fn call(func: u32) -> EbpfInstruction {
+        EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, func as i32)
+    }
+
+    fn jeq_zero(reg: u8, offset: usize) -> EbpfInstruction {
+        EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_SRC_IMM, reg, 0, offset as i16, 0)
+    }
+
+    /// `r0 = ((struct bpf_sock *)reg)->family`
+    fn read_sock_family(reg: u8) -> EbpfInstruction {
+        let family_off = offset_of!(bpf_sock, family) as i16;
+        EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, reg, family_off, 0)
+    }
+
+    /// `bpf_sk_release(reg)`
+    fn release_sock(reg: u8) -> [EbpfInstruction; 2] {
+        [mov_reg(1, reg), call(bpf_func_id_BPF_FUNC_sk_release)]
+    }
+
+    /// Appends `return 0`.
+    fn push_return_zero(prog: &mut Vec<EbpfInstruction>) {
+        prog.push(mov_imm(0, 0));
+        prog.push(EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+    }
+
+    /// Returns a program that acquires a socket with `bpf_sk_lookup_tcp` into `r6`, passes it to
+    /// `bpf_sk_fullsock` and stores the result in `r7`. It then runs `non_null` if `r7` is not
+    /// null and `null` otherwise, and returns 0.
+    fn sk_fullsock_on_lookup_prog(
+        non_null: &[EbpfInstruction],
+        null: &[EbpfInstruction],
+    ) -> Vec<EbpfInstruction> {
+        let tuple_size = size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1>() as i32;
+        let mut prog = vec![
+            // Zero-initialize a tuple on the stack: *(u64 *)(r10 - 8) = 0; *(u64 *)(r10 - 16) = 0
+            EbpfInstruction::new(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
+            EbpfInstruction::new(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -16, 0),
+            // r2 = r10 - 16
+            mov_reg(2, 10),
+            EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_SRC_IMM, 2, 0, 0, -16),
+            // r3 = sizeof(tuple.ipv4), r4 = 0, r5 = 0
+            mov_imm(3, tuple_size),
+            mov_imm(4, 0),
+            mov_imm(5, 0),
+            // r0 = bpf_sk_lookup_tcp(skb, r2, r3, r4, r5)
+            call(bpf_func_id_BPF_FUNC_sk_lookup_tcp),
+            // if r0 == 0 goto exit (no socket was acquired)
+            jeq_zero(0, 5 + non_null.len() + 1 + null.len()),
+            // r6 = r0
+            mov_reg(6, 0),
+            // r7 = bpf_sk_fullsock(r6)
+            mov_reg(1, 6),
+            call(bpf_func_id_BPF_FUNC_sk_fullsock),
+            mov_reg(7, 0),
+            // if r7 == 0 goto null
+            jeq_zero(7, non_null.len() + 1),
+        ];
+        prog.extend_from_slice(non_null);
+        // goto exit
+        prog.push(EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, null.len() as i16, 0));
+        // null:
+        prog.extend_from_slice(null);
+        // exit:
+        push_return_zero(&mut prog);
+        prog
+    }
+
+    /// Returns a program that passes the non-releasable `skb->sk` to `bpf_sk_fullsock`, stores the
+    /// result in `r7`, runs `non_null` if `r7` is not null, and returns 0.
+    fn sk_fullsock_on_skb_sk_prog(non_null: &[EbpfInstruction]) -> Vec<EbpfInstruction> {
+        let sk_off = offset_of!(__sk_buff, __bindgen_anon_2.sk) as i16;
+        let mut prog = vec![
+            // r6 = skb->sk
+            EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_DW, 6, 1, sk_off, 0),
+            // if r6 == 0 goto exit
+            jeq_zero(6, 4 + non_null.len()),
+            // r7 = bpf_sk_fullsock(r6)
+            mov_reg(1, 6),
+            call(bpf_func_id_BPF_FUNC_sk_fullsock),
+            mov_reg(7, 0),
+            // if r7 == 0 goto exit
+            jeq_zero(7, non_null.len()),
+        ];
+        prog.extend_from_slice(non_null);
+        // exit:
+        push_return_zero(&mut prog);
+        prog
+    }
+
+    #[test]
+    fn test_verify_sk_fullsock() {
+        const SK: u8 = 6;
+        const FULLSOCK: u8 = 7;
+        let [release_sk_0, release_sk_1] = release_sock(SK);
+        let [release_fullsock_0, release_fullsock_1] = release_sock(FULLSOCK);
+
+        let cases: Vec<(&str, Vec<EbpfInstruction>, Option<VerifierErrorKind>)> = vec![
+            (
+                "release the looked-up socket on both branches",
+                sk_fullsock_on_lookup_prog(
+                    &[read_sock_family(FULLSOCK), release_sk_0, release_sk_1],
+                    &release_sock(SK),
+                ),
+                None,
+            ),
+            (
+                "release through the bpf_sk_fullsock result",
+                sk_fullsock_on_lookup_prog(
+                    &[read_sock_family(FULLSOCK), release_fullsock_0, release_fullsock_1],
+                    &release_sock(SK),
+                ),
+                None,
+            ),
+            (
+                "no release when bpf_sk_fullsock returns null",
+                sk_fullsock_on_lookup_prog(&release_sock(SK), &[]),
+                Some(VerifierErrorKind::ResourceLeak),
+            ),
+            (
+                "use of the bpf_sk_fullsock result after releasing the looked-up socket",
+                sk_fullsock_on_lookup_prog(
+                    &[release_sk_0, release_sk_1, read_sock_family(FULLSOCK)],
+                    &release_sock(SK),
+                ),
+                Some(VerifierErrorKind::UseAfterRelease),
+            ),
+            (
+                "use of the looked-up socket after releasing the bpf_sk_fullsock result",
+                sk_fullsock_on_lookup_prog(
+                    &[release_fullsock_0, release_fullsock_1, read_sock_family(SK)],
+                    &release_sock(SK),
+                ),
+                Some(VerifierErrorKind::UseAfterRelease),
+            ),
+            (
+                "release of both the looked-up socket and the bpf_sk_fullsock result",
+                sk_fullsock_on_lookup_prog(
+                    &[release_sk_0, release_sk_1, release_fullsock_0, release_fullsock_1],
+                    &release_sock(SK),
+                ),
+                Some(VerifierErrorKind::DoubleRelease),
+            ),
+            (
+                "bpf_sk_fullsock on skb->sk needs no release",
+                sk_fullsock_on_skb_sk_prog(&[read_sock_family(FULLSOCK)]),
+                None,
+            ),
+            (
+                "release of the bpf_sk_fullsock result for skb->sk",
+                sk_fullsock_on_skb_sk_prog(&release_sock(FULLSOCK)),
+                Some(VerifierErrorKind::HelperArgumentTypeMismatch(0)),
+            ),
+        ];
+
+        for prog_type in [ProgramType::CgroupSkb, ProgramType::SchedCls, ProgramType::SchedAct] {
+            for (name, prog, expected_error) in &cases {
+                let ctx = prog_type
+                    .create_calling_context(AttachType::Unspecified, vec![])
+                    .expect("create calling context");
+                let error = verify_program(prog.clone(), ctx, &mut NullVerifierLogger)
+                    .err()
+                    .map(|e| e.kind);
+                assert_eq!(&error, expected_error, "{prog_type:?}: {name}");
+            }
         }
     }
 }

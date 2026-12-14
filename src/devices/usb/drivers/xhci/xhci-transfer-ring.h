@@ -128,13 +128,23 @@ class TransferRing {
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs();
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBsUntil(TRB* end);
 
+  // Allocates a TRBContext stamped with token_, or returns nullptr on slab
+  // allocation failure.
   std::unique_ptr<TRBContext> AllocateContext() {
     fbl::AutoLock _(&mutex_);
+    if (fail_allocate_context_for_testing_) {
+      return nullptr;
+    }
     auto ctx = trb_context_allocator_.New();
     if (ctx) {
       ctx->token = token_;
     }
     return ctx;
+  }
+
+  void SetFailAllocateContextForTesting(bool fail) {
+    fbl::AutoLock _(&mutex_);
+    fail_allocate_context_for_testing_ = fail;
   }
 
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id, std::optional<HubInfo> hub_info,
@@ -191,6 +201,8 @@ class TransferRing {
   bool stalled_ __TA_GUARDED(mutex_);
   // Not guarded by a mutex since this is synchronized by the event ring.
   bool isochronous_ = false;
+  // Fault-injection flag kept inline so AllocateContext() stays inline.
+  bool fail_allocate_context_for_testing_ __TA_GUARDED(mutex_) = false;
   const UsbXhci* hci_;
 };
 

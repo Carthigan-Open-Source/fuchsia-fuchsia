@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <fbl/algorithm.h>
 #include <fbl/array.h>
@@ -668,12 +669,12 @@ void SocketDevice::RxIoBufferRing::RefillRing() {
 
 SocketDevice::TxIoBufferRing::TxIoBufferRing(virtio::Device* device, uint16_t count,
                                              uint32_t buf_size)
-    : IoBufferRing(device, count, buf_size, false), active_heads_(count, false) {}
+    : IoBufferRing(device, count, buf_size, false), tx_entries_(count) {}
 
 void* SocketDevice::TxIoBufferRing::AllocInPlace(uint16_t* id) {
   struct vring_desc* desc = ring().AllocDescChain(1, id);
   if (desc) {
-    active_heads_[*id] = true;
+    tx_entries_[*id] = {.active = true, .is_indirect = false};
     desc->addr = io_buffer()->phys() + *id * buf_size();
     return GetRawDesc(*id, 0, sizeof(virtio_vsock_hdr_t));
   }
@@ -685,33 +686,34 @@ bool SocketDevice::TxIoBufferRing::AllocIndirect(const ConnectionKey& key, uint1
   if (!desc) {
     return false;
   }
-  active_heads_[*id] = true;
+  tx_entries_[*id] = {.active = true, .is_indirect = true, .key = key};
   desc->addr = io_buffer()->phys() + *id * buf_size();
-  *reinterpret_cast<ConnectionKey*>(
-      GetRawDesc(*id, sizeof(ConnectionKey), sizeof(virtio_vsock_hdr_t))) = key;
   return true;
 }
 
 void SocketDevice::TxIoBufferRing::SetIndirectPayload(uint16_t id, uintptr_t payload) {
-  struct vring_desc* desc = ring().DescFromIndex(ring().DescFromIndex(id)->next);
+  tx_entries_[id].payload_addr = payload;
+  struct vring_desc* desc = ring().NextDesc(&id);
+  ZX_ASSERT(desc != nullptr);
   desc->addr = payload;
 }
 
 void SocketDevice::TxIoBufferRing::SubmitChain(uint16_t id, uint32_t data_len) {
   struct vring_desc* desc = ring().DescFromIndex(id);
+  ZX_ASSERT(desc != nullptr);
   desc->len = sizeof(virtio_vsock_hdr_t);
-  if ((desc->flags & VRING_DESC_F_NEXT) == 0) {
+  uint16_t next_id = id;
+  if (struct vring_desc* next_desc = ring().NextDesc(&next_id); next_desc == nullptr) {
     desc->len += data_len;
   } else {
-    desc = ring().DescFromIndex(desc->next);
-    desc->len = data_len;
+    next_desc->len = data_len;
   }
   ring().SubmitChain(id);
 }
 
 void SocketDevice::TxIoBufferRing::FreeChain(uint16_t id) {
-  if (id < active_heads_.size()) {
-    active_heads_[id] = false;
+  if (id < tx_entries_.size()) {
+    tx_entries_[id] = {};
   }
   ring().FreeDescChain(id);
 }

@@ -69,6 +69,7 @@ source_set("common") {
     "aml-hrtimer.h",
   ]
   configs += [ "//build/config:all_source" ]
+  deps = [ "//zircon/system/public" ]
   public_deps = [
     ":aml-hrtimer-config",
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
@@ -110,7 +111,10 @@ cc_test_executable("aml-hrtimer-test") {
   sources = [ "unit-tests.cc" ]
   configs += [ "//build/config:all_source" ]
   deps = [
+    ":aml-hrtimer-config",
     ":common",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/mmio/testing/cpp",
@@ -118,6 +122,7 @@ cc_test_executable("aml-hrtimer-test") {
     "//sdk/lib/fit-promise",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//zircon/system/ulib/inspect",
   ]
   testonly = true
   emit_tool_path = false

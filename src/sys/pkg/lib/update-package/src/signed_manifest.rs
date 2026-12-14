@@ -239,7 +239,7 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     fn make_ota_manifest() -> OtaManifest {
         OtaManifest {

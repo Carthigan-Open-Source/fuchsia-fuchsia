@@ -622,7 +622,9 @@ mod tests {
     async fn test_node_cache_evicts_key_unless_superseded() {
         use futures::channel::oneshot;
         use fxfs::object_store::{KeyManager, VOLUME_DATA_KEY_ID};
-        use fxfs_crypto::{CipherHolder, CipherSet, FXFS_KEY_SIZE, FxfsCipher, UnwrappedKey};
+        use fxfs_crypto::{
+            CipherHolder, CipherSet, FXFS_KEY_SIZE, FxfsCipher, UnwrappedKey, derive_xts_key,
+        };
 
         #[derive(ToWeakNode)]
         struct SlowDropNode {
@@ -662,8 +664,9 @@ mod tests {
         }
 
         let insert_key = |key_manager: &KeyManager, oid: u64| {
-            let cipher: Arc<dyn fxfs_crypto::Cipher> =
-                Arc::new(FxfsCipher::new(&UnwrappedKey::new(vec![0x11; FXFS_KEY_SIZE])));
+            let cipher: Arc<dyn fxfs_crypto::Cipher> = Arc::new(FxfsCipher::new(
+                &UnwrappedKey::new(derive_xts_key(&[0x11; FXFS_KEY_SIZE]).unwrap().to_vec()),
+            ));
             key_manager.insert(
                 oid,
                 Arc::new(CipherSet::from(vec![(VOLUME_DATA_KEY_ID, CipherHolder::Cipher(cipher))])),

@@ -27,6 +27,7 @@ rustc_library(
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = ["//src/starnix/modules:__pkg__"],
     deps = [
+        "//src/lib/fuchsia-rcu",
         "//src/lib/mundane",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
@@ -51,7 +52,11 @@ rustc_test(
         "hwasan",
     ],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+    ],
 )
 
 fx_packaged_binary(

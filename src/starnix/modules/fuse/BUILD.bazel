@@ -18,6 +18,7 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/fuchsia-rcu",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/fs_args",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_lifecycle",
         "//src/starnix/lib/starnix_logging",

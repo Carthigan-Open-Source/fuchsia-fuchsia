@@ -27,7 +27,6 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb/descriptors.h>
-#include <usb/usb.h>
 
 namespace usb_adb_function {
 
@@ -271,12 +270,12 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   // USB ADB interface descriptor.
   struct {
-    usb_interface_descriptor_t adb_intf;
-    usb_endpoint_descriptor_t bulk_out_ep;
-    usb_endpoint_descriptor_t bulk_in_ep;
+    usb_interface_info_descriptor_t adb_intf;
+    usb_endpoint_info_descriptor_t bulk_out_ep;
+    usb_endpoint_info_descriptor_t bulk_in_ep;
   } descriptors_ [[maybe_unused]] = {
       .adb_intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = 0,  // set later during AllocInterface
           .b_alternate_setting = 0,
@@ -287,7 +286,7 @@ class UsbAdbDevice : public fdf::DriverBase2,
           .i_interface = 0,  // This is set in adb
       },
       .bulk_out_ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = 0,  // set later during AllocEp
           .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -295,7 +294,7 @@ class UsbAdbDevice : public fdf::DriverBase2,
           .b_interval = 0,
       },
       .bulk_in_ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = 0,  // set later during AllocEp
           .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),

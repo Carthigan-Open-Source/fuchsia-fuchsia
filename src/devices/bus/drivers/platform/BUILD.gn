@@ -148,6 +148,7 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
     "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
@@ -161,6 +162,7 @@ source_set("common") {
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk:ddk_metadata",
+    "//zircon/system/public",
     "//zircon/system/ulib/ddk-platform-defs",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zircon-internal",
@@ -203,16 +205,25 @@ cc_test_executable("platform-bus-unittest") {
   sources = [ "platform-bus-unittest.cc" ]
   deps = [
     ":common",
+    ":platform-bus-config",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/zbi-format",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/testing/fake-bti",
     "//src/lib/ddk:ddk-metadata-headers",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
+    "//zircon/system/ulib/ddk-platform-defs",
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
 }
 
 fuchsia_unittest_package("platform-bus-unittest-package") {

@@ -2,40 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/utils:utils migrates (blocked on https://fxrev.dev/2029420).
-source_set("frame_scheduler") {
-  sources = [
-    "constant_frame_predictor.cc",
-    "constant_frame_predictor.h",
-    "default_frame_scheduler.cc",
-    "default_frame_scheduler.h",
-    "frame_predictor.cc",
-    "frame_predictor.h",
-    "frame_scheduler.h",
-    "frame_stats.cc",
-    "frame_stats.h",
-    "windowed_frame_predictor.cc",
-    "windowed_frame_predictor.h",
-  ]
-  deps = [
-    ":frame_metrics_registry",
-    "//src/lib/fxl",
-    "//src/ui/scenic/lib/utils",
-    "//zircon/system/ulib/inspect",
-  ]
-  public_deps = [
-    ":duration_predictors",
-    ":frame_scheduler_interface",
-    ":id",
-    ":vsync_timing",
-    "//sdk/lib/syslog/cpp",
-    "//src/ui/scenic/lib/utils",
-    "//third_party/cobalt/src/lib/client/cpp:buckets_config",
-    "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/trace",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -71,6 +37,43 @@ metrics_registry("frame_metrics_registry") {
     "//src/ui/scenic/bin:*",
     "//src/ui/scenic/lib/utils:*",
   ]
+}
+if (is_fuchsia) {
+  source_set("frame_scheduler") {
+    sources = [
+      "constant_frame_predictor.cc",
+      "default_frame_scheduler.cc",
+      "frame_predictor.cc",
+      "frame_stats.cc",
+      "windowed_frame_predictor.cc",
+    ]
+    public = [
+      "constant_frame_predictor.h",
+      "default_frame_scheduler.h",
+      "frame_predictor.h",
+      "frame_stats.h",
+      "windowed_frame_predictor.h",
+    ]
+    deps = [ ":frame_metrics_registry" ]
+    visibility = [
+      ":*",
+      "//src/ui/scenic/bin:*",
+      "//src/ui/scenic/lib/flatland/*",
+      "//src/ui/scenic/lib/scheduling/*",
+    ]
+    public_deps = [
+      ":duration_predictors",
+      ":frame_scheduler_interface",
+      ":id",
+      ":vsync_timing",
+      "//sdk/lib/syslog/cpp",
+      "//src/lib/fxl",
+      "//src/ui/scenic/lib/utils",
+      "//third_party/cobalt/src/lib/client/cpp:buckets_config",
+      "//zircon/system/ulib/inspect",
+      "//zircon/system/ulib/trace",
+    ]
+  }
 }
 if (is_fuchsia) {
   source_set("frame_scheduler_interface") {

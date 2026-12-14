@@ -293,9 +293,9 @@ int main(int argc, char** argv) {
 
 #ifdef __Fuchsia__
   // Wait for all the crashing threads to start up and actually crash.  Then
-  // keep the exception handles alive so the threads stay suspended.
+  // keep the exception handles alive so the threads stay stopped in their
+  // exceptions while the parent test process suspends and dumps them.
   std::vector<zx::exception> thread_exceptions;
-  std::vector<zx::suspend_token> thread_suspensions;  // TODO(https://fxbug.dev/42071974): see below
   if (exception_channel) {
     while (thread_exceptions.size() < threads.size()) {
       zx_exception_info_t info;
@@ -310,36 +310,6 @@ int main(int argc, char** argv) {
       ZX_ASSERT_MSG(status == ZX_OK, "read on exception channel: %s", zx_status_get_string(status));
       ZX_ASSERT(nbytes == sizeof(info));
       ZX_ASSERT(nhandles == 1);
-
-      // TODO(https://fxbug.dev/42071974): That should work, but actually the kernel
-      // doesn't report a thread as suspended until after exception processing
-      // completes.  Until that is fixed in the kernel, we need to do another
-      // little dance here: we suspend each thread, then let it resume from the
-      // exception so it would retry the faulting instruction; but we then wait
-      // for it to instead report that it's now suspended, and keep it that way
-      // so that when the dumper in the parent test process comes along and
-      // suspends it, it won't be blocked waiting for the suspension to be
-      // completable. Note we don't have to synchronize with the suspension
-      // here being reported as completed, because it's enough to know that the
-      // exception resumption is in progress and the suspension will complete
-      // soon. Our suspension here doesn't interfere with the dumper's
-      // suspension like the exception does, and we've already synchronized
-      // that the thread hit the exception so it will be in the right register
-      // state when the dumper's suspension completes.
-      zx::thread thread;
-      status = thread_exceptions.back().get_thread(&thread);
-      ZX_ASSERT_MSG(status == ZX_OK, "zx_exception_get_thread: %s", zx_status_get_string(status));
-      thread_suspensions.emplace_back();
-      status = thread.suspend(&thread_suspensions.back());
-      ZX_ASSERT_MSG(status == ZX_OK, "zx_task_suspend: %s", zx_status_get_string(status));
-      constexpr uint32_t kHandled = ZX_EXCEPTION_STATE_HANDLED;
-      status = thread_exceptions.back().set_property(ZX_PROP_EXCEPTION_STATE, &kHandled,
-                                                     sizeof(kHandled));
-      ZX_ASSERT_MSG(status == ZX_OK, "zx_object_set_property on exception object: %s",
-                    zx_status_get_string(status));
-      // This lets the thread resume, and immediately process its suspension.
-      // Now the thread_suspensions.back() handle will keep it suspended.
-      thread_exceptions.back().reset();
     }
   }
 #endif

@@ -232,7 +232,7 @@ impl Drop for TeeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn no_tee_connection_test() {

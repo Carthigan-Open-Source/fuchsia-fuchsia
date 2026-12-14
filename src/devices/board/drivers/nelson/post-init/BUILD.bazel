@@ -24,6 +24,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "post-init-driver",
     srcs = [
@@ -52,6 +53,9 @@ cc_driver(
         "//src/graphics/display/lib/device-protocol-display",
         "//src/lib/ddk",
         "//src/lib/ddk:ddk-metadata-headers",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/ddk-platform-defs",
         "//zircon/system/ulib/inspect",
     ],

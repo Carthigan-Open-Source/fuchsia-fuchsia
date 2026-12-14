@@ -194,6 +194,12 @@ void ProcessImpl::SyncThreads(fit::callback<void()> callback) {
 }
 
 void ProcessImpl::Pause(fit::callback<void()> on_paused) {
+  if (AllThreadsStopped()) {
+    debug::MessageLoop::Current()->PostTask(
+        FROM_HERE, [on_paused = std::move(on_paused)] mutable { on_paused(); });
+    return;
+  }
+
   debug_ipc::PauseRequest request;
   request.ids.push_back({.process = koid_, .thread = 0});
   session()->remote_api()->Pause(request, [weak_process = weak_factory_.GetWeakPtr(),

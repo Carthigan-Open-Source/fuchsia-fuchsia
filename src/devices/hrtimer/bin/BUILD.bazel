@@ -21,6 +21,7 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
     ],
 )

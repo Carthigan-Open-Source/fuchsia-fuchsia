@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 #![cfg(test)]
-use assert_matches::assert_matches;
 use fidl_fuchsia_hardware_power_statecontrol::{ShutdownAction, ShutdownOptions, ShutdownReason};
 use fidl_fuchsia_paver::Configuration;
 use fidl_fuchsia_update as fidl_update;
@@ -24,6 +23,7 @@ use mock_installer::{
 use mock_paver::{MockPaverService, MockPaverServiceBuilder, PaverEvent};
 use mock_reboot::MockRebootService;
 use pretty_assertions::assert_eq;
+use std::assert_matches;
 use std::sync::Arc;
 use std::time::Duration;
 use zx::{EventPair, Peered};

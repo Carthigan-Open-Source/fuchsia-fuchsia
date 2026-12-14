@@ -34,19 +34,19 @@ pub(crate) const FUCHSIA_MOUSE_PRODUCT_ID: u16 = 0x3;
 //   https://source.android.com/docs/core/interaction/input/input-device-configuration-files#location
 // * Android configuration selection code:
 //   https://source.corp.google.com/h/googleplex-android/platform/superproject/main/+/main:frameworks/native/libs/input/InputDevice.cpp;l=60;drc=285211e60bff87fc5a9c9b4105a4b4ccb7edffaf
-pub const TOUCH_INPUT_ID: uapi::input_id = uapi::input_id {
+pub(crate) const TOUCH_INPUT_ID: uapi::input_id = uapi::input_id {
     bustype: uapi::BUS_VIRTUAL as u16,
     vendor: FUCHSIA_VENDOR_ID,
     product: FUCHSIA_TOUCH_PRODUCT_ID,
     version: 0,
 };
-pub const KEYBOARD_INPUT_ID: uapi::input_id = uapi::input_id {
+pub(crate) const KEYBOARD_INPUT_ID: uapi::input_id = uapi::input_id {
     bustype: uapi::BUS_VIRTUAL as u16,
     vendor: FUCHSIA_VENDOR_ID,
     product: FUCHSIA_KEYBOARD_PRODUCT_ID,
     version: 1,
 };
-pub const MOUSE_INPUT_ID: uapi::input_id = uapi::input_id {
+pub(crate) const MOUSE_INPUT_ID: uapi::input_id = uapi::input_id {
     bustype: uapi::BUS_VIRTUAL as u16,
     vendor: FUCHSIA_VENDOR_ID,
     product: FUCHSIA_MOUSE_PRODUCT_ID,
@@ -2140,25 +2140,43 @@ fn setup_device_listener_relay(
     )
 }
 
+pub(crate) fn resolve_input_id_fields(
+    vendor: Option<u16>,
+    product: Option<u16>,
+    version: Option<u16>,
+    fallback: uapi::input_id,
+) -> (u16, u16, u16) {
+    // Only apply synthetic Fuchsia defaults when both vendor and product are omitted; partial
+    // descriptors default omitted fields to 0 so hardware devices never get hybrid Fuchsia IDs
+    // or a forced version = 1.
+    if vendor.is_none() && product.is_none() {
+        (fallback.vendor, fallback.product, version.unwrap_or(fallback.version))
+    } else {
+        (vendor.unwrap_or(0), product.unwrap_or(0), version.unwrap_or(0))
+    }
+}
+
 fn parse_input_id(
     info: Option<&fuiinput::DeviceInformation>,
     fallback: uapi::input_id,
 ) -> uapi::input_id {
-    if let Some(info) = info {
-        uapi::input_id {
-            bustype: info
-                .bus_type
-                .map(|bus| bus.into_primitive())
-                .filter(|&bus| bus != 0)
-                .unwrap_or(fallback.bustype),
-            vendor: info.vendor_id.filter(|&id| id != 0).unwrap_or(fallback.vendor as u32) as u16,
-            product: info.product_id.filter(|&id| id != 0).unwrap_or(fallback.product as u32)
-                as u16,
-            version: info.version.unwrap_or(fallback.version as u32) as u16,
-        }
-    } else {
-        fallback
-    }
+    let Some(info) = info else {
+        return fallback;
+    };
+    // Treat bus_type == 0 as unset, while preserving explicit Some(0) for
+    // vendor_id and product_id (valid for virtual devices).
+    let bustype = info
+        .bus_type
+        .map(|bus| bus.into_primitive())
+        .filter(|&bus| bus != 0)
+        .unwrap_or(fallback.bustype);
+    let (vendor, product, version) = resolve_input_id_fields(
+        info.vendor_id.map(|v| v as u16),
+        info.product_id.map(|p| p as u16),
+        info.version.map(|v| v as u16),
+        fallback,
+    );
+    uapi::input_id { bustype, vendor, product, version }
 }
 
 fn parse_phys(info: Option<&fuiinput::DeviceInformation>) -> Option<String> {
@@ -2526,6 +2544,7 @@ mod test {
         EventPhase, MouseEvent, MousePointerSample, TouchEvent, TouchInteractionId,
         TouchPointerSample, TouchSourceV2Request, TouchSourceV2RequestStream,
     };
+    use starnix_core::mm::MemoryAccessorExt as _;
     use starnix_core::task::CurrentTask;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::{FileHandle, FileObject, VecOutputBuffer};
@@ -4563,6 +4582,175 @@ mod test {
         };
         assert_eq!(parse_input_id(Some(&empty_info), MOUSE_INPUT_ID), MOUSE_INPUT_ID);
         assert_eq!(parse_phys(Some(&empty_info)), None);
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_input_id_preserves_explicit_zero_ids() {
+        // Explicit Some(0) vendor/product/version values are preserved rather than replaced
+        // with Fuchsia fallback IDs.
+        let explicit_zero = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: Some(0),
+            version: Some(0),
+            bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&explicit_zero), KEYBOARD_INPUT_ID),
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 0 }
+        );
+
+        let virtual_kbd = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: Some(0),
+            version: Some(1),
+            bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&virtual_kbd), KEYBOARD_INPUT_ID),
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 1 }
+        );
+
+        // Partial vendor/product defaults remaining omitted fields to 0 without Fuchsia IDs.
+        let vendor_zero_only = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: None,
+            version: None,
+            bus_type: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&vendor_zero_only), KEYBOARD_INPUT_ID),
+            uapi::input_id {
+                bustype: KEYBOARD_INPUT_ID.bustype,
+                vendor: 0,
+                product: 0,
+                version: 0,
+            }
+        );
+
+        let product_zero_only = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: None,
+            product_id: Some(0),
+            version: Some(0),
+            bus_type: Some(fidl_fuchsia_input::BusType::from_primitive_allow_unknown(0)),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&product_zero_only), KEYBOARD_INPUT_ID),
+            uapi::input_id {
+                bustype: KEYBOARD_INPUT_ID.bustype,
+                vendor: 0,
+                product: 0,
+                version: 0,
+            }
+        );
+
+        // Hardware device with non-zero vendor/product and omitted version gets version 0.
+        let hardware_no_version = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: Some(0x5678),
+            version: None,
+            bus_type: Some(fidl_fuchsia_input::BusType::Usb),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&hardware_no_version), KEYBOARD_INPUT_ID),
+            uapi::input_id {
+                bustype: uapi::BUS_USB as u16,
+                vendor: 0x1234,
+                product: 0x5678,
+                version: 0,
+            }
+        );
+
+        // Omitted vendor/product with explicit Some(0) version keeps fallback vendor/product
+        // and preserves version 0.
+        let omitted_ids_version_zero = fidl_fuchsia_ui_input::DeviceInformation {
+            vendor_id: None,
+            product_id: None,
+            version: Some(0),
+            bus_type: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_input_id(Some(&omitted_ids_version_zero), KEYBOARD_INPUT_ID),
+            uapi::input_id {
+                bustype: KEYBOARD_INPUT_ID.bustype,
+                vendor: KEYBOARD_INPUT_ID.vendor,
+                product: KEYBOARD_INPUT_ID.product,
+                version: 0,
+            }
+        );
+
+        // Absent vendor_id and product_id fall back to KEYBOARD_INPUT_ID.
+        let none_ids = fidl_fuchsia_ui_input::DeviceInformation::default();
+        assert_eq!(parse_input_id(Some(&none_ids), KEYBOARD_INPUT_ID), KEYBOARD_INPUT_ID);
+    }
+
+    #[::fuchsia::test]
+    async fn test_device_listener_preserves_zero_vendor_product_before_uinput_update() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let relay_env = start_test_relay_with_device_listener(&kernel, None, 700, 1200).await;
+
+            // Register a virtual keyboard with explicit zero vendor/product IDs without calling
+            // `update_uinput_device()`, and verify EVIOCGID immediately sees 0:0 instead of
+            // fallback FUCHSIA_VENDOR_ID:FUCHSIA_KEYBOARD_PRODUCT_ID.
+            let virtual_id = 200;
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(virtual_id),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        device_information: Some(fidl_fuchsia_ui_input::DeviceInformation {
+                            vendor_id: Some(0),
+                            product_id: Some(0),
+                            version: Some(1),
+                            product_name: Some("BackNavigationKeyboard-display-0".to_string()),
+                            physical_location: Some("virtualKeyboard:1".to_string()),
+                            bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let kbd_file = open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            let user_addr = starnix_core::testing::map_memory(
+                &current_task,
+                starnix_uapi::user_address::UserAddress::default(),
+                4096,
+            );
+            let res = kbd_file.ioctl(&current_task, uapi::EVIOCGID, user_addr.into());
+            assert_eq!(res, Ok(starnix_syscalls::SUCCESS));
+            let got_input_id: uapi::input_id = current_task
+                .read_object(starnix_uapi::user_address::UserRef::new(user_addr))
+                .expect("read input_id");
+            assert_eq!(
+                got_input_id,
+                uapi::input_id {
+                    bustype: uapi::BUS_VIRTUAL as u16,
+                    vendor: 0,
+                    product: 0,
+                    version: 1,
+                }
+            );
+        })
+        .await;
     }
 
     #[::fuchsia::test]

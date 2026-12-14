@@ -8,6 +8,7 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "bin",
     srcs = [
@@ -24,6 +25,7 @@ fx_cc_test_binary(
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
     ],
 )
 
@@ -32,6 +34,7 @@ fx_unittest_package(
     unit_tests = [":bin"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "resetctl",
     srcs = [
@@ -44,5 +47,6 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
     ],
 )

@@ -25,8 +25,8 @@ source_set("my-devicetree-visitor-impl") {
     "my-devicetree-visitor.cc",
     "my-devicetree-visitor.h",
   ]
+  public_deps = [ "//sdk/lib/driver/devicetree/manager" ]
   deps = [
-    "//sdk/lib/driver/devicetree/manager",
     "//sdk/lib/driver/devicetree/visitors:registration",
     "//sdk/lib/driver/logging/cpp",
   ]

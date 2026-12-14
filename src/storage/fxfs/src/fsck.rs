@@ -53,6 +53,12 @@ pub struct FragmentationStats {
     pub extent_count: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
     /// Histogram of free space in bytes, using the same bucket boundaries as `extent_size`.
     pub free_space: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
+    /// Maximum number of allocated extents observed on any single object.
+    pub max_extent_count: u64,
+    /// Objects with a tombstone or pending-trim graveyard entry and at least one allocated extent.
+    pub graveyard_objects: u64,
+    /// Total allocated extents on those objects (excludes attribute-only graveyard entries).
+    pub graveyard_extents: u64,
 }
 
 impl FragmentationStats {
@@ -64,6 +70,18 @@ impl FragmentationStats {
     pub fn get_histogram_bucket_for_count(count: u64) -> usize {
         let log_count = (64 - count.leading_zeros()) as usize;
         return log_count.clamp(1, NUM_FRAGMENTATION_HISTOGRAM_SLOTS) - 1;
+    }
+    /// Records an object's aggregate extent count and graveyard totals.
+    fn record_object(&mut self, extents: u64, in_graveyard: bool) {
+        if extents == 0 {
+            return;
+        }
+        self.extent_count[Self::get_histogram_bucket_for_count(extents)] += 1;
+        self.max_extent_count = self.max_extent_count.max(extents);
+        if in_graveyard {
+            self.graveyard_objects += 1;
+            self.graveyard_extents += extents;
+        }
     }
 }
 

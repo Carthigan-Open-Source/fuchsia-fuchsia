@@ -18,10 +18,6 @@ host_py_test(
     name = "hostapd_test",
     testonly = True,
     srcs = ["hostapd_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # hostapd_test.py (unused `# type: ignore` comments) and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//src/testing/end_to_end/honeydew",

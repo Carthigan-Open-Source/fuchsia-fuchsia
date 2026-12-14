@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fastboot",
+    visibility = [
+        "//src/firmware/fastboot-tcp:__pkg__",
+        "//src/firmware/fastboot-usb:__pkg__",
+        "//src/firmware/lib/fastboot/test:__pkg__",
+    ],
+    deps = [":lib"],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
+# Bazel, so the kernel-only dependency is emitted in GN via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { public_deps += [ "//zircon/kernel/lib/libc" ] }
+fx_cc_library(
+    name = "fastboot-base",
+    srcs = ["fastboot_base.cc"],
+    hdrs = ["include/lib/fastboot/fastboot_base.h"],
+    includes = ["include"],
+    public_configs = [":include"],
+    visibility = [
+        "//src/firmware/gigaboot/cpp:__pkg__",
+        "//src/firmware/lib/fastboot/test:__pkg__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "fastboot.cc",
+        "sparse_format.cc",
+    ],
+    hdrs = [
+        "include/lib/fastboot/fastboot.h",
+        "sparse_format.h",
+    ],
+    # Needed for angled workspace-root `#include <sdk/lib/syslog/cpp/macros.h>`.
+    # @bazel2gn:skip
+    copts = ["-I."],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/firmware/lib/android_bootloader_message/cpp",
+        "//src/lib/fxl",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/sparse/c:sparse",
+    ],
+    includes = ["include"],
+    public_configs = [":include"],
+    visibility = ["//src/firmware/lib/fastboot/test:__pkg__"],
+    deps = [
+        ":fastboot-base",
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp",
+        "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_cpp",
+        "//src/developer/sshd-host:sshd_constants",
+        "//third_party/android/platform/system:sparse_format",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

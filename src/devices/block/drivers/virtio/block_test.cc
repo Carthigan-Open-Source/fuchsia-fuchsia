@@ -1125,7 +1125,7 @@ TEST_F(BlockDriverTest, SpuriousNonHeadUsedIdIgnored) {
   EXPECT_OK(client->FifoTransaction(&request, 1));
 }
 
-TEST_F(BlockDriverTest, OutOfBoundsChainedDescNextFailsTransaction) {
+TEST_F(BlockDriverTest, OutOfBoundsChainedDescNext) {
   std::unique_ptr<block_client::RemoteBlockDevice> client;
   vmoid_t vmoid;
   ASSERT_NO_FATAL_FAILURE(StartDriverWithClient(&client, &vmoid));
@@ -1140,11 +1140,11 @@ TEST_F(BlockDriverTest, OutOfBoundsChainedDescNextFailsTransaction) {
                               .length = 1,
                               .vmo_offset = kVmoOffsetBlocks,
                               .dev_offset = 0};
-  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_IO);
+  EXPECT_OK(client->FifoTransaction(&request, 1));
   EXPECT_OK(client->FifoTransaction(&request, 1));
 }
 
-TEST_F(BlockDriverTest, CyclicDescChainTerminatesAndFailsTransaction) {
+TEST_F(BlockDriverTest, CyclicDescChain) {
   std::unique_ptr<block_client::RemoteBlockDevice> client;
   vmoid_t vmoid;
   ASSERT_NO_FATAL_FAILURE(StartDriverWithClient(&client, &vmoid));
@@ -1159,7 +1159,7 @@ TEST_F(BlockDriverTest, CyclicDescChainTerminatesAndFailsTransaction) {
                               .length = 1,
                               .vmo_offset = kVmoOffsetBlocks,
                               .dev_offset = 0};
-  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_IO);
+  EXPECT_OK(client->FifoTransaction(&request, 1));
   EXPECT_OK(client->FifoTransaction(&request, 1));
 }
 

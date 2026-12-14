@@ -2496,7 +2496,6 @@ mod tests {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
     use crate::testing::{PanickingFile, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
-    use crate::vfs::fs_args::MountParams;
     use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::pseudo::simple_directory::SimpleDirectory;
     use crate::vfs::{
@@ -2505,6 +2504,7 @@ mod tests {
         LookupContext, MemoryDirectoryFile, Namespace, SymlinkNode, WdNumber, WhatToMount,
         fs_node_impl_not_dir,
     };
+    use fs_args::MountParams;
     use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;

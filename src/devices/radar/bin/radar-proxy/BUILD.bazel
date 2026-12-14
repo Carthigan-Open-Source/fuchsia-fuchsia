@@ -31,6 +31,8 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "radar-proxy-bin-with-injector",
     srcs = [
@@ -54,6 +56,7 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/devices/radar/lib/vmo-manager",
@@ -70,6 +73,8 @@ fx_packaged_binary(
     binary_name = "radar-proxy-bin-with-injector",
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "radar-proxy-bin-without-injector",
     srcs = [
@@ -91,6 +96,7 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/devices/radar/lib/vmo-manager",
@@ -153,6 +159,8 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "radar-proxy-test-bin-with-injector",
     srcs = [
@@ -178,6 +186,7 @@ fx_cc_test_binary(
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/devices/bin/driver_runtime",
@@ -196,6 +205,8 @@ fx_unittest_component(
     binary = ":radar-proxy-test-bin-with-injector",
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "radar-proxy-test-bin-without-injector",
     srcs = [
@@ -217,6 +228,7 @@ fx_cc_test_binary(
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/devices/bin/driver_runtime",

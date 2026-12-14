@@ -33,7 +33,10 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("overlayfs") {
-  sources = [ "lib.rs" ]
+  sources = [
+    "lib.rs",
+    "posix_acl_tests.rs",
+  ]
   crate_name = "starnix_modules_overlayfs"
   source_root = "lib.rs"
   edition = "2024"
@@ -43,8 +46,10 @@ rustc_library("overlayfs") {
     "//src/starnix/modules/*",
   ]
   deps = [
+    "//sdk/rust/zx",
     "//src/lib/fuchsia-rcu",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_uapi",
@@ -54,12 +59,17 @@ rustc_library("overlayfs") {
 }
 
 rustc_test("starnix_modules_overlayfs_lib_test") {
-  sources = [ "lib.rs" ]
+  sources = [
+    "lib.rs",
+    "posix_acl_tests.rs",
+  ]
   source_root = "lib.rs"
   edition = "2024"
   deps = [
+           "//sdk/rust/zx",
            "//src/lib/fuchsia-rcu",
            "//src/starnix/kernel/core",
+           "//src/starnix/lib/fs_args",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_uapi",
@@ -68,7 +78,6 @@ rustc_test("starnix_modules_overlayfs_lib_test") {
          ] +
          [
            "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-           "//sdk/rust/zx",
            "//src/lib/fuchsia",
            "//src/storage/fxfs/platform:fxfs-testing",
            "//src/storage/lib/storage_device",

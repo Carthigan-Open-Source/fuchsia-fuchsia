@@ -18,6 +18,8 @@ source_set("mock-acpi") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/acpi",
+    "//src/devices/lib/acpi:util",
+    "//src/lib/ddk",
     "//zircon/system/ulib/zx",
   ]
   public_deps = [

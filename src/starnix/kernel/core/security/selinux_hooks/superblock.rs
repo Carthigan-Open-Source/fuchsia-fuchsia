@@ -12,8 +12,8 @@ use super::{
 
 use crate::task::CurrentTask;
 use crate::task::container_namespace::NamespaceNodePurpose;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::{FileSystem, FileSystemHandle, FileSystemOps, FsStr, Mount, NamespaceNode};
+use fs_args::MountParams;
 use linux_uapi::AUDIT_SELINUX_ERR;
 use selinux::permission_check::PermissionCheck;
 use selinux::{

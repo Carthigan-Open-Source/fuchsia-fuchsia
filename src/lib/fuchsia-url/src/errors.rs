@@ -4,7 +4,7 @@
 
 use crate::parse::MAX_PACKAGE_PATH_SEGMENT_BYTES;
 
-#[derive(PartialEq, Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("missing scheme")]
     MissingScheme,
@@ -84,12 +84,6 @@ pub enum ParseError {
     #[error("cannot contain password")]
     CannotContainPassword,
 
-    #[error("cannot contain query parameters")]
-    CannotContainQueryParameters,
-
-    #[error("relative path URL cannot specify a package hash")]
-    RelativePathCannotSpecifyHash,
-
     #[error("relative path URL cannot specify a variant")]
     RelativePathCannotSpecifyVariant,
 
@@ -97,12 +91,6 @@ pub enum ParseError {
         "relative URL with absolute path is not supported (relative path cannot start with `/`)"
     )]
     AbsolutePathNotSupported,
-
-    #[error("invalid repository URI")]
-    InvalidRepository,
-
-    #[error("url parse error")]
-    UrlParseError(#[from] url::ParseError),
 }
 
 #[derive(PartialEq, Eq, Debug, thiserror::Error)]

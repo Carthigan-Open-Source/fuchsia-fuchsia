@@ -2,16 +2,44 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
 )
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "minfs",
+    srcs = ["main.cc"],
+    deps = [
+        ":minfs_config_lib",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/scheduler/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "minfs_packaged_bin",
+    binary = ":minfs",
+    binary_name = "minfs",
+)
 
 # Kept above BAZEL2GN SENTINEL in BUILD.gn because GN `fuchsia_component("minfs-component")`
 # calls `get_target_outputs(":minfs_manifest")`, which requires `:minfs_manifest` to be
@@ -28,7 +56,36 @@ fx_component_manifest(
     manifest = "meta/minfs.cml",
 )
 
+fx_component(
+    name = "minfs-component",
+    compiled_manifest = ":minfs_manifest",
+    visibility = ["//src/storage:__subpackages__"],
+    deps = [":minfs_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "minfs",
+    components = [":minfs-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fuchsia_structured_config_cpp_elf_lib(
     name = "minfs_config_lib",
     cm_label = ":minfs_manifest",
+)
+
+fx_cc_test_binary(
+    name = "minfs_component_test",
+    srcs = ["minfs_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
+        "//src/storage/testing:storage_driver_test_support",
+    ],
 )

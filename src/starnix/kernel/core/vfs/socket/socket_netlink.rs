@@ -31,7 +31,7 @@ use netlink_packet_sock_diag::message::EmptyDeserializeOptions as EmptyDeseriali
 use netlink_packet_utils::{DecodeError, Emitable as _};
 use starnix_sync::{
     AuditNetlinkClientAuditResponseLock, CustomNetlinkListenersLock, LockDepGuard, LockDepMutex,
-    NetlinkProtocolRegistryLock, NetlinkSocketInnerLock, NflogListenersLock,
+    LockLevel, NetlinkProtocolRegistryLock, NetlinkSocketInnerLock, NflogListenersLock,
     UEventNetlinkSocketDeviceListenerKeyLock,
 };
 use std::io::Write;
@@ -45,7 +45,7 @@ use crate::device::{DeviceListener, DeviceListenerKey};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, WaitQueue, Waiter};
 use crate::vfs::buffers::{
     AncillaryData, InputBuffer, Message, MessageQueue, MessageReadInfo, OutputBuffer,
-    UnixControlData, VecInputBuffer,
+    UnixControlData,
 };
 use crate::vfs::socket::{
     GenericMessage, GenericNetlinkClientHandle, Socket, SocketAddress, SocketHandle,
@@ -85,15 +85,15 @@ pub fn new_netlink_socket(
         return error!(ESOCKTNOSUPPORT);
     }
 
-    let Some(entry) = kernel.netlink_protocols().get_entry(protocol) else {
+    if let Some(factory) = builtin_netlink_factory(protocol) {
+        return factory(kernel, protocol);
+    }
+    let Some(custom_protocol) =
+        kernel.expando.peek::<NetlinkProtocolRegistry>().and_then(|r| r.get(protocol))
+    else {
         return error!(EPROTONOSUPPORT);
     };
-    match entry {
-        NetlinkProtocolEntry::Builtin(factory) => factory(kernel, protocol),
-        NetlinkProtocolEntry::Custom(custom_protocol) => {
-            Ok(Box::new(CustomNetlinkSocket::new(custom_protocol)))
-        }
-    }
+    Ok(Box::new(NetlinkSocketAdapter(CustomNetlinkSocket::new(custom_protocol))))
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -146,13 +146,223 @@ struct NetlinkSocketInner {
     address: Option<NetlinkAddress>,
 
     /// See SO_PASSCRED.
-    pub passcred: bool,
+    passcred: bool,
 
     /// See SO_TIMESTAMP.
-    pub timestamp: bool,
+    timestamp: bool,
 
     /// See NETLINK_GET_STRICT_CHK.
-    pub strict_chk: bool,
+    strict_chk: bool,
+}
+
+type NetlinkSocketInnerHandle = Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>;
+
+/// Shared socket behavior for Netlink families backed by [`NetlinkSocketInner`].
+trait NetlinkSocketOps: Send + Sync + 'static {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>;
+
+    fn connect(&self, current_task: &CurrentTask, peer: SocketPeer) -> Result<(), Errno> {
+        self.inner().lock().connect(current_task, peer)
+    }
+
+    fn bind(&self, current_task: &CurrentTask, socket_address: SocketAddress) -> Result<(), Errno> {
+        self.inner().lock().bind(current_task, socket_address)
+    }
+
+    fn read(
+        &self,
+        data: &mut dyn OutputBuffer,
+        flags: SocketMessageFlags,
+    ) -> Result<MessageReadInfo, Errno> {
+        self.inner().lock().read_datagram(data, flags)
+    }
+
+    fn write(
+        &self,
+        _socket: &Socket,
+        _current_task: &CurrentTask,
+        _data: &mut dyn InputBuffer,
+        _dest_address: &mut Option<SocketAddress>,
+        _ancillary_data: &mut Vec<AncillaryData>,
+    ) -> Result<usize, Errno> {
+        error!(EOPNOTSUPP)
+    }
+
+    fn shutdown(&self) -> Result<(), Errno> {
+        error!(EOPNOTSUPP)
+    }
+
+    fn close(&self, _current_task: &CurrentTask) {}
+
+    fn setsockopt(
+        &self,
+        current_task: &CurrentTask,
+        level: u32,
+        optname: u32,
+        optval: SockOptValue,
+    ) -> Result<(), Errno> {
+        NetlinkSocketInner::setsockopt(self.inner(), current_task, level, optname, optval)
+    }
+}
+
+struct NetlinkSocketAdapter<T: NetlinkSocketOps>(T);
+
+impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
+    fn connect(
+        &self,
+        _socket: &SocketHandle,
+        current_task: &CurrentTask,
+        peer: SocketPeer,
+    ) -> Result<(), Errno> {
+        self.0.connect(current_task, peer)
+    }
+
+    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
+        error!(EOPNOTSUPP)
+    }
+
+    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
+        error!(EOPNOTSUPP)
+    }
+
+    fn bind(
+        &self,
+        _socket: &Socket,
+        current_task: &CurrentTask,
+        socket_address: SocketAddress,
+    ) -> Result<(), Errno> {
+        self.0.bind(current_task, socket_address)
+    }
+
+    fn read(
+        &self,
+        _socket: &Socket,
+        _current_task: &CurrentTask,
+        data: &mut dyn OutputBuffer,
+        flags: SocketMessageFlags,
+    ) -> Result<MessageReadInfo, Errno> {
+        self.0.read(data, flags)
+    }
+
+    fn write(
+        &self,
+        socket: &Socket,
+        current_task: &CurrentTask,
+        data: &mut dyn InputBuffer,
+        dest_address: &mut Option<SocketAddress>,
+        ancillary_data: &mut Vec<AncillaryData>,
+    ) -> Result<usize, Errno> {
+        self.0.write(socket, current_task, data, dest_address, ancillary_data)
+    }
+
+    fn wait_async(
+        &self,
+        _socket: &Socket,
+        _current_task: &CurrentTask,
+        waiter: &Waiter,
+        events: FdEvents,
+        handler: EventHandler,
+    ) -> WaitCanceler {
+        self.0.inner().lock().wait_async(waiter, events, handler)
+    }
+
+    fn query_events(
+        &self,
+        _socket: &Socket,
+        _current_task: &CurrentTask,
+    ) -> Result<FdEvents, Errno> {
+        Ok(self.0.inner().lock().query_events() & FdEvents::POLLIN)
+    }
+
+    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+        self.0.shutdown()
+    }
+
+    fn close(&self, current_task: &CurrentTask, _socket: &Socket) {
+        self.0.close(current_task)
+    }
+
+    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
+        self.0.inner().lock().getsockname()
+    }
+
+    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
+        self.0.inner().lock().getpeername()
+    }
+
+    fn getsockopt(
+        &self,
+        _socket: &Socket,
+        _current_task: &CurrentTask,
+        level: u32,
+        optname: u32,
+        _optlen: u32,
+    ) -> Result<Vec<u8>, Errno> {
+        self.0.inner().lock().getsockopt(level, optname)
+    }
+
+    fn setsockopt(
+        &self,
+        _socket: &Socket,
+        current_task: &CurrentTask,
+        level: u32,
+        optname: u32,
+        optval: SockOptValue,
+    ) -> Result<(), Errno> {
+        self.0.setsockopt(current_task, level, optname, optval)
+    }
+}
+
+/// Weak-referenced listener list for broadcast Netlink protocols, snapshotting live listeners
+/// under terminal lock `L` before callers acquire [`NetlinkSocketInnerLock`].
+struct NetlinkListeners<L> {
+    listeners: LockDepMutex<Vec<Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>>, L>,
+}
+
+impl<L: LockLevel> Default for NetlinkListeners<L> {
+    fn default() -> Self {
+        Self { listeners: LockDepMutex::new(Vec::new()) }
+    }
+}
+
+impl<L: LockLevel> NetlinkListeners<L> {
+    fn register(&self, inner: &NetlinkSocketInnerHandle) {
+        let weak = Arc::downgrade(inner);
+        let mut listeners = self.listeners.lock();
+        let mut already_registered = false;
+        listeners.retain(|l| {
+            if l.strong_count() == 0 {
+                return false;
+            }
+            if Weak::ptr_eq(l, &weak) {
+                already_registered = true;
+            }
+            true
+        });
+        if !already_registered {
+            listeners.push(weak);
+        }
+    }
+
+    fn unregister(&self, inner: &NetlinkSocketInnerHandle) {
+        let weak = Arc::downgrade(inner);
+        let mut listeners = self.listeners.lock();
+        listeners.retain(|l| l.strong_count() > 0 && !Weak::ptr_eq(l, &weak));
+    }
+
+    fn snapshot(&self) -> Vec<NetlinkSocketInnerHandle> {
+        let mut listeners = self.listeners.lock();
+        let mut sockets = Vec::with_capacity(listeners.len());
+        listeners.retain(|l| {
+            if let Some(socket) = l.upgrade() {
+                sockets.push(socket);
+                true
+            } else {
+                false
+            }
+        });
+        sockets
+    }
 }
 
 impl NetlinkSocketInner {
@@ -236,24 +446,43 @@ impl NetlinkSocketInner {
     fn write_to_queue(
         &mut self,
         data: &mut dyn InputBuffer,
-        address: Option<NetlinkAddress>,
-        credentials: Option<ucred>,
         ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno> {
-        let socket_address = match address {
-            Some(addr) => Some(SocketAddress::Netlink(addr)),
-            None => self.address.as_ref().map(|addr| SocketAddress::Netlink(addr.clone())),
-        };
         let bytes_written = self.receive_buffer.write_datagram(
             data,
-            socket_address,
-            credentials,
+            Some(SocketAddress::Netlink(NetlinkAddress::default())),
+            None,
             ancillary_data,
         )?;
         if bytes_written > 0 {
             self.waiters.notify_fd_events(FdEvents::POLLIN);
         }
         Ok(bytes_written)
+    }
+
+    fn write_bytes(
+        &mut self,
+        data: impl AsRef<[u8]> + Into<Vec<u8>>,
+        address: NetlinkAddress,
+        credentials: Option<ucred>,
+    ) -> Result<(), Errno> {
+        let len = data.as_ref().len();
+        if len > self.receive_buffer.capacity() {
+            return error!(EMSGSIZE);
+        }
+        if len > self.receive_buffer.available_capacity() {
+            return error!(EAGAIN);
+        }
+        self.receive_buffer.write_message(Message::new(
+            data.into(),
+            Some(SocketAddress::Netlink(address)),
+            credentials,
+            Vec::new(),
+        ));
+        if len > 0 {
+            self.waiters.notify_fd_events(FdEvents::POLLIN);
+        }
+        Ok(())
     }
 
     fn wait_async(
@@ -277,10 +506,7 @@ impl NetlinkSocketInner {
     }
 
     fn getpeername(&self) -> Result<SocketAddress, Errno> {
-        match &self.address {
-            Some(addr) => Ok(SocketAddress::Netlink(addr.clone())),
-            _ => Ok(SocketAddress::default_for_domain(SocketDomain::Netlink)),
-        }
+        self.getsockname()
     }
 
     fn getsockopt(&self, level: u32, optname: u32) -> Result<Vec<u8>, Errno> {
@@ -290,10 +516,7 @@ impl NetlinkSocketInner {
                 SO_TIMESTAMP => (self.timestamp as u32).as_bytes().to_vec(),
                 SO_SNDBUF => (self.send_buf_size as socklen_t).to_ne_bytes().to_vec(),
                 SO_RCVBUF => (self.receive_buffer.capacity() as socklen_t).to_ne_bytes().to_vec(),
-                SO_SNDBUFFORCE => (self.send_buf_size as socklen_t).to_ne_bytes().to_vec(),
-                SO_RCVBUFFORCE => {
-                    (self.receive_buffer.capacity() as socklen_t).to_ne_bytes().to_vec()
-                }
+                SO_SNDBUFFORCE | SO_RCVBUFFORCE => return error!(ENOPROTOOPT),
                 _ => return error!(ENOSYS),
             },
             SOL_NETLINK => match optname {
@@ -306,8 +529,19 @@ impl NetlinkSocketInner {
         Ok(opt_value)
     }
 
+    fn read_buf_size(
+        current_task: &CurrentTask,
+        optval: SockOptValue,
+        max_size: usize,
+    ) -> Result<usize, Errno> {
+        let requested_capacity: socklen_t = optval.read(current_task)?;
+        // SO_{SND,RCV}BUF* doubles the requested capacity to leave space for bookkeeping.
+        // See https://man7.org/linux/man-pages/man7/socket.7.html
+        Ok((requested_capacity as usize).saturating_mul(2).clamp(SOCKET_MIN_SIZE, max_size))
+    }
+
     fn setsockopt(
-        &mut self,
+        inner: &LockDepMutex<Self, NetlinkSocketInnerLock>,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -316,59 +550,41 @@ impl NetlinkSocketInner {
         match level {
             SOL_SOCKET => match optname {
                 SO_SNDBUF => {
-                    let requested_capacity: socklen_t = optval.read(current_task)?;
-                    // SO_SNDBUF doubles the requested capacity to leave space for bookkeeping.
-                    // See https://man7.org/linux/man-pages/man7/socket.7.html
-                    let capacity = (requested_capacity as usize).saturating_mul(2);
                     // TODO(https://fxbug.dev/322907334): Clamp to `wmem_max`.
-                    let capacity = capacity.clamp(SOCKET_MIN_SIZE, SOCKET_MAX_SIZE);
-                    self.send_buf_size = capacity;
+                    let capacity = Self::read_buf_size(current_task, optval, SOCKET_MAX_SIZE)?;
+                    inner.lock().send_buf_size = capacity;
                 }
                 SO_SNDBUFFORCE => {
+                    // Capped to fit in a signed 32-bit int.
+                    let capacity = Self::read_buf_size(current_task, optval, i32::MAX as usize)?;
                     security::check_task_capable(current_task, CAP_NET_ADMIN)?;
-                    let requested_capacity: socklen_t = optval.read(current_task)?;
-                    // SO_SNDBUFFORCE doubles the requested capacity to leave space for bookkeeping,
-                    // capped to fit in a signed 32-bit int as in Linux's __sock_set_sndbuf.
-                    // See https://man7.org/linux/man-pages/man7/socket.7.html
-                    let capacity = (requested_capacity as usize)
-                        .saturating_mul(2)
-                        .clamp(SOCKET_MIN_SIZE, i32::MAX as usize);
-                    self.send_buf_size = capacity;
+                    inner.lock().send_buf_size = capacity;
                 }
                 SO_RCVBUF => {
-                    let requested_capacity: socklen_t = optval.read(current_task)?;
-                    // SO_RCVBUF doubles the requested capacity to leave space for bookkeeping.
-                    // See https://man7.org/linux/man-pages/man7/socket.7.html
-                    let capacity = (requested_capacity as usize).saturating_mul(2);
                     // TODO(https://fxbug.dev/322906968): Clamp to `rmem_max`.
-                    let capacity = capacity.clamp(SOCKET_MIN_SIZE, SOCKET_MAX_SIZE);
-                    self.receive_buffer.set_capacity(capacity)?;
+                    let capacity = Self::read_buf_size(current_task, optval, SOCKET_MAX_SIZE)?;
+                    inner.lock().receive_buffer.set_capacity(capacity)?;
                 }
                 SO_RCVBUFFORCE => {
+                    // Capped to fit in a signed 32-bit int.
+                    let capacity = Self::read_buf_size(current_task, optval, i32::MAX as usize)?;
                     security::check_task_capable(current_task, CAP_NET_ADMIN)?;
-                    let requested_capacity: socklen_t = optval.read(current_task)?;
-                    // SO_RCVBUFFORCE doubles the requested capacity to leave space for bookkeeping,
-                    // capped to fit in a signed 32-bit int as in Linux's __sock_set_rcvbuf.
-                    // See https://man7.org/linux/man-pages/man7/socket.7.html
-                    let capacity = (requested_capacity as usize)
-                        .saturating_mul(2)
-                        .clamp(SOCKET_MIN_SIZE, i32::MAX as usize);
-                    self.receive_buffer.set_capacity(capacity)?;
+                    inner.lock().receive_buffer.set_capacity(capacity)?;
                 }
                 SO_PASSCRED => {
                     let passcred: u32 = optval.read(current_task)?;
-                    self.passcred = passcred != 0;
+                    inner.lock().passcred = passcred != 0;
                 }
                 SO_TIMESTAMP => {
                     let timestamp: u32 = optval.read(current_task)?;
-                    self.timestamp = timestamp != 0;
+                    inner.lock().timestamp = timestamp != 0;
                 }
                 _ => return error!(ENOSYS),
             },
             SOL_NETLINK => match optname {
                 NETLINK_GET_STRICT_CHK => {
                     let strict_chk: u32 = optval.read(current_task)?;
-                    self.strict_chk = strict_chk != 0;
+                    inner.lock().strict_chk = strict_chk != 0;
                 }
                 _ => return error!(ENOSYS),
             },
@@ -379,138 +595,33 @@ impl NetlinkSocketInner {
     }
 }
 
-struct NflogListener {
-    inner: std::sync::Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
-}
-
-static NFLOG_LISTENERS: std::sync::LazyLock<LockDepMutex<Vec<NflogListener>, NflogListenersLock>> =
-    std::sync::LazyLock::new(|| LockDepMutex::new(Vec::new()));
-
 struct NflogNetlinkSocket {
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
+    listeners: Arc<NetlinkListeners<NflogListenersLock>>,
 }
 
 impl NflogNetlinkSocket {
-    fn new(inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>) -> Self {
-        NFLOG_LISTENERS.lock().push(NflogListener { inner: Arc::downgrade(&inner) });
-        Self { inner }
-    }
-
-    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
-        self.inner.lock()
+    fn new(kernel: &Kernel) -> Self {
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
+        let listeners = kernel.expando.get::<NetlinkListeners<NflogListenersLock>>();
+        listeners.register(&inner);
+        Self { inner, listeners }
     }
 }
 
 impl Drop for NflogNetlinkSocket {
     fn drop(&mut self) {
-        let mut listeners = NFLOG_LISTENERS.lock();
-        listeners.retain(|l| {
-            if let Some(arc) = l.inner.upgrade() { !Arc::ptr_eq(&arc, &self.inner) } else { false }
-        });
+        self.listeners.unregister(&self.inner);
     }
 }
 
-impl SocketOps for NflogNetlinkSocket {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
-        self.lock().connect(current_task, peer)
+impl NetlinkSocketOps for NflogNetlinkSocket {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
     }
 
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
-        self.lock().bind(current_task, socket_address)
-    }
-
-    fn read(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        data: &mut dyn OutputBuffer,
-        flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
-        self.lock().read_datagram(data, flags)
-    }
-
-    fn write(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        _data: &mut dyn InputBuffer,
-        _dest_address: &mut Option<SocketAddress>,
-        _ancillary_data: &mut Vec<AncillaryData>,
-    ) -> Result<usize, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        self.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        Ok(self.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+    fn shutdown(&self) -> Result<(), Errno> {
         Ok(())
-    }
-
-    fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {}
-
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.lock().getsockopt(level, optname)
-    }
-
-    fn setsockopt(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        optval: SockOptValue,
-    ) -> Result<(), Errno> {
-        self.lock().setsockopt(current_task, level, optname, optval)
     }
 }
 
@@ -525,12 +636,22 @@ fn write_attr(buf: &mut Vec<u8>, attr_type: u16, data: &[u8]) {
     }
 }
 
-pub fn send_fake_nflog_message(uid: u32) {
+pub fn send_fake_nflog_message(kernel: &Kernel, uid: u32) {
     const NFNL_SUBSYS_ULOG: u16 = 4;
     const NFULNL_MSG_PACKET: u8 = 0;
     const LOCAL_NFLOG_PACKET: u16 = (NFNL_SUBSYS_ULOG << 8) | (NFULNL_MSG_PACKET as u16);
     const NFULA_PAYLOAD: u16 = 9;
     const NFULA_UID: u16 = 11;
+
+    // Snapshot live listeners under terminal NflogListenersLock before allocating the packet or
+    // acquiring any socket locks.
+    let Some(listeners) = kernel.expando.peek::<NetlinkListeners<NflogListenersLock>>() else {
+        return;
+    };
+    let sockets = listeners.snapshot();
+    if sockets.is_empty() {
+        return;
+    }
 
     let mut msg_body = vec![0u8; 4]; // 4 bytes of nfgenmsg header
 
@@ -555,18 +676,12 @@ pub fn send_fake_nflog_message(uid: u32) {
     packet.extend_from_slice(&0u32.to_ne_bytes()); // pid
     packet.extend_from_slice(&msg_body);
 
-    // Broadcast to all listeners
-    let listeners = NFLOG_LISTENERS.lock();
-
-    for listener in listeners.iter() {
-        if let Some(socket) = listener.inner.upgrade() {
-            let _ = socket.lock().write_to_queue(
-                &mut VecInputBuffer::new(&packet),
-                Some(NetlinkAddress { pid: 0, groups: 1 }),
-                Some(Default::default()),
-                &mut Vec::new(),
-            );
-        }
+    for socket in sockets {
+        let _ = socket.lock().write_bytes(
+            packet.as_slice(),
+            NetlinkAddress { pid: 0, groups: 1 },
+            Some(Default::default()),
+        );
     }
 }
 
@@ -590,37 +705,13 @@ impl StubbedNetlinkSocket {
     }
 }
 
-impl SocketOps for StubbedNetlinkSocket {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
-        self.lock().connect(current_task, peer)
-    }
-
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
-        self.lock().bind(current_task, socket_address)
+impl NetlinkSocketOps for StubbedNetlinkSocket {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
     }
 
     fn read(
         &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
         data: &mut dyn OutputBuffer,
         _flags: SocketMessageFlags,
     ) -> Result<MessageReadInfo, Errno> {
@@ -677,69 +768,18 @@ impl SocketOps for StubbedNetlinkSocket {
             return Ok(data.drain());
         }
 
-        self.lock().write_to_queue(data, Some(NetlinkAddress::default()), None, ancillary_data)
+        self.lock().write_to_queue(data, ancillary_data)
     }
 
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        self.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        Ok(self.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+    fn shutdown(&self) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/322875507"), "StubbedNetlinkSocket::shutdown");
         Ok(())
-    }
-
-    fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {}
-
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.lock().getsockopt(level, optname)
-    }
-
-    fn setsockopt(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        optval: SockOptValue,
-    ) -> Result<(), Errno> {
-        self.lock().setsockopt(current_task, level, optname, optval)
     }
 }
 
 /// Socket implementation for the NETLINK_KOBJECT_UEVENT family of netlink sockets.
 struct UEventNetlinkSocket {
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
     device_listener_key:
         LockDepMutex<Option<DeviceListenerKey>, UEventNetlinkSocketDeviceListenerKeyLock>,
 }
@@ -783,123 +823,39 @@ impl UEventNetlinkSocket {
     }
 }
 
-impl SocketOps for UEventNetlinkSocket {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
+impl NetlinkSocketOps for UEventNetlinkSocket {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
+    }
+
+    fn connect(&self, current_task: &CurrentTask, peer: SocketPeer) -> Result<(), Errno> {
         let mut state = self.lock();
         state.connect(current_task, peer)?;
         self.register_listener(current_task, state);
         Ok(())
     }
 
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
+    fn bind(&self, current_task: &CurrentTask, socket_address: SocketAddress) -> Result<(), Errno> {
         let mut state = self.lock();
         state.bind(current_task, socket_address)?;
         self.register_listener(current_task, state);
         Ok(())
     }
 
-    fn read(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        data: &mut dyn OutputBuffer,
-        flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
-        self.lock().read_datagram(data, flags)
-    }
-
-    fn write(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        _data: &mut dyn InputBuffer,
-        _dest_address: &mut Option<SocketAddress>,
-        _ancillary_data: &mut Vec<AncillaryData>,
-    ) -> Result<usize, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        self.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        Ok(self.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+    fn shutdown(&self) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/322875507"), "UEventNetlinkSocket::shutdown");
         Ok(())
     }
 
-    fn close(&self, current_task: &CurrentTask, _socket: &Socket) {
+    fn close(&self, current_task: &CurrentTask) {
         let id = self.device_listener_key.lock().take();
         if let Some(id) = id {
             current_task.kernel().device_registry.unregister_listener(&id);
         }
     }
-
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.lock().getsockopt(level, optname)
-    }
-
-    fn setsockopt(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        optval: SockOptValue,
-    ) -> Result<(), Errno> {
-        self.lock().setsockopt(current_task, level, optname, optval)
-    }
 }
 
-impl DeviceListener for Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>> {
+impl DeviceListener for NetlinkSocketInnerHandle {
     fn on_device_event(&self, action: UEventAction, device: Device, context: UEventContext) {
         let path = device.path_from_depth(0);
 
@@ -916,11 +872,10 @@ impl DeviceListener for Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerL
         message.extend_from_slice(flattened.as_ref());
 
         // Ignore write errors
-        let _ = self.lock().write_to_queue(
-            &mut VecInputBuffer::new(&message),
-            Some(NetlinkAddress { pid: 0, groups: 1 }),
+        let _ = self.lock().write_bytes(
+            message,
+            NetlinkAddress { pid: 0, groups: 1 },
             Some(Default::default()),
-            &mut Vec::new(),
         );
     }
 }
@@ -929,7 +884,7 @@ impl DeviceListener for Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerL
 #[derive(Clone)]
 pub struct NetlinkToClientSender<M> {
     /// The inner socket implementation, which holds a message queue.
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
 
     /// `PhantomData<fn(M) -> M>` is used instead of `PhantomData<M>` in order
     /// to ensure that the type is invariant over `M` and that it implements
@@ -938,7 +893,7 @@ pub struct NetlinkToClientSender<M> {
 }
 
 impl<M> NetlinkToClientSender<M> {
-    fn new(inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>) -> Self {
+    fn new(inner: NetlinkSocketInnerHandle) -> Self {
         NetlinkToClientSender { _message_type: Default::default(), inner }
     }
 }
@@ -948,7 +903,6 @@ impl<M: Clone + NetlinkSerializable + Send> Sender<M> for NetlinkToClientSender<
         // Serialize the message
         let mut buf = vec![0; message.buffer_len()];
         message.emit(&mut buf);
-        let mut buf: VecInputBuffer = buf.into();
         // Write the message into the inner socket buffer.
         let NetlinkToClientSender { _message_type: _, inner } = self;
         let mut guard = inner.lock();
@@ -964,7 +918,7 @@ impl<M: Clone + NetlinkSerializable + Send> Sender<M> for NetlinkToClientSender<
         // replaced with a proper mechanism to handle a backlog
         // of NLM_F_DUMP responses.
         let available = guard.receive_buffer.available_capacity();
-        let required = buf.available();
+        let required = buf.len();
         if available < required {
             let delta = required - available;
             let current_capacity = guard.receive_buffer.capacity();
@@ -981,30 +935,26 @@ impl<M: Clone + NetlinkSerializable + Send> Sender<M> for NetlinkToClientSender<
             }
         }
 
-        let _bytes_written: usize = guard
-            .write_to_queue(
-                &mut buf,
-                Some(NetlinkAddress {
-                    // All messages come from the "kernel" which has PID of 0.
-                    pid: 0,
-                    // If this is a multicast message, set the group the multicast
-                    // message is from.
-                    groups: group
-                        .map(SingleLegacyGroup::try_from)
-                        .and_then(Result::<_, NoMappingFromModernToLegacyGroupError>::ok)
-                        .map_or(0, |g| g.inner()),
-                }),
-                None,
-                &mut Vec::new(),
-            )
-            .unwrap_or_else(|e| {
-                log_error!(
-                    tag = NETLINK_LOG_TAG;
-                    "Failed to write message into buffer for socket. Errno: {:?}",
-                    e
-                );
-                0
-            });
+        if let Err(e) = guard.write_bytes(
+            buf,
+            NetlinkAddress {
+                // All messages come from the "kernel" which has PID of 0.
+                pid: 0,
+                // If this is a multicast message, set the group the multicast
+                // message is from.
+                groups: group
+                    .map(SingleLegacyGroup::try_from)
+                    .and_then(Result::<_, NoMappingFromModernToLegacyGroupError>::ok)
+                    .map_or(0, |g| g.inner()),
+            },
+            None,
+        ) {
+            log_error!(
+                tag = NETLINK_LOG_TAG;
+                "Failed to write message into buffer for socket. Errno: {:?}",
+                e
+            );
+        }
     }
 }
 
@@ -1054,50 +1004,10 @@ impl NetlinkContext for NetlinkContextImpl {
     type AccessControl<'a> = NetlinkAccessControl<'a>;
 }
 
-fn new_route_socket(kernel: &Arc<Kernel>) -> Result<NetlinkSocket<NetlinkRouteClient>, Errno> {
-    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
-    let (message_sender, message_receiver) = mpsc::unbounded();
-    let client = match kernel
-        .network_netlink()
-        .new_route_client(NetlinkToClientSender::new(inner.clone()), message_receiver)
-    {
-        Ok(client) => client,
-        Err(NewClientError::Disconnected) => {
-            log_error!(
-                tag = NETLINK_LOG_TAG;
-                "Netlink async worker is unexpectedly disconnected"
-            );
-            return error!(EPIPE);
-        }
-    };
-    Ok(NetlinkSocket { inner, client, message_sender })
-}
-
-fn new_sock_diag_socket(
-    kernel: &Arc<Kernel>,
-) -> Result<NetlinkSocket<NetlinkSockDiagClient>, Errno> {
-    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
-    let (message_sender, message_receiver) = mpsc::unbounded();
-    let client = match kernel
-        .network_netlink()
-        .new_sock_diag_client(NetlinkToClientSender::new(inner.clone()), message_receiver)
-    {
-        Ok(client) => client,
-        Err(NewClientError::Disconnected) => {
-            log_error!(
-                tag = NETLINK_LOG_TAG;
-                "Netlink async worker is unexpectedly disconnected"
-            );
-            return error!(EPIPE);
-        }
-    };
-    Ok(NetlinkSocket { inner, client, message_sender })
-}
-
 /// An abstraction over common networking-specific netlink sockets.
 struct NetlinkSocket<C: NetlinkClient> {
     /// The inner Netlink socket implementation
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
     /// The implementation of a client (socket connection) to a netlink protocol
     /// family.
     client: C,
@@ -1107,6 +1017,35 @@ struct NetlinkSocket<C: NetlinkClient> {
     message_sender: UnboundedSender<
         NetlinkMessageWithCreds<UnparsedNetlinkMessage<Vec<u8>, C::Request>, Arc<Credentials>>,
     >,
+}
+
+impl<C: NetlinkClient> NetlinkSocket<C> {
+    fn new<M>(
+        make_client: impl FnOnce(
+            NetlinkToClientSender<M>,
+            UnboundedReceiver<
+                NetlinkMessageWithCreds<
+                    UnparsedNetlinkMessage<Vec<u8>, C::Request>,
+                    Arc<Credentials>,
+                >,
+            >,
+        ) -> Result<C, NewClientError>,
+    ) -> Result<Self, Errno> {
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
+        let (message_sender, message_receiver) = mpsc::unbounded();
+        let client = match make_client(NetlinkToClientSender::new(inner.clone()), message_receiver)
+        {
+            Ok(client) => client,
+            Err(NewClientError::Disconnected) => {
+                log_error!(
+                    tag = NETLINK_LOG_TAG;
+                    "Netlink async worker is unexpectedly disconnected"
+                );
+                return error!(EPIPE);
+            }
+        };
+        Ok(Self { inner, client, message_sender })
+    }
 }
 
 /// A type that provides Netlink message deserialization options.
@@ -1136,34 +1075,15 @@ impl DeserializeOptionsProvider for NetlinkSocket<NetlinkSockDiagClient> {
     }
 }
 
-impl<C: NetlinkClient + 'static> SocketOps for NetlinkSocket<C>
+impl<C: NetlinkClient + 'static> NetlinkSocketOps for NetlinkSocket<C>
 where
     Self: DeserializeOptionsProvider<Message = C::Request>,
 {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
-        let NetlinkSocket { inner, client: _, message_sender: _ } = self;
-        inner.lock().connect(current_task, peer)
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
     }
 
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
+    fn bind(&self, current_task: &CurrentTask, socket_address: SocketAddress) -> Result<(), Errno> {
         let NetlinkSocket { inner, client, message_sender: _ } = self;
 
         let multicast_groups = match &socket_address {
@@ -1190,17 +1110,6 @@ where
             .map_err(|InvalidLegacyGroupsError {}| errno!(EPERM))?
             .wait_until_complete();
         Ok(())
-    }
-
-    fn read(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        data: &mut dyn OutputBuffer,
-        flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
-        let NetlinkSocket { inner, client: _, message_sender: _ } = self;
-        inner.lock().read_datagram(data, flags)
     }
 
     fn write(
@@ -1251,59 +1160,13 @@ where
         Ok(bytes_len)
     }
 
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        let NetlinkSocket { inner, client: _, message_sender: _ } = self;
-        inner.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        let NetlinkSocket { inner, client: _, message_sender: _ } = self;
-        Ok(inner.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {
+    fn close(&self, _current_task: &CurrentTask) {
         // Close the underlying channel to the Netlink worker.
         self.message_sender.close_channel();
     }
 
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        let NetlinkSocket { inner, client: _, message_sender: _ } = self;
-        inner.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.inner.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.inner.lock().getsockopt(level, optname)
-    }
-
     fn setsockopt(
         &self,
-        _socket: &Socket,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -1331,14 +1194,14 @@ where
                     .map_err(|InvalidModernGroupError| errno!(EINVAL))?;
                 Ok(())
             }
-            _ => self.inner.lock().setsockopt(current_task, level, optname, optval),
+            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
         }
     }
 }
 
 /// Socket implementation for the NETLINK_GENERIC family of netlink sockets.
 struct GenericNetlinkSocket {
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
     client: GenericNetlinkClientHandle<NetlinkToClientSender<GenericMessage>>,
     message_sender: mpsc::UnboundedSender<NetlinkMessage<GenericMessage>>,
 }
@@ -1362,50 +1225,11 @@ impl GenericNetlinkSocket {
             }
         }
     }
-
-    /// Locks and returns the inner state of the Socket.
-    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
-        self.inner.lock()
-    }
 }
 
-impl SocketOps for GenericNetlinkSocket {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
-        let mut state = self.lock();
-        state.connect(current_task, peer)
-    }
-
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
-        let mut state = self.lock();
-        state.bind(current_task, socket_address)
-    }
-
-    fn read(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        data: &mut dyn OutputBuffer,
-        flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
-        self.lock().read_datagram(data, flags)
+impl NetlinkSocketOps for GenericNetlinkSocket {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
     }
 
     fn write(
@@ -1435,54 +1259,13 @@ impl SocketOps for GenericNetlinkSocket {
         }
     }
 
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        self.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        Ok(self.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
+    fn shutdown(&self) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/322875507"), "GenericNetlinkSocket::shutdown");
         Ok(())
     }
 
-    fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {}
-
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.lock().getsockopt(level, optname)
-    }
-
     fn setsockopt(
         &self,
-        _socket: &Socket,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -1497,7 +1280,7 @@ impl SocketOps for GenericNetlinkSocket {
                 let group_id: u32 = optval.read(current_task)?;
                 self.client.drop_membership(ModernGroup(group_id))
             }
-            _ => self.lock().setsockopt(current_task, level, optname, optval),
+            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
         }
     }
 }
@@ -1842,7 +1625,7 @@ impl SocketOps for AuditNetlinkSocket {
     }
 }
 
-/// Optional callback invoked when userspace writes a message to a custom Netlink socket.
+/// Callback invoked when userspace writes a message to a custom Netlink socket.
 pub trait CustomNetlinkHandler: Send + Sync + 'static {
     /// Handles a message written by userspace to a custom Netlink socket.
     ///
@@ -1853,11 +1636,10 @@ pub trait CustomNetlinkHandler: Send + Sync + 'static {
     /// - Returning `Err(errno)` leaves the caller's [`InputBuffer`] undrained and propagates
     ///   `errno` to userspace.
     /// - Implementations must not return `EAGAIN` to request blocking backpressure:
-    ///   `CustomNetlinkSocket::query_events` only reports [`FdEvents::POLLIN`] (never `POLLOUT`),
+    ///   custom Netlink sockets only report [`FdEvents::POLLIN`] (never `POLLOUT`),
     ///   so returning `EAGAIN` on a blocking write would stall indefinitely.
-    /// - Delivery is broadcast-only via [`CustomNetlinkProtocol::broadcast`] and
-    ///   [`CustomNetlinkProtocol::broadcast_with_address`]; no per-socket unicast reply handle
-    ///   is provided.
+    /// - Delivery is broadcast-only via [`CustomNetlinkProtocol::broadcast`]; no per-socket
+    ///   unicast reply handle is provided.
     fn on_message(
         &self,
         current_task: &CurrentTask,
@@ -1870,88 +1652,31 @@ pub trait CustomNetlinkHandler: Send + Sync + 'static {
 /// and supporting kernel-to-userspace broadcast delivery.
 pub struct CustomNetlinkProtocol {
     protocol: u32,
-    handler: Option<Arc<dyn CustomNetlinkHandler>>,
-    listeners: LockDepMutex<
-        Vec<Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>>,
-        CustomNetlinkListenersLock,
-    >,
+    handler: Arc<dyn CustomNetlinkHandler>,
+    listeners: NetlinkListeners<CustomNetlinkListenersLock>,
 }
 
 impl std::fmt::Debug for CustomNetlinkProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CustomNetlinkProtocol")
-            .field("protocol", &self.protocol)
-            .field("has_handler", &self.handler.is_some())
-            .finish()
+        f.debug_struct("CustomNetlinkProtocol").field("protocol", &self.protocol).finish()
     }
 }
 
 impl CustomNetlinkProtocol {
-    fn new(protocol: u32, handler: Option<Arc<dyn CustomNetlinkHandler>>) -> Self {
+    fn new(protocol: u32, handler: Arc<dyn CustomNetlinkHandler>) -> Self {
         Self { protocol, handler, listeners: Default::default() }
-    }
-
-    /// Returns the Netlink protocol number for this custom protocol.
-    pub fn protocol(&self) -> u32 {
-        self.protocol
-    }
-
-    /// Returns the number of currently bound listeners on this protocol.
-    pub fn listener_count(&self) -> usize {
-        self.listeners.lock().iter().filter(|l| l.strong_count() > 0).count()
     }
 
     /// Broadcasts `message` to all bound listeners on this protocol with a default
     /// kernel source address (`pid = 0, groups = 0`).
     ///
-    /// Delivery is best-effort and non-blocking; see [`Self::broadcast_with_address`] for
-    /// overflow and filtering semantics.
-    pub fn broadcast(&self, message: &[u8]) {
-        self.broadcast_with_address(message, NetlinkAddress::default());
-    }
-
-    /// Broadcasts `message` to bound listeners on this protocol using `source_address`
-    /// as the sender [`NetlinkAddress`].
-    ///
-    /// When `source_address.groups()` is non-zero, delivery is filtered to listeners whose
-    /// bound `nl_groups` mask intersects `source_address.groups()`. When
-    /// `source_address.groups()` is zero, the message is delivered to all bound listeners.
-    ///
     /// Delivery is best-effort and non-blocking: if a listener's receive buffer cannot accept
     /// `message` (for example, because the queue is full or smaller than the message), the
     /// message is dropped for that listener without blocking or affecting delivery to other
     /// listeners.
-    pub fn broadcast_with_address(&self, message: &[u8], source_address: NetlinkAddress) {
-        // Snapshot live listeners and release `CustomNetlinkListenersLock` before acquiring
-        // `NetlinkSocketInnerLock` so the terminal listeners lock is never nested.
-        let sockets: Vec<_> = {
-            let mut listeners = self.listeners.lock();
-            let mut sockets = Vec::with_capacity(listeners.len());
-            listeners.retain(|l| {
-                if let Some(socket) = l.upgrade() {
-                    sockets.push(socket);
-                    true
-                } else {
-                    false
-                }
-            });
-            sockets
-        };
-
-        let target_groups = source_address.groups();
-        for socket in sockets {
-            let mut inner = socket.lock();
-            if target_groups != 0
-                && inner.address.as_ref().is_none_or(|addr| addr.groups() & target_groups == 0)
-            {
-                continue;
-            }
-            if let Err(e) = inner.write_to_queue(
-                &mut VecInputBuffer::new(message),
-                Some(source_address.clone()),
-                None,
-                &mut Vec::new(),
-            ) {
+    pub fn broadcast(&self, message: &[u8]) {
+        for socket in self.listeners.snapshot() {
+            if let Err(e) = socket.lock().write_bytes(message, NetlinkAddress::default(), None) {
                 log_debug!(
                     tag = NETLINK_LOG_TAG;
                     "Failed to deliver broadcast on custom Netlink protocol {}: {:?}",
@@ -1961,137 +1686,72 @@ impl CustomNetlinkProtocol {
             }
         }
     }
-
-    fn register_listener(
-        &self,
-        inner: &Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
-    ) {
-        let weak = Arc::downgrade(inner);
-        let mut listeners = self.listeners.lock();
-        let mut already_registered = false;
-        listeners.retain(|l| {
-            if l.strong_count() == 0 {
-                return false;
-            }
-            if Weak::ptr_eq(l, &weak) {
-                already_registered = true;
-            }
-            true
-        });
-        if !already_registered {
-            listeners.push(weak);
-        }
-    }
-
-    fn unregister_listener(
-        &self,
-        inner: &Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
-    ) {
-        let weak = Arc::downgrade(inner);
-        let mut listeners = self.listeners.lock();
-        listeners.retain(|l| l.strong_count() > 0 && !Weak::ptr_eq(l, &weak));
-    }
 }
 
 type BuiltinNetlinkFactory = fn(&Arc<Kernel>, u32) -> Result<Box<dyn SocketOps>, Errno>;
 
-#[derive(Clone)]
-enum NetlinkProtocolEntry {
-    Builtin(BuiltinNetlinkFactory),
-    Custom(Arc<CustomNetlinkProtocol>),
-}
-
-impl std::fmt::Debug for NetlinkProtocolEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Builtin(_) => f.write_str("Builtin"),
-            Self::Custom(protocol) => f.debug_tuple("Custom").field(protocol).finish(),
+fn builtin_netlink_factory(protocol: u32) -> Option<BuiltinNetlinkFactory> {
+    match protocol {
+        NETLINK_ROUTE => Some(|kernel, _| {
+            Ok(Box::new(NetlinkSocketAdapter(NetlinkSocket::new(|sender, receiver| {
+                kernel.network_netlink().new_route_client(sender, receiver)
+            })?)))
+        }),
+        NETLINK_SOCK_DIAG => Some(|kernel, _| {
+            Ok(Box::new(NetlinkSocketAdapter(NetlinkSocket::new(|sender, receiver| {
+                kernel.network_netlink().new_sock_diag_client(sender, receiver)
+            })?)))
+        }),
+        NETLINK_NFLOG => {
+            Some(|kernel, _| Ok(Box::new(NetlinkSocketAdapter(NflogNetlinkSocket::new(kernel)))))
         }
+        NETLINK_AUDIT => Some(|kernel, _| Ok(Box::new(AuditNetlinkSocket::new(kernel)?))),
+        NETLINK_KOBJECT_UEVENT => {
+            Some(|_, _| Ok(Box::new(NetlinkSocketAdapter(UEventNetlinkSocket::default()))))
+        }
+        NETLINK_GENERIC => {
+            Some(|kernel, _| Ok(Box::new(NetlinkSocketAdapter(GenericNetlinkSocket::new(kernel)?))))
+        }
+        NETLINK_USERSOCK
+        | NETLINK_FIREWALL
+        | NETLINK_XFRM
+        | NETLINK_SELINUX
+        | NETLINK_ISCSI
+        | NETLINK_FIB_LOOKUP
+        | NETLINK_CONNECTOR
+        | NETLINK_NETFILTER
+        | NETLINK_IP6_FW
+        | NETLINK_DNRTMSG
+        | NETLINK_SCSITRANSPORT
+        | NETLINK_ECRYPTFS
+        | NETLINK_RDMA
+        | NETLINK_CRYPTO
+        | NETLINK_SMC => Some(|_, protocol| {
+            Ok(Box::new(NetlinkSocketAdapter(StubbedNetlinkSocket::new(protocol))))
+        }),
+        _ => None,
     }
 }
 
-/// Per-[`Kernel`] registry mapping Netlink protocol numbers (`< MAX_LINKS`) to their
-/// socket factories.
+/// Per-[`Kernel`] registry for dynamically registered custom Netlink protocols (`< MAX_LINKS`).
 ///
-/// Pre-populated with all built-in Netlink protocols; Starnix modules may dynamically
-/// register custom protocols in unassigned slots for the lifetime of the [`Kernel`].
+/// Starnix modules may register custom protocols in unassigned slots for the lifetime of the
+/// [`Kernel`]; built-in Netlink protocols are dispatched statically and cannot be overridden.
 #[derive(Debug)]
 pub struct NetlinkProtocolRegistry {
     protocols: LockDepMutex<
-        [Option<NetlinkProtocolEntry>; MAX_LINKS as usize],
+        [Option<Arc<CustomNetlinkProtocol>>; MAX_LINKS as usize],
         NetlinkProtocolRegistryLock,
     >,
 }
 
 impl Default for NetlinkProtocolRegistry {
     fn default() -> Self {
-        let mut protocols: [Option<NetlinkProtocolEntry>; MAX_LINKS as usize] =
-            std::array::from_fn(|_| None);
-        let register_builtin = |protocols: &mut [Option<NetlinkProtocolEntry>;
-                                         MAX_LINKS as usize],
-                                protocol: u32,
-                                factory: BuiltinNetlinkFactory| {
-            let slot = &mut protocols[protocol as usize];
-            assert!(slot.is_none(), "Duplicate built-in Netlink protocol {protocol}");
-            *slot = Some(NetlinkProtocolEntry::Builtin(factory));
-        };
-
-        register_builtin(&mut protocols, NETLINK_ROUTE, |kernel, _| {
-            Ok(Box::new(new_route_socket(kernel)?))
-        });
-        register_builtin(&mut protocols, NETLINK_SOCK_DIAG, |kernel, _| {
-            Ok(Box::new(new_sock_diag_socket(kernel)?))
-        });
-        register_builtin(&mut protocols, NETLINK_NFLOG, |_, _| {
-            let inner = Arc::new(NetlinkSocketInner::new().into());
-            Ok(Box::new(NflogNetlinkSocket::new(inner)))
-        });
-        register_builtin(&mut protocols, NETLINK_AUDIT, |kernel, _| {
-            Ok(Box::new(AuditNetlinkSocket::new(kernel)?))
-        });
-        register_builtin(&mut protocols, NETLINK_KOBJECT_UEVENT, |_, _| {
-            Ok(Box::new(UEventNetlinkSocket::default()))
-        });
-        register_builtin(&mut protocols, NETLINK_GENERIC, |kernel, _| {
-            Ok(Box::new(GenericNetlinkSocket::new(kernel)?))
-        });
-
-        for protocol in [
-            NETLINK_USERSOCK,
-            NETLINK_FIREWALL,
-            NETLINK_XFRM,
-            NETLINK_SELINUX,
-            NETLINK_ISCSI,
-            NETLINK_FIB_LOOKUP,
-            NETLINK_CONNECTOR,
-            NETLINK_NETFILTER,
-            NETLINK_IP6_FW,
-            NETLINK_DNRTMSG,
-            NETLINK_SCSITRANSPORT,
-            NETLINK_ECRYPTFS,
-            NETLINK_RDMA,
-            NETLINK_CRYPTO,
-            NETLINK_SMC,
-        ] {
-            register_builtin(&mut protocols, protocol, |_, protocol| {
-                Ok(Box::new(StubbedNetlinkSocket::new(protocol)))
-            });
-        }
-
-        Self { protocols: LockDepMutex::new(protocols) }
+        Self { protocols: LockDepMutex::new([const { None }; MAX_LINKS as usize]) }
     }
 }
 
 impl NetlinkProtocolRegistry {
-    /// Registers a broadcast-only custom Netlink `protocol` number.
-    ///
-    /// Returns `EINVAL` if `protocol` is `NETLINK_UNUSED` or outside the valid Netlink
-    /// protocol range (`< MAX_LINKS`), or `EEXIST` if `protocol` is already registered
-    /// (including built-in protocols).
-    pub fn register(&self, protocol: u32) -> Result<Arc<CustomNetlinkProtocol>, Errno> {
-        self.register_inner(protocol, None)
-    }
-
     /// Registers a custom Netlink `protocol` number with a [`CustomNetlinkHandler`] to
     /// handle userspace-to-kernel messages written to sockets of this protocol.
     ///
@@ -2103,16 +1763,11 @@ impl NetlinkProtocolRegistry {
         protocol: u32,
         handler: Arc<dyn CustomNetlinkHandler>,
     ) -> Result<Arc<CustomNetlinkProtocol>, Errno> {
-        self.register_inner(protocol, Some(handler))
-    }
-
-    fn register_inner(
-        &self,
-        protocol: u32,
-        handler: Option<Arc<dyn CustomNetlinkHandler>>,
-    ) -> Result<Arc<CustomNetlinkProtocol>, Errno> {
         if protocol == NETLINK_UNUSED || protocol >= MAX_LINKS {
             return error!(EINVAL);
+        }
+        if builtin_netlink_factory(protocol).is_some() {
+            return error!(EEXIST);
         }
         let mut protocols = self.protocols.lock();
         let slot = &mut protocols[protocol as usize];
@@ -2120,40 +1775,21 @@ impl NetlinkProtocolRegistry {
             return error!(EEXIST);
         }
         let entry = Arc::new(CustomNetlinkProtocol::new(protocol, handler));
-        *slot = Some(NetlinkProtocolEntry::Custom(Arc::clone(&entry)));
+        *slot = Some(Arc::clone(&entry));
         Ok(entry)
     }
 
-    fn get_entry(&self, protocol: u32) -> Option<NetlinkProtocolEntry> {
+    fn get(&self, protocol: u32) -> Option<Arc<CustomNetlinkProtocol>> {
         if protocol >= MAX_LINKS {
             return None;
         }
         self.protocols.lock()[protocol as usize].clone()
     }
-
-    /// Looks up a dynamically registered custom Netlink `protocol`.
-    pub fn get(&self, protocol: u32) -> Option<Arc<CustomNetlinkProtocol>> {
-        match self.get_entry(protocol) {
-            Some(NetlinkProtocolEntry::Custom(custom)) => Some(custom),
-            _ => None,
-        }
-    }
-
-    /// Broadcasts `message` to all bound listeners on custom `protocol`, returning
-    /// `EPROTONOSUPPORT` if `protocol` is not registered as a custom protocol.
-    ///
-    /// Delivery is best-effort and non-blocking; see
-    /// [`CustomNetlinkProtocol::broadcast_with_address`].
-    pub fn broadcast(&self, protocol: u32, message: &[u8]) -> Result<(), Errno> {
-        let custom_protocol = self.get(protocol).ok_or_else(|| errno!(EPROTONOSUPPORT))?;
-        custom_protocol.broadcast(message);
-        Ok(())
-    }
 }
 
 /// Socket implementation for dynamically registered custom Netlink protocols.
 struct CustomNetlinkSocket {
-    inner: Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
+    inner: NetlinkSocketInnerHandle,
     protocol: Arc<CustomNetlinkProtocol>,
 }
 
@@ -2161,66 +1797,38 @@ impl CustomNetlinkSocket {
     fn new(protocol: Arc<CustomNetlinkProtocol>) -> Self {
         Self { inner: Arc::new(NetlinkSocketInner::new().into()), protocol }
     }
-
-    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
-        self.inner.lock()
-    }
 }
 
 impl Drop for CustomNetlinkSocket {
     fn drop(&mut self) {
-        self.protocol.unregister_listener(&self.inner);
+        self.protocol.listeners.unregister(&self.inner);
     }
 }
 
-impl SocketOps for CustomNetlinkSocket {
-    fn connect(
-        &self,
-        _socket: &SocketHandle,
-        current_task: &CurrentTask,
-        peer: SocketPeer,
-    ) -> Result<(), Errno> {
+impl NetlinkSocketOps for CustomNetlinkSocket {
+    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+        &self.inner
+    }
+
+    fn connect(&self, current_task: &CurrentTask, peer: SocketPeer) -> Result<(), Errno> {
         let is_bound = {
-            let mut state = self.lock();
+            let mut state = self.inner.lock();
             state.connect(current_task, peer)?;
             state.address.is_some()
         };
         if is_bound {
-            self.protocol.register_listener(&self.inner);
+            self.protocol.listeners.register(&self.inner);
         }
         Ok(())
     }
 
-    fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn accept(&self, _socket: &Socket, _current_task: &CurrentTask) -> Result<SocketHandle, Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn bind(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        socket_address: SocketAddress,
-    ) -> Result<(), Errno> {
+    fn bind(&self, current_task: &CurrentTask, socket_address: SocketAddress) -> Result<(), Errno> {
         {
-            let mut state = self.lock();
+            let mut state = self.inner.lock();
             state.bind(current_task, socket_address)?;
         }
-        self.protocol.register_listener(&self.inner);
+        self.protocol.listeners.register(&self.inner);
         Ok(())
-    }
-
-    fn read(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        data: &mut dyn OutputBuffer,
-        flags: SocketMessageFlags,
-    ) -> Result<MessageReadInfo, Errno> {
-        self.lock().read_datagram(data, flags)
     }
 
     fn write(
@@ -2231,9 +1839,6 @@ impl SocketOps for CustomNetlinkSocket {
         dest_address: &mut Option<SocketAddress>,
         _ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno> {
-        let Some(handler) = &self.protocol.handler else {
-            return error!(EOPNOTSUPP);
-        };
         let dest = match dest_address.as_ref() {
             Some(SocketAddress::Netlink(addr)) => Some(addr),
             Some(_) => return error!(EINVAL),
@@ -2249,66 +1854,13 @@ impl SocketOps for CustomNetlinkSocket {
         if let Ok((nl_msg, _)) = nlmsghdr::read_from_prefix(&bytes) {
             security::check_netlink_send_access(current_task, socket, nl_msg.nlmsg_type)?;
         }
-        handler.on_message(current_task, &bytes, dest)?;
+        self.protocol.handler.on_message(current_task, &bytes, dest)?;
         data.drain();
         Ok(bytes.len())
     }
 
-    fn wait_async(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        waiter: &Waiter,
-        events: FdEvents,
-        handler: EventHandler,
-    ) -> WaitCanceler {
-        self.lock().wait_async(waiter, events, handler)
-    }
-
-    fn query_events(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-    ) -> Result<FdEvents, Errno> {
-        Ok(self.lock().query_events() & FdEvents::POLLIN)
-    }
-
-    fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
-        error!(EOPNOTSUPP)
-    }
-
-    fn close(&self, _current_task: &CurrentTask, _socket: &Socket) {
-        self.protocol.unregister_listener(&self.inner);
-    }
-
-    fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getsockname()
-    }
-
-    fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.lock().getpeername()
-    }
-
-    fn getsockopt(
-        &self,
-        _socket: &Socket,
-        _current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        _optlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        self.lock().getsockopt(level, optname)
-    }
-
-    fn setsockopt(
-        &self,
-        _socket: &Socket,
-        current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        optval: SockOptValue,
-    ) -> Result<(), Errno> {
-        self.lock().setsockopt(current_task, level, optname, optval)
+    fn close(&self, _current_task: &CurrentTask) {
+        self.protocol.listeners.unregister(&self.inner);
     }
 }
 
@@ -2317,7 +1869,7 @@ mod tests {
     use super::*;
 
     use crate::vfs::FileHandle;
-    use crate::vfs::buffers::{UserBuffersInputBuffer, VecOutputBuffer};
+    use crate::vfs::buffers::{UserBuffersInputBuffer, VecInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::SocketFile;
     use netlink_packet_route::route::RouteMessage;
     use netlink_packet_route::{RouteNetlinkMessage, RouteNetlinkMessageParseMode};
@@ -2390,12 +1942,6 @@ mod tests {
         assert_eq!(socket_inner.lock().receive_buffer.capacity(), final_queue_size);
     }
 
-    fn getsockopt_u32(socket: &NetlinkSocketInner, level: u32, optname: u32) -> u32 {
-        let byte_vec = socket.getsockopt(level, optname).expect("getsockopt should succeed");
-        let bytes: [u8; 4] = byte_vec.as_slice().try_into().expect("expected 4 bytes");
-        u32::from_ne_bytes(bytes)
-    }
-
     fn sock_opt_value(val: u32) -> SockOptValue {
         SockOptValue::Value(val.to_ne_bytes().to_vec())
     }
@@ -2437,61 +1983,8 @@ mod tests {
         Ok((out.into(), info.address))
     }
 
-    #[::fuchsia::test]
-    async fn test_set_get_snd_rcv_buf() {
-        crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new();
-
-            // Verify initialization uses the default value.
-            let expected_default = u32::try_from(SOCKET_DEFAULT_SIZE).unwrap();
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), expected_default);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), expected_default);
-
-            // Set new values and observe that they were applied.
-            // Note that applied value is 2 times the requested value.
-            const SNDBUF_SIZE: u32 = 12345;
-            const RCVBUF_SIZE: u32 = 54321;
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, sock_opt_value(SNDBUF_SIZE))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, sock_opt_value(RCVBUF_SIZE))
-                .expect("setsockopt should succeed");
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), SNDBUF_SIZE * 2);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), RCVBUF_SIZE * 2);
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_snd_rcv_buf_limits() {
-        crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new();
-            let too_big = u32::try_from(SOCKET_MAX_SIZE).unwrap() + 1;
-
-            // SO_SNDBUF and SO_RCVBUF clamp the size to the limit.
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            let expected_max = u32::try_from(SOCKET_MAX_SIZE).unwrap();
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), expected_max);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), expected_max);
-
-            // SO_SNDBUFFORCE and SO_RCVBUFFORCE do not.
-            // Note that the applied value is two times the requested value.
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUFFORCE, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUFFORCE, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), too_big * 2);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), too_big * 2);
-        })
-        .await;
+    fn noop_handler() -> Arc<dyn CustomNetlinkHandler> {
+        Arc::new(FnHandler(|_: &CurrentTask, _: &[u8], _: Option<&NetlinkAddress>| Ok(())))
     }
 
     #[::fuchsia::test]
@@ -2510,28 +2003,48 @@ mod tests {
             let registry = current_task.kernel().netlink_protocols();
 
             // Conflicting built-in protocols fail with EEXIST; invalid numbers fail with EINVAL.
-            assert_eq!(registry.register(NETLINK_ROUTE).unwrap_err(), EEXIST);
-            assert_eq!(registry.register(NETLINK_GENERIC).unwrap_err(), EEXIST);
-            assert_eq!(registry.register(NETLINK_UNUSED).unwrap_err(), EINVAL);
-            assert_eq!(registry.register(MAX_LINKS).unwrap_err(), EINVAL);
+            assert_eq!(
+                registry.register_with_handler(NETLINK_ROUTE, noop_handler()).unwrap_err(),
+                EEXIST
+            );
+            assert_eq!(
+                registry.register_with_handler(NETLINK_GENERIC, noop_handler()).unwrap_err(),
+                EEXIST
+            );
+            assert_eq!(
+                registry.register_with_handler(NETLINK_UNUSED, noop_handler()).unwrap_err(),
+                EINVAL
+            );
+            assert_eq!(
+                registry.register_with_handler(MAX_LINKS, noop_handler()).unwrap_err(),
+                EINVAL
+            );
 
-            // Built-in protocols are not exposed as custom protocols and remain usable.
-            assert!(registry.get(NETLINK_KOBJECT_UEVENT).is_none());
+            // Built-in protocols remain usable alongside custom protocol registration.
             assert!(
                 new_custom_socket(current_task, SocketType::Raw, NETLINK_KOBJECT_UEVENT).is_ok()
             );
 
-            assert_eq!(registry.broadcast(CUSTOM_PROTOCOL, b"nope").unwrap_err(), EPROTONOSUPPORT);
-
-            let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
-            assert_eq!(proto.protocol(), CUSTOM_PROTOCOL);
-            assert_eq!(proto.listener_count(), 0);
-            let looked_up =
-                registry.get(CUSTOM_PROTOCOL).expect("registered protocol should be retrievable");
-            assert!(Arc::ptr_eq(&looked_up, &proto));
+            registry
+                .register_with_handler(CUSTOM_PROTOCOL, noop_handler())
+                .expect("register_with_handler should succeed");
 
             // Duplicate registration fails with EEXIST.
-            assert_eq!(registry.register(CUSTOM_PROTOCOL).unwrap_err(), EEXIST);
+            assert_eq!(
+                registry.register_with_handler(CUSTOM_PROTOCOL, noop_handler()).unwrap_err(),
+                EEXIST
+            );
+
+            // Once the registry is initialized, empty slots and out-of-range protocols still fail
+            // with EPROTONOSUPPORT without panicking.
+            for protocol in [NETLINK_UNUSED, CUSTOM_PROTOCOL - 1, MAX_LINKS, u32::MAX] {
+                assert_eq!(
+                    new_custom_socket(current_task, SocketType::Raw, protocol)
+                        .err()
+                        .expect("invalid or unregistered protocol should fail"),
+                    EPROTONOSUPPORT
+                );
+            }
 
             // Both SOCK_RAW and SOCK_DGRAM sockets can be created for a registered protocol.
             let raw_socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
@@ -2552,56 +2065,40 @@ mod tests {
                     .unwrap_err(),
                 EOPNOTSUPP
             );
-
-            // Broadcast-only protocol rejects writes with EOPNOTSUPP.
-            let mut write_buf = VecInputBuffer::new(b"tx");
-            assert_eq!(
-                raw_socket
-                    .write(current_task, &mut write_buf, &mut None, &mut Vec::new())
-                    .unwrap_err(),
-                EOPNOTSUPP
-            );
         })
         .await;
     }
 
     #[::fuchsia::test]
-    async fn test_custom_netlink_broadcast_delivery_and_group_filtering() {
+    async fn test_custom_netlink_broadcast_delivery() {
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
             const CUSTOM_PROTOCOL: u32 = 29;
 
             let registry = current_task.kernel().netlink_protocols();
-            let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
+            let proto = registry
+                .register_with_handler(CUSTOM_PROTOCOL, noop_handler())
+                .expect("register_with_handler should succeed");
 
-            let socket_all = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
-                .expect("creating socket_all should succeed");
-            let socket_group1 =
-                new_custom_socket(current_task, SocketType::Datagram, CUSTOM_PROTOCOL)
-                    .expect("creating socket_group1 should succeed");
-            let socket_group2 = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
-                .expect("creating socket_group2 should succeed");
+            let socket1 = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
+                .expect("creating socket1 should succeed");
+            let socket2 = new_custom_socket(current_task, SocketType::Datagram, CUSTOM_PROTOCOL)
+                .expect("creating socket2 should succeed");
 
             // Unbound sockets do not receive broadcasts.
             proto.broadcast(b"before-bind");
-            assert_eq!(proto.listener_count(), 0);
-            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
+            assert_eq!(read_datagram(current_task, &socket1, 64).unwrap_err(), EAGAIN);
 
-            // Bind all three sockets with distinct group masks.
-            socket_all
+            // Bound sockets receive broadcasts with default kernel source address.
+            socket1
                 .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(0, 0)))
-                .expect("bind socket_all should succeed");
-            socket_group1
+                .expect("bind socket1 should succeed");
+            socket2
                 .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(42, 0b01)))
-                .expect("bind socket_group1 should succeed");
-            socket_group2
-                .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(43, 0b10)))
-                .expect("bind socket_group2 should succeed");
-            assert_eq!(proto.listener_count(), 3);
+                .expect("bind socket2 should succeed");
 
-            // Broadcast with groups == 0 reaches every bound listener.
-            let payload_all = b"broadcast-all";
-            registry.broadcast(CUSTOM_PROTOCOL, payload_all).expect("broadcast should succeed");
-            for socket in [&socket_all, &socket_group1, &socket_group2] {
+            let payload = b"broadcast-all";
+            proto.broadcast(payload);
+            for socket in [&socket1, &socket2] {
                 assert!(
                     socket
                         .query_events(current_task)
@@ -2610,33 +2107,9 @@ mod tests {
                 );
                 let (data, addr) =
                     read_datagram(current_task, socket, 64).expect("read should succeed");
-                assert_eq!(data, payload_all);
-                assert_eq!(addr, Some(SocketAddress::Netlink(NetlinkAddress::new(0, 0))));
+                assert_eq!(data, payload);
+                assert_eq!(addr, Some(SocketAddress::Netlink(NetlinkAddress::default())));
             }
-
-            // Broadcast with non-zero groups filters to listeners whose nl_groups intersects it.
-            let payload_g1 = b"group-1-only";
-            let addr_g1 = NetlinkAddress::new(0, 0b01);
-            proto.broadcast_with_address(payload_g1, addr_g1.clone());
-
-            let (data, addr) = read_datagram(current_task, &socket_group1, 64)
-                .expect("matching group1 listener should receive broadcast");
-            assert_eq!(data, payload_g1);
-            assert_eq!(addr, Some(SocketAddress::Netlink(addr_g1)));
-            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
-            assert_eq!(read_datagram(current_task, &socket_group2, 64).unwrap_err(), EAGAIN);
-
-            // Multi-bit group mask reaches all intersecting listeners.
-            let payload_g12 = b"group-1-and-2";
-            let addr_g12 = NetlinkAddress::new(0, 0b11);
-            proto.broadcast_with_address(payload_g12, addr_g12.clone());
-            for socket in [&socket_group1, &socket_group2] {
-                let (data, addr) = read_datagram(current_task, socket, 64)
-                    .expect("intersecting listener should receive broadcast");
-                assert_eq!(data, payload_g12);
-                assert_eq!(addr, Some(SocketAddress::Netlink(addr_g12.clone())));
-            }
-            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
         })
         .await;
     }
@@ -2647,7 +2120,9 @@ mod tests {
             const CUSTOM_PROTOCOL: u32 = 29;
 
             let registry = current_task.kernel().netlink_protocols();
-            let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
+            let proto = registry
+                .register_with_handler(CUSTOM_PROTOCOL, noop_handler())
+                .expect("register_with_handler should succeed");
 
             let socket1 = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
                 .expect("creating socket1 should succeed");
@@ -2660,11 +2135,11 @@ mod tests {
             socket2
                 .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(20, 0)))
                 .expect("bind socket2 should succeed");
-            assert_eq!(proto.listener_count(), 2);
+            assert_eq!(proto.listeners.listeners.lock().len(), 2);
 
-            // Dropping socket1 without calling close() cleanly unregisters its listener.
+            // Dropping socket1 without calling close() cleanly prunes its listener entry.
             drop(socket1);
-            assert_eq!(proto.listener_count(), 1);
+            assert_eq!(proto.listeners.listeners.lock().len(), 1);
 
             let payload = b"after-drop";
             proto.broadcast(payload);
@@ -2674,9 +2149,11 @@ mod tests {
 
             // Calling close() on socket2 unregisters it immediately; dropping afterwards is safe.
             socket2.close(current_task);
-            assert_eq!(proto.listener_count(), 0);
+            assert_eq!(proto.listeners.listeners.lock().len(), 0);
+            proto.broadcast(b"after-close");
+            assert_eq!(read_datagram(current_task, &socket2, 64).unwrap_err(), EAGAIN);
             drop(socket2);
-            assert_eq!(proto.listener_count(), 0);
+            assert_eq!(proto.listeners.listeners.lock().len(), 0);
         })
         .await;
     }
@@ -2687,7 +2164,9 @@ mod tests {
             const CUSTOM_PROTOCOL: u32 = 29;
 
             let registry = current_task.kernel().netlink_protocols();
-            let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
+            let proto = registry
+                .register_with_handler(CUSTOM_PROTOCOL, noop_handler())
+                .expect("register_with_handler should succeed");
 
             let file = new_custom_socket_file(current_task, CUSTOM_PROTOCOL);
             let socket_file = SocketFile::get_from_file(&file).expect("should downcast SocketFile");
@@ -2696,14 +2175,13 @@ mod tests {
             socket_file
                 .connect(current_task, SocketPeer::Address(SocketAddress::Netlink(addr.clone())))
                 .expect("connect should succeed");
-            assert_eq!(proto.listener_count(), 1);
             assert_eq!(
                 socket_file.socket().getsockname().expect("getsockname should succeed"),
                 SocketAddress::Netlink(addr)
             );
 
             let payload = b"via-connect";
-            proto.broadcast_with_address(payload, NetlinkAddress::new(0, 1));
+            proto.broadcast(payload);
             let (data, _) = read_datagram(current_task, socket_file.socket(), 64)
                 .expect("connected listener should receive broadcast");
             assert_eq!(data, payload);
@@ -2716,7 +2194,11 @@ mod tests {
             unbound_socket_file
                 .connect(current_task, SocketPeer::Address(SocketAddress::Unix(b"bad".into())))
                 .expect("netlink connect ignores bind errors");
-            assert_eq!(proto.listener_count(), 1);
+            proto.broadcast(b"still-unbound");
+            assert_eq!(
+                read_datagram(current_task, unbound_socket_file.socket(), 64).unwrap_err(),
+                EAGAIN
+            );
         })
         .await;
     }
@@ -2727,7 +2209,9 @@ mod tests {
             const CUSTOM_PROTOCOL: u32 = 29;
 
             let registry = current_task.kernel().netlink_protocols();
-            let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
+            let proto = registry
+                .register_with_handler(CUSTOM_PROTOCOL, noop_handler())
+                .expect("register_with_handler should succeed");
 
             let full_socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
                 .expect("creating full_socket should succeed");
@@ -2914,7 +2398,12 @@ mod tests {
                     CUSTOM_PROTOCOL,
                     Arc::new(FnHandler(
                         |task: &CurrentTask, data: &[u8], _: Option<&NetlinkAddress>| {
-                            task.kernel().netlink_protocols().broadcast(CUSTOM_PROTOCOL, data)
+                            task.kernel()
+                                .netlink_protocols()
+                                .get(CUSTOM_PROTOCOL)
+                                .expect("custom protocol should be registered")
+                                .broadcast(data);
+                            Ok(())
                         },
                     )),
                 )
@@ -2943,6 +2432,36 @@ mod tests {
                     .expect("listener should receive broadcast from on_message");
                 assert_eq!(data, payload);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_nflog_netlink_socket_receives_fake_message() {
+        crate::testing::spawn_kernel_and_run_sync(|current_task| {
+            // Sending with no NFLOG sockets open does not lazily initialize the Expando slot.
+            send_fake_nflog_message(current_task.kernel(), 42);
+            assert!(
+                current_task
+                    .kernel()
+                    .expando
+                    .peek::<NetlinkListeners<NflogListenersLock>>()
+                    .is_none()
+            );
+
+            let socket = Socket::new(
+                current_task,
+                SocketDomain::Netlink,
+                SocketType::Raw,
+                SocketProtocol::from_raw(NETLINK_NFLOG),
+                /* kernel_private = */ false,
+            )
+            .expect("creating NETLINK_NFLOG socket should succeed");
+            send_fake_nflog_message(current_task.kernel(), 42);
+            let (data, addr) = read_datagram(current_task, &socket, 128)
+                .expect("NFLOG listener should receive message");
+            assert!(!data.is_empty());
+            assert_eq!(addr, Some(SocketAddress::Netlink(NetlinkAddress::new(0, 1))));
         })
         .await;
     }

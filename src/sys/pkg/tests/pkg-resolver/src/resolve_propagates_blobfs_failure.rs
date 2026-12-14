@@ -8,7 +8,6 @@
 /// Long term, these tests should be moved/adapted to the pkg-cache integration tests, and similar
 /// resolve_propagates_pkgcache_failure.rs tests should be added for pkg-resolver.
 use {
-    assert_matches::assert_matches,
     blobfs_ramdisk::BlobfsRamdisk,
     fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, RequestStream},
     fidl_fuchsia_fxfs as ffxfs, fidl_fuchsia_io as fio,
@@ -17,6 +16,7 @@ use {
     fuchsia_pkg_testing::{Package, RepositoryBuilder, SystemImageBuilder},
     futures::prelude::*,
     lib::{EMPTY_REPO_PATH, TestEnvBuilder, extra_blob_contents, make_pkg_with_extra_blobs},
+    std::assert_matches,
     std::sync::Arc,
     vfs::ObjectRequest,
     zx::Status,

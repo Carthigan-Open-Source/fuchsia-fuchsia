@@ -54,6 +54,7 @@ executable("gpioutil") {
     "//zircon/system/ulib/zx",
   ]
   deps += [ "//src/lib/ddk" ]
+  public = []
 }
 
 cc_test_executable("gpioutil-test-bin") {
@@ -79,6 +80,7 @@ cc_test_executable("gpioutil-test-bin") {
   emit_tool_path = false
   deps += [ "//src/lib/ddk" ]
   include_dirs = [ "." ]
+  public = []
 }
 
 fuchsia_unittest_package("gpioutil-test") {

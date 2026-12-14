@@ -199,6 +199,50 @@ Do NOT use _\[<span style="color:red">SHAC error</span>\]_:
 
   * There are rare exceptions for integrating third-party libraries.
 
+### Prefer literal strings for labels {:#prefer-literal-strings}
+
+Following the official guide's
+[Prefer literal strings][bazel-official-build-style-literal-strings]{:.external}
+and [Other conventions][bazel-official-build-style-other]{:.external} sections,
+use explicit literal strings rather than string concatenation (`+`) or
+formatting (`%`) for target and `.bzl` file labels (such as in `deps`, `srcs`,
+`visibility`, and `load()` statements) in both `BUILD.bazel` and `.bzl` files.
+
+Never split a label string across lines or factor out package prefixes just to
+shorten lines; long lines are permitted (see
+[Differences with Python style guide][bazel-official-build-style-python-diff]{:.external}).
+Code search and automated tooling rely on literal label strings to find and
+update references safely. The only exception is computing labels inside `.bzl`
+macros from caller-supplied parameters (such as deriving a helper target label
+from `name`).
+
+**Good:**
+
+```bazel
+fx_cc_library(
+    name = "foo_lib",
+    deps = [
+        "//src/example:bar",
+        "//src/example/very/long/package/path/for/a/subsystem/component:very_descriptive_target_name",
+    ],
+)
+```
+
+**Avoid:**
+
+```bazel {:.devsite-disable-click-to-copy}
+_PKG = "//src/example"
+
+fx_cc_library(
+    name = "foo_lib",
+    deps = [
+        _PKG + ":bar",
+        "//src/example/very/long/package/path/for/a/subsystem/component:" +
+        "very_descriptive_target_name",
+    ],
+)
+```
+
 ## fuchsia_... files and symbols are in the Fuchsia Bazel SDK {:#fuchsia-files-and-symbols-are-in-the-fuchsia-bazel-sdk}
 
 Avoid defining files, macros, and rules with names that begin with `fuchsia_`.
@@ -227,8 +271,12 @@ Specifically, there are wrappers for the following languages:
 * Rust: Use `rustc_...()` from `//build/bazel/rules/rust/...` rather than
   `rust_...` from `@rules_rust//`.
 
-Fuchsia does not have wrappers for the following languages. Load from the
-following paths for consistency:
+* Host tests: Use `host_go_test()`, `host_py_test()`, and `host_test()` from
+  `//build/bazel/rules/host_tests/...` rather than `go_test()`, `py_test()`,
+  or `sh_test()`.
+
+Fuchsia does not have wrappers for non-test rules in the following languages.
+Load from the following paths for consistency:
 
 * Go: `@io_bazel_rules_go//go...`
 
@@ -261,7 +309,9 @@ to avoid the escaping.
 
 <!-- Reference links -->
 
+[bazel-official-build-style-literal-strings]: https://bazel.build/build/style-guide#literal-strings
 [bazel-official-build-style-no-dep-vars]: https://bazel.build/build/style-guide#no-dep-vars
+[bazel-official-build-style-other]: https://bazel.build/build/style-guide#other-conventions
 [bazel-official-build-style-python-diff]: https://bazel.build/build/style-guide#differences-python-style-guide
 [bazel-official-build-style-recursive-globs]: https://bazel.build/build/style-guide#recursive
 [bazel-official-build-style-visibility]: https://bazel.build/build/style-guide#visibility

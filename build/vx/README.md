@@ -6,7 +6,8 @@ system context.
 
 ## Lean 4 Trust Roles and Build-Time Verification
 
-`lean_library` and `lean_proof_test` enforce a 4-tier dependency lattice:
+`lean_library`, `lean_binary`, `lean_test`, and `lean_proof_test` enforce a
+4-tier dependency lattice:
 
 ```text
   trusted  <--  spec  <--  proof  <--  test

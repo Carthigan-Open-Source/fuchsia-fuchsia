@@ -286,3 +286,49 @@ pub struct LocationConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enable_emergency_location_provider: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_platform_connectivity_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformConnectivityConfig>(
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_platform_network_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformNetworkConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_platform_wlan_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformWlanConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_mdns_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<MdnsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_thread_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ThreadConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_weave_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<WeaveConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_netpol_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<NetpolConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_location_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<LocationConfig>();
+    }
+}

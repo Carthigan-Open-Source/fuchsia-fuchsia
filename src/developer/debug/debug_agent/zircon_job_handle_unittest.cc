@@ -693,10 +693,21 @@ TEST_F(ZirconJobHandleTest, DebuggerChannelCatchExceptionsToggle) {
   ASSERT_TRUE(RunLoopWithTimeout(loop()));
   ASSERT_TRUE(suspend_token.is_valid());
 
-  ASSERT_NO_FATAL_FAILURE(ExpectAndDropProcessStarting(later_dbg_channel, active_proc_koid));
+  // Release the suspend now that main_loop is stopped so proc3 can deliver
+  // ZX_EXCP_PROCESS_STARTING to later_dbg_channel (a suspended thread stays parked when the first
+  // job debugger closes its start exception). Hold later_dbg_channel's start exception briefly to
+  // verify no page fault arrives before proc3 is released to run at PC=0.
+  suspend_token.reset();
+  zx_exception_info_t start_info = {};
+  zx::exception start_exc;
+  ASSERT_ZX_EQ(WaitAndReadException(later_dbg_channel, zx::deadline_after(zx::sec(10)), &start_info,
+                                    &start_exc),
+               ZX_OK);
+  EXPECT_EQ(start_info.pid, active_proc_koid);
+  EXPECT_EQ(start_info.type, static_cast<uint32_t>(ZX_EXCP_PROCESS_STARTING));
   EXPECT_ZX_EQ(later_dbg_channel.wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(), nullptr),
                ZX_ERR_TIMED_OUT);
-  suspend_token.reset();
+  start_exc.reset();
 
   ASSERT_NO_FATAL_FAILURE(
       ExpectAndHandlePageFault(later_dbg_channel, active_proc, active_proc_koid));

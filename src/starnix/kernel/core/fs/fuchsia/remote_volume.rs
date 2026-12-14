@@ -7,9 +7,9 @@ use crate::fs::fuchsia::RemoteFs;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
-    CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
+    CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr,
+    RenameContext, TimestampPolicy,
 };
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, SynchronousProxy, create_sync_proxy};
 use fidl_fuchsia_fshost::{
@@ -18,6 +18,7 @@ use fidl_fuchsia_fshost::{
 use fidl_fuchsia_fxfs::{CryptMarker, DebugMarker, RemoteVolumeMarker};
 use fidl_fuchsia_hardware_inlineencryption::DeviceMarker as InlineEncryptionDeviceMarker;
 use fidl_fuchsia_io as fio;
+use fs_args::MountParams;
 use starnix_crypt::CryptService;
 use starnix_logging::{Level, log, log_error, track_stub};
 use starnix_sync::{FuchsiaRemoteVolumeLock, LockDepMutex};
@@ -184,6 +185,12 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         true
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        // NOTE(https://fxbug.dev/570053552): In-process volumes lack writes and out-of-line
+        // (> 256B) xattr reads, failing closed with `EROFS`/`ENOTSUP` until fixed.
+        self.remotefs.supports_posix_acl()
+    }
+
     fn rename(
         &self,
         fs: &FileSystem,
@@ -199,8 +206,8 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         self.remotefs.sync(fs, current_task)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        self.remotefs.manages_timestamps()
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        self.remotefs.timestamp_policy()
     }
 
     fn reconfigure(
@@ -632,6 +639,7 @@ fn mount_in_process(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::security;
     use crate::task::KernelFeatures;
     use crate::task::container_namespace::ContainerNamespace;
     use crate::testing::{
@@ -639,19 +647,44 @@ mod test {
         spawn_kernel_with_namespace_and_run,
     };
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::{LookupContext, Namespace};
+    use crate::vfs::{
+        CheckAccessReason, LookupContext, Namespace, NamespaceNode, PosixAcl, PosixAclEntry,
+        PosixAclKind, PosixAclTag, XattrOp,
+    };
+    use bstr::ByteSlice;
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
     use fidl_fuchsia_fxfs::{LayerSet, RemoteVolumeRequest, VolumeInfo};
     use fidl_fuchsia_hardware_inlineencryption::DeviceRequestStream as InlineEncryptionDeviceRequestStream;
     use futures::TryStreamExt;
-    use fxfs_testing::TestFixture;
+    use fxfs_testing::{TestFixture, TestFixtureOptions};
+    use starnix_uapi::auth::Credentials;
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::file_mode::{FileMode, mode};
+    use starnix_uapi::file_mode::{Access, FileMode, mode};
     use starnix_uapi::open_flags::OpenFlags;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
+
+    fn assert_check_access(
+        current_task: &CurrentTask,
+        node: &NamespaceNode,
+        uid: u32,
+        flags: security::PermissionFlags,
+        expected: Result<(), Errno>,
+    ) {
+        let prev_creds = Credentials::clone(&current_task.current_creds());
+        current_task.set_creds(Credentials::with_ids(uid, uid));
+        let res = node.entry.node.check_access(
+            current_task,
+            &node.mount,
+            flags,
+            CheckAccessReason::Access,
+            node.entry.as_ref(),
+        );
+        current_task.set_creds(prev_creds);
+        assert_eq!(res, expected);
+    }
 
     fn new_test_remote_volume_with_rights(
         current_task: &CurrentTask,
@@ -722,14 +755,14 @@ mod test {
     }
 
     #[::fuchsia::test(threads = 2)]
-    async fn test_manages_timestamps() {
+    async fn test_timestamp_policy() {
         let fixture = TestFixture::new().await;
         let (server, client) = zx::Channel::create();
         fixture.root().clone(server.into()).expect("clone failed");
 
         spawn_kernel_and_run(async move |current_task| {
             let fs = new_test_remote_volume(&current_task, client);
-            assert!(fs.manages_timestamps());
+            assert_eq!(fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
 
             let ns = Namespace::new(fs);
             let child = ns
@@ -1314,10 +1347,33 @@ mod test {
         const VOLUME_NAME: &str = "in_process";
         const FILE_NAME: &str = "hello.txt";
         const FILE_CONTENTS: &[u8] = b"hello from fxfs";
+        const INLINE_ACL_FILE_NAME: &str = "inline_acl.txt";
+        const OUT_OF_LINE_ACL_FILE_NAME: &str = "out_of_line_acl.txt";
+
+        let make_acl = |named_user_count: u32| {
+            let access_rw = Access::READ.union(Access::WRITE);
+            let access_none = Access::EXIST;
+            let mut entries = Vec::with_capacity(named_user_count as usize + 4);
+            entries.push(PosixAclEntry { tag: PosixAclTag::UserObj, perm: access_rw });
+            for i in 0..named_user_count {
+                entries
+                    .push(PosixAclEntry { tag: PosixAclTag::User(100010 + i), perm: Access::READ });
+            }
+            entries.push(PosixAclEntry { tag: PosixAclTag::GroupObj, perm: access_none });
+            entries.push(PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ });
+            entries.push(PosixAclEntry { tag: PosixAclTag::Other, perm: access_none });
+            PosixAcl::new(entries).expect("valid ACL")
+        };
+        // 31 entries = 4 + 31 * 8 = 252 bytes (<= 256-byte inline xattr limit).
+        let inline_acl = make_acl(27);
+        assert!(inline_acl.to_xattr().len() <= 256);
+        // 32 entries = 4 + 32 * 8 = 260 bytes (> 256-byte inline xattr limit).
+        let out_of_line_acl = make_acl(28);
+        assert!(out_of_line_acl.to_xattr().len() > 256);
 
         let fixture = TestFixture::new_unencrypted().await;
         let volumes_directory = fixture.volumes_directory();
-        // Seed a file, then unmount so `mount_remote_volume` can mount the volume remotely.
+        // Seed files, then unmount so `mount_remote_volume` can mount the volume remotely.
         let vol = volumes_directory
             .create_and_mount_volume(VOLUME_NAME, None, false, Default::default())
             .await
@@ -1343,6 +1399,39 @@ mod test {
         .expect("create seeded file failed");
         fuchsia_fs::file::write(&seeded_file, FILE_CONTENTS).await.expect("write failed");
         fuchsia_fs::file::close(seeded_file).await.expect("close failed");
+
+        for (name, acl) in
+            [(INLINE_ACL_FILE_NAME, &inline_acl), (OUT_OF_LINE_ACL_FILE_NAME, &out_of_line_acl)]
+        {
+            let file = fuchsia_fs::directory::open_file(
+                &root_dir,
+                name,
+                fio::Flags::FLAG_MUST_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .await
+            .expect("create seeded ACL file failed");
+            file.update_attributes(&fio::MutableNodeAttributes {
+                mode: Some(mode!(IFREG, 0o640).bits()),
+                uid: Some(0),
+                gid: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("update_attributes FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("update_attributes failed");
+            file.set_extended_attribute(
+                PosixAclKind::Access.xattr_name().as_bytes(),
+                fio::ExtendedAttributeValue::Bytes(acl.to_xattr()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("set_extended_attribute FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("set_extended_attribute failed");
+            fuchsia_fs::file::close(file).await.expect("close seeded ACL file failed");
+        }
+
         drop(root_dir);
         drop(exposed_dir);
 
@@ -1388,12 +1477,13 @@ mod test {
             };
 
             // `query_filesystem` reports Fxfs, so the file system uses Fxfs's object IDs as inode
-            // numbers.
+            // numbers and enables POSIX ACLs.
             assert!(
                 fs.downcast_ops::<RemoteVolume<remote_volume::LocalFxIo>>()
                     .expect("expected in-process RemoteVolume")
                     .uses_external_node_ids()
             );
+            assert!(fs.supports_posix_acl());
             let root_stat = root.entry.node.stat(&current_task).expect("stat failed");
             assert!(FileMode::from_bits(root_stat.st_mode).is_dir());
             assert_eq!(root_stat.st_ino, root_directory_object_id);
@@ -1408,6 +1498,113 @@ mod test {
             let read_len = file.read(&current_task, &mut buf).expect("read failed");
             assert_eq!(read_len, FILE_CONTENTS.len());
             assert_eq!(buf.data(), FILE_CONTENTS);
+
+            // Inline POSIX ACL xattrs (<= 256 bytes) are read and enforced in-process, while
+            // writes on the read-only mount return `EROFS`.
+            let inline_file = root
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    INLINE_ACL_FILE_NAME.into(),
+                )
+                .expect("lookup inline ACL file failed");
+            assert_eq!(inline_file.entry.node.info().mode, mode!(IFREG, 0o640));
+            assert_check_access(
+                &current_task,
+                &inline_file,
+                100010,
+                security::PermissionFlags::READ,
+                Ok(()),
+            );
+            assert_check_access(
+                &current_task,
+                &inline_file,
+                100010,
+                security::PermissionFlags::EXEC,
+                error!(EACCES),
+            );
+            assert_check_access(
+                &current_task,
+                &inline_file,
+                100099,
+                security::PermissionFlags::READ,
+                error!(EACCES),
+            );
+            assert_eq!(
+                inline_file
+                    .entry
+                    .node
+                    .get_posix_acl(&current_task, PosixAclKind::Access)
+                    .expect("get inline ACL failed")
+                    .as_deref(),
+                Some(&inline_acl)
+            );
+            assert_eq!(
+                inline_file.entry.node.set_xattr(
+                    &current_task,
+                    &inline_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                    &inline_acl.to_xattr(),
+                    XattrOp::Set,
+                ),
+                error!(EROFS)
+            );
+            assert_eq!(
+                inline_file.entry.node.remove_xattr(
+                    &current_task,
+                    &inline_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                ),
+                error!(EROFS)
+            );
+
+            // Out-of-line POSIX ACL xattrs (> 256 bytes, 32+ entries) fail closed with `ENOTSUP`.
+            let out_of_line_file = root
+                .lookup_child(
+                    &current_task,
+                    &mut LookupContext::default(),
+                    OUT_OF_LINE_ACL_FILE_NAME.into(),
+                )
+                .expect("lookup out-of-line ACL file failed");
+            assert_eq!(out_of_line_file.entry.node.info().mode, mode!(IFREG, 0o640));
+            assert_check_access(
+                &current_task,
+                &out_of_line_file,
+                100010,
+                security::PermissionFlags::READ,
+                error!(ENOTSUP),
+            );
+            assert_eq!(
+                out_of_line_file.entry.node.get_posix_acl(&current_task, PosixAclKind::Access),
+                error!(ENOTSUP)
+            );
+            assert_eq!(
+                out_of_line_file.entry.node.get_xattr(
+                    &current_task,
+                    &out_of_line_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                    usize::MAX,
+                ),
+                error!(ENOTSUP)
+            );
+            assert_eq!(
+                out_of_line_file.entry.node.set_xattr(
+                    &current_task,
+                    &out_of_line_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                    &out_of_line_acl.to_xattr(),
+                    XattrOp::Set,
+                ),
+                error!(EROFS)
+            );
+            assert_eq!(
+                out_of_line_file.entry.node.remove_xattr(
+                    &current_task,
+                    &out_of_line_file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                ),
+                error!(EROFS)
+            );
 
             assert_eq!(
                 root.lookup_child(&current_task, &mut LookupContext::default(), "missing".into())
@@ -1429,6 +1626,89 @@ mod test {
         // `fixture.close()` checks device uniqueness.
         remote_vol.wait().await;
         drop(remote_vol);
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_posix_acl_support_and_persistence() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        let access_rw = Access::READ.union(Access::WRITE);
+        let access_none = Access::EXIST;
+        let file_acl = PosixAcl::new(vec![
+            PosixAclEntry { tag: PosixAclTag::UserObj, perm: access_rw },
+            PosixAclEntry { tag: PosixAclTag::User(100010), perm: access_rw },
+            PosixAclEntry { tag: PosixAclTag::GroupObj, perm: access_none },
+            PosixAclEntry { tag: PosixAclTag::Mask, perm: access_rw },
+            PosixAclEntry { tag: PosixAclTag::Other, perm: access_none },
+        ])
+        .expect("valid ACL");
+
+        let file_acl_1 = file_acl.clone();
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = new_test_remote_volume(&current_task, client);
+            assert!(fs.supports_posix_acl(), "Fxfs RemoteVolume must forward supports_posix_acl");
+            let root = Namespace::new(fs).root();
+            let file = root
+                .create_node(&current_task, "vol_file".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create vol_file");
+            file.entry
+                .node
+                .set_xattr(
+                    &current_task,
+                    &file.mount,
+                    PosixAclKind::Access.xattr_name(),
+                    &file_acl_1.to_xattr(),
+                    XattrOp::Set,
+                )
+                .expect("set ACL on RemoteVolume");
+            assert_eq!(file.entry.node.info().mode, mode!(IFREG, 0o660));
+        })
+        .await;
+
+        let device = fixture.close().await;
+        let fixture =
+            TestFixture::open(device, TestFixtureOptions { format: false, ..Default::default() })
+                .await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed after remount");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = new_test_remote_volume(&current_task, client);
+            assert!(fs.supports_posix_acl());
+            let root = Namespace::new(fs).root();
+            let file = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "vol_file".into())
+                .expect("lookup vol_file");
+            assert_eq!(file.entry.node.info().mode, mode!(IFREG, 0o660));
+            // Verify cold-cache ACL enforcement across remount before warming via `get_posix_acl`.
+            assert_check_access(
+                &current_task,
+                &file,
+                100010,
+                security::PermissionFlags::READ | security::PermissionFlags::WRITE,
+                Ok(()),
+            );
+            assert_check_access(
+                &current_task,
+                &file,
+                100011,
+                security::PermissionFlags::READ,
+                error!(EACCES),
+            );
+            assert_eq!(
+                file.entry
+                    .node
+                    .get_posix_acl(&current_task, PosixAclKind::Access)
+                    .expect("get ACL after remount")
+                    .as_deref(),
+                Some(&file_acl)
+            );
+        })
+        .await;
+
         fixture.close().await;
     }
 }

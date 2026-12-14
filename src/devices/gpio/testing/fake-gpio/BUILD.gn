@@ -34,6 +34,7 @@ if (is_fuchsia) {
     public = [ "fake-gpio.h" ]
     if (is_fuchsia) {
       deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//src/devices/bin/driver_runtime",
@@ -45,6 +46,7 @@ if (is_fuchsia) {
     if (is_fuchsia) {
       public_deps = [
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        "//zircon/system/ulib/zx",
       ]
     } else {
       public_deps = []

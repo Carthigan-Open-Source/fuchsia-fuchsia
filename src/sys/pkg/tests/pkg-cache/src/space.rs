@@ -5,8 +5,8 @@
 use crate::{
     EMPTY_REPO_PATH, MockPkgAuthority, TestEnv, WriteErrorExt as _, blob_written,
     compress_and_write_blob, compress_and_write_blob_with_type, get_missing_blobs,
+    replace_retained_packages,
 };
-use assert_matches::assert_matches;
 use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::{assert_data_tree, tree_assertion};
 use fidl_fuchsia_io as fio;
@@ -19,6 +19,7 @@ use fuchsia_pkg_testing::{PackageBuilder, RepositoryBuilder, SystemImageBuilder}
 use futures::TryFutureExt as _;
 use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
 use rand::prelude::*;
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use test_case::test_case;
@@ -789,4 +790,46 @@ async fn post_commit_gc_waits_for_upgradable_packages() {
 
     assert!(!env.blobfs.list_blobs().unwrap().contains(&unowned_hash));
     assert!(env.blobfs.list_blobs().unwrap().is_superset(&pkg0_protected));
+}
+
+#[fuchsia::test]
+async fn gc_protects_blobfs_content_of_retained_package_whose_meta_far_is_only_in_bootfs() {
+    let retained_content = b"retained-content-in-blobfs";
+    let retained_content_hash = fuchsia_merkle::root_from_slice(retained_content);
+    let retained_pkg = PackageBuilder::new("retained-bootfs-meta")
+        .add_resource_at("content", retained_content.as_slice())
+        .build()
+        .await
+        .unwrap();
+    let (retained_meta_far, _) = retained_pkg.contents();
+
+    let garbage_content = b"unreferenced-garbage-blob";
+    let garbage_hash = fuchsia_merkle::root_from_slice(garbage_content);
+
+    let system_image = SystemImageBuilder::new().build().await;
+    let blobfs = blobfs_ramdisk::BlobfsRamdisk::builder().impl_from_env().start().await.unwrap();
+    system_image.write_to_blobfs(&blobfs).await;
+    blobfs.add_blob_from(retained_content_hash, retained_content.as_slice()).await.unwrap();
+    blobfs.add_blob_from(garbage_hash, garbage_content.as_slice()).await.unwrap();
+
+    let env = TestEnv::builder()
+        .blobfs_and_system_image_hash(blobfs, Some(*system_image.hash()))
+        .add_bootfs_blob(retained_meta_far.merkle, retained_meta_far.contents)
+        .build()
+        .await;
+    let () = env.block_until_started().await;
+
+    let () = replace_retained_packages(
+        &env.proxies.retained_packages,
+        &[BlobId::from(*retained_pkg.hash())],
+    )
+    .await;
+
+    assert_matches!(env.proxies.space_manager.gc().await, Ok(Ok(())));
+
+    let remaining_blobs = env.blobfs.list_blobs().unwrap();
+    assert!(remaining_blobs.contains(&retained_content_hash));
+    assert!(!remaining_blobs.contains(&garbage_hash));
+
+    let () = env.stop().await;
 }

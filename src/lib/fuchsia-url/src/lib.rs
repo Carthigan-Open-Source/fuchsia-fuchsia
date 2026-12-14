@@ -347,7 +347,7 @@ trait Sealer {}
 #[cfg(test)]
 mod test_url_parts {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     macro_rules! test_parse_err {
         (
@@ -830,7 +830,7 @@ mod test_url_parts {
 #[cfg(test)]
 mod test_scheme {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn validate() {
@@ -1032,7 +1032,7 @@ mod test_scheme {
 #[cfg(test)]
 mod test_authority {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn rejects_authority_ports_userinfo_and_non_ascii_host() {
@@ -1092,7 +1092,7 @@ mod test_authority {
 mod test_path {
     use super::*;
     use crate::errors::PackagePathSegmentError;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn rejects_dot_segment_normalization() {
@@ -1144,7 +1144,7 @@ mod test_path {
 mod test_relative {
     use super::*;
     use crate::errors::PackagePathSegmentError;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn url_parts_for_network_paths_leading_slashes_and_dot_segments() {
@@ -1662,7 +1662,7 @@ mod test_ord {
 #[cfg(test)]
 mod test_error_order {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     const HASH_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1774,7 +1774,7 @@ mod test_error_order {
 #[cfg(test)]
 mod test_query {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn rejects_malformed_queries_and_percent_encoded_query_keys() {
@@ -1853,7 +1853,7 @@ mod test_query {
 #[cfg(test)]
 mod test_fragment {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     const HASH_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

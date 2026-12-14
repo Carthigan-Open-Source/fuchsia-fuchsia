@@ -15,7 +15,7 @@ use fxfs::errors::FxfsError;
 use fxfs::filesystem::{DriverPager, Filesystem};
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::{DataObjectHandle, FileExtent, FsverityDriverInfo, ObjectStore};
-use fxfs_crypto::{MutPtrByteSlice, UnwrappedKey};
+use fxfs_crypto::{MutPtrByteSlice, XtsKey};
 use mapping::fsverity::MAX_FSVERITY_METADATA_SIZE;
 use mapping::{
     BLOCK_SIZE, ENCRYPTION_KEY_SIZE, Extent, Extents, MAPPING_VMO_SIZE, MappingCommand,
@@ -242,7 +242,7 @@ impl DriverPagerImpl {
         create_options: fblock::CreateVmoOptions,
         data_extents: &Extents,
         metadata_extents: Option<&Extents>,
-        raw_key: Option<&[u8]>,
+        raw_key: Option<&XtsKey>,
     ) -> Result<Option<(u64, zx::Vmo, scopeguard::ScopeGuard<(), impl FnOnce(()) + '_>)>, Error>
     {
         if data_extents.is_empty() {
@@ -292,11 +292,11 @@ impl DriverPagerImpl {
                 metadata_extents,
             );
         }
-        if let Some(k) = raw_key {
+        if let Some(key) = raw_key {
             payload
                 .data()
                 .subslice_mut(metadata_end..metadata_end + ENCRYPTION_KEY_SIZE)
-                .copy_from_slice(k);
+                .copy_from_slice(key.as_bytes());
         }
 
         let command = if metadata_extents.is_some() {
@@ -330,7 +330,7 @@ impl DriverPagerImpl {
         &self,
         size: u64,
         extents: &[FileExtent],
-        raw_key: Option<&[u8]>,
+        raw_key: Option<&XtsKey>,
     ) -> Result<Option<(u64, zx::Vmo, scopeguard::ScopeGuard<(), impl FnOnce(()) + '_>)>, Error>
     {
         let data_extents = build_mapping_extents(size, extents)?;
@@ -368,7 +368,7 @@ impl DriverPagerImpl {
                 fblock::CreateVmoOptions::empty(),
                 &data_extents,
                 Some(&metadata_extents),
-                info.raw_key.as_ref().map(|k| k.as_slice()),
+                info.raw_key.as_ref(),
             )
             .await?
         else {
@@ -401,15 +401,14 @@ impl DriverPager for DriverPagerImpl {
     async fn open_layer(
         &self,
         handle: &DataObjectHandle<ObjectStore>,
-        unwrapped_key: Option<&UnwrappedKey>,
+        unwrapped_key: Option<&XtsKey>,
     ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
         let size = handle.get_size();
         if size == 0 || handle.block_size() > BlockSize::SIZE_4KIB {
             return Ok(None);
         }
         let extents = handle.device_extents().await?;
-        let Some((key, vmo, cleanup)) =
-            self.register_layer(size, &extents, unwrapped_key.map(|k| k.as_slice())).await?
+        let Some((key, vmo, cleanup)) = self.register_layer(size, &extents, unwrapped_key).await?
         else {
             return Ok(None);
         };
@@ -517,14 +516,14 @@ mod test_pager {
         async fn open_layer(
             &self,
             handle: &DataObjectHandle<ObjectStore>,
-            unwrapped_key: Option<&UnwrappedKey>,
+            unwrapped_key: Option<&XtsKey>,
         ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
             const CHUNK_SIZE: usize = 1024 * 1024;
             let size = handle.get_size();
             let vmo = zx::Vmo::create(size)?;
             vmo.set_content_size(&size)?;
             if size > 0 {
-                let cipher = unwrapped_key.map(FxfsCipher::new);
+                let cipher = unwrapped_key.map(FxfsCipher::from);
                 let block_size = handle.block_size();
                 let aligned_size = block_size.align_up(size).ok_or(FxfsError::Inconsistent)?;
                 let aligned_chunk =
@@ -739,7 +738,8 @@ mod tests {
         let (mapper_proxy, mut mapper_stream) =
             fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
 
-        let key_bytes = [0x5au8; 32];
+        let key = fxfs_crypto::derive_xts_key(&[0x5au8; fxfs_crypto::FXFS_KEY_SIZE]).unwrap();
+        let expected_key = key.clone();
         let vmo_data = [0xa5u8; 4096];
 
         let client_task = async move {
@@ -781,9 +781,8 @@ mod tests {
             write_buf.fill(0x22);
             handle.write_or_append(Some(0), write_buf.as_ref()).await.expect("write failed");
 
-            let unwrapped_key = UnwrappedKey::new(key_bytes.to_vec());
             let paged = driver_pager
-                .open_layer(&handle, Some(&unwrapped_key))
+                .open_layer(&handle, Some(&key))
                 .await
                 .expect("open_layer failed")
                 .expect("expected paged layer");
@@ -843,9 +842,10 @@ mod tests {
                         assert_eq!(stored_size, 4096);
                         assert_eq!(extent_count, 1);
                         assert!(encrypted);
-                        let key_payload =
-                            cmd_raw.payload_slice(offset + extent_count * 8, 32).to_vec();
-                        assert_eq!(key_payload, key_bytes);
+                        let key_payload = cmd_raw
+                            .payload_slice(offset + extent_count * 8, ENCRYPTION_KEY_SIZE as u32)
+                            .to_vec();
+                        assert_eq!(key_payload, expected_key.as_slice());
                     }
                     other => panic!("Expected Mappings command, got {other:?}"),
                 }
@@ -1038,7 +1038,8 @@ mod tests {
         let file_size = 2 * mapping::BLOCK_SIZE + 500;
         let data_dev = 20 * mapping::BLOCK_SIZE;
         let meta_dev = 40 * mapping::BLOCK_SIZE;
-        let raw_key = [0xABu8; ENCRYPTION_KEY_SIZE];
+        let raw_key = fxfs_crypto::derive_xts_key(&[0xABu8; fxfs_crypto::FXFS_KEY_SIZE]).unwrap();
+        let expected_raw_key = raw_key.clone();
 
         let client_task = async move {
             let driver_pager = DriverPagerImpl::new(&mapper_proxy).await.expect("new failed");
@@ -1360,7 +1361,7 @@ mod tests {
                             {
                                 expected_payload.extend_from_slice(&val.to_le_bytes());
                             }
-                            expected_payload.extend_from_slice(&raw_key);
+                            expected_payload.extend_from_slice(expected_raw_key.as_slice());
                             assert_eq!(buffer, expected_payload);
                             saw_mappings_3 = true;
                         }

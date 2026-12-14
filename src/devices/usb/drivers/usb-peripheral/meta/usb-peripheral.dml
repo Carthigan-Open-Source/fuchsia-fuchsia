@@ -5,7 +5,6 @@
     name: "usb-peripheral",
     program: {
         colocate: "true",
-        default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { service: "fuchsia.hardware.usb.dci.UsbDciService" },
     },
     capabilities: [

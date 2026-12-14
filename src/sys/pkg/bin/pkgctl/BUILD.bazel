@@ -71,9 +71,6 @@ rustc_test(
     crate = ":lib",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
-    deps = [
-        "//third_party/rust_crates/vendor:assert_matches",
-    ],
 )
 
 # @bazel2gn:skip

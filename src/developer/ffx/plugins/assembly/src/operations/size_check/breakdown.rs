@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 
 /// These are resources supplied by the platform that the product does not need to be specifically
 /// aware of. We will calculate the space consumed by these resources and subtract that space from
-/// the total space allowed in blobfs.
+/// the total space allowed in blobfs. Entries may contain a single `*` wildcard matching a
+/// non-empty path segment (used for hash-suffixed Bazel `rustc_dylib` filenames).
 const RESOURCES: &'static [&str] = &[
     "lib/libbackend_fuchsia_globals.so",
     "lib/libsvc.so",
@@ -29,7 +30,51 @@ const RESOURCES: &'static [&str] = &[
     "lib/libre2.so",
     "lib/libvfs_internal.so",
     "lib/libvfs_rust.so",
+    "lib/libvfs-*.so",
 ];
+
+/// Matches blob paths against platform resource patterns in `RESOURCES`.
+///
+/// Most platform resources have fixed paths (e.g. `lib/libfdio.so`), which are matched via an
+/// exact `HashSet` lookup. Bazel `rustc_dylib` libraries embed a hash in their filename (e.g.
+/// `lib/libvfs-1544696939.so`) that can change when the underlying Bazel target structure changes;
+/// hardcoding a specific hash would cause those blobs to silently fall out of "Platform Resources"
+/// if the hash changes, so this matcher also supports single-`*` wildcard patterns.
+struct ResourceMatcher {
+    exact: HashSet<&'static str>,
+    /// `(prefix, suffix)` pairs split around the single `*` in wildcard patterns.
+    wildcards: Vec<(&'static str, &'static str)>,
+}
+
+impl ResourceMatcher {
+    fn new(patterns: &[&'static str]) -> Self {
+        let mut exact = HashSet::new();
+        let mut wildcards = Vec::new();
+        for &pattern in patterns {
+            if let Some((prefix, suffix)) = pattern.split_once('*') {
+                assert!(
+                    !suffix.contains('*'),
+                    "resource pattern must contain at most one '*': {pattern}"
+                );
+                wildcards.push((prefix, suffix));
+            } else {
+                exact.insert(pattern);
+            }
+        }
+        Self { exact, wildcards }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        if self.exact.contains(path) {
+            return true;
+        }
+        self.wildcards.iter().any(|&(prefix, suffix)| {
+            path.strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+                .is_some_and(|matched| !matched.is_empty() && !matched.contains('/'))
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct SizeBreakdown {
@@ -57,8 +102,7 @@ impl SizeBreakdown {
     }
 
     pub fn calculate_size(&self) -> SizeResult {
-        let resources: HashSet<String> =
-            HashSet::from_iter(RESOURCES.iter().map(|s| s.to_string()));
+        let resources = ResourceMatcher::new(RESOURCES);
         let consumed_bytes = self.blobs.values().map(|b| b.size).sum();
         let consumed_bytes_resources = self
             .blobs
@@ -160,13 +204,8 @@ impl BlobBreakdown {
         BlobDiff::unchanged(hash, size, psize, references)
     }
 
-    fn is_resource(&self, resources: &HashSet<String>) -> bool {
-        for reference in &self.references {
-            if resources.contains(&reference.path) {
-                return true;
-            }
-        }
-        false
+    fn is_resource(&self, resources: &ResourceMatcher) -> bool {
+        self.references.iter().any(|reference| resources.matches(&reference.path))
     }
 
     fn diff(&self, before: &Self) -> BlobDiff {
@@ -411,9 +450,21 @@ mod tests {
                         }],
                     },
                 ),
+                (
+                    "lib/libvfs-123456.so".to_string(),
+                    BlobBreakdown {
+                        hash: "nopqrstuvw".to_string(),
+                        size: 20,
+                        psize: 20,
+                        references: vec![PackageReference {
+                            path: "lib/libvfs-123456.so".to_string(),
+                            name: "pkg-one".to_string(),
+                        }],
+                    },
+                ),
             ]),
         };
-        let expected_total = SizeResult { consumed_bytes: 55, consumed_bytes_resources: 10 };
+        let expected_total = SizeResult { consumed_bytes: 75, consumed_bytes_resources: 30 };
         assert_eq!(expected_total, breakdown.calculate_size());
     }
 
@@ -997,5 +1048,15 @@ mod tests {
             vec![PackageReferenceDiff::updated("pkg-one".to_string(), "lib/unchanged".to_string())],
         ));
         assert_eq!(expected_diff, diff);
+    }
+
+    #[test]
+    fn test_resource_matcher() {
+        let matcher = ResourceMatcher::new(&["lib/libfoo.so", "lib/libvfs-*.so"]);
+        assert!(matcher.matches("lib/libfoo.so"));
+        assert!(matcher.matches("lib/libvfs-123456.so"));
+        assert!(!matcher.matches("lib/libvfs-.so"));
+        assert!(!matcher.matches("lib/libvfs-foo/bar.so"));
+        assert!(!matcher.matches("lib/libbar.so"));
     }
 }

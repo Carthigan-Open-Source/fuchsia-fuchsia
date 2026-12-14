@@ -102,11 +102,13 @@ rustc_bindgen("handoff-rs.bindgen") {
   ]
   type_blocklist = [
     "arch::EarlyTicks",  # Provided by //zircon/kernel/lib/arch:arch-rs
+    "BootOptions",  # Provided by
+                    # //zircon/kernel/lib/boot-options:boot-options-rs
     "memalloc::Range",  # Provided by
                         # //zircon/kernel/phys/lib/memalloc:memalloc-rs
-    "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings in handoff.rs
-    "PhysHandoffSpan(_.*)?",  # Ready-made generic bindings in handoff.rs
-    "PhysHandoffString(_.*)?",  # Ready-made generic bindings in handoff.rs
+    "PhysHandoffPtr(_.*)?",  # Ready-made generic bindings
+    "PhysHandoffSpan(_.*)?",  # Ready-made generic bindings
+    "PhysHandoffString(_.*)?",  # Ready-made generic bindings
     "ralloc_region_t",  # Provided by
                         # //zircon/system/ulib/region-alloc/rust:region-alloc
     "std::byte",  # Mapped to u8
@@ -119,6 +121,9 @@ rustc_bindgen("handoff-rs.bindgen") {
     # Provided by //sdk/rust/zbi (generated from the same FIDL definitions as
     # <lib/zbi-format/driver-config.h>).
     type_blocklist += [
+      # Provided by //zircon/kernel/lib/boot-options:boot-options-rs
+      "Arm64AlternateVbar",
+
       "zbi_cpu_energy_model_domain_t",
       "zbi_cpu_energy_model_opp_t",
       "zbi_dcfg_amlogic_hdcp_driver_t",
@@ -167,7 +172,8 @@ rustc_bindgen("handoff-rs.bindgen") {
       ] ]
 
   raw_lines = [
-    "use super::{PhysHandoffPtr, PhysHandoffSpan, PhysHandoffString};",
+    "use super::{ArchHandoff, Ptr, Slice, Str};",
+    "use boot_options::BootOptions;",
     "use libarch::EarlyTicks as arch_EarlyTicks;",
     "use memalloc::Range as memalloc_Range;",
     "use region_alloc::RegionSpan as ralloc_region_t;",
@@ -179,6 +185,7 @@ rustc_bindgen("handoff-rs.bindgen") {
   ]
   if (current_cpu == "arm64") {
     raw_lines += [
+      "use boot_options::Arm64AlternateVbar;",
       "use zbi::CpuEnergyModelDomain as zbi_cpu_energy_model_domain_t;",
       "use zbi::DcfgAmlogicHdcpDriver as zbi_dcfg_amlogic_hdcp_driver_t;",
       "use zbi::DcfgAmlogicRngDriver as zbi_dcfg_amlogic_rng_driver_t;",
@@ -200,6 +207,13 @@ rustc_bindgen("handoff-rs.bindgen") {
   }
 
   replacements = [
+    # ArchPhysHandoff is defined by hand in src/$cpu.rs. Renaming the generated
+    # definition out of the way leaves its layout tests checking that one.
+    [
+      "pub struct ArchPhysHandoff \\{",
+      "pub struct ArchPhysHandoff_Generated {",
+    ],
+
     # PhysVmObject::Name is zero-initialized on construction (`Name name{};`).
     [
       "pub type PhysVmObject_Name = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>;",
@@ -231,17 +245,59 @@ rustc_bindgen("handoff-rs.bindgen") {
       "\bk([A-Z0-9])",
       "\\1",
     ],
+
+    # Drop the "Phys" and "PhysHandoff" prefixes of the hand-off types, which
+    # are redundant with the name of the crate.
+    [
+      "\bPhysHandoff(Temporary|Permanent|KernelImage|Physical)Lifetime",
+      "\\1",
+    ],
+    [
+      "\bPhysHandoff(Temporary|Permanent|KernelImage)?String",
+      "\\1Str",
+    ],
+    [
+      "\bPhysHandoffPtr",
+      "Ptr",
+    ],
+    [
+      "\bPhysHandoffSpan",
+      "Slice",
+    ],
+    [
+      "\bPhys(Handoff|Vm|Mapping|ElfImage|BootTimes)",
+      "\\1",
+    ],
+    [
+      "\bArchPhysHandoff\b",
+      "ArchHandoff",
+    ],
+
+    # Flatten the names of nested types.
+    [
+      "\b(Mapping|BootTimes|ElfImage|ZirconAbiSpec|VmObject)_(Permissions|Type|Index|Info|Stack|Name)",
+      "\\1\\2",
+    ],
+    [
+      "\bVmar_MappingSpan\b",
+      "VmarMappingSlice",
+    ],
   ]
 }
 
 kernel_rust_crate("handoff-rs") {
-  crate_name = "handoff"
-  _bindgen_outputs = get_target_outputs(":handoff-rs.bindgen")
-  source_root = "handoff.rs"
-  sources = [ "handoff.rs" ] + _bindgen_outputs
-  inputs = _bindgen_outputs
-  rustenv = [ "HANDOFF_BINDINGS_RS=" +
-              rebase_path(_bindgen_outputs[0], root_build_dir) ]
+  crate_name = "phys-handoff"
+  sources = [
+    "src/arm64.rs",
+    "src/boot_constants.rs",
+    "src/lib.rs",
+    "src/ptr.rs",
+    "src/riscv64.rs",
+    "src/x86.rs",
+    "src/zircon_abi_spec.rs",
+  ]
+  inputs = get_target_outputs(":handoff-rs.bindgen")
+  rustenv = [ "HANDOFF_BINDINGS_RS=" + rebase_path(inputs[0], root_build_dir) ]
   deps = [
     ":handoff-rs.bindgen",
     "//sdk/rust/zbi",
@@ -250,6 +306,7 @@ kernel_rust_crate("handoff-rs") {
     "//src/lib/zr",
     "//zircon/kernel/bin/rustenv_path",
     "//zircon/kernel/lib/arch:arch-rs",
+    "//zircon/kernel/lib/boot-options:boot-options-rs",
     "//zircon/kernel/phys/lib/memalloc:memalloc-rs",
     "//zircon/system/ulib/fbl/rust:fbl",
     "//zircon/system/ulib/region-alloc/rust:region-alloc",

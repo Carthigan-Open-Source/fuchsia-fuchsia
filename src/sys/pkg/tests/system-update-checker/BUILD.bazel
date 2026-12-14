@@ -52,7 +52,6 @@ rustc_test(
         "//src/sys/pkg/testing/mock-resolver",
         "//src/sys/pkg/testing/mock-space",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:tempfile",

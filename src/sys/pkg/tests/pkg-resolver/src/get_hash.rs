@@ -4,9 +4,9 @@
 
 /// This module tests the fuchsia.pkg.PackageResolver.GetHash FIDL method
 use {
-    assert_matches::assert_matches,
     fuchsia_pkg_testing::RepositoryBuilder,
     lib::{EMPTY_REPO_PATH, TestEnvBuilder, make_pkg_with_extra_blobs},
+    std::assert_matches,
     std::sync::Arc,
     zx::Status,
 };

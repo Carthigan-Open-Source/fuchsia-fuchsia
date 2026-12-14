@@ -1,0 +1,227 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "data_provider_unittest_exe",
+    srcs = [
+        "data_provider_unittest.cc",
+        "stub_attachment_provider.cc",
+        "stub_attachment_provider.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data:data_provider",
+        "//src/developer/forensics/feedback_data:metadata",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/utils:archive",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//src/lib/timekeeper:testing",
+        "//src/lib/uuid",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "inspect_data_budget_unittest_exe",
+    srcs = ["inspect_data_budget_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data:inspect_budget",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "log_buffer_unittest_exe",
+    srcs = ["log_buffer_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/feedback_data:log_buffer",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "log_source_unittest_exe",
+    srcs = ["log_source_unittest.cc"],
+    deps = [
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/developer/forensics/feedback_data:log_source",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:log_message",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:diagnostics",
+        "//src/developer/forensics/utils:logs",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "metadata_unittest_exe",
+    srcs = ["metadata_unittest.cc"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data:metadata",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:utc_clock_ready_watcher",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/timekeeper:testing",
+        "//third_party/rapidjson",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# RESOURCES
+###############################################################################
+resource(
+    name = "test_image",
+    src = "//src/developer/forensics/testing/resources:checkerboard_100.png",
+    dest = "data/checkerboard_100.png",
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_packaged_binary(
+    name = "data_provider_unittest_packaged_bin",
+    testonly = True,
+    binary = ":data_provider_unittest_exe",
+    binary_name = "data_provider_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "data_provider_unittest_manifest",
+    testonly = True,
+    component_name = "data_provider_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/data_provider_unittest.cml",
+)
+
+fx_test_component(
+    name = "data_provider_unittest",
+    compiled_manifest = ":data_provider_unittest_manifest",
+    tags = ["manual"],
+    test_type = "system",
+    deps = [
+        ":data_provider_unittest_packaged_bin",
+        ":test_image",
+    ],
+)
+
+fx_unittest_component(
+    name = "inspect_data_budget_unittest",
+    binary = ":inspect_data_budget_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "log_buffer_unittest",
+    binary = ":log_buffer_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "log_source_unittest",
+    binary = ":log_source_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "metadata_unittest_packaged_bin",
+    testonly = True,
+    binary = ":metadata_unittest_exe",
+    binary_name = "metadata_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "metadata_unittest_manifest",
+    testonly = True,
+    component_name = "metadata_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/metadata_unittest.cml",
+)
+
+fx_test_component(
+    name = "metadata_unittest",
+    compiled_manifest = ":metadata_unittest_manifest",
+    tags = ["manual"],
+    deps = [":metadata_unittest_packaged_bin"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "feedback-data-tests.package",
+    package_name = "feedback-data-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":data_provider_unittest",
+        ":inspect_data_budget_unittest",
+        ":log_buffer_unittest",
+        ":log_source_unittest",
+        ":metadata_unittest",
+    ],
+)
+
+fx_test(
+    name = "feedback-data-tests",
+    max_log_severity = "FATAL",
+    package = ":feedback-data-tests.package",
+)

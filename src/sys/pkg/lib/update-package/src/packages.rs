@@ -52,7 +52,7 @@ pub fn serialize_packages_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     fn pkg_urls<'a>(v: impl IntoIterator<Item = &'a str>) -> Vec<PinnedAbsolutePackageUrl> {
         v.into_iter().map(|s| s.parse().unwrap()).collect()

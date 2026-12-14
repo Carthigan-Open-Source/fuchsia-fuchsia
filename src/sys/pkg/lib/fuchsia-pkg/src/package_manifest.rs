@@ -819,11 +819,11 @@ mod tests {
     use super::*;
     use crate::path_to_string::PathToStringExt;
     use crate::{BlobEntry, MetaPackage, PackageBuilder};
-    use assert_matches::assert_matches;
     use camino::Utf8PathBuf;
     use fuchsia_url::RelativePackageUrl;
     use pretty_assertions::assert_eq;
     use serde_json::{Value, json};
+    use std::assert_matches;
     use tempfile::{NamedTempFile, TempDir};
     use test_case::test_case;
 

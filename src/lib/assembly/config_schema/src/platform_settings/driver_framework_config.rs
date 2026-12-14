@@ -48,3 +48,18 @@ pub struct DriverFrameworkConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enable_base_drivers_storage: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_test_fuzzing_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<TestFuzzingConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_driver_framework_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DriverFrameworkConfig>();
+    }
+}

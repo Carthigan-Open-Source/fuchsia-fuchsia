@@ -16,7 +16,7 @@ pub use crate::errors::{
     AllowListError, CachePackagesInitError, PathHashMappingError, StaticPackagesInitError,
 };
 pub use crate::path_hash_mapping::{Bootfs, PathHashMapping, StaticPackages};
-pub use crate::system_image::{ExecutabilityRestrictions, SystemImage};
+pub use crate::system_image::{ExecutabilityRestrictions, SystemImage, package_path};
 
 static PKGFS_BOOT_ARG_VALUE_PREFIX: &str = "bin/pkgsvr+";
 
@@ -39,7 +39,7 @@ pub enum SystemImageHashError {
 #[cfg(test)]
 mod test_get_system_image_hash {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn bad_prefix() {

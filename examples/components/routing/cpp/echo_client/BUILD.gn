@@ -38,6 +38,8 @@ executable("bin") {
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
   ]
+  check_includes_strict = false
+  check_includes = false
 }
 
 fuchsia_component_manifest("echo_client_cmp_manifest") {

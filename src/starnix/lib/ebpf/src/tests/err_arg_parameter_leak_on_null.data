@@ -1,0 +1,15 @@
+# Verify taking the null branch of a helper with ArgParameter does not
+# unregister the original resource (forgetting to release it must fail with ResourceLeak).
+-- asm
+call 203
+jeq %r0, 0, +6
+mov %r6, %r0
+mov %r1, %r6
+call 204
+jeq %r0, 0, +2
+mov %r1, %r6
+call 104
+mov %r0, 0
+exit
+-- error
+some resources have not been released at exit time

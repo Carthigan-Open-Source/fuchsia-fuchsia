@@ -56,17 +56,21 @@ fx_cc_library(
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
     implementation_deps = [
+        "//sdk/lib/zbi-format",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/lib/ddk",
         "//zircon/third_party/ulib/safemath",
     ],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
         "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
         "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
         "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
         "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/metadata/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/sync",
@@ -106,14 +110,20 @@ fx_cc_test_binary(
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
         "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
         "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//src/storage/lib/ramdevice_client/cpp",
+        "//zircon/system/ulib/fbl",
     ],
 )
 
@@ -181,6 +191,8 @@ fx_test(
     package = ":ram-nand-integration-test-pkg",
 )
 
+# Bazel @com_google_googletest//:gtest bundles gmock; expose :gmock in GN.
+# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
 fx_cc_test_binary(
     name = "ram-nand-test-bin",
     srcs = ["test/ram-nand-test.cc"],
@@ -189,11 +201,16 @@ fx_cc_test_binary(
     deps = [
         ":common",
         "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
         "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
         "//zircon/system/ulib/fbl",

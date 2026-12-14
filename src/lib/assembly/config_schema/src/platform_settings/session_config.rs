@@ -15,12 +15,14 @@ pub struct PlatformSessionConfig {
     /// If `autolaunch` is true (the default) and the `session.url` is set in
     /// the `ProductSettings`, the named session will be launched when the device
     /// boots up.
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub autolaunch: bool,
 
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub include_element_manager: bool,
 
     // Whether to enable 5-button press to debug.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enable_debug_shortcut: bool,
 }
 
@@ -41,6 +43,6 @@ mod tests {
 
     #[test]
     fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<PlatformSessionConfig>();
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformSessionConfig>();
     }
 }

@@ -154,14 +154,15 @@ void ScsiDevice::IrqRingUpdate() {
     }
 
     // Reclaim the entire descriptor chain.
-    const bool chain_valid = request_queue_.FreeDescChain(head_index).chain_valid;
+    if (!request_queue_.FreeDescChain(head_index)) {
+      fdf::error("Failed to free descriptor chain starting at {}", head_index);
+      return;
+    }
     desc_cv_.Broadcast();
 
     // Capture response before freeing iobuffer.
     zx_status_t status;
-    if (!chain_valid) {
-      status = ZX_ERR_IO;
-    } else if (matched_slot->response->response || matched_slot->response->status) {
+    if (matched_slot->response->response || matched_slot->response->status) {
       if (matched_slot->response->sense_len == sizeof(scsi::FixedFormatSenseDataHeader) &&
           reinterpret_cast<scsi::FixedFormatSenseDataHeader*>(matched_slot->response->sense)
                   ->sense_key() == scsi::SenseKey::UNIT_ATTENTION) {
@@ -571,28 +572,31 @@ void ScsiDevice::QueueCommand(uint8_t target, uint16_t lun, iovec cdb, bool is_w
   FillLUNStructure(req, target, lun);
   req->id = scsi_transport_tag_++;
 
+  uint16_t curr_id = id;
+
   request_desc->addr = request_buffers->phys() + request_offset;
   request_desc->len = sizeof(*req);
   request_desc->flags = VRING_DESC_F_NEXT;
-  auto next_id = request_desc->next;
 
   if (data_out.iov_len) {
     memcpy(data_out_region, data_out.iov_base, data_out.iov_len);
-    auto* data_out_desc = request_queue_.DescFromIndex(next_id);
+    auto* data_out_desc = request_queue_.NextDesc(&curr_id);
+    ZX_ASSERT(data_out_desc != nullptr);
     data_out_desc->addr = request_buffers->phys() + data_out_offset;
     data_out_desc->len = static_cast<uint32_t>(data_out.iov_len);
     data_out_desc->flags = VRING_DESC_F_NEXT;
-    next_id = data_out_desc->next;
   }
 
-  auto* response_desc = request_queue_.DescFromIndex(next_id);
+  auto* response_desc = request_queue_.NextDesc(&curr_id);
+  ZX_ASSERT(response_desc != nullptr);
   response_desc->addr = request_buffers->phys() + response_offset;
   response_desc->len = sizeof(*response);
   response_desc->flags = VRING_DESC_F_WRITE;
 
   if (data_in.iov_len) {
     response_desc->flags |= VRING_DESC_F_NEXT;
-    auto* data_in_desc = request_queue_.DescFromIndex(response_desc->next);
+    auto* data_in_desc = request_queue_.NextDesc(&curr_id);
+    ZX_ASSERT(data_in_desc != nullptr);
     data_in_desc->addr = request_buffers->phys() + data_in_offset;
     data_in_desc->len = static_cast<uint32_t>(data_in.iov_len);
     data_in_desc->flags = VRING_DESC_F_WRITE;

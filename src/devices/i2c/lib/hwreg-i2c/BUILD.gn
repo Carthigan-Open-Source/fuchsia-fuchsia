@@ -36,6 +36,7 @@ library_headers("headers") {
   public = [ "include/hwreg/i2c.h" ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/hwreg",
   ]
 }

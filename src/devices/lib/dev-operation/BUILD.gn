@@ -55,7 +55,6 @@ if (is_fuchsia) {
     includes = [ "include" ]
     visibility = [
       ":*",
-      "//src/connectivity/ethernet/drivers/asix-88179:*",
       "//src/connectivity/wlan/drivers/wlansoftmac:*",
       "//src/devices/block/drivers/sdmmc:*",
       "//src/devices/lib:*",
@@ -85,6 +84,7 @@ if (is_fuchsia) {
     public_configs = [ ":enable-dfv2-compat-logging" ]
     visibility = [
       ":*",
+      "//src/connectivity/ethernet/drivers/asix-88179:*",
       "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
       "//src/connectivity/ethernet/drivers/virtio:*",
       "//src/devices/usb/lib/usb:*",

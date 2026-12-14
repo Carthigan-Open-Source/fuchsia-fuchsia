@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fs_args",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+    ],
+    deps = [
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:nom",
+    ],
+)
+
+# Declared as a separate rustc_test instead of `with_unit_tests = True` so unit
+# test code uses the test-flavored lint config rather than production lints.
+rustc_test(
+    name = "fs_args_test",
+    crate = ":fs_args",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:maplit",
+    ],
+)
+
+fx_unittest_package(
+    name = "fs_args_tests",
+    unit_tests = [":fs_args_test"],
+)

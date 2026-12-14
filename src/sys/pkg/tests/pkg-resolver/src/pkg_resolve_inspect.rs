@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
-use assert_matches::assert_matches;
 use diagnostics_assertions::{AnyProperty, PropertyAssertion, assert_data_tree, tree_assertion};
 use fidl_fuchsia_pkg_ext::RepositoryConfigBuilder;
 use fidl_fuchsia_pkg_rewrite_ext::{Rule, RuleConfig};
@@ -12,6 +11,7 @@ use fuchsia_pkg_testing::serve::responder;
 use fuchsia_pkg_testing::{PackageBuilder, RepositoryBuilder};
 use futures::FutureExt as _;
 use lib::{EMPTY_REPO_PATH, MountsBuilder, TestEnvBuilder};
+use std::assert_matches;
 use std::sync::Arc;
 
 #[fuchsia::test]

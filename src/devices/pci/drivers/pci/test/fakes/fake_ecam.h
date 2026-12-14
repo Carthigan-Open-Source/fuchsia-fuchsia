@@ -34,7 +34,7 @@ struct Mmio32BaseAddress {
   DEF_SUBBIT(value, 0, is_io_space);
   // bit 1 is reserved.
   DEF_SUBBIT(value, 2, is_64bit);
-  DEF_SUBBIT(value, 3, is_prefetchable);
+  // bit 3 is Undefined (PCIe Base Spec r7.0, Section 7.5.1.2.1).
   DEF_SUBFIELD(value, 31, 4, address);
 };
 static_assert(sizeof(Mmio32BaseAddress) == 4, "Bad size for Mmio32BaseAddress");
@@ -189,10 +189,10 @@ struct FakePciType1Config {
   DEF_SUBBIT(secondary_status_, 15, secondary_detected_parity_error);
   DEF_WRAPPED_FIELD(uint16_t, memory_base);
   DEF_WRAPPED_FIELD(uint16_t, memory_limit);
-  DEF_WRAPPED_FIELD(uint16_t, prefetchable_memory_base);
-  DEF_WRAPPED_FIELD(uint16_t, prefetchable_memory_limit);
-  DEF_WRAPPED_FIELD(uint32_t, prfetchable_memory_base_upper);
-  DEF_WRAPPED_FIELD(uint32_t, prfetchable_memory_limit_upper);
+  DEF_WRAPPED_FIELD(uint16_t, memory64_base);
+  DEF_WRAPPED_FIELD(uint16_t, memory64_limit);
+  DEF_WRAPPED_FIELD(uint32_t, memory64_base_upper);
+  DEF_WRAPPED_FIELD(uint32_t, memory64_limit_upper);
   DEF_WRAPPED_FIELD(uint16_t, io_base_upper);
   DEF_WRAPPED_FIELD(uint16_t, io_limit_upper);
   DEF_WRAPPED_FIELD(uint8_t, capabilities_ptr);

@@ -56,21 +56,32 @@ import subprocess
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-target_dir = sys.argv[2].strip().strip("/")
 sys.path.insert(0, sys.argv[3])
 import planter_check_lib as pcl
+
+target_dir = pcl.normalize_target_dir(sys.argv[2], workdir=workdir)
+raw_tdirs = f"{os.environ.get('PLANTER_TARGET_DIRS', '')} {target_dir}".strip()
+target_dirs = pcl.with_overlaid_target_dirs(
+    pcl.parse_target_dirs(raw_tdirs, workdir)
+)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
 
 ALLOWED_BASENAMES = {"BUILD.gn", "BUILD.bazel", "BUILD", "MODULE.bazel"}
 ALLOWED_SUFFIXES = (".gni", ".bzl", ".bazelrc")
 
 
 def git(args):
-    try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return ""
+    return pcl.git_output(git_root, args, default="")
+
+
+def git_show(ref, ws_path):
+    if repo_prefix and pcl.to_repo_path(ws_path, repo_prefix) is None:
+        return pcl.git_show(workdir, "HEAD", ws_path, default="")
+    return pcl.git_show(
+        git_root, ref, ws_path, repo_prefix=repo_prefix, default=""
+    )
 
 
 def is_build_file(path):
@@ -100,16 +111,13 @@ def _emit(findings, category, severity, file, line, message, remediation=""):
 # Resolve effective change base and changed files via planter_check_lib so
 # uncommitted working-tree edits, stacked prerequisite commits, upstream-relocated
 # target directories, and build/secondary/<dir> overlays are handled consistently.
-raw_tdirs = f"{os.environ.get('PLANTER_TARGET_DIRS', '')} {target_dir}".strip()
-target_dirs = pcl.with_overlaid_target_dirs(
-    pcl.parse_target_dirs(raw_tdirs, workdir)
-)
 change_base = pcl.resolve_change_base(workdir, target_dirs=target_dirs)
 cfiles = pcl.changed_files(workdir, change_base, target_dirs=target_dirs)
 non_build = [p for p in cfiles if p and not is_build_file(p)]
+non_build_specs = pcl.to_repo_pathspecs(non_build, repo_prefix)
 diff_texts = (
-    [git(["diff", "--unified=0", change_base, "--"] + non_build)]
-    if non_build
+    [git(["diff", "--unified=0", change_base, "--"] + non_build_specs)]
+    if non_build_specs
     else []
 )
 
@@ -151,7 +159,8 @@ for text in diff_texts:
     for raw in text.splitlines():
         if raw.startswith("+++ "):
             p = raw[4:].strip()
-            cur_file = p[2:] if p.startswith("b/") else (None if p == "/dev/null" else p)
+            raw_f = p[2:] if p.startswith("b/") else (None if p == "/dev/null" else p)
+            cur_file = pcl.to_workspace_path(raw_f, repo_prefix) if raw_f else None
             continue
         if raw.startswith("--- "):
             continue
@@ -644,11 +653,11 @@ def check_rust_edition_and_safety_lints(
 
 def read_base_gn(pkg_dir):
     gn_rel = f"{pkg_dir}/BUILD.gn" if pkg_dir else "BUILD.gn"
-    gn_txt = git(["show", f"{change_base}:{gn_rel}"])
+    gn_txt = git_show(change_base, gn_rel)
     if gn_txt or not pkg_dir or pkg_dir.startswith("build/secondary/"):
         return gn_txt, gn_rel
     sec_rel = f"build/secondary/{pkg_dir}/BUILD.gn"
-    sec_txt = git(["show", f"{change_base}:{sec_rel}"])
+    sec_txt = git_show(change_base, sec_rel)
     if sec_txt:
         return sec_txt, sec_rel
     return "", gn_rel
@@ -1128,7 +1137,7 @@ for rel in candidate_bzl_rels:
     cur_gn = read_rel(f"{cur_pkg}/BUILD.gn") or ""
     has_gn_sentinel = "BAZEL2GN SENTINEL" in cur_gn
     base_gn, base_gn_rel = read_base_gn(cur_pkg)
-    base_bzl = git(["show", f"{change_base}:{rel}"])
+    base_bzl = git_show(change_base, rel)
     clean_base_gn = strip_gn_comments(base_gn)
     base_editions = parse_base_gn_target_editions(clean_base_gn)
     base_non_test_deps = parse_base_gn_non_test_deps(clean_base_gn)

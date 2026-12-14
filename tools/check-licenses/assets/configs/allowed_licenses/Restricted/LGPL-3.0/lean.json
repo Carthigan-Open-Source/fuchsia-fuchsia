@@ -1,0 +1,16 @@
+{
+    "allowed_licenses": {
+        "LGPL-3.0": [
+            {
+                "bug": "https://fxbug.dev/580991385",
+                "description": "Approved LGPL-3.0 license usage for bundled GMP in host-only Lean 4 verification toolchain (not shipped on target)",
+                "paths": [
+                    "prebuilt/third_party/lean/linux-arm64",
+                    "prebuilt/third_party/lean/linux-x64",
+                    "prebuilt/third_party/lean/mac-arm64",
+                    "prebuilt/third_party/lean/mac-x64"
+                ]
+            }
+        ]
+    }
+}

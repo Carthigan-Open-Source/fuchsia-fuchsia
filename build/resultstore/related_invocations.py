@@ -10,6 +10,8 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Self
 
+from build.scripts import luci
+
 # Internal environment variables for related invocations and hierarchy propagation.
 _ENV_PARENT_BUILD_ID = "RESULTSTORE_PARENT_BUILD_ID"
 _ENV_PARENT_BUILD_LINK = "RESULTSTORE_PARENT_BUILD_LINK"
@@ -24,12 +26,6 @@ _ENV_PARENT_ACTION_IDS_FILE = "RESULTSTORE_PARENT_ACTION_IDS_FILE"
 # LINT.IfChange(fx_build_uuid)
 ENV_FX_BUILD_UUID = "FX_BUILD_UUID"
 # LINT.ThenChange(//build/scripts/main_build.py:fx_build_uuid)
-
-# Propagated in infra environments (LUCI/Buildbucket) to tag ResultStore/BES uploads.
-ENV_BUILDBUCKET_ID = "BUILDBUCKET_ID"
-
-# Propagated in infra environments (LUCI/Buildbucket) to identify the builder.
-_ENV_BUILDBUCKET_BUILDER = "BUILDBUCKET_BUILDER"
 
 # Exported by RsProfile in main_build.py or inherited from rs_profile configuration.
 # Directly influences the rsproxy daemon to format ResultStore web links.
@@ -205,7 +201,7 @@ def resolve(
     RESULTSTORE_PARENT_BUILD_LINK), it correctly preserves the explicit hierarchy.
     """
     fx_build_uuid = env.get(ENV_FX_BUILD_UUID)
-    bbid = env.get(ENV_BUILDBUCKET_ID)
+    bbid = luci.buildbucket_id(env)
     parent_id = env.get(_ENV_PARENT_BUILD_ID)
 
     if invocation_id:
@@ -275,7 +271,7 @@ def resolve(
         metadata[_KEY_FX_BUILD_UUID] = fx_build_uuid
     if bbid:
         metadata[_KEY_BUILDBUCKET_ID] = bbid
-    bb_builder = env.get(_ENV_BUILDBUCKET_BUILDER)
+    bb_builder = luci.buildbucket_builder(env)
     if bb_builder:
         metadata[_KEY_BUILDBUCKET_BUILDER] = bb_builder
     if parent_id:

@@ -12,11 +12,18 @@ fx_cc_test_binary(
     srcs = ["aml-rawnand-test.cc"],
     gn_output_name = "aml-rawnand-unittest",
     deps = [
+        "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/devices/lib/amlogic",
         "//src/devices/nand/drivers/aml-rawnand:common",
         "//src/devices/testing/fake-bti",
         "//src/devices/testing/mock-ddk",
         "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
 )

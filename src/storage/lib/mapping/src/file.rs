@@ -2331,9 +2331,11 @@ fn decode_mappings_payload(
 
     let cipher = if let Some(key_vec) = key_vec {
         let mut cipher_key = UnwrappedKey::new(key_vec);
-        let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
+        let cipher_res = FxfsCipher::try_new(&cipher_key);
         cipher_key.fill(0);
         std::hint::black_box(&mut cipher_key);
+        let cipher = Arc::new(cipher_res.map_err(|s| anyhow!("Invalid encryption key: {s}"))?)
+            as Arc<dyn Cipher>;
         Some(cipher)
     } else {
         None
@@ -2630,13 +2632,21 @@ pub mod tests {
     use byteorder::WriteBytesExt;
     use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions};
     use fuchsia_async as fasync;
-    use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
+    use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey, derive_xts_key};
     use std::collections::VecDeque;
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use vmo_fifo::{Receiver, SyncSender};
+
+    fn test_raw_key(seed: u8) -> [u8; ENCRYPTION_KEY_SIZE] {
+        *derive_xts_key(&[seed; 32]).unwrap().as_bytes()
+    }
+
+    fn test_key(seed: u8) -> UnwrappedKey {
+        UnwrappedKey::new(test_raw_key(seed).to_vec())
+    }
 
     fn serialize_metadata(metadata: &BlobMetadata) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -2805,7 +2815,7 @@ pub mod tests {
         assert!(file_compressed.compression_info().is_some());
         assert!(file_compressed.cipher().is_none());
 
-        let key = UnwrappedKey::new(vec![0x42u8; 32]);
+        let key = test_key(0x42);
         let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
         let file_encrypted = File::new(
             Extents::try_new([Extent::new(0..8192, Some(0))], 0).unwrap(),
@@ -3327,7 +3337,7 @@ pub mod tests {
          -> Result<(), Error> {
             let mut payload = encoded_extent.clone();
             if encrypted {
-                payload.extend_from_slice(&[0x11u8; ENCRYPTION_KEY_SIZE]);
+                payload.extend_from_slice(&test_raw_key(0x11));
             }
             let mut buf = sender.reserve_payload(payload.len()).expect("reserve_payload failed");
             buf.data().copy_from_slice(&payload);
@@ -4145,7 +4155,7 @@ pub mod tests {
             *byte = (i % 255) as u8;
         }
 
-        let key = UnwrappedKey::new(vec![0x42u8; 32]);
+        let key = test_key(0x42);
         let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
 
         let mut encrypted_data = expected_data.clone();
@@ -4170,7 +4180,7 @@ pub mod tests {
             *byte = ((i * 17) % 255) as u8;
         }
 
-        let key = UnwrappedKey::new(vec![0x5au8; 32]);
+        let key = test_key(0x5a);
         let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
 
         let mut encrypted_data = expected_data.clone();
@@ -4202,7 +4212,7 @@ pub mod tests {
             *byte = ((i * 31) % 255) as u8;
         }
 
-        let key = UnwrappedKey::new(vec![0x7fu8; 32]);
+        let key = test_key(0x7f);
         let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
 
         let mut encrypted_data = expected_data.clone();
@@ -4266,7 +4276,7 @@ pub mod tests {
             }
         }
 
-        let key = UnwrappedKey::new(vec![0x42u8; 32]);
+        let key = test_key(0x42);
         let failing_cipher: Arc<dyn Cipher> = Arc::new(FailingCipher(FxfsCipher::new(&key)));
         let service = FakeBlockService::new(vec![0u8; 8192]);
         let extents = Extents::try_new([Extent::new(0..8192, Some(0))], 0).unwrap();
@@ -4356,7 +4366,7 @@ pub mod tests {
             *byte = (i % 251) as u8;
         }
 
-        let raw_key = [0x5au8; 32];
+        let raw_key = test_raw_key(0x5a);
         let key = UnwrappedKey::new(raw_key.to_vec());
         let cipher = FxfsCipher::new(&key);
 
@@ -4972,7 +4982,7 @@ pub mod tests {
         // Block 1 (4096..8192) is a sparse hole and must read back as zeros.
         expected_plaintext[8192..10000].fill(0x5A);
 
-        let key = UnwrappedKey::new(vec![0x42u8; ENCRYPTION_KEY_SIZE]);
+        let key = test_key(0x42);
         let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
 
         let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];

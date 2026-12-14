@@ -43,14 +43,31 @@ target-version = "py314"
 extend-exclude = ["./out", "./prebuilt", "third_party", "*_pb2.py", "*_pb2.pyi"]
 
 [tool.ruff.lint]
-# Ruff's default rule set, listed explicitly so it doesn't change with Ruff
-# upgrades:
-#   E4, E7: pycodestyle import placement and statement style (for example
-#           `== None`, bare `except:`, ambiguous names like `l`)
-#   E9:     syntax and IO errors
-#   F:      Pyflakes, likely bugs (undefined names, unused imports and
-#           variables, broken format strings)
-select = ["E4", "E7", "E9", "F"]
+# The rule groups Google recommends for Ruff in Python projects that follow
+# the Google Python Style Guide:
+#   F:   Pyflakes: likely bugs (undefined names, unused imports and
+#        variables, broken format strings)
+#   B:   flake8-bugbear: bug-prone patterns (mutable default arguments,
+#        loop variables captured in closures, `raise` without `from`)
+#   E/W: pycodestyle errors and warnings (imports at the top, `== None`,
+#        bare `except:`, invalid escape sequences)
+#   PLE: Pylint errors: code that fails at run time
+#   UP:  pyupgrade: modern syntax for the target Python version
+# They're listed explicitly, so changes to Ruff's built-in default rules
+# don't affect Fuchsia.
+select = ["F", "B", "E", "W", "PLE", "UP"]
+ignore = [
+    # Line length is left to the formatter for now.
+    "E501",
+    # Tab indentation conflicts with formatters (see
+    # https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules); the
+    # formatter indents with spaces anyway.
+    "W191",
+]
+
+[tool.ruff.lint.pydocstyle]
+# Used by docstring (D) rules, if they are enabled later.
+convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 # Workflow scripts use top-level await and globals injected by the runner:

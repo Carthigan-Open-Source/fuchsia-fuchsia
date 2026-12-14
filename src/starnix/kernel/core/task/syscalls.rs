@@ -9,9 +9,8 @@ use crate::ptrace::{
     ptrace_attach, ptrace_dispatch, ptrace_traceme,
 };
 use crate::security;
-use crate::signals::syscalls::RUsagePtr;
 use crate::task::{
-    CurrentTask, ExitStatus, NormalPriority, RealtimePriority, SCHED_CAPACITY_SCALE,
+    CurrentTask, ExitStatus, NormalPriority, RUsagePtr, RealtimePriority, SCHED_CAPACITY_SCALE,
     SchedulerState, SchedulingPolicy, SeccompAction, SeccompStateValue, SyslogAccess, Task,
     ThreadGroup, max_priority_for_sched_policy, min_priority_for_sched_policy,
 };

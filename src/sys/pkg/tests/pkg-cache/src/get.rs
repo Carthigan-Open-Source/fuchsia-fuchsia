@@ -4,15 +4,15 @@
 
 use crate::{
     TestEnv, blob_written, compress_and_write_blob, compress_and_write_blob_with_type,
-    get_and_verify_package, get_and_verify_packages, get_missing_blobs,
+    get_and_verify_package, get_and_verify_packages, get_missing_blobs, verify_package_cached,
 };
-use assert_matches::assert_matches;
 use delivery_blob::DeliveryBlobType;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg::{self as fpkg, BlobInfo, NeededBlobsMarker};
 use fidl_fuchsia_pkg_ext::{self as fpkg_ext, BlobId};
 use fuchsia_pkg_testing::{Package, PackageBuilder, SystemImageBuilder};
 use futures::prelude::*;
+use std::assert_matches;
 use test_case::test_case;
 use zx::Status;
 
@@ -872,6 +872,82 @@ async fn bootfs_used_to_serve_package_directories_but_not_prevent_fetching(
     let _: fuchsia_pkg::PackageDirectory = get.finish().await.unwrap();
     // Double-check that the blob is now in blobfs.
     assert!(env.blobfs.client().blob_present_and_up_to_date(&blob_hash).await);
+
+    let () = env.stop().await;
+}
+
+#[fuchsia::test]
+async fn bootfs_only_system_image_and_packages_served_without_blobfs_and_fetched_into_blobfs() {
+    let subpkg = PackageBuilder::new("bootfs-subpkg")
+        .add_resource_at("sub-file", b"sub-contents".as_slice())
+        .build()
+        .await
+        .unwrap();
+    let base_pkg = PackageBuilder::new("bootfs-base-pkg")
+        .add_resource_at("base-file", b"base-contents".as_slice())
+        .add_subpackage("my-subpkg", &subpkg)
+        .build()
+        .await
+        .unwrap();
+    let cache_pkg = PackageBuilder::new("bootfs-cache-pkg")
+        .add_resource_at("cache-file", b"cache-contents".as_slice())
+        .build()
+        .await
+        .unwrap();
+    let system_image = SystemImageBuilder::new()
+        .static_packages(&[&base_pkg])
+        .cache_packages(&[&cache_pkg])
+        .build()
+        .await;
+
+    // Start with a completely empty blobfs; every system_image, base, subpackage, and cache blob
+    // lives exclusively in bootfs.
+    let blobfs = blobfs_ramdisk::BlobfsRamdisk::builder().impl_from_env().start().await.unwrap();
+    let env = TestEnv::builder()
+        .blobfs_and_system_image_hash(blobfs, Some(*system_image.hash()))
+        .add_bootfs_package(&system_image)
+        .add_bootfs_package(&base_pkg)
+        .add_bootfs_package(&cache_pkg)
+        .build()
+        .await;
+
+    assert!(env.blobfs.list_blobs().unwrap().is_empty());
+
+    // system_image, base package, subpackage, and cache package are all served from bootfs.
+    system_image.verify_contents(&env.system_dir().await).await.unwrap();
+
+    let (base_dir, context) =
+        env.resolve_base("fuchsia-pkg://fuchsia.com/bootfs-base-pkg").await.unwrap();
+    base_pkg.verify_contents(&base_dir).await.unwrap();
+
+    let (sub_dir, _) = env.resolve_with_context_base("my-subpkg", &context).await.unwrap();
+    subpkg.verify_contents(&sub_dir).await.unwrap();
+
+    let _cache_dir = verify_package_cached(&env.proxies.package_cache, &cache_pkg).await;
+
+    // Validation considers bootfs-only base blobs present.
+    let missing = fuchsia_fs::directory::open_file(
+        &env.proxies.pkgfs,
+        "ctl/validation/missing",
+        fio::PERM_READABLE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fuchsia_fs::file::read(&missing).await.unwrap(), Vec::<u8>::new());
+
+    // The exposed fuchsia.fxfs/BlobReader remains persistent-blobfs-only (e.g. for
+    // system-updater's verify_existing_blobs) and does not return bootfs-only blobs.
+    assert_eq!(
+        env.proxies.blob_reader.get_vmo(&(*base_pkg.hash()).into()).await.unwrap(),
+        Err(Status::NOT_FOUND.into_raw()),
+    );
+
+    // Retained PackageCache.Get (used by OTA) still requests and persists the root meta.far,
+    // subpackage meta.far, and content blobs into blobfs even though all of them are in bootfs.
+    let _dir =
+        get_and_verify_package(&env.proxies.package_cache, fpkg::GcProtection::Retained, &base_pkg)
+            .await;
+    assert_eq!(env.blobfs.list_blobs().unwrap(), base_pkg.list_blobs());
 
     let () = env.stop().await;
 }

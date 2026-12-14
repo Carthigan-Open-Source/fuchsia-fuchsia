@@ -5,9 +5,7 @@
 use crate::subsystems::prelude::*;
 use anyhow::{Context, anyhow, ensure};
 use assembly_config_capabilities::{Config, ConfigValueType};
-use assembly_config_schema::platform_settings::sysmem_config::{
-    BoardSysmemConfig, MemorySize, PlatformSysmemConfig,
-};
+use assembly_config_schema::platform_settings::sysmem_config::{MemorySize, PlatformSysmemConfig};
 use assembly_constants::{BootfsPackageDestination, PackageSetDestination};
 use camino::Utf8PathBuf;
 use fidl_fuchsia_images2_common as fidl_fuchsia_images2;
@@ -28,6 +26,8 @@ const FIXED_PROTECTED_MEMORY_SIZE_CAPABILITY: &str = "fuchsia.sysmem.FixedProtec
 const PERCENT_PROTECTED_MEMORY_SIZE_CAPABILITY: &str = "fuchsia.sysmem.PercentProtectedMemorySize";
 
 const CONTIGUOUS_GUARD_PAGES_UNUSED_CAPABILITY: &str = "fuchsia.sysmem.ContiguousGuardPagesUnused";
+const EAGER_COMMIT_NON_CPU_GFX_CAPABILITY: &str = "fuchsia.sysmem.EagerCommitNonCpuGfx";
+const VMO_ZEROING_WORKER_COUNT_CAPABILITY: &str = "fuchsia.sysmem.VmoZeroingWorkerCount";
 
 const FIXED_CAPABILITY: &str = "Fixed";
 const PERCENT_CAPABILITY: &str = "Percent";
@@ -45,44 +45,31 @@ impl DefineSubsystemConfiguration<PlatformSysmemConfig> for SysmemConfig {
         platform_sysmem_config: &PlatformSysmemConfig,
         builder: &mut dyn ConfigurationBuilder,
     ) -> anyhow::Result<()> {
-        // For format costs provided from the board, we plumb those via BoardProvidedConfig (not via
-        // BoardSysmemConfig). Here, to homogenize the handling of the two layers (board and
-        // platform/product), we put any board-provideed format costs into a synthesized board-level
-        // PlatformSysmemConfig, before we combine the two PlatformSysmemConfig(s) together below.
-        let sysmem_defaults: &BoardSysmemConfig = &context.board_config.platform.sysmem_defaults;
-        let board_platform_sysmem_config = PlatformSysmemConfig {
-            contiguous_memory_size: sysmem_defaults.contiguous_memory_size,
-            protected_memory_size: sysmem_defaults.protected_memory_size,
-            contiguous_guard_pages_unused: sysmem_defaults.contiguous_guard_pages_unused,
-            format_costs: context.board_config.configuration.sysmem_format_costs.clone(),
-            // Please don't use ..Default::default here - we intentionally want the build to fail
-            // when we add a new field to BoardSysmemConfig so we can handle that field here (or in
-            // this function).
+        // Combine board defaults and platform config into a single PlatformSysmemConfig, with
+        // platform config overriding board defaults (and board format_costs preceding platform
+        // format_costs).
+        //
+        // Please don't use `..Default::default()` when constructing `PlatformSysmemConfig`: we
+        // intentionally want the build to fail when a new field is added so it gets handled here.
+        let board_sysmem_config = &context.board_config.platform.sysmem_defaults;
+
+        let format_costs = [
+            context.board_config.configuration.sysmem_format_costs.as_slice(),
+            platform_sysmem_config.format_costs.as_slice(),
+        ]
+        .concat();
+
+        let settings = PlatformSysmemConfig {
+            contiguous_memory_size: platform_sysmem_config
+                .contiguous_memory_size
+                .or(board_sysmem_config.contiguous_memory_size),
+            protected_memory_size: platform_sysmem_config
+                .protected_memory_size
+                .or(board_sysmem_config.protected_memory_size),
+            // Pre-existing non-Optional bool field: platform config always supplies the value.
+            contiguous_guard_pages_unused: platform_sysmem_config.contiguous_guard_pages_unused,
+            format_costs,
         };
-
-        // Combine the board's PlatformSysmemConfig (synthesized above) and platform
-        // PlatformSysmemConfig(s) to a single PlatformSysmemConfig.
-        let mut settings = PlatformSysmemConfig::default();
-        for platform_sysmem_config in [&board_platform_sysmem_config, platform_sysmem_config] {
-            // All the fields are Option<T>. If a field is still None after overrides from
-            // board_config and platform config have been applied, the config capability will be
-            // absent and the default value of the field will be as specified in
-            // src/sysmem/drivers/sysmem/BUILD.gn.
-            settings.format_costs.append(&mut platform_sysmem_config.format_costs.clone());
-
-            // Please don't use ..Default::default() here; we want this to fail to build when new field(s)
-            // are added.
-            settings = PlatformSysmemConfig {
-                contiguous_memory_size: platform_sysmem_config
-                    .contiguous_memory_size
-                    .or(settings.contiguous_memory_size),
-                protected_memory_size: platform_sysmem_config
-                    .protected_memory_size
-                    .or(settings.protected_memory_size),
-                contiguous_guard_pages_unused: platform_sysmem_config.contiguous_guard_pages_unused,
-                format_costs: settings.format_costs,
-            }
-        }
         // The settings.format_costs list can be empty here if neither board info nor assembly
         // platform config had format_costs field set - but we always convert to a (possibly-empty)
         // vec (never None even if both inputs had None).
@@ -165,6 +152,20 @@ impl DefineSubsystemConfiguration<PlatformSysmemConfig> for SysmemConfig {
         builder.set_config_capability(
             CONTIGUOUS_GUARD_PAGES_UNUSED_CAPABILITY,
             Config::new(ConfigValueType::Bool, settings.contiguous_guard_pages_unused.into()),
+        )?;
+        builder.set_config_capability(
+            EAGER_COMMIT_NON_CPU_GFX_CAPABILITY,
+            match board_sysmem_config.eager_commit_non_cpu_gfx {
+                Some(enabled) => Config::new(ConfigValueType::Bool, enabled.into()),
+                None => Config::new_void(),
+            },
+        )?;
+        builder.set_config_capability(
+            VMO_ZEROING_WORKER_COUNT_CAPABILITY,
+            match board_sysmem_config.vmo_zeroing_worker_count {
+                Some(count) => Config::new(ConfigValueType::Uint32, count.get().into()),
+                None => Config::new_void(),
+            },
         )?;
 
         // Sysmem has a domain config with a config.sysmem_config_persistent_fidl file containing a
@@ -282,6 +283,7 @@ mod test {
     use super::*;
     use crate::subsystems::ConfigurationBuilderImpl;
     use crate::{DomainConfig, DomainConfigDirectory, FileOrContents};
+    use assembly_config_schema::platform_settings::sysmem_config::BoardSysmemConfig;
     use assembly_config_schema::{BoardConfig, BoardProvidedConfig};
     use serde_json::{Number, Value};
 
@@ -432,6 +434,8 @@ mod test {
                         contiguous_memory_size: Some(MemorySize::Fixed(123)),
                         protected_memory_size: Some(MemorySize::Fixed(456)),
                         contiguous_guard_pages_unused: true,
+                        eager_commit_non_cpu_gfx: None,
+                        vmo_zeroing_worker_count: None,
                     },
                     ..Default::default()
                 },
@@ -485,6 +489,8 @@ mod test {
                         contiguous_memory_size: Some(MemorySize::Fixed(123)),
                         protected_memory_size: Some(MemorySize::Fixed(456)),
                         contiguous_guard_pages_unused: true,
+                        eager_commit_non_cpu_gfx: None,
+                        vmo_zeroing_worker_count: None,
                     },
                     ..Default::default()
                 },
@@ -538,6 +544,8 @@ mod test {
                         contiguous_memory_size: None,
                         protected_memory_size: None,
                         contiguous_guard_pages_unused: false,
+                        eager_commit_non_cpu_gfx: None,
+                        vmo_zeroing_worker_count: None,
                     },
                     ..Default::default()
                 },

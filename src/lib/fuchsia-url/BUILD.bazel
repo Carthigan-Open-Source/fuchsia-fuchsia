@@ -53,7 +53,6 @@ rustc_library(
         "//third_party/rust_crates/vendor:proptest",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:thiserror",
-        "//third_party/rust_crates/vendor:url",
     ],
 )
 
@@ -61,7 +60,6 @@ rustc_test(
     name = "fuchsia-url_test",
     crate = ":fuchsia-url",
     deps = [
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
     ],
 )

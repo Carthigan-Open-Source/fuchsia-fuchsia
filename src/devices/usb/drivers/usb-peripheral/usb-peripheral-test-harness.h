@@ -33,14 +33,12 @@
 
 #include <gtest/gtest.h>
 #include <usb-inspect/usb-inspect-test-helper.h>
+#include <usb/descriptors.h>
 #include <usb/peripheral.h>
-#include <usb/request-cpp.h>
-#include <usb/usb.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral.h"
 #include "src/lib/testing/predicates/status.h"
-#include "usb/descriptors.h"
 
 namespace fdci = fuchsia_hardware_usb_dci;
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -83,6 +81,8 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   using StopControllerCompleterAsync = StopControllerCompleter::Async;
   using AllocEndpointCompleterAsync = AllocEndpointCompleter::Async;
   using ConnectToEndpointCompleterAsync = ConnectToEndpointCompleter::Async;
+  using ConfigureEndpointCompleterAsync = ConfigureEndpointCompleter::Async;
+  using EndpointSetStallCompleterAsync = EndpointSetStallCompleter::Async;
   using EndpointClearStallCompleterAsync = EndpointClearStallCompleter::Async;
   using CancelAllCompleterAsync = CancelAllCompleter::Async;
   using SetInterfaceCompleterAsync = SetInterfaceCompleter::Async;
@@ -94,6 +94,10 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     return fdci::UsbDciService::InstanceHandler(
         {.device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                            fidl::kIgnoreBindingClosure)});
+  }
+
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<fdci::UsbDci> server_end) {
+    bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
   }
 
   enum class EpType {
@@ -234,14 +238,20 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void ConfigureEndpoint(ConfigureEndpointRequestView req,
                          ConfigureEndpointCompleter::Sync& completer) override {
+    std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> on_async;
+    {
+      std::scoped_lock lock(lock_);
+      configured_endpoints_.push_back(req->ep_descriptor);
+      configured_endpoints_ss_companion_.push_back(req->ss_comp_descriptor);
+      on_async = on_configure_endpoint_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_descriptor.b_endpoint_address, completer.ToAsync());
+      return;
+    }
     if (fail_configure_.load()) {
       completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
       return;
-    }
-    {
-      std::lock_guard lock(lock_);
-      configured_endpoints_.push_back(req->ep_descriptor);
-      configured_endpoints_ss_companion_.push_back(req->ss_comp_descriptor);
     }
     completer.ReplySuccess();
   }
@@ -261,13 +271,19 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void EndpointSetStall(EndpointSetStallRequestView req,
                         EndpointSetStallCompleter::Sync& completer) override {
-    if (fail_stall_.load()) {
-      completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
-      return;
-    }
+    std::function<void(uint8_t, EndpointSetStallCompleterAsync)> on_async;
     {
       std::lock_guard lock(lock_);
       set_stalls_.push_back(req->ep_address);
+      on_async = on_endpoint_set_stall_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_address, completer.ToAsync());
+      return;
+    }
+    if (fail_stall_.load()) {
+      completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
+      return;
     }
     completer.ReplySuccess();
   }
@@ -480,6 +496,16 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     std::lock_guard lock(lock_);
     on_connect_to_endpoint_async_ = std::move(cb);
   }
+  void set_on_configure_endpoint_async(
+      std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_configure_endpoint_async_ = std::move(cb);
+  }
+  void set_on_endpoint_set_stall_async(
+      std::function<void(uint8_t, EndpointSetStallCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_endpoint_set_stall_async_ = std::move(cb);
+  }
   void set_on_endpoint_clear_stall_async(
       std::function<void(uint8_t, EndpointClearStallCompleterAsync)> cb) {
     std::lock_guard lock(lock_);
@@ -558,9 +584,17 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     std::lock_guard lock(lock_);
     return set_stalls_;
   }
+  void clear_set_stalls() {
+    std::lock_guard lock(lock_);
+    set_stalls_.clear();
+  }
   std::vector<uint8_t> clear_stalls() const {
     std::lock_guard lock(lock_);
     return clear_stalls_;
+  }
+  void clear_clear_stalls() {
+    std::lock_guard lock(lock_);
+    clear_stalls_.clear();
   }
   std::vector<uint8_t> cancelled_endpoints() const {
     std::lock_guard lock(lock_);
@@ -615,6 +649,8 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   std::function<void(uint8_t, fidl::ServerEnd<fendpoint::Endpoint>,
                      ConnectToEndpointCompleterAsync)>
       on_connect_to_endpoint_async_;
+  std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> on_configure_endpoint_async_;
+  std::function<void(uint8_t, EndpointSetStallCompleterAsync)> on_endpoint_set_stall_async_;
   std::function<void(uint8_t, EndpointClearStallCompleterAsync)> on_endpoint_clear_stall_async_;
   std::function<void(uint8_t, CancelAllCompleterAsync)> on_cancel_all_async_;
   std::function<void(fidl::ClientEnd<fdci::UsbDciInterface>, SetInterfaceCompleterAsync)>
@@ -704,12 +740,17 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
 
   void SetInterface(SetInterfaceRequestView req, SetInterfaceCompleter::Sync& completer) override {
     zx_status_t status;
+    std::function<void(uint8_t, uint8_t)> on_set_interface;
     {
       std::lock_guard lock(lock_);
       set_interface_called_ = true;
       interface_ = req->interface;
       alt_setting_ = req->alt_setting;
       status = set_interface_status_;
+      on_set_interface = on_set_interface_;
+    }
+    if (on_set_interface) {
+      on_set_interface(req->interface, req->alt_setting);
     }
     if (status != ZX_OK) {
       completer.ReplyError(status);
@@ -805,6 +846,10 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
     std::lock_guard lock(lock_);
     set_interface_status_ = status;
   }
+  void set_on_set_interface(std::function<void(uint8_t, uint8_t)> cb) {
+    std::lock_guard lock(lock_);
+    on_set_interface_ = std::move(cb);
+  }
   void set_on_set_configured_async(std::function<void(bool, SetConfiguredCompleterAsync)> cb) {
     std::lock_guard lock(lock_);
     on_set_configured_async_ = std::move(cb);
@@ -845,6 +890,7 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
   bool set_interface_called_ = false;
   uint8_t interface_ = 0;
   uint8_t alt_setting_ = 0;
+  std::function<void(uint8_t, uint8_t)> on_set_interface_;
 
   std::optional<fdf::UnownedSynchronizedDispatcher> dispatcher_;
   std::optional<fidl::ServerBindingRef<ffunction::UsbFunctionInterface>> binding_;
@@ -899,11 +945,27 @@ class UsbPeripheralTestEnvironment : public fdf_testing::Environment {
     serial_number_ = fuchsia_boot_metadata::SerialNumberMetadata{{.serial_number{serial_number}}};
   }
 
+  void ClearSerialNumber() { serial_number_.reset(); }
+
+  void SetMacAddress(std::array<uint8_t, 6> octets) {
+    mac_address_ = fuchsia_boot_metadata::MacAddressMetadata{
+        {.mac_address = fuchsia_net::MacAddress{{.octets = octets}}}};
+  }
+
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     if (serial_number_.has_value()) {
       if (zx::result result = serial_number_metadata_server_.Serve(
               to_driver_vfs, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
               serial_number_.value());
+          result.is_error()) {
+        return result.take_error();
+      }
+    }
+
+    if (mac_address_.has_value()) {
+      if (zx::result result = mac_address_metadata_server_.Serve(
+              to_driver_vfs, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+              mac_address_.value());
           result.is_error()) {
         return result.take_error();
       }
@@ -926,6 +988,9 @@ class UsbPeripheralTestEnvironment : public fdf_testing::Environment {
   fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>
       serial_number_metadata_server_;
   std::optional<fuchsia_boot_metadata::SerialNumberMetadata> serial_number_;
+  fdf_metadata::MetadataServer<fuchsia_boot_metadata::MacAddressMetadata>
+      mac_address_metadata_server_;
+  std::optional<fuchsia_boot_metadata::MacAddressMetadata> mac_address_;
 };
 
 class UsbPeripheralTestConfig {
@@ -1424,8 +1489,8 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
     }
     auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
 
-    usb_interface_descriptor_t intf_desc = {
-        .b_length = sizeof(usb_interface_descriptor_t),
+    usb_interface_info_descriptor_t intf_desc = {
+        .b_length = sizeof(usb_interface_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
         .b_interface_number = interface_num,
         .b_alternate_setting = 0,
@@ -1434,8 +1499,8 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
         .b_interface_sub_class = 6,
         .b_interface_protocol = 80,
     };
-    usb_endpoint_descriptor_t ep_desc = {
-        .b_length = sizeof(usb_endpoint_descriptor_t),
+    usb_endpoint_info_descriptor_t ep_desc = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = ep_addr,
         .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),

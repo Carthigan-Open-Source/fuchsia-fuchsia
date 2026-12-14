@@ -322,11 +322,11 @@ fn get_dir_children<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_hash::Hash;
     use fuchsia_pkg_testing::PackageBuilder;
     use fuchsia_pkg_testing::blobfs::Fake as FakeBlobfs;
     use futures::StreamExt;
+    use std::assert_matches;
     use vfs::directory::helper::DirectlyMutable;
 
     #[fuchsia::test]

@@ -743,6 +743,9 @@ template("bazel_action") {
         #   //build/bazel/scripts/BUILD.bazel:delayed_action_imports
         # )
 
+        # Transitive dependency of //build/resultstore/related_invocations.py.
+        "//build/scripts/luci.py",
+
         # The shell script used to execute Bazel itself.
         "//build/bazel/wrapper.bazel.sh",
       ]

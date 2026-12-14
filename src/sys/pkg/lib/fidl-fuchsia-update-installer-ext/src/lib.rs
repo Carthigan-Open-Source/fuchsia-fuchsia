@@ -288,11 +288,11 @@ impl Stream for UpdateAttemptFDomain {
 #[cfg(all(test, target_os = "fuchsia"))]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_update_installer::{
         InstallationProgress, InstallerMarker, InstallerRequest, MonitorProxy,
     };
     use futures::stream::StreamExt;
+    use std::assert_matches;
 
     const TEST_URL: &str = "fuchsia-pkg://fuchsia.com/update/0";
 

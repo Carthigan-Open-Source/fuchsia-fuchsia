@@ -250,11 +250,8 @@ async fn serve_device_control(
     Ok(())
 }
 
-#[fuchsia::main(logging = true)]
+#[fuchsia::main(logging = true, tracing = true)]
 async fn main() -> Result<(), Error> {
-    // Register a trace provider
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-
     let mut service_fs = ServiceFs::new_local();
 
     // Initialize inspect

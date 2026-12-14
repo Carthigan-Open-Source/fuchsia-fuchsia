@@ -29,6 +29,12 @@ pub fn is_default<T: Default + PartialEq>(t: &T) -> bool {
     t == &T::default()
 }
 
+/// Predicate for `#[serde(skip_serializing_if = "crate::common::is_true")]` on
+/// `bool` fields whose struct default is `true`.
+pub fn is_true(b: &bool) -> bool {
+    *b
+}
+
 /// These are the package sets that a package can belong to.
 ///
 /// See RFC-0212 "Package Sets" for more information on these:
@@ -239,18 +245,39 @@ impl PartialEq<FeatureControl> for &FeatureControl {
 pub mod tests {
     use serde::{Deserialize, Serialize};
 
-    /// Validate that the default value for a type serializes and then
+    /// Validate that the default value for a type serializes to `{}` and then
     /// deserializes back to the default value.
-    pub fn default_serialization_helper<T>()
+    pub fn assert_default_serializes_to_from_empty<T>()
     where
         for<'de> T: Default + std::fmt::Debug + Deserialize<'de> + Serialize + PartialEq,
     {
-        value_serialization_helper(T::default());
+        assert_default_fields_omitted_from_serialization(T::default(), serde_json::json!({}));
+    }
+
+    /// Validate that a value with defaulted optional fields serializes to
+    /// `expected` (omitting all defaulted fields and retaining only required
+    /// fields or enum tags) and then deserializes back into the same value.
+    pub fn assert_default_fields_omitted_from_serialization<T>(
+        value: T,
+        expected: serde_json::Value,
+    ) where
+        for<'de> T: std::fmt::Debug + Deserialize<'de> + Serialize + PartialEq,
+    {
+        let serialized = serde_json::to_string(&value).unwrap();
+        let serialized_value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            serialized_value,
+            expected,
+            "Defaulted fields of {} must be omitted when serializing",
+            std::any::type_name::<T>(),
+        );
+        let deserialized: T = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(value, deserialized);
     }
 
     /// Validate that a given value for a type serializes and then
     /// deserializes back into the same value.
-    pub fn value_serialization_helper<T>(value: T)
+    pub fn assert_serialization_round_trips<T>(value: T)
     where
         for<'de> T: std::fmt::Debug + Deserialize<'de> + Serialize + PartialEq,
     {

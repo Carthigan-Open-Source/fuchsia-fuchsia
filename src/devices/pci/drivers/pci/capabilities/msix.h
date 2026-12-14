@@ -53,7 +53,7 @@ struct MsixTable {
 };
 static_assert(sizeof(MsixTable) == 16);
 
-// PCI Local Bus Spec 6.8.2: MSI-X Capability and Table Structure.
+// PCIe Base Spec r7.0, Section 7.7.2: MSI-X Capability and Table Structure.
 class MsixCapability : public Capability {
  public:
   static constexpr size_t kMsixPbaBitsPerEntry = 64;

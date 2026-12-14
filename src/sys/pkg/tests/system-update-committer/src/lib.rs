@@ -5,7 +5,6 @@
 #![allow(clippy::let_unit_value)]
 
 use anyhow::anyhow;
-use assert_matches::assert_matches;
 use diagnostics_assertions::{AnyProperty, assert_data_tree};
 use diagnostics_hierarchy::DiagnosticsHierarchy;
 use diagnostics_reader::ArchiveReader;
@@ -23,6 +22,7 @@ use futures::prelude::*;
 use mock_health_verification::MockHealthVerificationService;
 use mock_paver::{MockPaverService, MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
 use mock_reboot::MockRebootService;
+use std::assert_matches;
 use std::sync::Arc;
 use std::time::Duration;
 use test_case::test_case;

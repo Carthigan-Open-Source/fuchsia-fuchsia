@@ -312,6 +312,7 @@ py_library(
     name = "fetch_cipd_prebuilt",
     srcs = ["fetch_cipd_prebuilt.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/scripts:luci"],
 )
 
 host_py_test(
@@ -379,6 +380,7 @@ py_library(
         "//build/rbe:casfs",
         "//build/resultstore:related_invocations",
         "//build/resultstore:rs_profile",
+        "//build/scripts:luci",
     ],
 )
 
@@ -547,7 +549,9 @@ py_library(
         ":bazel_invocation",
         ":build_utils",
         "//build/auth:auth_env",
+        "//build/rbe:rbe_profile",
         "//build/resultstore:related_invocations",
+        "//build/resultstore:rs_profile",
         "//build/resultstore:rsclient",
     ],
 )

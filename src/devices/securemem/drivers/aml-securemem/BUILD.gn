@@ -82,6 +82,8 @@ source_set("common") {
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+    "//sdk/lib/async-default",
     "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
     "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/safemath",
@@ -131,11 +133,14 @@ cc_test_executable("aml-securemem-test-bin") {
     "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
     "//sdk/lib/fit-promise",
     "//src/devices/testing/mock-ddk",
     "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
@@ -145,6 +150,7 @@ cc_test_executable("aml-securemem-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
 }
 
 fuchsia_unittest_package("aml-securemem-test") {

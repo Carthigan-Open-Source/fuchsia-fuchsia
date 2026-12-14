@@ -41,8 +41,6 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`shared_library.bzl`](./shared_library.bzl): Defines rules and macros for
   shared library ABI verification (`verify_public_symbols()`) and `.ifs` link
   stub generation (`link_stub_from_ifs_file()`, `cc_link_stub_from_ifs_file()`).
-* [`zx_library_utils.bzl`](./zx_library_utils.bzl): Defines internal helper
-  functions and attributes for Zircon C++ library macros.
 
 ### Private (`private/`)
 
@@ -66,6 +64,8 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`private/shared_library_name.bzl`](./private/shared_library_name.bzl):
   Defines `get_shared_library_name_and_soname()`, a helper for computing output
   `.so` filenames and `DT_SONAME` values.
+* [`private/zx_library_utils.bzl`](./private/zx_library_utils.bzl): Defines
+  internal helper functions and attributes for Zircon C++ library macros.
 
 ## Build Flags and Transitions
 

@@ -47,6 +47,7 @@ fx_cc_library(
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/lib/amlogic",
         "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/zx",

@@ -2,7 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -87,11 +91,6 @@ rustc_test(
     ],
 )
 
-# Kept above the sentinel in BUILD.gn because `:component` remains above the
-# sentinel until //src/diagnostics/launcher:bin migrates, and GN's
-# `get_target_outputs()` requires `:triage-detect-manifest` to precede
-# `:component`.
-# @bazel2gn:skip
 fx_component_manifest(
     name = "triage-detect-manifest",
     component_name = "triage-detect",
@@ -106,6 +105,14 @@ fx_component_manifest(
 fuchsia_structured_config_rust_lib(
     name = "triage-detect-config",
     cm_label = ":triage-detect-manifest",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":triage-detect-manifest",
+    deps = [
+        "//src/diagnostics/launcher:bin_packaged",  # @bazel2gn:path_overwrite://src/diagnostics/launcher:bin
+    ],
 )
 
 fx_unittest_package(

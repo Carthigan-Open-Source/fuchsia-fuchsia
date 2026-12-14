@@ -20,7 +20,6 @@ group("tests") {
     "fuzzctl:tests",
     "libfuzzer:tests",
     "manager:tests",
-    "realmfuzzer:tests",
     "registry:tests",
   ]
 }

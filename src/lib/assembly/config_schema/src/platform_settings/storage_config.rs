@@ -76,3 +76,28 @@ pub struct StarnixVolumeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_storage_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<StorageConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_component_id_index_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ComponentIdIndexConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_factory_data_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<FactoryDataConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_starnix_volume_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<StarnixVolumeConfig>();
+    }
+}

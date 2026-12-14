@@ -5656,6 +5656,737 @@ class BazelTestPatternTest(unittest.TestCase):
                 cq_out,
             )
 
+    def test_nested_repo_batch2_lint_test_data_speculative_and_py_checks(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "rustpkg/src/lib.rs",
+                "pub fn answer() -> i32 { 42 }\n",
+            )
+            write(
+                sub_repo,
+                "rustpkg/BUILD.gn",
+                (
+                    'rustc_library("demo") {\n'
+                    '  edition = "2024"\n'
+                    '  sources = [ "src/lib.rs" ]\n'
+                    "}\n"
+                ),
+            )
+            write(
+                sub_repo,
+                "datapkg/test_foo.py",
+                'DATA = "../../vendor/acme/datapkg/fixture.txt"\n',
+            )
+            write(
+                sub_repo,
+                "datapkg/BUILD.gn",
+                (
+                    'host_test_data("td") {\n'
+                    '  sources = [ "fixture.txt" ]\n'
+                    "}\n"
+                    'python_host_test("foo_test") {\n'
+                    '  main_source = "test_foo.py"\n'
+                    '  deps = [ ":td" ]\n'
+                    "}\n"
+                ),
+            )
+            write(
+                sub_repo,
+                "pypkg/BUILD.gn",
+                (
+                    'python_binary("tool") {\n'
+                    '  main_source = "tool.py"\n'
+                    '  data_package_name = "my_data"\n'
+                    '  data_sources = [ "cfg.json" ]\n'
+                    "}\n"
+                ),
+            )
+            write(sub_repo, "pypkg/tool.py", "print('ok')\n")
+            write(sub_repo, "pypkg/cfg.json", "{}\n")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # 1) lint_config_parity.sh + speculative_unit_test.sh edits in rustpkg
+            write(
+                sub_repo,
+                "rustpkg/src/lib.rs",
+                "#[allow(dead_code)]\npub fn answer() -> i32 { 42 }\n",
+            )
+            write(
+                sub_repo,
+                "rustpkg/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")\n'
+                    'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n'
+                    "rustc_library(\n"
+                    '    name = "demo",\n'
+                    '    edition = "2021",\n'
+                    '    srcs = ["src/lib.rs"],\n'
+                    ")\n"
+                    "rustc_test(\n"
+                    '    name = "demo_test",\n'
+                    '    crate = ":demo",\n'
+                    ")\n"
+                ),
+            )
+
+            # 2) test_data_attribute.sh edit in datapkg (drops GN fallback path in dual build)
+            write(
+                sub_repo,
+                "datapkg/test_foo.py",
+                'DATA = "test_data/datapkg/fixture.txt"\n',
+            )
+            write(
+                sub_repo,
+                "datapkg/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")\n'
+                    'load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")\n'
+                    "host_test_data_files(\n"
+                    '    name = "td",\n'
+                    '    sources = ["fixture.txt"],\n'
+                    '    test_data_dir = "datapkg",\n'
+                    ")\n"
+                    "host_py_test(\n"
+                    '    name = "foo_test",\n'
+                    '    main = "test_foo.py",\n'
+                    '    srcs = ["test_foo.py"],\n'
+                    '    test_data = [":td"],\n'
+                    ")\n"
+                ),
+            )
+
+            # 3) py_library_data_package.sh edit in pypkg (drops data_package_name on py_zipapp_binary)
+            write(
+                sub_repo,
+                "pypkg/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")\n'
+                    "py_zipapp_binary(\n"
+                    '    name = "tool",\n'
+                    '    main = "tool.py",\n'
+                    '    srcs = ["tool.py"],\n'
+                    ")\n"
+                ),
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+
+            rust_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/rustpkg",
+                PLANTER_TARGET_DIRS="vendor/acme/rustpkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            lint_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "lint_config_parity.sh")],
+                    env=rust_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "lint_driven_source_edit"
+                    and f["file"] == "vendor/acme/rustpkg/src/lib.rs"
+                    for f in lint_out
+                ),
+                lint_out,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "rust_edition_downgrade"
+                    and f["file"] == "vendor/acme/rustpkg/BUILD.bazel"
+                    for f in lint_out
+                ),
+                lint_out,
+            )
+
+            spec_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "speculative_unit_test.sh"),
+                    ],
+                    env=rust_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "speculative_empty_unit_test"
+                    and f["file"] == "vendor/acme/rustpkg/BUILD.bazel"
+                    for f in spec_out
+                ),
+                spec_out,
+            )
+
+            data_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/datapkg",
+                PLANTER_TARGET_DIRS="vendor/acme/datapkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            td_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "test_data_attribute.sh"),
+                    ],
+                    env=data_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["file"] == "vendor/acme/datapkg/test_foo.py"
+                    for f in td_out
+                ),
+                td_out,
+            )
+
+            py_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/pypkg",
+                PLANTER_TARGET_DIRS="vendor/acme/pypkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            py_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "py_library_data_package.sh"),
+                    ],
+                    env=py_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["file"] == "vendor/acme/pypkg/BUILD.bazel"
+                    and "data_package_name" in f.get("message", "")
+                    for f in py_out
+                ),
+                py_out,
+            )
+
+    def test_nested_repo_batch2_boundary_owners_idk_cutover_secondary_and_lint(
+        self,
+    ):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "parent/BUILD.bazel",
+                'filegroup(name = "all", srcs = ["sub/data.txt"])\n',
+            )
+            write(sub_repo, "parent/sub/data.txt", "hello\n")
+            write(
+                sub_repo,
+                "area/child/BUILD.gn",
+                'group("restricted") {}\n',
+            )
+            write(sub_repo, "area/child/OWNERS", "*\n")
+            write(
+                sub_repo,
+                "idkpkg/BUILD.gn",
+                (
+                    'sdk_shared_library("lib") {\n'
+                    '  runtime_deps = [ "//sdk/lib/fdio" ]\n'
+                    "}\n"
+                ),
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+            git(sub_repo, "update-ref", "refs/remotes/origin/main", sub_base)
+
+            # 1) package_boundary_labels.sh: add parent/sub/BUILD.bazel
+            write(
+                sub_repo,
+                "parent/sub/BUILD.bazel",
+                (
+                    'exports_files(["data.txt"])\n'
+                    'filegroup(name = "bad", srcs = ["//build/secondary/third_party/foo:bar"])\n'
+                ),
+            )
+            # 2) owners_allowlist_scope.sh: add area/allowlists.bzl defining restricted
+            write(
+                sub_repo,
+                "area/allowlists.bzl",
+                'ALLOWLISTS = {"restricted": ["//src/a"]}\n',
+            )
+            # 3) idk_attributes.sh: drop runtime_deps in idkpkg/BUILD.gn
+            write(
+                sub_repo,
+                "idkpkg/BUILD.gn",
+                'sdk_shared_library("lib") {}\n',
+            )
+            write(
+                sub_repo,
+                "idkpkg/BUILD.bazel",
+                'idk_cc_shared_library(name = "lib", api_area = "Core")\n',
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+
+            sub_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/parent/sub",
+                PLANTER_TARGET_DIRS="vendor/acme/parent/sub",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            pbl_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "package_boundary_labels.sh"),
+                    ],
+                    env=sub_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "crossed_package_boundary"
+                    and f["file"] == "vendor/acme/parent/BUILD.bazel"
+                    for f in pbl_out
+                ),
+                pbl_out,
+            )
+
+            sec_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "gn_secondary_tree.sh")],
+                    env=sub_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "bazel_dep_on_gn_secondary_tree"
+                    and f["file"] == "vendor/acme/parent/sub/BUILD.bazel"
+                    for f in sec_out
+                ),
+                sec_out,
+            )
+
+            cut_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "cutover_consistency.sh"),
+                    ],
+                    env=sub_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "cutover_info_tool_unavailable"
+                    for f in cut_out
+                ),
+                cut_out,
+            )
+
+            owners_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/area",
+                PLANTER_TARGET_DIRS="vendor/acme/area",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            owners_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "owners_allowlist_scope.sh"),
+                    ],
+                    env=owners_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "owners_scoped_allowlist_misplaced"
+                    and f["file"] == "vendor/acme/area/allowlists.bzl"
+                    for f in owners_out
+                ),
+                owners_out,
+            )
+
+            idk_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/idkpkg",
+                PLANTER_TARGET_DIRS="vendor/acme/idkpkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            idk_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "idk_attributes.sh")],
+                    env=idk_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "runtime_deps_dropped"
+                    and f["file"] == "vendor/acme/idkpkg/BUILD.gn"
+                    for f in idk_out
+                ),
+                idk_out,
+            )
+
+            lint_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "machinery_script_lint.sh"),
+                        "--no-project-dir",
+                    ],
+                    env=sub_env,
+                    text=True,
+                )
+            )
+            self.assertEqual(lint_out, [])
+
+    def test_nested_repo_batch2_outer_head_fallbacks_and_cutover_cli(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/acme/\n")
+            # Outer-repo secondary-tree BUILD.gn for vendor/acme/secpkg and
+            # outer-repo ancestor vendor/BUILD.gn with assert(is_host).
+            write(
+                tmpdir,
+                "build/secondary/vendor/acme/secpkg/BUILD.gn",
+                (
+                    'rustc_library("secpkg") {\n'
+                    '  edition = "2021"\n'
+                    "  disable_clippy = true\n"
+                    "  with_unit_tests = false\n"
+                    '  sources = [ "src/lib.rs" ]\n'
+                    "}\n"
+                ),
+            )
+            write(tmpdir, "vendor/BUILD.gn", "assert(is_host)\n")
+            write(
+                tmpdir,
+                "build/beads/verifications/verify_package_cutover.py",
+                (
+                    "import argparse, json, sys\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--workdir', default='')\n"
+                    "p.add_argument('--json', action='store_true')\n"
+                    "p.add_argument('--base', default='')\n"
+                    "p.add_argument('--changed-files', default='')\n"
+                    "a, _ = p.parse_known_args()\n"
+                    "paths = []\n"
+                    "if a.changed_files:\n"
+                    "    with open(a.changed_files, encoding='utf-8') as fh:\n"
+                    "        paths = [l.strip() for l in fh if l.strip()]\n"
+                    "print(json.dumps([{'source': 'stub_cli', 'paths': paths}]))\n"
+                ),
+            )
+            write(tmpdir, "src/rootpkg/BUILD.gn", 'group("rootpkg") {}\n')
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+            root_base = git(tmpdir, "rev-parse", "HEAD")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "secpkg/src/lib.rs", "pub fn x() -> i32 { 1 }\n")
+            write(
+                sub_repo,
+                "hostpkg/src/lib.rs",
+                "#[test]\nfn ok() {}\n",
+            )
+            write(
+                sub_repo,
+                "hostpkg/BUILD.gn",
+                (
+                    'rustc_library("hostpkg") {\n'
+                    '  edition = "2021"\n'
+                    "  with_unit_tests = true\n"
+                    '  sources = [ "src/lib.rs" ]\n'
+                    "}\n"
+                    'fuchsia_unittest_package("hostpkg-tests") {\n'
+                    '  deps = [ ":hostpkg_test" ]\n'
+                    "}\n"
+                ),
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Migrate secpkg inheriting disable_clippy = True from outer secondary
+            # BUILD.gn while changing edition ("2018" vs "2021") and adding a
+            # speculative unit test when secondary BUILD.gn set with_unit_tests = false.
+            write(
+                sub_repo,
+                "secpkg/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/rust:defs.bzl", "rustc_library")\n'
+                    "rustc_library(\n"
+                    '    name = "secpkg",\n'
+                    '    edition = "2018",\n'
+                    "    disable_clippy = True,\n"
+                    "    with_unit_tests = True,\n"
+                    '    srcs = ["src/lib.rs"],\n'
+                    ")\n"
+                ),
+            )
+            # Migrate hostpkg with a host test wrapper; outer vendor/BUILD.gn
+            # asserts is_host so speculative_host_unit_test must NOT fire.
+            write(
+                sub_repo,
+                "hostpkg/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "wrap_host_rust_test")\n'
+                    "rustc_library(\n"
+                    '    name = "hostpkg",\n'
+                    '    edition = "2021",\n'
+                    "    with_unit_tests = True,\n"
+                    '    srcs = ["src/lib.rs"],\n'
+                    ")\n"
+                    "wrap_host_rust_test(\n"
+                    '    name = "hostpkg_test_host",\n'
+                    '    crate = ":hostpkg_test",\n'
+                    ")\n"
+                ),
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            sec_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/secpkg",
+                PLANTER_TARGET_DIRS="vendor/acme/secpkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+
+            # 1. lint_config_parity.sh reads outer secondary BUILD.gn from outer HEAD.
+            lcp_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "lint_config_parity.sh")],
+                    env=sec_env,
+                    text=True,
+                )
+            )
+            self.assertFalse(
+                any(
+                    f["category"] == "unrequested_disable_clippy"
+                    for f in lcp_out
+                ),
+                lcp_out,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "rust_edition_downgrade"
+                    and f["file"] == "vendor/acme/secpkg/BUILD.bazel"
+                    for f in lcp_out
+                ),
+                lcp_out,
+            )
+
+            # 2. speculative_unit_test.sh reads outer secondary BUILD.gn and
+            # outer ancestor vendor/BUILD.gn from outer HEAD.
+            sut_sec_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "speculative_unit_test.sh"),
+                    ],
+                    env=sec_env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "speculative_empty_unit_test"
+                    and "with_unit_tests = false" in f.get("message", "")
+                    for f in sut_sec_out
+                ),
+                sut_sec_out,
+            )
+
+            host_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/hostpkg",
+                PLANTER_TARGET_DIRS="vendor/acme/hostpkg",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            sut_host_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "speculative_unit_test.sh"),
+                    ],
+                    env=host_env,
+                    text=True,
+                )
+            )
+            self.assertFalse(
+                any(
+                    f["category"] == "speculative_host_unit_test"
+                    for f in sut_host_out
+                ),
+                sut_host_out,
+            )
+
+            # 3. cutover_consistency.sh with CLI present:
+            # (a) nested repo touching BUILD.bazel emits cutover_info_not_compared.
+            cut_nested_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "cutover_consistency.sh"),
+                    ],
+                    env=sec_env,
+                    text=True,
+                )
+            )
+            self.assertEqual(len(cut_nested_out), 1, cut_nested_out)
+            self.assertEqual(
+                cut_nested_out[0]["category"], "cutover_info_not_compared"
+            )
+            self.assertEqual(cut_nested_out[0]["severity"], "INFO")
+            self.assertIn("vendor/acme", cut_nested_out[0]["message"])
+
+            # (b) nested repo with no BUILD.bazel in PLANTER_CHANGED_FILES stays silent.
+            cut_nobzl_env = dict(
+                sec_env, PLANTER_CHANGED_FILES="secpkg/src/lib.rs\n"
+            )
+            cut_nobzl_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "cutover_consistency.sh"),
+                    ],
+                    env=cut_nobzl_env,
+                    text=True,
+                )
+            )
+            self.assertEqual(cut_nobzl_out, [])
+
+            # (c) root repo normalizes PLANTER_CHANGED_FILES before invoking CLI.
+            cut_root_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="src/rootpkg",
+                PLANTER_TARGET_DIRS="src/rootpkg",
+                PLANTER_CHANGE_BASE=root_base,
+                PLANTER_CHANGED_FILES="./src/rootpkg/BUILD.bazel\n\n/src/rootpkg/BUILD.gn\n",
+            )
+            cut_root_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "cutover_consistency.sh"),
+                    ],
+                    env=cut_root_env,
+                    text=True,
+                )
+            )
+            self.assertEqual(
+                cut_root_out,
+                [
+                    {
+                        "source": "stub_cli",
+                        "paths": [
+                            "src/rootpkg/BUILD.bazel",
+                            "src/rootpkg/BUILD.gn",
+                        ],
+                    }
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

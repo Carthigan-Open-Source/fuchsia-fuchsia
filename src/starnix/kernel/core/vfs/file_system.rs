@@ -6,13 +6,13 @@ use crate::device::kobject::Device;
 use crate::security;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::dir_entry::DirEntryChildKey;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_node_cache::FsNodeCache;
 use crate::vfs::{
     DirEntry, DirEntryHandle, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
     FsString, RenameContext,
 };
 use flyweights::FlyByteStr;
+use fs_args::MountParams;
 use linked_hash_map::LinkedHashMap;
 use ref_cast::RefCast;
 use smallvec::SmallVec;
@@ -142,6 +142,24 @@ pub enum FsLockDepType {
     Normal,
     Recursive,
     Fuse,
+}
+
+/// Policy for how inode `ctime` and `mtime` timestamps are maintained for a [`FileSystem`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampPolicy {
+    /// Starnix VFS updates `ctime` and `mtime` locally in [`FsNodeInfo`] on writes, truncates,
+    /// directory mutations, and attribute changes.
+    #[default]
+    VfsManaged,
+    /// Starnix VFS skips local `ctime` and `mtime` updates on file writes (`write`, `write_at`,
+    /// `splice_write`, `async_write`), while keeping local updates on attribute changes, metadata
+    /// `ctime` updates, truncates (`truncate`, `O_TRUNC`), `fallocate`, and directory mutations.
+    /// Intended for virtual filesystems (such as `tracefs`) whose writable files do not advance
+    /// `mtime`/`ctime` on write.
+    SkipWriteUpdates,
+    /// Backing filesystem manages inode timestamps itself and refreshes [`FsNodeInfo`] via
+    /// [`FsNodeOps::fetch_and_refresh_info`], so Starnix skips local `ctime`/`mtime` updates.
+    FilesystemManaged,
 }
 
 /// A file system that can be mounted in a namespace.
@@ -687,8 +705,8 @@ impl FileSystem {
         Ok(result)
     }
 
-    pub fn manages_timestamps(&self) -> bool {
-        self.ops.manages_timestamps()
+    pub fn timestamp_policy(&self) -> TimestampPolicy {
+        self.ops.timestamp_policy()
     }
 
     /// Returns the crypt service associated with this filesystem, if any. The crypt service
@@ -977,16 +995,21 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Called when the filesystem is unmounted.
     fn unmount(&self) {}
 
-    /// Indicates if the filesystem can manage the timestamps (i.e. ctime and mtime).
+    /// Indicates how inode timestamps (`ctime` and `mtime`) are managed for this filesystem.
     ///
-    /// Starnix updates the timestamps in FsNode's `info` directly. However, if the filesystem can
-    /// manage the timestamps, then Starnix does not need to do so. `info` will be refreshed with
-    /// the timestamps from the filesystem by calling `fetch_and_refresh_info(..)` on the FsNode.
+    /// By default ([`TimestampPolicy::VfsManaged`]), Starnix updates timestamps in `FsNode`'s
+    /// `info` directly. Returning [`TimestampPolicy::SkipWriteUpdates`] skips local
+    /// `ctime`/`mtime` updates only on file writes (`write`, `write_at`, `splice_write`,
+    /// `async_write`) while keeping local updates for attribute and metadata `ctime` changes,
+    /// truncates (`truncate`, `O_TRUNC`), `fallocate`, and directory mutations. Returning
+    /// [`TimestampPolicy::FilesystemManaged`] disables local `ctime`/`mtime` updates because the
+    /// backing filesystem maintains timestamps itself and refreshes `info` via
+    /// [`FsNodeOps::fetch_and_refresh_info`].
     ///
     /// The return value must be constant for the lifetime of the filesystem, because `FsNode`
     /// caches it when the node is created.
-    fn manages_timestamps(&self) -> bool {
-        false
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::VfsManaged
     }
 
     /// Returns the crypt service associated with this filesystem, if any.

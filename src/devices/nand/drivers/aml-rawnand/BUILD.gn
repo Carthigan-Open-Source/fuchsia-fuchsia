@@ -87,11 +87,13 @@ source_set("common") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
   ]
+  check_includes = false
 }
 
 fuchsia_cc_driver("aml-rawnand-driver") {

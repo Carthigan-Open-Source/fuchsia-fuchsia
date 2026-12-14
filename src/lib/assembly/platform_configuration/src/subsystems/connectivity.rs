@@ -204,7 +204,7 @@ impl DefineSubsystemConfiguration<PlatformConnectivityConfig> for ConnectivitySu
                 "fuchsia.netstack3.TcpGsoEnabled",
                 Config::new(
                     ConfigValueType::Bool,
-                    // TODO(https://fxbug.dev/565891068): Enable on user builds
+                    // TODO(https://fxbug.dev/596163487): Enable on user builds
                     // too and remove this flag.
                     matches!(context.build_type, BuildType::Eng | BuildType::UserDebug).into(),
                 ),

@@ -104,8 +104,10 @@ fuchsia_cc_driver("astro-driver") {
     "//src/lib/ddk:ddk-metadata-headers",
 
     # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete the below
+    "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
     "//src/lib/ddk:ddk-deprecated-binding-headers",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zircon-internal",

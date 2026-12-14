@@ -13,7 +13,6 @@ use crate::time::{Timeline, TimerWakeup};
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
 use crate::vfs::eventfd::{EventFdType, new_eventfd};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::pidfd::new_pidfd;
 use crate::vfs::pipe::{PipeFileObject, new_pipe};
 use crate::vfs::timer::TimerFile;
@@ -24,6 +23,7 @@ use crate::vfs::{
     SeekTarget, StatxFlags, SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind,
     ValueOrSize, WhatToMount, XattrOp, checked_add_offset_and_length, new_memfd, splice,
 };
+use fs_args::MountParams;
 use fuchsia_rcu::RcuReadScope;
 use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
@@ -745,7 +745,10 @@ pub fn sys_openat2(
     let flags: u32 = how.flags.try_into().map_err(|_| errno!(EINVAL))?;
 
     // `mode` can be specified only with `O_CREAT` or `O_TMPFILE`.
-    let allowed_mode_flags = if (flags & (O_CREAT | O_TMPFILE)) > 0 { 0o7777 } else { 0 };
+    // `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`), so require all of its bits;
+    // plain `O_DIRECTORY` or bare `__O_TMPFILE` must not permit a non-zero `mode`.
+    let allowed_mode_flags =
+        if (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE { 0o7777 } else { 0 };
     if (how.mode & !allowed_mode_flags) != 0 {
         return error!(EINVAL);
     }

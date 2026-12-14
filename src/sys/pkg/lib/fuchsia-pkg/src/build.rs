@@ -310,9 +310,9 @@ mod test_build_with_file_system {
     use super::*;
     use crate::MetaPackage;
     use crate::test::*;
-    use assert_matches::assert_matches;
     use proptest::prelude::*;
     use rand::SeedableRng as _;
+    use std::assert_matches;
     use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use tempfile::TempDir;

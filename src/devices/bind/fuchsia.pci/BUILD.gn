@@ -35,7 +35,6 @@ bind_library("fuchsia.pci") {
     ":*",
     "//examples/drivers/bind/bindlib_codegen:*",
     "//sdk:*",
-    "//sdk/lib/driver/devicetree/visitors/drivers/pci/pci-child-visitor:*",
     "//src/connectivity/*",
     "//src/devices/*",
     "//src/graphics/*",

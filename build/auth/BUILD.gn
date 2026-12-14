@@ -101,6 +101,7 @@ if (is_host) {
     deps = [
       ":gcloud",
       ":loas",
+      "//build/scripts:luci",
     ]
     enable_mypy = false
   }

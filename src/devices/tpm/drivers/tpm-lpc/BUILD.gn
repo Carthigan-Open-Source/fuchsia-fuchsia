@@ -79,6 +79,7 @@ fuchsia_cc_driver("fuchsia_driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("tpm-lpc-driver") {
@@ -122,6 +123,7 @@ cc_test_executable("tpm-lpc-unit-tests") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("tpm-lpc-tests") {

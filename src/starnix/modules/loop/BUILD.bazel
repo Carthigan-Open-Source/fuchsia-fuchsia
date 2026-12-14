@@ -31,6 +31,7 @@ rustc_library(
     visibility = ["//src/starnix/modules:__subpackages__"],
     deps = [
         "//sdk/rust/zx",
+        "//src/lib/fuchsia-rcu",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/starnix_ext",
         "//src/starnix/lib/starnix_logging",

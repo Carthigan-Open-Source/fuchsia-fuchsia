@@ -7,11 +7,11 @@
 use ext4_lib::parser::{Parser as ExtParser, XattrMap as ExtXattrMap};
 use ext4_lib::readers::VmoReader;
 use ext4_lib::structs::{EntryType, INode, ROOT_INODE_NUM};
+use fs_args::MountParams;
 use once_cell::sync::OnceCell;
 use starnix_core::mm::ProtectionFlags;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::CurrentTask;
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::pipe::Pipe;
 use starnix_core::vfs::{
     CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink, FileObject,

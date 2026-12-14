@@ -65,9 +65,7 @@ void StackSampler::WatchProcess(std::span<const zx_koid_t> job_path, const Proce
 void StackSampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid,
                              zx::thread t) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (!contexts_.contains(pid)) {
-    ScheduleCacheModules(job_path, pid);
-  }
+  ScheduleCacheModules(job_path, pid);
   std::string thread_name = profiler::GetThreadName(t);
   zx::result res = targets_.AddThread(
       job_path, pid,

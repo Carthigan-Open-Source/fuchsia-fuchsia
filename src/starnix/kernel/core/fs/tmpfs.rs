@@ -9,7 +9,7 @@ use crate::vfs::pipe::Pipe;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
     FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode, MemoryXattrStorage,
-    RenameContext, SymlinkNode, XattrStorage as _, fs_args, fs_node_impl_not_dir,
+    PosixAclCachePolicy, RenameContext, SymlinkNode, XattrStorage as _, fs_node_impl_not_dir,
     fs_node_impl_xattr_delegate,
 };
 use starnix_logging::{log_warn, track_stub};
@@ -88,6 +88,10 @@ impl FileSystemOps for Arc<TmpFs> {
 
     fn has_casefold_support(&self) -> bool {
         self.casefold
+    }
+
+    fn supports_posix_acl(&self) -> bool {
+        self.name != "ramfs"
     }
 
     fn rename(
@@ -245,7 +249,7 @@ impl TmpFs {
 
     fn new_fs_with_options_name_and_cred(
         kernel: &Kernel,
-        options: FileSystemOptions,
+        mut options: FileSystemOptions,
         name: &'static FsStr,
         default_cred: FsCred,
     ) -> Result<FileSystemHandle, Errno> {
@@ -271,6 +275,18 @@ impl TmpFs {
             Some(_) => return error!(EINVAL),
             None => false,
         };
+        if name != "ramfs" {
+            // Linux `tmpfs(5)` enables POSIX ACLs unconditionally when `CONFIG_TMPFS_POSIX_ACL`
+            // is enabled and rejects `-o acl` / `-o noacl` with `EINVAL`.
+            if mount_options.remove(b"acl").is_some() || mount_options.remove(b"noacl").is_some() {
+                return error!(EINVAL);
+            }
+        } else {
+            // `ramfs` ignores unknown mount options and does not expose `,acl`/`,noacl` in
+            // `/proc/mounts`.
+            options.params.remove(b"acl");
+            options.params.remove(b"noacl");
+        }
         let size = mount_options.remove(b"size");
         if let Some(ref size) = size {
             validate_size_option(size.as_ref())?;
@@ -362,6 +378,10 @@ fn create_child_node(
 
 impl FsNodeOps for TmpFsDirectory {
     fs_node_impl_xattr_delegate!(self, self.xattrs);
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        PosixAclCachePolicy::InMemory
+    }
 
     fn create_file_ops(
         &self,
@@ -486,6 +506,10 @@ impl FsNodeOps for TmpFsSpecialNode {
     fs_node_impl_not_dir!();
     fs_node_impl_xattr_delegate!(self, self.xattrs);
 
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        PosixAclCachePolicy::InMemory
+    }
+
     fn create_file_ops(
         &self,
         node: &FsNode,
@@ -503,9 +527,14 @@ mod test {
     use crate::mm::{MlockShadowProcess, ProtectionFlags};
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::fs_args::MountParams;
-    use crate::vfs::{DirectoryMode, FdNumber, LookupContext, Namespace, UnlinkKind};
+    use crate::vfs::{
+        DirectoryMode, FdNumber, LookupContext, Namespace, PosixAcl, PosixAclEntry, PosixAclTag,
+        UnlinkKind, ValueOrSize, XattrOp,
+    };
+    use fs_args::MountParams;
+    use linux_uapi::XATTR_NAME_POSIX_ACL_ACCESS;
     use starnix_uapi::errno;
+    use starnix_uapi::file_mode::Access;
     use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::vfs::ResolveFlags;
     use zerocopy::IntoBytes;
@@ -515,6 +544,7 @@ mod test {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let fs = TmpFs::new_fs(&kernel);
+            assert!(fs.supports_posix_acl());
             let root = fs.root();
             let usr = root.create_dir(&current_task, "usr".into()).unwrap();
             let _etc = root.create_dir(&current_task, "etc".into()).unwrap();
@@ -970,6 +1000,175 @@ mod test {
                     Err(err) => err,
                 };
                 assert_eq!(err, errno!(EINVAL), "expected EINVAL for {invalid}");
+            }
+        })
+        .await;
+    }
+
+    fn sample_posix_acl_bytes() -> Vec<u8> {
+        PosixAcl::new(vec![
+            PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ | Access::WRITE },
+            PosixAclEntry { tag: PosixAclTag::User(2000), perm: Access::READ },
+            PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::READ },
+            PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ },
+            PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+        ])
+        .expect("valid sample ACL")
+        .to_xattr()
+    }
+
+    #[::fuchsia::test]
+    async fn test_posix_acl_mount_options() {
+        spawn_kernel_and_run(async |current_task| {
+            let acl_name: &FsStr = XATTR_NAME_POSIX_ACL_ACCESS.to_bytes().into();
+            let acl_bytes = sample_posix_acl_bytes();
+
+            // Default `tmpfs` mount enables POSIX ACLs unconditionally.
+            let fs = tmp_fs(
+                current_task,
+                FileSystemOptions {
+                    source: Default::default(),
+                    flags: FileSystemFlags::empty().into(),
+                    params: MountParams::parse(b"".into()).expect("parse empty mount option"),
+                },
+            )
+            .expect("tmp_fs should accept default mount options");
+            assert!(fs.supports_posix_acl());
+            let ns = Namespace::new(fs);
+            let file = ns
+                .root()
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create file");
+            file.entry
+                .node
+                .set_xattr(current_task, &file.mount, acl_name, &acl_bytes, XattrOp::Set)
+                .expect("set access ACL");
+            let got = file
+                .entry
+                .node
+                .get_xattr(current_task, &file.mount, acl_name, acl_bytes.len())
+                .expect("get access ACL");
+            assert_eq!(got, ValueOrSize::Value(acl_bytes.clone().into_boxed_slice()));
+
+            // Matching Linux `tmpfs(5)`, `acl` and `noacl` mount options are rejected with EINVAL.
+            for invalid in [
+                "acl",
+                "noacl",
+                "acl=1",
+                "noacl=1",
+                "acl,noacl",
+                "noacl,acl",
+                "acl=1,acl",
+                "acl=1,noacl",
+                "acl,noacl=1",
+            ] {
+                let err = match tmp_fs(
+                    current_task,
+                    FileSystemOptions {
+                        source: Default::default(),
+                        flags: FileSystemFlags::empty().into(),
+                        params: MountParams::parse(invalid.into()).expect("parse invalid option"),
+                    },
+                ) {
+                    Ok(_) => panic!("expected EINVAL for {invalid}"),
+                    Err(err) => err,
+                };
+                assert_eq!(err, errno!(EINVAL), "expected EINVAL for {invalid}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ramfs_disables_posix_acl() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let acl_name: &FsStr = XATTR_NAME_POSIX_ACL_ACCESS.to_bytes().into();
+            let acl_bytes = sample_posix_acl_bytes();
+
+            let ramfs = TmpFs::new_fs_with_name(&kernel, "ramfs".into());
+            assert!(!ramfs.supports_posix_acl());
+            let ns = Namespace::new(ramfs);
+            let file = ns
+                .root()
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create file on ramfs");
+            assert_eq!(
+                file.entry.node.set_xattr(
+                    current_task,
+                    &file.mount,
+                    acl_name,
+                    &acl_bytes,
+                    XattrOp::Set,
+                ),
+                error!(ENOTSUP)
+            );
+            assert_eq!(
+                file.entry.node.get_xattr(current_task, &file.mount, acl_name, acl_bytes.len()),
+                error!(ENOTSUP)
+            );
+
+            // `ramfs` ignores unknown `acl`/`noacl` options without failing, keeps POSIX ACLs
+            // disabled, and does not report `,acl`/`,noacl` in `/proc/mounts`.
+            for opt in ["acl", "noacl", "acl=1", "noacl=1", "acl,noacl"] {
+                let ramfs_with_opt = TmpFs::new_fs_with_options_and_name(
+                    &kernel,
+                    FileSystemOptions {
+                        source: Default::default(),
+                        flags: FileSystemFlags::empty().into(),
+                        params: MountParams::parse(opt.into()).expect("parse ramfs option"),
+                    },
+                    "ramfs".into(),
+                )
+                .unwrap_or_else(|err| panic!("ramfs should ignore {opt:?}, got {err:?}"));
+                assert!(!ramfs_with_opt.supports_posix_acl(), "opt={opt:?}");
+                assert_eq!(
+                    ramfs_with_opt.show_options().expect("show_options"),
+                    "",
+                    "ramfs must not expose {opt:?} in mount options"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_devtmpfs_supports_posix_acl_on_dir_and_special_node() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let acl_name: &FsStr = XATTR_NAME_POSIX_ACL_ACCESS.to_bytes().into();
+            let acl_bytes = sample_posix_acl_bytes();
+
+            let devtmpfs = TmpFs::new_fs_with_name(&kernel, "devtmpfs".into());
+            assert!(devtmpfs.supports_posix_acl());
+            let ns = Namespace::new(devtmpfs);
+
+            let dir = ns
+                .root()
+                .create_node(current_task, "subdir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create devtmpfs dir");
+            let special = ns
+                .root()
+                .create_node(
+                    current_task,
+                    "null_dev".into(),
+                    mode!(IFCHR, 0o600),
+                    DeviceId::new(1, 3),
+                )
+                .expect("create devtmpfs special node");
+
+            for node in [&dir, &special] {
+                node.entry
+                    .node
+                    .set_xattr(current_task, &node.mount, acl_name, &acl_bytes, XattrOp::Set)
+                    .expect("set access ACL on devtmpfs node");
+                let got = node
+                    .entry
+                    .node
+                    .get_xattr(current_task, &node.mount, acl_name, acl_bytes.len())
+                    .expect("get access ACL on devtmpfs node");
+                assert_eq!(got, ValueOrSize::Value(acl_bytes.clone().into_boxed_slice()));
+                assert_eq!(node.entry.node.info().mode.bits() & 0o777, 0o640);
             }
         })
         .await;

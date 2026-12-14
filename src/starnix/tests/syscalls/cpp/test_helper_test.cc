@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <cstring>
 #include <optional>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -32,9 +34,11 @@
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/posix_acl_xattr.h>
 
 #include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/posix_acl_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 
 namespace {
@@ -884,6 +888,480 @@ TEST(TestHelperTest, WaitForCtimeTickRetriesOnEintr) {
     disarm_timer.call();
   });
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(TestHelperTest, ScopedUmaskRestoresPreviousMask) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    umask(0022);
+    {
+      test_helper::ScopedUmask outer(0077);
+      EXPECT_EQ(outer.prev(), mode_t{0022});
+      {
+        test_helper::ScopedUmask inner(0007);
+        EXPECT_EQ(inner.prev(), mode_t{0077});
+        EXPECT_EQ(umask(0007), mode_t{0007});
+      }
+      EXPECT_EQ(umask(0077), mode_t{0077});
+    }
+    EXPECT_EQ(umask(0022), mode_t{0022});
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUserWithGroups) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, and multi-UID mapping.";
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    ASSERT_TRUE(
+        test_helper::SwitchToUnprivilegedUser(2000, 2001, /*keep_caps=*/false, {3000, 3001}));
+    EXPECT_TRUE(test_helper::CheckResUid(2000u, 2000u, 2000u));
+    EXPECT_TRUE(test_helper::CheckResGid(2001u, 2001u, 2001u));
+    int ngroups = getgroups(0, nullptr);
+    ASSERT_EQ(ngroups, 2);
+    std::vector<gid_t> groups(static_cast<size_t>(ngroups));
+    ASSERT_EQ(getgroups(ngroups, groups.data()), 2);
+    EXPECT_THAT(groups, ::testing::UnorderedElementsAre(3000u, 3001u));
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+  });
+
+  fork_helper.RunInForkedProcess([] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(2000, 2001, /*keep_caps=*/true, {4000}));
+    EXPECT_TRUE(test_helper::CheckResUid(2000u, 2000u, 2000u));
+    EXPECT_TRUE(test_helper::CheckResGid(2001u, 2001u, 2001u));
+    int ngroups = getgroups(0, nullptr);
+    ASSERT_EQ(ngroups, 1);
+    gid_t group = 0;
+    ASSERT_EQ(getgroups(1, &group), 1);
+    EXPECT_EQ(group, 4000u);
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+  });
+  fork_helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SETGID);
+    EXPECT_FALSE(
+        test_helper::SwitchToUnprivilegedUser(getuid(), getgid(), /*keep_caps=*/false, {3000}));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST(CapabilitiesHelperTest, KeepOnlyCapability) {
+  if (!test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH) ||
+      !test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE)) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must have CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE.";
+    GTEST_SKIP() << "Requires CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE.";
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    test_helper::SetCapabilityInheritable(CAP_DAC_OVERRIDE);
+    test_helper::SetCapabilityInheritable(CAP_DAC_READ_SEARCH);
+    test_helper::UnsetCapabilityEffective(CAP_DAC_READ_SEARCH);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH));
+    ASSERT_TRUE(test_helper::HasCapabilityInheritable(CAP_DAC_READ_SEARCH));
+
+    ASSERT_NO_FATAL_FAILURE(test_helper::KeepOnlyCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH));
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_DAC_READ_SEARCH));
+    EXPECT_FALSE(test_helper::HasCapabilityInheritable(CAP_DAC_READ_SEARCH));
+
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE));
+    EXPECT_FALSE(test_helper::HasCapabilityInheritable(CAP_DAC_OVERRIDE));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST(CapabilitiesHelperTest, UidMapCoversRangeAndCanSwitchUids) {
+  // Single-UID `unshare -Ur` map covers only [0, 0].
+  EXPECT_TRUE(test_helper::UidMapCoversRange("         0       1000          1\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("         0       1000          1\n", 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("         0       1000          1\n", 65535));
+
+  // Standard 65536-ID rootless container split across two lines covers [0, 65535], not 65536+.
+  constexpr char kRootless64k[] =
+      "         0       1000          1\n"
+      "         1     100000      65535\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 0));
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 1));
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 65535));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kRootless64k, 65536));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kRootless64k, 1010200));
+
+  // Unsorted and overlapping extents still merge contiguously from 0.
+  constexpr char kUnsortedOverlapping[] =
+      "       500     200500        600\n"
+      "         0       1000        510\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kUnsortedOverlapping, 1099));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kUnsortedOverlapping, 1100));
+
+  // Disjoint map with a gap covers only [0, 0], NOT [0, 1010200].
+  constexpr char kDisjoint[] =
+      "         0       1000          1\n"
+      "   1010000     200000       1000\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kDisjoint, 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kDisjoint, 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kDisjoint, 1010200));
+
+  // Empty, malformed, negative, zero-length, trailing-token, non-zero-start, or partially
+  // corrupted maps are rejected.
+  EXPECT_FALSE(test_helper::UidMapCoversRange("", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("invalid line\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 -1\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("-1 1000 10\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 0\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("1 1000 65535\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("1 1000 65535\n", 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 65536 extra\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 65536\ninvalid\n", 0));
+
+  // Dropping capabilities makes CanSwitchUids() return false even when uid_map allows switching;
+  // dropping CAP_SETUID or CAP_SETGID individually also disables CanSwitchUids(), whereas dropping
+  // CAP_CHOWN alone does not.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+    EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    EXPECT_FALSE(test_helper::CanSwitchUids(65535));
+  });
+  if (test_helper::CanSwitchUids(0)) {
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_CHOWN);
+      EXPECT_TRUE(test_helper::CanSwitchUids(0));
+    });
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_SETUID);
+      EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    });
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_SETGID);
+      EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    });
+  }
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST(PosixAclHelperTest, EncodeAndDecodeRoundTripAndErrors) {
+  using ::posix_acl_helper::AclEntry;
+  using ::posix_acl_helper::DecodeAcl;
+  using ::posix_acl_helper::EncodeAcl;
+  using ::posix_acl_helper::Group;
+  using ::posix_acl_helper::GroupObj;
+  using ::posix_acl_helper::kAclXattrVersion;
+  using ::posix_acl_helper::kPermNone;
+  using ::posix_acl_helper::kPermRead;
+  using ::posix_acl_helper::kPermRW;
+  using ::posix_acl_helper::kPermRWX;
+  using ::posix_acl_helper::kPermRX;
+  using ::posix_acl_helper::Mask;
+  using ::posix_acl_helper::Other;
+  using ::posix_acl_helper::User;
+  using ::posix_acl_helper::UserObj;
+
+  constexpr AclEntry kConstexprEntries[] = {
+      UserObj(kPermRWX),    User(2000, kPermRX), GroupObj(kPermRead),
+      Group(3000, kPermRW), Mask(kPermRWX),      Other(kPermNone),
+  };
+  const std::vector<AclEntry> entries(std::begin(kConstexprEntries), std::end(kConstexprEntries));
+  std::vector<uint8_t> encoded = EncodeAcl(entries);
+  ASSERT_EQ(encoded.size(),
+            sizeof(posix_acl_xattr_header) + (entries.size() * sizeof(posix_acl_xattr_entry)));
+  EXPECT_THAT(DecodeAcl(encoded), SyscallResultIsOk(entries));
+
+  // Header-only v2 payload matches explicit little-endian wire bytes and decodes to empty.
+  const std::vector<uint8_t> kExpectedEmptyWire = {0x02, 0x00, 0x00, 0x00};
+  std::vector<uint8_t> empty_v2 = EncodeAcl({});
+  ASSERT_EQ(empty_v2.size(), sizeof(posix_acl_xattr_header));
+  EXPECT_EQ(empty_v2, kExpectedEmptyWire);
+  EXPECT_THAT(DecodeAcl(kExpectedEmptyWire), SyscallResultIsOk(std::vector<AclEntry>{}));
+
+  // Single named-user entry matches exact 12-byte little-endian header + entry wire layout.
+  const std::vector<uint8_t> kExpectedSingleEntryWire = {
+      0x02, 0x00, 0x00, 0x00,  // a_version = 2
+      0x02, 0x00,              // e_tag = ACL_USER (0x0002)
+      0x05, 0x00,              // e_perm = ACL_READ | ACL_EXECUTE (0x0005)
+      0x78, 0x56, 0x34, 0x12,  // e_id = 0x12345678
+  };
+  const std::vector<AclEntry> single_entry = {User(0x12345678, kPermRX)};
+  EXPECT_EQ(EncodeAcl(single_entry), kExpectedSingleEntryWire);
+  EXPECT_THAT(DecodeAcl(kExpectedSingleEntryWire), SyscallResultIsOk(single_entry));
+
+  // Unsupported version fails with EOPNOTSUPP.
+  std::vector<uint8_t> wrong_version = EncodeAcl(entries, kAclXattrVersion + 1);
+  EXPECT_THAT(DecodeAcl(wrong_version), SyscallResultIsErrno(EOPNOTSUPP));
+
+  // Truncated header and non-multiple-of-entry trailing bytes fail with EINVAL.
+  EXPECT_THAT(DecodeAcl({}), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(DecodeAcl({2, 0, 0}), SyscallResultIsErrno(EINVAL));
+  encoded.push_back(0);
+  EXPECT_THAT(DecodeAcl(encoded), SyscallResultIsErrno(EINVAL));
+
+  // Verify `operator<<` omits `kUndefinedId`, formats defined IDs, avoids doubled `0x` with
+  // `std::showbase`, and preserves caller stream format flags (`std::oct`, `std::hex`).
+  {
+    std::ostringstream oss;
+    oss << std::oct << UserObj(kPermRWX) << ' ' << 10;
+    EXPECT_EQ(oss.str(), "AclEntry{tag=0x1, perm=7} 12");
+  }
+  {
+    std::ostringstream oss;
+    oss << std::hex << std::showbase << User(2000, kPermRX) << ' ' << 26;
+    EXPECT_EQ(oss.str(), "AclEntry{tag=0x2, perm=5, id=2000} 0x1a");
+  }
+}
+
+TEST(TestHelperTest, ParseXattrListValidAndInvalid) {
+  using ::test_helper::ParseXattrList;
+
+  EXPECT_THAT(ParseXattrList(""), SyscallResultIsOk(std::vector<std::string>{}));
+  EXPECT_THAT(ParseXattrList(std::string_view("user.a\0", 7)),
+              SyscallResultIsOk(std::vector<std::string>{"user.a"}));
+  EXPECT_THAT(ParseXattrList(std::string_view("user.a\0user.b\0", 14)),
+              SyscallResultIsOk(std::vector<std::string>{"user.a", "user.b"}));
+
+  // Unterminated entries fail with EINVAL.
+  EXPECT_THAT(ParseXattrList("user.a"), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ParseXattrList(std::string_view("user.a\0user.b", 13)), SyscallResultIsErrno(EINVAL));
+
+  // Stray, leading, consecutive, or trailing empty NUL entries fail with EINVAL.
+  EXPECT_THAT(ParseXattrList(std::string_view("\0", 1)), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ParseXattrList(std::string_view("\0user.a\0", 8)), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ParseXattrList(std::string_view("user.a\0\0user.b\0", 15)),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ParseXattrList(std::string_view("user.a\0\0", 8)), SyscallResultIsErrno(EINVAL));
+}
+
+TEST(TestHelperTest, ReadXattrBufferBranches) {
+  using ::test_helper::ReadXattrBuffer;
+
+  // Initial size probe failure propagates errno without making a second call.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      EXPECT_EQ(data, nullptr);
+      EXPECT_EQ(len, 0u);
+      errno = ENODATA;
+      return -1;
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_THAT(res, SyscallResultIsErrno(ENODATA));
+  }
+
+  // Initial zero size returns an empty vector without making a second call.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      EXPECT_EQ(data, nullptr);
+      EXPECT_EQ(len, 0u);
+      return 0;
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_THAT(res, SyscallResultIsOk(std::vector<char>{}));
+  }
+
+  // Second call failure propagates errno.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      if (calls == 1) {
+        return 4;
+      }
+      EXPECT_NE(data, nullptr);
+      EXPECT_EQ(len, 4u);
+      errno = EIO;
+      return -1;
+    });
+    EXPECT_EQ(calls, 2);
+    EXPECT_THAT(res, SyscallResultIsErrno(EIO));
+  }
+
+  // Second call returning more bytes than allocated returns ERANGE.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      return calls == 1 ? 4 : 5;
+    });
+    EXPECT_EQ(calls, 2);
+    EXPECT_THAT(res, SyscallResultIsErrno(ERANGE));
+  }
+
+  // Second call returning fewer bytes than allocated shrinks the returned vector.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      if (calls == 1) {
+        return 4;
+      }
+      EXPECT_EQ(len, 4u);
+      data[0] = 'a';
+      data[1] = 'b';
+      return 2;
+    });
+    EXPECT_EQ(calls, 2);
+    EXPECT_THAT(res, SyscallResultIsOk(std::vector<char>{'a', 'b'}));
+  }
+
+  // Second call filling the exact buffer size returns the complete payload.
+  {
+    int calls = 0;
+    auto res = ReadXattrBuffer<char>([&](char* data, size_t len) -> ssize_t {
+      ++calls;
+      if (calls == 1) {
+        return 3;
+      }
+      EXPECT_EQ(len, 3u);
+      data[0] = 'x';
+      data[1] = 'y';
+      data[2] = 'z';
+      return 3;
+    });
+    EXPECT_EQ(calls, 2);
+    EXPECT_THAT(res, SyscallResultIsOk(std::vector<char>{'x', 'y', 'z'}));
+  }
+}
+
+TEST(TestHelperTest, ListXattrsRoundTripAndErrors) {
+  using ::test_helper::FListXattrs;
+  using ::test_helper::ListXattrs;
+  using ::test_helper::LListXattrs;
+
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd);
+
+  constexpr char kFirstXattr[] = "user.test_helper_list_xattrs_first";
+  constexpr char kSecondXattr[] = "user.test_helper_list_xattrs_second";
+
+  // Path and fd error propagation independent of filesystem xattr support.
+  EXPECT_THAT(ListXattrs(temp_fd.name() + ".missing"), SyscallResultIsErrno(ENOENT));
+  EXPECT_THAT(LListXattrs(temp_fd.name() + ".missing"), SyscallResultIsErrno(ENOENT));
+  EXPECT_THAT(FListXattrs(-1), SyscallResultIsErrno(EBADF));
+
+  // Initial listxattr / flistxattr on a fresh file (no user.* xattrs yet).
+  auto initial_names = ListXattrs(temp_fd.name());
+  if (initial_names.is_error() && initial_names.error_value() == EOPNOTSUPP) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Starnix tmpfs must support xattrs.";
+    GTEST_SKIP() << "Host filesystem does not support xattrs.";
+  }
+  ASSERT_THAT(initial_names, SyscallResultIsOk());
+  EXPECT_THAT(initial_names.value(), ::testing::Not(::testing::Contains(kFirstXattr)));
+  auto initial_fnames = FListXattrs(temp_fd.fd());
+  ASSERT_THAT(initial_fnames, SyscallResultIsOk());
+  EXPECT_EQ(initial_fnames.value(), initial_names.value());
+
+  int set_res = setxattr(temp_fd.name().c_str(), kFirstXattr, "a", 1, 0);
+  if (set_res == -1 && errno == EOPNOTSUPP) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Starnix tmpfs must support user.* xattrs.";
+    GTEST_SKIP() << "Host filesystem does not support user.* xattrs.";
+  }
+  ASSERT_THAT(set_res, SyscallSucceeds());
+  ASSERT_THAT(setxattr(temp_fd.name().c_str(), kSecondXattr, "b", 1, 0), SyscallSucceeds());
+
+  EXPECT_THAT(ListXattrs(temp_fd.name()),
+              SyscallResultIsOk(::testing::IsSupersetOf({kFirstXattr, kSecondXattr})));
+  EXPECT_THAT(LListXattrs(temp_fd.name()),
+              SyscallResultIsOk(::testing::IsSupersetOf({kFirstXattr, kSecondXattr})));
+  EXPECT_THAT(FListXattrs(temp_fd.fd()),
+              SyscallResultIsOk(::testing::IsSupersetOf({kFirstXattr, kSecondXattr})));
+
+  // LListXattrs inspects the symlink itself without following to the target's user.* xattrs.
+  test_helper::ScopedTempSymlink sym(temp_fd.name().c_str());
+  ASSERT_TRUE(sym);
+  EXPECT_THAT(ListXattrs(sym.path()),
+              SyscallResultIsOk(::testing::IsSupersetOf({kFirstXattr, kSecondXattr})));
+  auto sym_xattrs = LListXattrs(sym.path());
+  ASSERT_THAT(sym_xattrs, SyscallResultIsOk());
+  EXPECT_THAT(sym_xattrs.value(), ::testing::Not(::testing::Contains(kFirstXattr)));
+  EXPECT_THAT(sym_xattrs.value(), ::testing::Not(::testing::Contains(kSecondXattr)));
+}
+
+TEST(PosixAclHelperTest, XattrWrappersRoundTripAndErrors) {
+  using ::posix_acl_helper::AclEntry;
+  using ::posix_acl_helper::FGetAcl;
+  using ::posix_acl_helper::FSetAcl;
+  using ::posix_acl_helper::GetAcl;
+  using ::posix_acl_helper::GroupObj;
+  using ::posix_acl_helper::kPermNone;
+  using ::posix_acl_helper::kPermRead;
+  using ::posix_acl_helper::kPermRW;
+  using ::posix_acl_helper::kPermRWX;
+  using ::posix_acl_helper::Mask;
+  using ::posix_acl_helper::Other;
+  using ::posix_acl_helper::SetAcl;
+  using ::posix_acl_helper::User;
+  using ::posix_acl_helper::UserObj;
+
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd);
+
+  constexpr char kTestXattr[] = "user.posix_acl_helper_test";
+  constexpr char kEmptyXattr[] = "user.posix_acl_helper_empty";
+  constexpr char kTruncatedXattr[] = "user.posix_acl_helper_truncated";
+
+  // Path and fd error propagation independent of filesystem xattr support.
+  EXPECT_THAT(SetAcl(temp_fd.name() + ".missing", kTestXattr, {}), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(FSetAcl(-1, kTestXattr, {}), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(GetAcl(temp_fd.name() + ".missing", kTestXattr), SyscallResultIsErrno(ENOENT));
+  EXPECT_THAT(FGetAcl(-1, kTestXattr), SyscallResultIsErrno(EBADF));
+
+  // Absent user.* xattr fails with ENODATA (or EOPNOTSUPP on host Linux without user.* xattrs).
+  auto missing_acl = GetAcl(temp_fd.name(), kTestXattr);
+  if (missing_acl.is_error() && missing_acl.error_value() == EOPNOTSUPP) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Starnix tmpfs must support user.* xattrs.";
+    GTEST_SKIP() << "Host filesystem does not support user.* xattrs.";
+  }
+  EXPECT_THAT(missing_acl, SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(FGetAcl(temp_fd.fd(), kTestXattr), SyscallResultIsErrno(ENODATA));
+
+  const std::vector<AclEntry> entries_a = {
+      UserObj(kPermRWX), User(2000, kPermRead), GroupObj(kPermNone),
+      Mask(kPermRead),   Other(kPermNone),
+  };
+  const std::vector<AclEntry> entries_b = {
+      UserObj(kPermRW),
+      GroupObj(kPermRead),
+      Other(kPermNone),
+  };
+
+  int set_res = SetAcl(temp_fd.name(), kTestXattr, entries_a);
+  if (set_res == -1 && errno == EOPNOTSUPP) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Starnix tmpfs must support user.* xattrs.";
+    GTEST_SKIP() << "Host filesystem does not support user.* xattrs.";
+  }
+  ASSERT_THAT(set_res, SyscallSucceeds());
+
+  EXPECT_THAT(GetAcl(temp_fd.name(), kTestXattr), SyscallResultIsOk(entries_a));
+  EXPECT_THAT(FGetAcl(temp_fd.fd(), kTestXattr), SyscallResultIsOk(entries_a));
+
+  // Empty (0-byte) and truncated user.* xattrs exercise ReadXattrBuffer's `size == 0` path and
+  // propagate DecodeAcl's EINVAL through GetAcl and FGetAcl.
+  ASSERT_THAT(setxattr(temp_fd.name().c_str(), kEmptyXattr, "", 0, 0), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(temp_fd.name(), kEmptyXattr), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(FGetAcl(temp_fd.fd(), kEmptyXattr), SyscallResultIsErrno(EINVAL));
+  ASSERT_THAT(setxattr(temp_fd.name().c_str(), kTruncatedXattr, "ab", 2, 0), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(temp_fd.name(), kTruncatedXattr), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(FGetAcl(temp_fd.fd(), kTruncatedXattr), SyscallResultIsErrno(EINVAL));
+
+  // XATTR_CREATE fails with EEXIST when the xattr already exists.
+  EXPECT_THAT(SetAcl(temp_fd.name(), kTestXattr, entries_b, XATTR_CREATE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(FSetAcl(temp_fd.fd(), kTestXattr, entries_b, XATTR_CREATE),
+              SyscallFailsWithErrno(EEXIST));
+
+  // FSetAcl overwrites the xattr and both GetAcl / FGetAcl observe the updated payload.
+  ASSERT_THAT(FSetAcl(temp_fd.fd(), kTestXattr, entries_b), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(temp_fd.name(), kTestXattr), SyscallResultIsOk(entries_b));
+  EXPECT_THAT(FGetAcl(temp_fd.fd(), kTestXattr), SyscallResultIsOk(entries_b));
 }
 
 }  // namespace

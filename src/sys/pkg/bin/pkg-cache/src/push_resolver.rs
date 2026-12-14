@@ -145,9 +145,9 @@ mod tests {
     use crate::test_utils::{
         expect_get_vmo_async, get_meta_far, next_get_vmo_async, respond_get_vmo,
     };
-    use assert_matches::assert_matches;
     use fidl_fuchsia_fxfs as ffxfs;
     use fuchsia_async as fasync;
+    use std::assert_matches;
     use std::collections::{HashMap, HashSet};
     use std::pin::pin;
     use std::task::Poll;
@@ -176,11 +176,9 @@ mod tests {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
         let base_index = Arc::new(crate::BaseIndex::new_test_only(HashSet::new(), []));
         let cache_index = Arc::new(crate::CacheIndex::new_test_only(HashSet::new(), []));
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs);
         let package_index =
-            Arc::new(PackageIndex::new(blobfs.clone(), Some(Arc::clone(&cache_index))));
-
-        let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-        let (_, open_packages) = crate::root_dir::new(bootfs, blobfs).await.unwrap();
+            Arc::new(PackageIndex::new(root_dir_factory, Some(Arc::clone(&cache_index))));
 
         let authenticator = context_authenticator::ContextAuthenticator::new();
         let scope = vfs::execution_scope::ExecutionScope::new();
@@ -268,9 +266,8 @@ mod tests {
         let (blobfs, _, _, _) = blobfs::Client::new_test();
         let base_index = Arc::new(crate::BaseIndex::new_test_only(HashSet::new(), []));
         let cache_index = Arc::new(crate::CacheIndex::new_test_only(HashSet::new(), []));
-        let package_index = Arc::new(PackageIndex::new(blobfs.clone(), Some(cache_index)));
-        let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-        let (_, open_packages) = crate::root_dir::new(bootfs, blobfs).await.unwrap();
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs);
+        let package_index = Arc::new(PackageIndex::new(root_dir_factory, Some(cache_index)));
         let inspector = finspect::Inspector::default();
         let resolver = Resolver::new(
             package_index,
@@ -295,9 +292,8 @@ mod tests {
     async fn resolve_returns_package_not_found_when_disabled() {
         let (blobfs, _, _, _) = blobfs::Client::new_test();
         let base_index = Arc::new(crate::BaseIndex::new_test_only(HashSet::new(), []));
-        let package_index = Arc::new(PackageIndex::new(blobfs.clone(), None));
-        let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-        let (_, open_packages) = crate::root_dir::new(bootfs, blobfs).await.unwrap();
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs);
+        let package_index = Arc::new(PackageIndex::new(root_dir_factory, None));
         let inspector = finspect::Inspector::default();
         let resolver = Resolver::new(
             package_index,

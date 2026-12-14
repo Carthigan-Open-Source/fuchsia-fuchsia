@@ -77,7 +77,9 @@ static_library("common") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
     "//src/devices/i2c/lib/hwreg-i2c",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
   ]
 }
@@ -105,8 +107,18 @@ fuchsia_cc_driver("fusb302-driver") {
   output_name = "fusb302"
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/stdcompat",
     "//src/devices/lib/driver:driver_runtime",
+    "//src/zircon/lib/zircon:headers",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/zx",
   ]
+  deps += [ "//zircon/system/public" ]
 }
 
 fuchsia_driver_component("fusb302") {
@@ -160,16 +172,25 @@ cc_test_executable("fusb302-test-bin") {
     ":common",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/testing/cpp",
+    "//sdk/lib/stdcompat",
     "//src/devices/bin/driver_runtime",
     "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//src/zircon/lib/zircon:headers",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
   ]
   testonly = true
   emit_tool_path = false
+  deps += [ "//zircon/system/public" ]
 }
 
 fuchsia_unittest_package("fusb302-test") {

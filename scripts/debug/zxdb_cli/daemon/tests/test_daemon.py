@@ -2783,6 +2783,55 @@ class TestStartDapServer(DaemonTestCase):
         self.mock_ensure_serving.assert_awaited_once_with(daemon.target_repo)
         self.mock_ffx_cmd.return_value.start.assert_not_called()
 
+    async def test_start_dap_server_core_file_skips_target_repo_and_uses_debug_core(
+        self,
+    ) -> None:
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="",
+            stderr="bad dump\n",
+            return_code=1,
+            runtime=0.1,
+            wrapper_return_code=None,
+        )
+
+        daemon = Daemon(port=15678)
+        daemon.core_file = "/tmp/archivist.a.zst"
+        resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.mock_ensure_serving.assert_not_called()
+        start_args = self.mock_ffx_cmd.return_value.start.call_args[0]
+        self.assertEqual(
+            start_args[:4],
+            ("debug", "core", "--zxdb-args", "--enable-debug-adapter"),
+        )
+        self.assertIn("--debug-adapter-port=15678", start_args)
+        self.assertEqual(start_args[-2:], ("--", "/tmp/archivist.a.zst"))
+
+    def test_check_already_running_rejects_core_file_mismatch(self) -> None:
+        daemon = Daemon(port=15678)
+        daemon.dap_ready_event.set()
+        daemon.connect_to_existing = False
+        daemon.core_file = "/tmp/a.zst"
+
+        match_resp = daemon._check_already_running(
+            StartRequest(port=15678, connect=False, core_file="/tmp/a.zst")
+        )
+        self.assertIsNotNone(match_resp)
+        assert match_resp is not None
+        self.assertTrue(match_resp.success)
+
+        mismatch_resp = daemon._check_already_running(
+            StartRequest(port=15678, connect=False, core_file="/tmp/b.zst")
+        )
+        self.assertIsNotNone(mismatch_resp)
+        assert mismatch_resp is not None
+        self.assertFalse(mismatch_resp.success)
+        assert mismatch_resp.message is not None
+        self.assertIn("core_file", mismatch_resp.message)
+
     async def test_start_dap_server_early_exit(self) -> None:
         # Simulate early exit without stderr/stdout output.
         self.mock_dap_proc.run_to_completion.return_value = CommandOutput(

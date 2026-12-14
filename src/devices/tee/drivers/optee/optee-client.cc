@@ -230,8 +230,8 @@ OpteeClient::~OpteeClient() {
   for (uint32_t id : sessions_to_close) {
     LOG(WARNING, "Closing session that was left open by client. uuid: %s session_id: %" PRIu32,
         application_uuid_.ToString().c_str(), id);
-    // Regardless of CloseSession response, continue closing all other sessions
-    [[maybe_unused]] zx_status_t status = CloseSession(id);
+    // Regardless of CloseSessionUnchecked response, continue closing all other sessions
+    [[maybe_unused]] zx_status_t status = CloseSessionUnchecked(id);
   }
 }
 
@@ -288,7 +288,7 @@ void OpteeClient::OpenSession2(OpenSession2RequestView request,
     if (return_code == TEEC_SUCCESS) {
       // Since we failed to parse the output parameters, let's close the session and report error.
       // It is okay that the session id is not in the session list.
-      CloseSession(session_id);
+      CloseSessionUnchecked(session_id);
     }
     result.set_return_code(allocator, TEEC_ERROR_COMMUNICATION);
     result.set_return_origin(fuchsia_tee::wire::ReturnOrigin::kCommunication);
@@ -383,7 +383,7 @@ void OpteeClient::InvokeCommand(
   completer.Reply(result);
 }
 
-zx_status_t OpteeClient::CloseSession(uint32_t session_id) {
+zx_status_t OpteeClient::CloseSessionUnchecked(uint32_t session_id) {
   auto create_result = CloseSessionMessage::TryCreate(controller_->driver_pool(), session_id);
   if (!create_result.is_ok()) {
     LOG(ERROR, "failed to create CloseSessionMessage (status: %d)", create_result.error());
@@ -416,7 +416,13 @@ zx_status_t OpteeClient::CloseSession(uint32_t session_id) {
 
 void OpteeClient::CloseSession(CloseSessionRequestView request,
                                CloseSessionCompleter::Sync& completer) {
-  CloseSession(request->session_id);
+  if (!open_sessions_.contains(request->session_id)) {
+    LOG(WARNING, "Ignoring CloseSession for unowned session. uuid: %s session_id: %" PRIu32,
+        application_uuid_.ToString().c_str(), request->session_id);
+    completer.Reply();
+    return;
+  }
+  CloseSessionUnchecked(request->session_id);
   completer.Reply();
 }
 

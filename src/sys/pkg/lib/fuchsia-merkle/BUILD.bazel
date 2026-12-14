@@ -65,7 +65,6 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

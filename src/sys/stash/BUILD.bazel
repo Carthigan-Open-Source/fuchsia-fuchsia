@@ -139,7 +139,20 @@ fx_package(
         ":stash_secure_v2",
         ":stash_v2",
     ],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/settings/service/integration_tests/do_not_disturb_tests:__pkg__",
+        "//src/settings/service/integration_tests/earcons_tests:__pkg__",
+        "//src/settings/service/integration_tests/factory_reset_tests:__pkg__",
+        "//src/settings/service/integration_tests/hanging_get_tests:__pkg__",
+        "//src/settings/service/integration_tests/input_tests:__pkg__",
+        "//src/settings/service/integration_tests/intl_tests:__pkg__",
+        "//src/settings/service/integration_tests/keyboard_tests:__pkg__",
+        "//src/settings/service/integration_tests/light_tests:__pkg__",
+        "//src/settings/service/integration_tests/night_mode_tests:__pkg__",
+        "//src/settings/service/integration_tests/privacy_tests:__pkg__",
+        "//src/settings/service/integration_tests/setup_tests:__pkg__",
+    ],
 )
 
 rustc_test(

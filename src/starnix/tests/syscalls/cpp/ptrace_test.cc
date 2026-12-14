@@ -1651,6 +1651,171 @@ TEST(PtraceTest, ZombieTraceeDetachedOnNormalTracerExit) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Expects /proc/<pid>/status to report `tracer_pid` as the TracerPid of `pid`.
+void ExpectTracerPid(pid_t pid, pid_t tracer_pid) {
+  std::string status;
+  ASSERT_TRUE(files::ReadFileToString(fxl::StringPrintf("/proc/%d/status", pid), &status));
+  EXPECT_NE(status.find(fxl::StringPrintf("\nTracerPid:\t%d\n", tracer_pid)), std::string::npos)
+      << status;
+}
+
+// Tests that a zombie tracee stops being reported as traced once a tracer that is not its parent
+// has reaped it, while it is still waiting to be reaped by its parent.
+TEST(PtraceTest, ZombieTraceeNotTracedAfterNonParentTracerReapsIt) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([]() {
+    test_helper::ForkHelper trace_fork_helper;
+    trace_fork_helper.OnlyWaitForForkedChildren();
+    trace_fork_helper.KillChildrenOnDestroy();
+
+    test_helper::Rendezvous tracee_ready = test_helper::MakeRendezvous();
+
+    pid_t tracee_pid = trace_fork_helper.RunInForkedProcess(
+        [tracee_ready = std::move(tracee_ready.poker)]() mutable {
+          // Allow a non-parent tracer.
+          SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+          tracee_ready.poke();
+          // Stop to wait for SIGKILL to make a zombie of this tracee.
+          SAFE_SYSCALL(raise(SIGSTOP));
+          _exit(EXIT_SUCCESS);
+        });
+
+    pid_t tracer_pid = trace_fork_helper.RunInForkedProcess(
+        [tracee_ready = std::move(tracee_ready.holder), tracee_pid]() mutable {
+          // Attach to the tracee once it's ready.
+          tracee_ready.hold();
+          ASSERT_THAT(ptrace(PTRACE_ATTACH, tracee_pid, nullptr, nullptr), SyscallSucceeds());
+
+          // Wait for the tracee to start and stop, then kill it and wait for it to become a zombie.
+          int status = 0;
+          ASSERT_THAT(waitpid(tracee_pid, &status, 0), SyscallSucceedsWithValue(tracee_pid));
+          ASSERT_TRUE(WIFSTOPPED(status));
+          siginfo_t siginfo = {};
+          ASSERT_THAT(kill(tracee_pid, SIGKILL), SyscallSucceeds());
+          ASSERT_THAT(waitid(P_PID, tracee_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+          ASSERT_EQ(siginfo.si_code, CLD_KILLED);
+          ASSERT_EQ(siginfo.si_status, SIGKILL);
+
+          // The zombie tracee is still traced until its tracer reaps it.
+          ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(tracee_pid, getpid()));
+
+          // Reap the tracee as its tracer. The tracee stays a zombie until its parent reaps it as
+          // well, but it is no longer traced.
+          ASSERT_THAT(waitpid(tracee_pid, &status, 0), SyscallSucceedsWithValue(tracee_pid));
+          ASSERT_TRUE(WIFSIGNALED(status));
+          ASSERT_EQ(WTERMSIG(status), SIGKILL);
+          ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(tracee_pid, 0));
+        });
+
+    // Reap the tracer before the tracee so that the tracee is still a zombie while the tracer
+    // inspects it.
+    ASSERT_TRUE(trace_fork_helper.WaitForChild(tracer_pid).determined_result);
+    ASSERT_TRUE(trace_fork_helper.WaitForChild(tracee_pid, /*expected_exit_status=*/0, SIGKILL)
+                    .determined_result);
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Tests that a zombie tracee whose tracer is also its parent stays reported as traced until the
+// parent reaps it.
+TEST(PtraceTest, ZombieTraceeStaysTracedUntilParentTracerReapsIt) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+  pid_t child_pid = helper.RunInForkedProcess([] {
+    ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+    raise(SIGSTOP);
+    _exit(0);
+  });
+
+  int status = 0;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, nullptr), SyscallSucceeds());
+  siginfo_t siginfo = {};
+  ASSERT_THAT(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+  ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+  ASSERT_EQ(siginfo.si_status, 0);
+
+  ExpectTracerPid(child_pid, getpid());
+
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status " << status;
+}
+
+// Tests that when a parent tracing its own unreaped zombie child exits, the reparented zombie
+// stops reporting the exited parent as its tracer even while the parent remains an unreaped
+// zombie itself.
+TEST(PtraceTest, ZombieTraceeNotTracedAfterParentTracerExitsAndReparentsIt) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([]() {
+    test_helper::ScopedPipe child_pid_pipe;
+    // `parent_helper` configures this process as a child subreaper so `child_pid` reparents here
+    // when `parent_pid` exits without reaping it.
+    test_helper::ForkHelper parent_helper;
+    parent_helper.OnlyWaitForForkedChildren();
+    parent_helper.KillChildrenOnDestroy();
+
+    pid_t parent_pid = parent_helper.RunInForkedProcess([&child_pid_pipe]() {
+      child_pid_pipe.ReadSide().reset();
+      // Fork directly instead of using ForkHelper so the child is not automatically reaped when
+      // this parent exits.
+      pid_t child_pid = fork();
+      ASSERT_THAT(child_pid, SyscallSucceeds());
+      if (child_pid == 0) {
+        child_pid_pipe.WriteSide().reset();
+        ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+        SAFE_SYSCALL(raise(SIGSTOP));
+        _exit(0);
+      }
+
+      int status = 0;
+      ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+      ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+      ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, nullptr), SyscallSucceeds());
+
+      siginfo_t siginfo = {};
+      ASSERT_THAT(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+      ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+      ASSERT_EQ(siginfo.si_status, 0);
+      ASSERT_NO_FATAL_FAILURE(ExpectTracerPid(child_pid, getpid()));
+
+      ASSERT_THAT(
+          HANDLE_EINTR(write(child_pid_pipe.WriteSide().get(), &child_pid, sizeof(child_pid))),
+          SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(child_pid))));
+    });
+
+    child_pid_pipe.WriteSide().reset();
+    pid_t child_pid = -1;
+    ASSERT_THAT(HANDLE_EINTR(read(child_pid_pipe.ReadSide().get(), &child_pid, sizeof(child_pid))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(child_pid))));
+
+    // Wait for `parent_pid` without reaping it so it remains an unreaped zombie while we inspect
+    // the reparented `child_pid`.
+    siginfo_t siginfo = {};
+    ASSERT_THAT(waitid(P_PID, parent_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+    ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+    ASSERT_EQ(siginfo.si_status, 0);
+
+    // Wait for the reparented zombie child without reaping it, then verify its TracerPid is 0.
+    siginfo = {};
+    ASSERT_THAT(waitid(P_PID, child_pid, &siginfo, WEXITED | WNOWAIT), SyscallSucceeds());
+    ASSERT_EQ(siginfo.si_code, CLD_EXITED);
+    ASSERT_EQ(siginfo.si_status, 0);
+    ExpectTracerPid(child_pid, 0);
+
+    int status = 0;
+    ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status " << status;
+    ASSERT_TRUE(parent_helper.WaitForChild(parent_pid).determined_result);
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(PtraceTest, PtraceAttachesToParentThread) {
   test_helper::ForkHelper helper;
   helper.OnlyWaitForForkedChildren();
@@ -2873,14 +3038,6 @@ TEST(PtraceTest, WaitidReportsPerThreadTraceeRealUid) {
 
   exit_pipe.WriteSide().reset();
   EXPECT_TRUE(helper.WaitForChildren());
-}
-
-// Expects /proc/<pid>/status to report `tracer_pid` as the TracerPid of `pid`.
-void ExpectTracerPid(pid_t pid, pid_t tracer_pid) {
-  std::string status;
-  ASSERT_TRUE(files::ReadFileToString(fxl::StringPrintf("/proc/%d/status", pid), &status));
-  EXPECT_NE(status.find(fxl::StringPrintf("\nTracerPid:\t%d\n", tracer_pid)), std::string::npos)
-      << status;
 }
 
 TEST(PtraceTest, TracerPidIsTracerThreadId) {

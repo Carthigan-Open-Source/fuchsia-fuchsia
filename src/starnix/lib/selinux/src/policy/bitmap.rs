@@ -16,6 +16,11 @@ type MapNode = u64;
 /// Number of bits represented by a single node in the extensible bitmap.
 pub const MAP_NODE_BITS: u32 = MapNode::BITS;
 
+/// Maximum number of bitmap items scanned linearly before falling back to binary search.
+// Each `BinaryMapItem` is 16 bytes, so 4 items fit in a single 64-byte cache line and cover
+// small hot-path sets without binary search overhead or excessive inline unrolling.
+const LINEAR_SEARCH_MAX_ITEMS: usize = 4;
+
 #[inline(always)]
 const fn node_start_bit(index: u32) -> u32 {
     index & !(MAP_NODE_BITS - 1)
@@ -111,18 +116,33 @@ impl ExtensibleBitmap {
     }
 
     /// Returns `true` if the `index`'th bit in this bitmap is a 1-bit.
+    #[inline]
     fn is_set(&self, index: u32) -> bool {
-        if index >= self.high_bit() {
-            return false;
+        if self.items.len() <= LINEAR_SEARCH_MAX_ITEMS {
+            self.is_set_linear(index)
+        } else {
+            self.is_set_binary(index)
         }
-        let start_bit = node_start_bit(index);
-        let bit_index = node_bit_index(index);
+    }
 
-        match self.items.binary_search_by_key(&start_bit, |item| item.start_bit) {
-            Ok(idx) => {
-                let map = self.items[idx].map;
-                (map & ((1 as MapNode) << bit_index)) != 0
+    /// Returns `true` if the `index`'th bit in this bitmap is a 1-bit, using a linear scan.
+    #[inline]
+    fn is_set_linear(&self, index: u32) -> bool {
+        let start_bit = node_start_bit(index);
+        for item in self.items.iter() {
+            if item.start_bit >= start_bit {
+                return item.start_bit == start_bit
+                    && (item.map & ((1 as MapNode) << node_bit_index(index))) != 0;
             }
+        }
+        false
+    }
+
+    /// Returns `true` if the `index`'th bit in this bitmap is a 1-bit, using a binary search.
+    fn is_set_binary(&self, index: u32) -> bool {
+        let start_bit = node_start_bit(index);
+        match self.items.binary_search_by_key(&start_bit, |item| item.start_bit) {
+            Ok(idx) => (self.items[idx].map & ((1 as MapNode) << node_bit_index(index))) != 0,
             Err(_) => false,
         }
     }
@@ -450,6 +470,7 @@ impl<T: PolicyId, const WITH_ID_ZERO: bool> IdSet<T, WITH_ID_ZERO> {
     }
 
     /// Returns `true` if the set contains the specified ID.
+    #[inline]
     pub fn contains(&self, id: T) -> bool {
         self.bitmap.is_set(Self::id_to_index(id))
     }
@@ -477,6 +498,7 @@ impl<T: PolicyId, const WITH_ID_ZERO: bool> IdSet<T, WITH_ID_ZERO> {
     }
 
     /// Converts a logical ID to a physical bitmap index.
+    #[inline]
     fn id_to_index(id: T) -> u32 {
         if WITH_ID_ZERO { id.as_u32() } else { id.as_u32() - 1 }
     }
@@ -584,10 +606,11 @@ impl<'a, T: PolicyId, const WITH_ID_ZERO: bool> Iterator for SpansIter<'a, T, WI
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::TypeId;
     use crate::policy::error::ParseError;
     use crate::policy::parser::PolicyCursor;
     use crate::policy::traits::Parse;
+    use crate::policy::{PolicyCap, TypeId};
+    use strum::VariantArray as _;
 
     fn parse_bitmap(bytes: &[u8]) -> Result<ExtensibleBitmap, ParseError> {
         let mut cursor = PolicyCursor::new(bytes);
@@ -810,5 +833,125 @@ mod tests {
         builder.set_range(50, 40);
         let b6 = builder.build();
         assert!(b6.is_empty());
+    }
+
+    fn assert_search_strategies_agree(bitmap: &ExtensibleBitmap, index: u32, expected: bool) {
+        assert_eq!(bitmap.is_set(index), expected, "is_set mismatch for bit {index}");
+        assert_eq!(bitmap.is_set_linear(index), expected, "is_set_linear mismatch for bit {index}");
+        assert_eq!(bitmap.is_set_binary(index), expected, "is_set_binary mismatch for bit {index}");
+    }
+
+    #[test]
+    fn test_bitmap_search_empty() {
+        let empty = ExtensibleBitmapBuilder::new().build();
+        for bit in [0, 1, 63, 64, 1000, u32::MAX] {
+            assert_search_strategies_agree(&empty, bit, false);
+        }
+    }
+
+    #[test]
+    fn test_bitmap_search_sparse_below_threshold() {
+        // First set bit is in word 1 (`start_bit = 64`) so queries in `0..64` exercise the
+        // `start_bit < items[0].start_bit` path alongside gaps between and after items.
+        let bits = [67, 192, 513];
+        let mut builder = ExtensibleBitmapBuilder::new();
+        for bit in bits {
+            builder.insert(bit);
+        }
+        let bitmap = builder.build();
+        assert!(bitmap.items.len() <= LINEAR_SEARCH_MAX_ITEMS);
+        assert!(bitmap.items[0].start_bit > 0);
+        for i in 0..640 {
+            assert_search_strategies_agree(&bitmap, i, bits.contains(&i));
+        }
+        assert_search_strategies_agree(&bitmap, u32::MAX, false);
+    }
+
+    #[test]
+    fn test_bitmap_search_at_and_above_threshold() {
+        let base_bits = [67, 192, 325, 513];
+        let mut builder = ExtensibleBitmapBuilder::new();
+        for bit in base_bits {
+            builder.insert(bit);
+        }
+        let at_threshold = builder.clone().build();
+        assert_eq!(at_threshold.items.len(), LINEAR_SEARCH_MAX_ITEMS);
+        assert!(at_threshold.items[0].start_bit > 0);
+        for i in 0..640 {
+            assert_search_strategies_agree(&at_threshold, i, base_bits.contains(&i));
+        }
+        assert_search_strategies_agree(&at_threshold, u32::MAX, false);
+
+        builder.insert(700);
+        let above_threshold = builder.build();
+        assert_eq!(above_threshold.items.len(), LINEAR_SEARCH_MAX_ITEMS + 1);
+        for i in 0..800 {
+            let expected = base_bits.contains(&i) || i == 700;
+            assert_search_strategies_agree(&above_threshold, i, expected);
+        }
+        assert_search_strategies_agree(&above_threshold, u32::MAX, false);
+    }
+
+    #[test]
+    fn test_bitmap_search_u32_max_bit() {
+        let mut small_builder = ExtensibleBitmapBuilder::new();
+        small_builder.insert(u32::MAX);
+        let small = small_builder.build();
+        assert!(small.items.len() <= LINEAR_SEARCH_MAX_ITEMS);
+        assert_search_strategies_agree(&small, 0, false);
+        assert_search_strategies_agree(&small, u32::MAX - 64, false);
+        assert_search_strategies_agree(&small, u32::MAX - 1, false);
+        assert_search_strategies_agree(&small, u32::MAX, true);
+
+        let mut large_builder = ExtensibleBitmapBuilder::new();
+        for word in 1..=(LINEAR_SEARCH_MAX_ITEMS as u32) {
+            large_builder.insert(word * MAP_NODE_BITS + 5);
+        }
+        large_builder.insert(u32::MAX - 64);
+        large_builder.insert(u32::MAX);
+        let large = large_builder.build();
+        assert!(large.items.len() > LINEAR_SEARCH_MAX_ITEMS);
+        assert_search_strategies_agree(&large, 0, false);
+        assert_search_strategies_agree(&large, u32::MAX - 65, false);
+        assert_search_strategies_agree(&large, u32::MAX - 64, true);
+        assert_search_strategies_agree(&large, u32::MAX - 63, false);
+        assert_search_strategies_agree(&large, u32::MAX - 1, false);
+        assert_search_strategies_agree(&large, u32::MAX, true);
+    }
+
+    #[test]
+    fn test_id_set_with_id_zero_contains() {
+        let caps = IdSet::<PolicyCap, true>::from_ids([
+            PolicyCap::NetworkPeerControls,
+            PolicyCap::MemfdClass,
+        ]);
+        for cap in PolicyCap::VARIANTS {
+            let expected = matches!(cap, PolicyCap::NetworkPeerControls | PolicyCap::MemfdClass);
+            assert_eq!(caps.contains(*cap), expected, "unexpected result for {cap:?}");
+        }
+
+        let no_zero = IdSet::<PolicyCap, true>::from_ids([PolicyCap::OpenPerms]);
+        assert!(!no_zero.contains(PolicyCap::NetworkPeerControls));
+        assert!(no_zero.contains(PolicyCap::OpenPerms));
+
+        // Sparse `IdSet<TypeId, true>` below and above `LINEAR_SEARCH_MAX_ITEMS` with
+        // `start_bit >= 64` (IDs `1..64` fall before the first item).
+        let small_ids = [65u32, 192, 513];
+        let small_set = IdSet::<TypeId, true>::from_ids(
+            small_ids.iter().map(|&id| TypeId::from_u32(id).unwrap()),
+        );
+        assert!(small_set.bitmap.items.len() <= LINEAR_SEARCH_MAX_ITEMS);
+        for id in 1..600u32 {
+            assert_eq!(small_set.contains(TypeId::from_u32(id).unwrap()), small_ids.contains(&id));
+        }
+
+        let large_ids = [65u32, 192, 325, 513, 700, 832, 1023, 1200, 1500];
+        let large_set = IdSet::<TypeId, true>::from_ids(
+            large_ids.iter().map(|&id| TypeId::from_u32(id).unwrap()),
+        );
+        assert!(large_set.bitmap.items.len() > LINEAR_SEARCH_MAX_ITEMS);
+        for id in 1..1600u32 {
+            assert_eq!(large_set.contains(TypeId::from_u32(id).unwrap()), large_ids.contains(&id));
+        }
     }
 }

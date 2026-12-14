@@ -24,10 +24,11 @@ load("@rules_rust//crate_universe:defs.bzl", "crate")
 CRATE_ANNOTATIONS = {
     "ahash": [
         crate.annotation(
-            version = "0.8.13",
+            version = "0.8.14",
             gen_build_script = False,
             rustc_flags = [
-                '--cfg=feature="folded_multiply"',
+                "--cfg=build_hasher_hash_one",
+                "--cfg=folded_multiply",
             ],
         ),
     ],
@@ -637,7 +638,7 @@ CRATE_ANNOTATIONS = {
     ],
     "zerocopy": [
         crate.annotation(
-            version = "0.8.64",
+            version = "0.8.66",
             rustc_flags = [
                 "--cfg=zerocopy_inline_always",
             ],
@@ -645,7 +646,7 @@ CRATE_ANNOTATIONS = {
     ],
     "zerocopy-derive": [
         crate.annotation(
-            version = "0.8.64",
+            version = "0.8.66",
             rustc_flags = [
                 "--cfg=zerocopy_derive_union_into_bytes",
             ],
@@ -653,9 +654,9 @@ CRATE_ANNOTATIONS = {
     ],
     "zip": [
         crate.annotation(
-            version = "9.8.2",
+            version = "9.9.0",
             rustc_env = {
-                "CARGO_PKG_VERSION": "9.8.2",
+                "CARGO_PKG_VERSION": "9.9.0",
             },
         ),
     ],

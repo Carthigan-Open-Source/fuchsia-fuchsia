@@ -22,6 +22,43 @@ config("starnix_clippy_lints") {
   rustflags = [ "-Wclippy::disallowed_types" ]
 }
 
+# Lints for the Starnix kernel library and binary: starnix_clippy_lints with
+# all Clippy lints enabled as warnings. Mirrors the Bazel rust_lint_config of
+# the same name, which bazel2gn does not convert.
+# LINT.IfChange(starnix_kernel_clippy_lints)
+config("starnix_kernel_clippy_lints") {
+  configs = [
+    "//build/config/rust/lints:clippy_warn_all",
+    ":starnix_clippy_lints",
+  ]
+  visibility = [ "//src/starnix/kernel:*" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:starnix_kernel_clippy_lints)
+
+# Lints for the unit tests of libraries that use starnix_clippy_lints. In GN,
+# test code does not get the production lints anyway, so this is the same as
+# starnix_clippy_lints. Mirrors the Bazel rust_lint_config of the same name.
+# LINT.IfChange(starnix_clippy_lints_lib_test)
+config("starnix_clippy_lints_lib_test") {
+  configs = [ ":starnix_clippy_lints" ]
+  visibility = [ "//src/starnix/kernel/runner:*" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:starnix_clippy_lints_lib_test)
+
+# Lints for the Starnix kernel library and binary unit tests. In GN, test code
+# does not get the production lints anyway, so this is the same as
+# starnix_kernel_clippy_lints. Mirrors the Bazel rust_lint_config of the same
+# name.
+# LINT.IfChange(starnix_kernel_clippy_lints_test)
+config("starnix_kernel_clippy_lints_test") {
+  configs = [ ":starnix_kernel_clippy_lints" ]
+  visibility = [ "//src/starnix/kernel:*" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:starnix_kernel_clippy_lints_test)
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

@@ -24,9 +24,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# Preserve GN output_dir = target_out_dir and ../../dylibs group dependency on cc_test_executable.
-# @bazel2gn:raw_attribute:output_dir = target_out_dir
-# @bazel2gn:raw_attribute:deps += [ "../../dylibs" ]
 fx_cc_test_binary(
     name = "test_component_19_bin",
     srcs = ["main.cc"],
@@ -34,20 +31,10 @@ fx_cc_test_binary(
     deps = [
         "//examples/components/routing/fidl:echo_cpp",
         "//sdk/lib/component/incoming/cpp",
-        # GN depends on ../../dylibs via raw_attribute above.
-        # @bazel2gn:skip
         "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_1",
-        # GN depends on ../../dylibs via raw_attribute above.
-        # @bazel2gn:skip
         "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_2",
-        # GN depends on ../../dylibs via raw_attribute above.
-        # @bazel2gn:skip
         "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_3",
-        # GN depends on ../../dylibs via raw_attribute above.
-        # @bazel2gn:skip
         "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_4",
-        # GN depends on ../../dylibs via raw_attribute above.
-        # @bazel2gn:skip
         "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_5",
     ],
 )

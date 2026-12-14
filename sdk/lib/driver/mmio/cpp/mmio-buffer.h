@@ -45,8 +45,10 @@ class MmioBuffer {
   //
   // On AArch64, device memory mapped as Device-nGnRE (`ZX_CACHE_POLICY_UNCACHED_DEVICE`) permits
   // early write acknowledgement, so that trailing barrier may complete before a write reaches the
-  // target device. When a later load or store to a different device depends on prior writes to
-  // this device, call `ReadBack` on this peripheral first (see `DataSynchronizationBarrier()` in
+  // target peripheral (register block). When a later load or store to a different peripheral
+  // depends on prior writes to this one, call `ReadBack` on this peripheral first. The two
+  // peripherals can belong to the same driver, such as a PHY SRAM and the control block that
+  // starts the PHY (see `DataSynchronizationBarrier()` in
   // `<lib/memory_barriers/memory_barriers.h>` for an example).
   static const MmioBufferOps* GetDefaultOps();
 
@@ -214,10 +216,12 @@ class MmioBuffer {
   // Loads a value of type `T` at `offs` and then issues a read synchronization barrier (`dsb ld`
   // on AArch64, `lfence` on x86-64, and `fence ir,iorw` on RISC-V), returning the loaded value.
   //
-  // Use this after writes to one device when a later load or store to a different device depends
-  // on those writes having arrived. `offs` must target the same peripheral (register block) that
-  // received the writes and a register whose read has no side effects (not a clear-on-read status
-  // register or a FIFO). See `DataSynchronizationBarrier()` in
+  // Use this after writes to one peripheral (register block) when a later load or store to a
+  // different peripheral depends on those writes having arrived. The two peripherals can belong
+  // to the same driver, such as a PHY SRAM and the control block that starts the PHY. This applies
+  // with any MmioBufferOps table, including `GetUnsynchronizedOps()`. `offs` must target the
+  // peripheral that received the writes and a register whose read has no side effects (not a
+  // clear-on-read status register or a FIFO). See `DataSynchronizationBarrier()` in
   // `<lib/memory_barriers/memory_barriers.h>` for an example.
   template <typename T>
   T ReadBack(zx_off_t offs) const {

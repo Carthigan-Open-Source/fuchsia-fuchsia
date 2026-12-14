@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -364,6 +365,99 @@ func TestParseArgsAndEnv(t *testing.T) {
 				includeClippy: true,
 			},
 		},
+		{
+			name: "explicit --prewarm flag",
+			args: []string{"core.x64", "--prewarm"},
+			expected: setArgs{
+				product:       "core",
+				board:         "x64",
+				buildDir:      "out/core.x64-balanced",
+				includeClippy: true,
+				prewarm:       prewarmExplicit,
+			},
+		},
+		{
+			name: "FX_SET_PREWARM env enables prewarm",
+			args: []string{"core.x64"},
+			env: map[string]string{
+				checkoutDirEnvVar: "dir",
+				prewarmEnvVar:     "1",
+			},
+			expected: setArgs{
+				product:       "core",
+				board:         "x64",
+				checkoutDir:   "dir",
+				buildDir:      "out/core.x64-balanced",
+				includeClippy: true,
+				prewarm:       prewarmAuto,
+			},
+		},
+		{
+			name: "--prewarm=false overrides FX_SET_PREWARM env",
+			args: []string{"core.x64", "--prewarm=false"},
+			env: map[string]string{
+				checkoutDirEnvVar: "dir",
+				prewarmEnvVar:     "true",
+			},
+			expected: setArgs{
+				product:       "core",
+				board:         "x64",
+				checkoutDir:   "dir",
+				buildDir:      "out/core.x64-balanced",
+				includeClippy: true,
+				prewarm:       prewarmOff,
+			},
+		},
+		{
+			name: "explicit --prewarm allows --main-pb GN label",
+			args: []string{"core.x64", "--prewarm", "--main-pb", "//products/core:core.x64"},
+			expected: setArgs{
+				product:       "core",
+				board:         "x64",
+				buildDir:      "out/core.x64-balanced",
+				includeClippy: true,
+				mainPbLabel:   "//products/core:core.x64",
+				prewarm:       prewarmExplicit,
+			},
+		},
+		{
+			name: "explicit --prewarm rejects --fint-params-path",
+			env: map[string]string{
+				buildDirEnvVar: "out/repro42",
+			},
+			args:      []string{"--fint-params-path", "foo.fint.textproto", "--prewarm"},
+			expectErr: true,
+		},
+		{
+			name:      "explicit --prewarm rejects --ide",
+			args:      []string{"core.x64", "--prewarm", "--ide", "json"},
+			expectErr: true,
+		},
+		{
+			name:      "explicit --prewarm rejects --json-ide-script",
+			args:      []string{"core.x64", "--prewarm", "--json-ide-script", "//foo.py"},
+			expectErr: true,
+		},
+		{
+			name:      "explicit --prewarm rejects unresolved --main-pb name",
+			args:      []string{"core.x64", "--prewarm", "--main-pb", "core.x64"},
+			expectErr: true,
+		},
+		{
+			name: "FX_SET_PREWARM allows incompatible flags for runtime fallback",
+			env: map[string]string{
+				prewarmEnvVar: "1",
+			},
+			args: []string{"core.x64", "--ide", "json"},
+			expected: setArgs{
+				product:       "core",
+				board:         "x64",
+				buildDir:      "out/core.x64-balanced",
+				includeClippy: true,
+				ideFiles:      []string{"json"},
+				prewarm:       prewarmAuto,
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -399,6 +493,122 @@ func TestParseArgsAndEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestParseArgsAndEnvPrewarmConfig(t *testing.T) {
+	testCases := []struct {
+		name          string
+		configContent *string
+		envVal        string
+		args          []string
+		want          prewarmMode
+	}{
+		{
+			name: "no config file defaults to off",
+			args: []string{"core.x64"},
+			want: prewarmOff,
+		},
+		{
+			name:          "config file enables prewarm",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file supports export, comments, quotes, and last-wins",
+			configContent: strPtr("# header comment\n// slash comment\nFX_SET_PREWARM=0\nexport FX_SET_PREWARM=\"yes\" # inline comment\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file single-quoted value",
+			configContent: strPtr("FX_SET_PREWARM='true'\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file explicit zero disables prewarm",
+			configContent: strPtr("FX_SET_PREWARM=1\nFX_SET_PREWARM=0\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "config file invalid value evaluates to off",
+			configContent: strPtr("FX_SET_PREWARM=maybe\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "config file unclosed quote is ignored",
+			configContent: strPtr("FX_SET_PREWARM=\"1\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "FX_SET_PREWARM=0 env overrides enabled config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			envVal:        "0",
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "FX_SET_PREWARM=1 env overrides disabled config file",
+			configContent: strPtr("FX_SET_PREWARM=0\n"),
+			envVal:        "1",
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "invalid FX_SET_PREWARM env falls back to config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			envVal:        "invalid",
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "--prewarm=false overrides enabled config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64", "--prewarm=false"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "explicit --prewarm overrides disabled config file and env",
+			configContent: strPtr("FX_SET_PREWARM=0\n"),
+			envVal:        "0",
+			args:          []string{"core.x64", "--prewarm"},
+			want:          prewarmExplicit,
+		},
+		{
+			name:          "config-enabled prewarm allows incompatible flags for runtime fallback",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64", "--ide", "json"},
+			want:          prewarmAuto,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkoutDir := t.TempDir()
+			if tc.configContent != nil {
+				writeFileWithMode(t, *tc.configContent, 0o644, checkoutDir, ".fx", "config", "prewarm")
+			}
+			env := map[string]string{
+				checkoutDirEnvVar: checkoutDir,
+			}
+			if tc.envVal != "" {
+				env[prewarmEnvVar] = tc.envVal
+			}
+			cmd, err := parseArgsAndEnv(tc.args, env)
+			if err != nil {
+				t.Fatalf("parseArgsAndEnv() unexpected error: %v", err)
+			}
+			if cmd.prewarm != tc.want {
+				t.Errorf("cmd.prewarm = %v, want %v", cmd.prewarm, tc.want)
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
 
 type fakeSubprocessRunner struct {
 	fail bool
@@ -1010,4 +1220,509 @@ func TestIsNudgeOn(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeExitError struct {
+	code int
+}
+
+func (e fakeExitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+func (e fakeExitError) ExitCode() int { return e.code }
+
+type recordedCall struct {
+	cmd  []string
+	opts subprocess.RunOptions
+}
+
+type recordingRunner struct {
+	calls     []recordedCall
+	onPrewarm func(cmd []string, opts subprocess.RunOptions) error
+}
+
+func (r *recordingRunner) Run(_ context.Context, cmd []string, opts subprocess.RunOptions) error {
+	cp := append([]string{}, cmd...)
+	r.calls = append(r.calls, recordedCall{cmd: cp, opts: opts})
+	if r.onPrewarm != nil && slices.Contains(cmd, "--args-gn-file") {
+		return r.onPrewarm(cp, opts)
+	}
+	return nil
+}
+
+func flagValue(cmd []string, flagName string) string {
+	for i := 0; i+1 < len(cmd); i++ {
+		if cmd[i] == flagName {
+			return cmd[i+1]
+		}
+	}
+	return ""
+}
+
+func writeFileWithMode(t *testing.T, content string, mode os.FileMode, pathParts ...string) {
+	t.Helper()
+	path := filepath.Join(pathParts...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeVendorRemoteBuildRegistry(t *testing.T, checkoutDir string) {
+	t.Helper()
+	writeFileWithMode(
+		t,
+		`{"remote-build": {"script": "//vendor/example/scripts/devshell/remote_build/remote_build.sh"}}`,
+		0o644,
+		checkoutDir, "vendor", "example", "scripts", "devshell", "fx_host_tools.json",
+	)
+}
+
+func TestResolvePrewarmCommand(t *testing.T) {
+	testCases := []struct {
+		name      string
+		setup     func(t *testing.T, checkoutDir string)
+		wantFound bool
+	}{
+		{
+			name: "vendor fx_host_tools.json object entry",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(
+					t,
+					`{"remote-build": {"category": "Build", "script": "//vendor/google/scripts/devshell/remote_build/remote_build.sh"}}`,
+					0o644,
+					checkoutDir, "vendor", "google", "scripts", "devshell", "fx_host_tools.json",
+				)
+			},
+			wantFound: true,
+		},
+		{
+			name: "vendor fx_host_tools.json shorthand target",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(
+					t,
+					`{"remote-build": "//vendor/example/tools:remote_build"}`,
+					0o644,
+					checkoutDir, "vendor", "example", "scripts", "devshell", "fx_host_tools.json",
+				)
+			},
+			wantFound: true,
+		},
+		{
+			name: "core fx_host_tools.json entry",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(
+					t,
+					`{"remote-build": {"target": "//tools/remote_build:fx_remote_build"}}`,
+					0o644,
+					checkoutDir, "tools", "devshell", "fx_host_tools.json",
+				)
+			},
+			wantFound: true,
+		},
+		{
+			name: "vendor legacy executable script",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#!/bin/bash\n", 0o755, checkoutDir, "vendor", "example", "scripts", "devshell", "remote-build")
+			},
+			wantFound: true,
+		},
+		{
+			name: "vendor legacy contrib executable script",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#!/bin/bash\n", 0o755, checkoutDir, "vendor", "example", "scripts", "devshell", "contrib", "remote-build")
+			},
+			wantFound: true,
+		},
+		{
+			name: "vendor legacy .fx metadata",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#### CATEGORY=Build\n", 0o644, checkoutDir, "vendor", "example", "scripts", "devshell", "remote-build.fx")
+			},
+			wantFound: true,
+		},
+		{
+			name: "core legacy executable script",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#!/bin/bash\n", 0o755, checkoutDir, "tools", "devshell", "remote-build")
+			},
+			wantFound: true,
+		},
+		{
+			name: "core legacy contrib .fx metadata",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#### CATEGORY=Build\n", 0o644, checkoutDir, "tools", "devshell", "contrib", "remote-build.fx")
+			},
+			wantFound: true,
+		},
+		{
+			name: "ignores non-executable legacy script",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#!/bin/bash\n", 0o644, checkoutDir, "vendor", "example", "scripts", "devshell", "remote-build")
+			},
+			wantFound: false,
+		},
+		{
+			name: "ignores directory named remote-build",
+			setup: func(t *testing.T, checkoutDir string) {
+				if err := os.MkdirAll(filepath.Join(checkoutDir, "tools", "devshell", "remote-build"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFound: false,
+		},
+		{
+			name: "ignores malformed fx_host_tools.json",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "{invalid json", 0o644, checkoutDir, "vendor", "google", "scripts", "devshell", "fx_host_tools.json")
+			},
+			wantFound: false,
+		},
+		{
+			name: "falls through malformed vendor registry to valid core registry",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "{invalid json", 0o644, checkoutDir, "vendor", "google", "scripts", "devshell", "fx_host_tools.json")
+				writeFileWithMode(t, `{"remote-build": {"target": "//tools/remote_build:fx_remote_build"}}`, 0o644, checkoutDir, "tools", "devshell", "fx_host_tools.json")
+			},
+			wantFound: true,
+		},
+		{
+			name: "ignores unregistered remote_build.sh script",
+			setup: func(t *testing.T, checkoutDir string) {
+				writeFileWithMode(t, "#!/bin/bash\n", 0o755, checkoutDir, "vendor", "google", "scripts", "devshell", "remote_build", "remote_build.sh")
+			},
+			wantFound: false,
+		},
+		{
+			name:      "absent provider",
+			wantFound: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkoutDir := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, checkoutDir)
+			}
+			gotCmd, ok := resolvePrewarmCommand(checkoutDir)
+			if ok != tc.wantFound {
+				t.Fatalf("resolvePrewarmCommand() ok = %v, want %v (cmd = %v)", ok, tc.wantFound, gotCmd)
+			}
+			if tc.wantFound {
+				wantCmd := []string{
+					filepath.Join(checkoutDir, "scripts", "fx-reentry"),
+					"remote-build",
+					"pull",
+					"--lkgb",
+				}
+				if diff := cmp.Diff(wantCmd, gotCmd); diff != "" {
+					t.Errorf("unexpected prewarm command (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+type prewarmTestFixture struct {
+	checkoutDir     string
+	args            *setArgs
+	staticSpec      *fintpb.Static
+	contextSpec     *fintpb.Context
+	sr              *recordingRunner
+	fx              *fxRunner
+	formatArgsCalls int
+	fintSetCalls    int
+	formattedGn     string
+	formatErr       error
+}
+
+func newPrewarmTestFixture(t *testing.T, mode prewarmMode, withProvider bool) *prewarmTestFixture {
+	t.Helper()
+	checkoutDir := t.TempDir()
+	if withProvider {
+		writeVendorRemoteBuildRegistry(t, checkoutDir)
+	}
+	buildDir := "out/core.x64-balanced"
+	sr := &recordingRunner{}
+	return &prewarmTestFixture{
+		checkoutDir: checkoutDir,
+		args: &setArgs{
+			checkoutDir: checkoutDir,
+			buildDir:    buildDir,
+			prewarm:     mode,
+		},
+		staticSpec: &fintpb.Static{},
+		contextSpec: &fintpb.Context{
+			CheckoutDir: checkoutDir,
+			BuildDir:    filepath.Join(checkoutDir, buildDir),
+		},
+		sr: sr,
+		fx: &fxRunner{sr: sr, checkoutDir: checkoutDir},
+	}
+}
+
+func (f *prewarmTestFixture) run(ctx context.Context, unresolvedMainPb string) error {
+	formatArgsFn := func(context.Context, *fintpb.Static, *fintpb.Context, bool, []string) (string, error) {
+		f.formatArgsCalls++
+		return f.formattedGn, f.formatErr
+	}
+	fintSetFn := func(context.Context, *fintpb.Static, *fintpb.Context, bool, []string) (*fintpb.SetArtifacts, error) {
+		f.fintSetCalls++
+		return &fintpb.SetArtifacts{}, nil
+	}
+	return executeSet(ctx, f.args, f.staticSpec, f.contextSpec, unresolvedMainPb, f.fx, formatArgsFn, fintSetFn)
+}
+
+func TestExecuteSetPrewarm(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("hit skips fint.Set and invokes fx use", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		f.formattedGn = "rbe_mode = \"cloudtop\"\n"
+		var seenArgsGn string
+		var seenEnv []string
+		f.sr.onPrewarm = func(cmd []string, opts subprocess.RunOptions) error {
+			raw, err := os.ReadFile(flagValue(cmd, "--args-gn-file"))
+			if err != nil {
+				return err
+			}
+			seenArgsGn = string(raw)
+			seenEnv = opts.Env
+			return nil
+		}
+
+		if err := f.run(ctx, ""); err != nil {
+			t.Fatalf("executeSet returned error: %v", err)
+		}
+		if f.fintSetCalls != 0 {
+			t.Fatalf("expected fint.Set to be skipped on prewarm hit, got %d calls", f.fintSetCalls)
+		}
+		if seenArgsGn != f.formattedGn {
+			t.Fatalf("unexpected formatted args.gn: %q", seenArgsGn)
+		}
+		if !slices.Contains(seenEnv, buildDirEnvVar+"="+f.args.buildDir) {
+			t.Fatalf("expected %s=%s in prewarm env, got %v", buildDirEnvVar, f.args.buildDir, seenEnv)
+		}
+		if len(f.sr.calls) != 2 {
+			t.Fatalf("expected 2 subprocess calls (prewarm + fx use), got %d: %v", len(f.sr.calls), f.sr.calls)
+		}
+		if f.sr.calls[0].cmd[1] != "remote-build" || f.sr.calls[0].cmd[2] != "pull" || f.sr.calls[0].cmd[3] != "--lkgb" {
+			t.Fatalf("unexpected prewarm command: %v", f.sr.calls[0].cmd)
+		}
+		if slices.Contains(f.sr.calls[0].cmd, "--force") {
+			t.Fatalf("did not expect --force on empty build dir: %v", f.sr.calls[0].cmd)
+		}
+		if f.sr.calls[1].cmd[1] != "use" || f.sr.calls[1].cmd[2] != f.args.buildDir {
+			t.Fatalf("unexpected fx use call: %v", f.sr.calls[1].cmd)
+		}
+	})
+
+	t.Run("hit with --no-change-env skips fx use", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		f.args.noChangeEnv = true
+
+		if err := f.run(ctx, ""); err != nil {
+			t.Fatalf("executeSet returned error: %v", err)
+		}
+		if f.fintSetCalls != 0 {
+			t.Fatalf("fint.Set should not run on hit, got %d calls", f.fintSetCalls)
+		}
+		if len(f.sr.calls) != 1 {
+			t.Fatalf("expected only prewarm call with --no-change-env, got %v", f.sr.calls)
+		}
+	})
+
+	t.Run("exit code 3 miss falls back to fint.Set", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		f.sr.onPrewarm = func([]string, subprocess.RunOptions) error {
+			return fakeExitError{code: prewarmExitNoSnapshot}
+		}
+
+		if err := f.run(ctx, ""); err != nil {
+			t.Fatalf("executeSet returned error: %v", err)
+		}
+		if f.fintSetCalls != 1 {
+			t.Fatalf("expected 1 fallback fint.Set call on exit 3 miss, got %d", f.fintSetCalls)
+		}
+	})
+
+	t.Run("skips prewarm when build.ninja already exists", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		createFile(t, f.checkoutDir, f.args.buildDir, "build.ninja")
+
+		if err := f.run(ctx, ""); err != nil {
+			t.Fatalf("executeSet returned error: %v", err)
+		}
+		if f.formatArgsCalls != 0 {
+			t.Fatalf("formatArgsFn should not run when build.ninja already exists, got %d calls", f.formatArgsCalls)
+		}
+		if f.fintSetCalls != 1 {
+			t.Fatalf("expected 1 fint.Set call, got %d", f.fintSetCalls)
+		}
+		if len(f.sr.calls) != 1 || f.sr.calls[0].cmd[1] != "use" {
+			t.Fatalf("expected only fx use call, got %v", f.sr.calls)
+		}
+	})
+
+	t.Run("passes --force when build dir has files but no build.ninja", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		createFile(t, f.checkoutDir, f.args.buildDir, "args.gn")
+		var gotForce bool
+		f.sr.onPrewarm = func(cmd []string, _ subprocess.RunOptions) error {
+			gotForce = slices.Contains(cmd, "--force")
+			return nil
+		}
+
+		if err := f.run(ctx, ""); err != nil {
+			t.Fatalf("executeSet returned error: %v", err)
+		}
+		if f.fintSetCalls != 0 {
+			t.Fatalf("fint.Set should not run on hit, got %d calls", f.fintSetCalls)
+		}
+		if !gotForce {
+			t.Fatalf("expected --force when build dir is non-empty without build.ninja")
+		}
+	})
+
+	t.Run("explicit --prewarm fails fast on unexpected error", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmExplicit, true)
+		f.sr.onPrewarm = func([]string, subprocess.RunOptions) error {
+			return fakeExitError{code: 1}
+		}
+
+		if err := f.run(ctx, ""); err == nil {
+			t.Fatalf("expected error on explicit --prewarm failure")
+		}
+		if f.fintSetCalls != 0 {
+			t.Fatalf("expected fint.Set NOT to run on explicit --prewarm failure, got %d", f.fintSetCalls)
+		}
+	})
+
+	t.Run("cancelled context aborts instead of falling back under env-enabled prewarm", func(t *testing.T) {
+		f := newPrewarmTestFixture(t, prewarmAuto, true)
+		cancelCtx, cancel := context.WithCancel(ctx)
+		f.sr.onPrewarm = func([]string, subprocess.RunOptions) error {
+			cancel()
+			return context.Canceled
+		}
+
+		err := f.run(cancelCtx, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if f.fintSetCalls != 0 {
+			t.Fatalf("fint.Set must not run after context cancellation, got %d calls", f.fintSetCalls)
+		}
+	})
+
+	t.Run("env-enabled prewarm falls back on error, format failure, incompatible flags, or missing provider", func(t *testing.T) {
+		testCases := []struct {
+			name             string
+			hasProvider      bool
+			formatErr        error
+			mutate           func(*setArgs)
+			unresolvedMainPb string
+			wantPrewarmCall  bool
+			wantFormatCalls  int
+			wantFintSetCalls int
+		}{
+			{name: "unexpected error", hasProvider: true, wantPrewarmCall: true, wantFormatCalls: 1, wantFintSetCalls: 1},
+			{name: "formatArgs failure", hasProvider: true, formatErr: errors.New("bad syntax"), wantFormatCalls: 1, wantFintSetCalls: 1},
+			{name: "fint-params-path", hasProvider: true, mutate: func(a *setArgs) { a.fintParamsPath = "foo.textproto" }, wantFintSetCalls: 1},
+			{name: "unresolved main-pb name", hasProvider: true, unresolvedMainPb: "core.x64", wantFintSetCalls: 2},
+			{name: "ide flags", hasProvider: true, mutate: func(a *setArgs) { a.ideFiles = []string{"json"} }, wantFintSetCalls: 1},
+			{name: "json-ide-script", hasProvider: true, mutate: func(a *setArgs) { a.jsonIDEScripts = []string{"//foo.py"} }, wantFintSetCalls: 1},
+			{name: "missing provider", hasProvider: false, wantFintSetCalls: 1},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newPrewarmTestFixture(t, prewarmAuto, tc.hasProvider)
+				f.formatErr = tc.formatErr
+				if tc.mutate != nil {
+					tc.mutate(f.args)
+				}
+				if tc.unresolvedMainPb != "" {
+					writeFileWithMode(
+						t,
+						`[{"name": "core.x64", "label": "//products/core:core.x64(//build/toolchain:default)"}]`,
+						0o644,
+						f.checkoutDir, f.args.buildDir, productBundlesFile,
+					)
+				}
+				var prewarmCalled bool
+				f.sr.onPrewarm = func([]string, subprocess.RunOptions) error {
+					prewarmCalled = true
+					return fakeExitError{code: 1}
+				}
+
+				if err := f.run(ctx, tc.unresolvedMainPb); err != nil {
+					t.Fatalf("expected graceful fallback, got error: %v", err)
+				}
+				if prewarmCalled != tc.wantPrewarmCall {
+					t.Errorf("prewarm invoked = %v, want %v (calls: %v)", prewarmCalled, tc.wantPrewarmCall, f.sr.calls)
+				}
+				if f.formatArgsCalls != tc.wantFormatCalls {
+					t.Errorf("formatArgsCalls = %d, want %d", f.formatArgsCalls, tc.wantFormatCalls)
+				}
+				if f.fintSetCalls != tc.wantFintSetCalls {
+					t.Fatalf("expected %d fallback fint.Set call(s), got %d", tc.wantFintSetCalls, f.fintSetCalls)
+				}
+				if tc.unresolvedMainPb != "" && f.staticSpec.MainPbLabel != "//products/core:core.x64" {
+					t.Errorf("expected resolved MainPbLabel //products/core:core.x64, got %q", f.staticSpec.MainPbLabel)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit --prewarm rejects incompatible configurations", func(t *testing.T) {
+		testCases := []struct {
+			name             string
+			withProvider     bool
+			mutate           func(*setArgs)
+			unresolvedMainPb string
+		}{
+			{
+				name:         "missing provider",
+				withProvider: false,
+			},
+			{
+				name:         "fint-params-path",
+				withProvider: true,
+				mutate:       func(a *setArgs) { a.fintParamsPath = "foo.textproto" },
+			},
+			{
+				name:             "unresolved main-pb name",
+				withProvider:     true,
+				unresolvedMainPb: "core.x64",
+			},
+			{
+				name:         "ide flags",
+				withProvider: true,
+				mutate:       func(a *setArgs) { a.ideFiles = []string{"json"} },
+			},
+			{
+				name:         "json-ide-script",
+				withProvider: true,
+				mutate:       func(a *setArgs) { a.jsonIDEScripts = []string{"//foo.py"} },
+			},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newPrewarmTestFixture(t, prewarmExplicit, tc.withProvider)
+				if tc.mutate != nil {
+					tc.mutate(f.args)
+				}
+				if err := f.run(ctx, tc.unresolvedMainPb); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if f.fintSetCalls != 0 {
+					t.Errorf("expected fint.Set not to run, got %d calls", f.fintSetCalls)
+				}
+				if len(f.sr.calls) != 0 {
+					t.Errorf("expected no subprocess calls, got %v", f.sr.calls)
+				}
+			})
+		}
+	})
 }

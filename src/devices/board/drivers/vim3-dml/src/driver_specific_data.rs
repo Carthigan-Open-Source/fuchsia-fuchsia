@@ -5,9 +5,9 @@
 use anyhow::Context;
 use dml_a311d_hw_constants::a311d_hw;
 use dml_g12b_clk_constants::g12b_clk;
-use fidl_fuchsia_driver_metadata as fdr;
-use fidl_fuchsia_hardware_clockimpl as clockimpl;
-use fidl_fuchsia_hardware_sdmmc;
+use fidl_fuchsia_driver_metadata_common as fdr;
+use fidl_fuchsia_hardware_clockimpl_common as clockimpl;
+use fidl_fuchsia_hardware_sdmmc_common as fidl_fuchsia_hardware_sdmmc;
 
 /// Maps child device names (defined in DML) to helper functions that construct and
 /// serialize their driver-specific metadata.
@@ -52,7 +52,7 @@ fn get_aml_nna_metadata() -> anyhow::Result<Vec<u8>> {
 }
 
 fn get_dwc2_metadata() -> anyhow::Result<Vec<u8>> {
-    use fidl_fuchsia_hardware_usb_dwc2::{DmaBurstLen, Metadata};
+    use fidl_fuchsia_hardware_usb_dwc2_common::{DmaBurstLen, Metadata};
     let mut tx_fifo_sizes = [0; 15];
     tx_fifo_sizes[0] = 128;
     tx_fifo_sizes[1] = 4;
@@ -70,7 +70,9 @@ fn get_dwc2_metadata() -> anyhow::Result<Vec<u8>> {
 }
 
 fn get_cpu_metadata() -> anyhow::Result<Vec<u8>> {
-    use fidl_fuchsia_hardware_amlogic_metadata::{CpuMetadata, OperatingPoint, PerformanceDomain};
+    use fidl_fuchsia_hardware_amlogic_metadata_common::{
+        CpuMetadata, OperatingPoint, PerformanceDomain,
+    };
 
     let performance_domains = vec![
         PerformanceDomain {
@@ -117,7 +119,7 @@ fn get_cpu_metadata() -> anyhow::Result<Vec<u8>> {
 }
 
 fn get_wifi_metadata() -> anyhow::Result<Vec<u8>> {
-    use fidl_fuchsia_wlan_broadcom::{CcEntry, IovarCommand, IovarEntry, WifiConfig};
+    use fidl_fuchsia_wlan_broadcom_common::{CcEntry, IovarCommand, IovarEntry, WifiConfig};
 
     let cc_codes = vec![
         "WW", "AU", "CA", "US", "GB", "BE", "BG", "CZ", "DK", "DE", "EE", "IE", "GR", "ES", "FR",
@@ -139,7 +141,7 @@ fn get_wifi_metadata() -> anyhow::Result<Vec<u8>> {
 }
 
 fn get_bt_uart_metadata() -> anyhow::Result<Vec<u8>> {
-    use fidl_fuchsia_hardware_serial::{Class, SerialPortInfo};
+    use fidl_fuchsia_hardware_serial_common::{Class, SerialPortInfo};
 
     let metadata =
         SerialPortInfo { serial_class: Class::BluetoothHci, serial_vid: 6, serial_pid: 3 };

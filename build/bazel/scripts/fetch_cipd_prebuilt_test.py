@@ -6,6 +6,7 @@
 """Unit-tests for fetch_cipd_prebuilt.py."""
 
 import contextlib
+import io
 import os
 import pwd
 import shutil
@@ -830,6 +831,227 @@ chmod 0555 "$target_dir"
                 "HOME=/home/workstation",
                 "HELPER=/usr/bin/sso-cred-helper",
             ],
+        )
+
+    def test_is_machine_build_auth(self) -> None:
+        self.assertFalse(
+            fetch_cipd_prebuilt._is_machine_build_auth(self.fuchsia_dir)
+        )
+        cfg = self.fuchsia_dir / ".fx" / "config" / "build-auth"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        for content, expected in (
+            ("auth_type=machine\n", True),
+            ("# comment\nauth_type = 'machine' # inline\n", True),
+            ("auth_type=auto\nauth_type=machine\n", True),
+            ("auth_type=loas\n", False),
+            ("auth_type=oauth\n", False),
+            ("auth_type=auto\n", False),
+            ("", False),
+        ):
+            with self.subTest(content=content):
+                cfg.write_text(content, encoding="utf-8")
+                self.assertEqual(
+                    fetch_cipd_prebuilt._is_machine_build_auth(
+                        self.fuchsia_dir
+                    ),
+                    expected,
+                )
+
+    def test_jiri_env_uses_gce_helper_for_machine_auth_without_sso(
+        self,
+    ) -> None:
+        cfg = self.fuchsia_dir / ".fx" / "config" / "build-auth"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("auth_type=machine\n", encoding="utf-8")
+
+        fake_pw = mock.Mock(pw_dir="/home/tbi")
+        with (
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(
+                fetch_cipd_prebuilt.luci,
+                "has_gce_metadata_credentials",
+                autospec=True,
+                return_value=True,
+            ) as mock_probe,
+        ):
+            with fetch_cipd_prebuilt._jiri_env(
+                {"PATH": "/usr/bin"}, self.fuchsia_dir
+            ) as jiri_env:
+                helper = Path(jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"])
+                self.assertTrue(helper.is_file())
+                self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o700)
+                helper_dir = helper.parent
+            self.assertFalse(helper_dir.exists())
+            mock_probe.assert_called_once_with()
+
+    def test_jiri_env_skips_gce_probe_unless_machine_auth_and_no_other_auth(
+        self,
+    ) -> None:
+        cfg = self.fuchsia_dir / ".fx" / "config" / "build-auth"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+
+        # Non-machine build-auth skips GCE probe.
+        cfg.write_text("auth_type=loas\n", encoding="utf-8")
+        with (
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(
+                fetch_cipd_prebuilt.luci,
+                "has_gce_metadata_credentials",
+                autospec=True,
+            ) as mock_probe,
+        ):
+            with fetch_cipd_prebuilt._jiri_env(
+                {"HOME": "/home/dev"}, self.fuchsia_dir
+            ) as jiri_env:
+                self.assertNotIn("LUCI_AUTH_CREDENTIAL_HELPER", jiri_env)
+            mock_probe.assert_not_called()
+
+        # Machine build-auth still prefers sso-cred-helper, LUCI_CONTEXT, or
+        # explicit LUCI_AUTH_CREDENTIAL_HELPER without probing GCE metadata.
+        cfg.write_text("auth_type=machine\n", encoding="utf-8")
+        with (
+            mock.patch.object(
+                shutil, "which", return_value="/usr/bin/sso-cred-helper"
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.luci,
+                "has_gce_metadata_credentials",
+                autospec=True,
+            ) as mock_probe,
+        ):
+            with fetch_cipd_prebuilt._jiri_env(
+                {"HOME": "/home/dev"}, self.fuchsia_dir
+            ) as jiri_env:
+                self.assertEqual(
+                    jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"],
+                    "/usr/bin/sso-cred-helper",
+                )
+            mock_probe.assert_not_called()
+
+        for preset_env in (
+            {"HOME": "/home/bot", "LUCI_CONTEXT": "/tmp/luci.json"},
+            {"HOME": "/home/bot", "LUCI_AUTH_CREDENTIAL_HELPER": ""},
+            {"HOME": "/home/bot", "LUCI_AUTH_CREDENTIAL_HELPER": "/custom"},
+        ):
+            with self.subTest(preset_env=preset_env):
+                with (
+                    mock.patch.object(shutil, "which", return_value=None),
+                    mock.patch.object(
+                        fetch_cipd_prebuilt.luci,
+                        "has_gce_metadata_credentials",
+                        autospec=True,
+                    ) as mock_probe,
+                ):
+                    with fetch_cipd_prebuilt._jiri_env(
+                        preset_env, self.fuchsia_dir
+                    ) as jiri_env:
+                        self.assertEqual(jiri_env, preset_env)
+                    mock_probe.assert_not_called()
+
+        # Machine build-auth with failed GCE probe leaves helper unset.
+        with (
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(
+                fetch_cipd_prebuilt.luci,
+                "has_gce_metadata_credentials",
+                autospec=True,
+                return_value=False,
+            ) as mock_probe,
+        ):
+            with fetch_cipd_prebuilt._jiri_env(
+                {"HOME": "/home/tbi"}, self.fuchsia_dir
+            ) as jiri_env:
+                self.assertNotIn("LUCI_AUTH_CREDENTIAL_HELPER", jiri_env)
+            mock_probe.assert_called_once_with()
+
+    def test_main_passes_gce_helper_under_machine_auth_and_cleans_up(
+        self,
+    ) -> None:
+        cfg = self.fuchsia_dir / ".fx" / "config" / "build-auth"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("auth_type=machine\n", encoding="utf-8")
+
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.write_text("binary-content")
+        env_log = self.root / "jiri_gce_env.txt"
+        self._write_fake_jiri(fixture_root=fixture_root)
+        orig_script = self.jiri_bin.read_text()
+        shebang, rest = orig_script.split("\n", 1)
+        self.jiri_bin.write_text(
+            f"{shebang}\n"
+            f'printf "%s\\n" "$LUCI_AUTH_CREDENTIAL_HELPER" > "{env_log}"\n'
+            f'test -x "$LUCI_AUTH_CREDENTIAL_HELPER" || exit 99\n'
+            f"{rest}"
+        )
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        with (
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(
+                fetch_cipd_prebuilt.luci,
+                "has_gce_metadata_credentials",
+                autospec=True,
+                return_value=True,
+            ),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    str(Path("prebuilt") / "foo" / "bar.bin"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {"HOME": "/home/tbi", "PATH": "/usr/bin"},
+            )
+
+        self.assertEqual(rc, 0)
+        helper_path = Path(env_log.read_text().strip())
+        self.assertEqual(helper_path.name, "gce-cred-helper")
+        self.assertFalse(helper_path.parent.exists())
+
+    def test_jiri_failure_prints_auth_hint_only_when_unauthenticated(
+        self,
+    ) -> None:
+        self._write_fake_jiri(exit_code=2)
+        out_file = self.root / "bazel-out" / "bar.bin"
+        argv = [
+            "--fuchsia-dir",
+            str(self.fuchsia_dir),
+            "--path",
+            str(Path("prebuilt") / "foo" / "bar.bin"),
+            "--output-file",
+            str(out_file),
+        ]
+
+        stderr_no_auth = io.StringIO()
+        with (
+            mock.patch.object(shutil, "which", return_value=None),
+            contextlib.redirect_stderr(stderr_no_auth),
+        ):
+            rc = fetch_cipd_prebuilt.main(argv, {"HOME": "/home/tbi"})
+        self.assertEqual(rc, 2)
+        self.assertIn(
+            "No LUCI credentials were configured", stderr_no_auth.getvalue()
+        )
+        self.assertIn("auth_type=machine", stderr_no_auth.getvalue())
+
+        stderr_with_auth = io.StringIO()
+        with contextlib.redirect_stderr(stderr_with_auth):
+            rc = fetch_cipd_prebuilt.main(
+                argv,
+                {
+                    "HOME": "/home/dev",
+                    "LUCI_AUTH_CREDENTIAL_HELPER": "/usr/bin/sso-cred-helper",
+                },
+            )
+        self.assertEqual(rc, 2)
+        self.assertNotIn(
+            "No LUCI credentials were configured", stderr_with_auth.getvalue()
         )
 
 

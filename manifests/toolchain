@@ -129,7 +129,7 @@
      <!-- rust-analyzer, used for rust editor support -->
      <!-- mac platforms added to support CIPD tagging -->
      <package name="fuchsia/third_party/rust-analyzer/${platform}"
-              version="git_revision:a5b1db36a3d8d04c832aa3370108d8b30eefcf63"
+              version="git_revision:271bcc0ad9d89541511fbd9288e8a613b53bafc5"
               platforms="linux-amd64,mac-amd64"
               path="prebuilt/third_party/rust-analyzer"/>
 
@@ -147,7 +147,7 @@
 
     <!-- GN from https://gn.googlesource.com/gn/ -->
     <package name="gn/gn/${platform}"
-             version="git_revision:b81108519d9a556ae5a36f055214470d8cc7af11"
+             version="git_revision:0bedf0d49f7c9028d083b3095b8a464067021dec"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/gn/{{.OS}}-{{.Arch}}"/>
 
@@ -162,7 +162,7 @@
          TODO(phosek): repo/bot link about provenance
     -->
     <package name="fuchsia/tools/breakpad/${platform}"
-             version="git_revision:98ef9987d967ac578462967e8de32ac7a36d7240"
+             version="git_revision:46572c24daf5c838adce70f0a836287ee045c331"
              platforms="linux-amd64"
              path="prebuilt/third_party/breakpad/{{.OS}}-{{.Arch}}"/>
 

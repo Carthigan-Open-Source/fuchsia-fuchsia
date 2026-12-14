@@ -9,6 +9,12 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# Includes headers from visibility-restricted internal targets or transitive
+# public_deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false and
+# check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library_headers(
     name = "pci-protocol-fake-headers",
     testonly = True,
@@ -56,8 +62,15 @@ fx_cc_library(
         "protocol/internal.cc",
     ],
     implementation_deps = select({
-        "//build/bazel/platforms:is_fuchsia_platform": ["//sdk/lib/stdcompat"],
-        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/stdcompat"],
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/stdcompat",
+            "//zircon/system/public",
+            "//zircon/system/ulib/sync",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/stdcompat",
+            "@fuchsia_sdk//pkg/sync",
+        ],
         "//conditions:default": [],
     }),
     visibility = ["//:__subpackages__"],
@@ -73,12 +86,15 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":pci-protocol-fake",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/fit",
         "//zircon/system/public",
+        "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zxtest",
     ],
 )

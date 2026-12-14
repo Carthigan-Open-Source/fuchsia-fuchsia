@@ -35,7 +35,9 @@ fx_cc_library(
     ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
         "//sdk/lib/driver/platform-device/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/sync",
     ],
     deps = [
@@ -101,6 +103,7 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
         "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
         "//sdk/lib/inspect/testing/cpp",
         "//src/devices/gpio/testing/fake-gpio",
         "//src/devices/i2c/testing/fake-i2c",
@@ -108,7 +111,9 @@ fx_cc_test_binary(
         "//src/lib/testing/predicates",
         "//src/ui/input/lib/input-report-reader",
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
     ],
 )

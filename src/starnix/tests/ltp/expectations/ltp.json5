@@ -57,7 +57,9 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO(https://fxbug.dev/546542432): Starnix does not support ACL filesystem perms.
+                // TODO(https://fxbug.dev/546542432): These LTP tests restrict `.filesystems` to
+                // `{ext2, ext3, ext4, xfs, btrfs}` and require a writable ACL-capable block
+                // filesystem rather than `tmpfs`.
                 "acl_file_ops01",
                 "acl_inherit01",
                 "acl_link01",

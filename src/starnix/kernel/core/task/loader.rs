@@ -692,7 +692,7 @@ pub fn load_executable(
         0,
         (time_values_size as usize) + (utc_clock_size as usize) + (vdso_size as usize),
         VVAR_PROT_FLAGS,
-        MappingOptions::DONT_EXPAND,
+        MappingOptions::DONT_EXPAND | MappingOptions::DONTDUMP,
         MappingName::Vvar,
     )?;
 
@@ -705,7 +705,7 @@ pub fn load_executable(
         /*memory_offset=*/ 0u64,
         utc_clock_size as usize,
         VVAR_PROT_FLAGS,
-        MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
+        MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT | MappingOptions::DONTDUMP,
         MappingName::Vvar,
     )?;
 

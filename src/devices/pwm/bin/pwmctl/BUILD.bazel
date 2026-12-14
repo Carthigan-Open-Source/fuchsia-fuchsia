@@ -12,6 +12,7 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 # configs += [ "//build/config:all_source" ]
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "pwmctl",
     srcs = [
@@ -28,6 +29,7 @@ fx_cc_binary(
 )
 
 # configs += [ "//build/config:all_source" ]
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "pwmctl-test-bin",
     srcs = [

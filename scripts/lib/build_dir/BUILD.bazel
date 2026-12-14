@@ -4,10 +4,10 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO: Verify whether build_dir should use target_compatible_with (was not gated by if (is_host) in GN).
 py_library(
     name = "build_dir",
     srcs = [
@@ -22,4 +22,11 @@ py_library(
         "//scripts/lib/package_server:__pkg__",
         "//tools/devshell/python/status:__pkg__",
     ],
+)
+
+host_py_test(
+    name = "build_dir_test",
+    srcs = ["tests/test_build_dir.py"],
+    main = "tests/test_build_dir.py",
+    deps = [":build_dir"],
 )

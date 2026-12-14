@@ -57,7 +57,6 @@ rustc_test("lib_test") {
     "//src/sys/pkg/testing/mock-crash-reporter:lib",
     "//third_party/cobalt/src/lib/client/rust:cobalt-client",
     "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:base64",
     "//third_party/rust_crates:chrono",
     "//third_party/rust_crates:futures",

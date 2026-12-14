@@ -8,6 +8,8 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# Internal headers (args.h, i2cutil2.h) are in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "i2cutil2",
     srcs = [
@@ -34,13 +36,16 @@ fx_cc_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/stdcompat",
         "//src/lib/fxl",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
     ],
 )
 
 # TODO(https://fxbug.dev/457605523): bazel2gn does not map `includes` to GN `include_dirs`.
 # @bazel2gn:raw_attribute:include_dirs = [ "." ]
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "i2cutil-test-bin",
     srcs = [

@@ -8,7 +8,6 @@ use crate::task::{
     confirm_fs_syscall_trace_if, register_delayed_call,
 };
 use crate::vfs::file_system::WriteCounter;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_registry::FsRegistry;
 use crate::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use crate::vfs::pseudo::simple_file::SimpleFileNode;
@@ -21,6 +20,7 @@ use crate::vfs::{
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use fidl_fuchsia_storage_cache as fstorage_cache;
+use fs_args::MountParams;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope, RcuWeak};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
@@ -1735,7 +1735,7 @@ impl NamespaceNode {
     ) -> Result<NamespaceNode, Errno> {
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                let node = dir.create_node(current_task, mount, name, mode, DeviceId::NONE)?;
+                let node = dir.create_node_for_bind(current_task, mount, name, mode)?;
                 if let Some(unix_socket) = socket.downcast_socket::<UnixSocket>() {
                     unix_socket.bind_socket_to_node(&socket, socket_address, &node)?;
                 } else {

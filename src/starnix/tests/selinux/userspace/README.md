@@ -35,6 +35,13 @@ Then you can use `-k` to execute a specific test, `--all-output` to get all the 
 ./run_on_linux.py --kernel ./local/vmlinuz -k "*mprotect*" --all-output
 ```
 
+If KVM is not available in your environment, pass `--no-kvm` to run QEMU without
+KVM acceleration:
+
+```
+./run_on_linux.py --no-kvm --kernel ./local/vmlinuz -k "*mprotect*" --all-output
+```
+
 If you need a kernel you can download one from CIPD:
 
 ```

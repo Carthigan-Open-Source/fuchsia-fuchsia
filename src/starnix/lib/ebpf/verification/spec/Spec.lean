@@ -994,6 +994,11 @@ advances `nextAllocId` by `totalAllocs`, matching `resolve_return_value` in
 `ebpf_core::verifier`; `.mapValue` returns obtain their backing `BufId` from
 `env.helperMapBufOracle` (allowing aliasing with array-map values and repeated
 lookups), whereas other pointer returns allocate fresh `BufId.mem` / struct IDs.
+For `.arg nullable argIdx` returns, `evalHelperReturn` advances `nextAllocId`
+by `1` if `nullable` (else `0`) and returns either `.scalar 0#64` when
+`nullable && env.helperNullOracle wrldBounds.stepCount helperIdx` or the exact
+pre-call argument value `preRegs (argIdx + 1)` without modifying
+`liveResources`.
 -/
 def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
     (preRegs : Nat → RuntimeVal) (helperIdx : Nat)
@@ -1004,6 +1009,13 @@ def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
       some (.scalar (env.helperScalarOracle wrldBounds.stepCount helperIdx), wrldBounds)
   | .scalar false =>
       some (.scalar (secret.regBits wrldBounds.stepCount 0), wrldBounds)
+  | .arg nullable argIdx =>
+      let totalAllocs : Nat := if nullable then 1 else 0
+      let isNull := nullable && env.helperNullOracle wrldBounds.stepCount helperIdx
+      if isNull then
+        some (.scalar 0#64, { wrldBounds with nextAllocId := wrldBounds.nextAllocId + totalAllocs })
+      else
+        some (preRegs (argIdx + 1), { wrldBounds with nextAllocId := wrldBounds.nextAllocId + totalAllocs })
   | .pointer nullable relSchema? inner =>
       let resolvedInner? : Option (Sum (BufId × MemoryOrigin × BitVec 64) MemoryId) :=
         let baseAlloc :=

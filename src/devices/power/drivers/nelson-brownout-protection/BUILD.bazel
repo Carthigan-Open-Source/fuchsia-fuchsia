@@ -29,6 +29,8 @@ driver_bind_bytecode(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "nelson-brownout-protection-driver",
     srcs = [
@@ -72,6 +74,8 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "nelson-brownout-protection-test-bin",
     srcs = [

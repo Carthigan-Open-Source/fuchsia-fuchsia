@@ -69,6 +69,7 @@ source_set("common") {
     "aml-pwm.h",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/pwm/drivers/pwm:pwm-metadata",
@@ -80,6 +81,7 @@ source_set("common") {
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//src/devices/lib/amlogic",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/zircon-internal",
@@ -112,9 +114,11 @@ cc_test_executable("aml-pwm-test-bin") {
   output_name = "aml-pwm-test"
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/lib/amlogic",
     "//src/devices/testing/mock-mmio-reg",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",

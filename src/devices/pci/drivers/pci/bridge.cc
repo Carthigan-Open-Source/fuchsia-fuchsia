@@ -113,46 +113,43 @@ zx_status_t Bridge::Init() {
 }
 
 zx_status_t Bridge::ParseBusWindowsLocked() {
-  // Parse the currently configured windows used to determine MMIO/PIO
+  // Parse the currently configured windows used to determine MMIO/I/O
   // forwarding policy for this bridge.
   //
-  // See The PCI-to-PCI Bridge Architecture Specification Revision 1.2,
-  // section 3.2.5 and chapter 4 for detail.
+  // PCIe Base Spec r7.0, Sections 7.5.1.3.6 and 7.5.1.3.8-7.5.1.3.11.
 
   // I/O window
   auto io_base = config::IoBase.ReadFrom(cfg_.get());
   auto io_limit = config::IoLimit.ReadFrom(cfg_.get());
 
-  supports_32bit_pio_ =
+  supports_32bit_io_ =
       (io_base.address_type() == 0x1) && (io_base.address_type() == io_limit.address_type());
   io_base_ = static_cast<uint32_t>(io_base.address()) << 12u;
   io_limit_ = (static_cast<uint32_t>(io_limit.address()) << 12u) | 0xFFFu;
-  if (supports_32bit_pio_) {
+  if (supports_32bit_io_) {
     io_base_ |= static_cast<uint32_t>(config::IoBaseUpper.ReadFrom(cfg_.get()).reg_value()) << 16u;
     io_limit_ |= static_cast<uint32_t>(config::IoLimitUpper.ReadFrom(cfg_.get()).reg_value())
                  << 16u;
   }
 
-  // Non-prefetchable memory window
-  mem_base_ = static_cast<uint32_t>(config::MemoryBase.ReadFrom(cfg_.get()).address()) << 20u;
-  mem_limit_ =
+  // 32-bit memory window
+  mmio32_base_ = static_cast<uint32_t>(config::MemoryBase.ReadFrom(cfg_.get()).address()) << 20u;
+  mmio32_limit_ =
       (static_cast<uint32_t>(config::MemoryLimit.ReadFrom(cfg_.get()).address()) << 20u) | 0xFFFFFu;
 
-  // Prefetchable memory window
-  auto pf_base = config::PrefetchableMemoryBase.ReadFrom(cfg_.get());
-  auto pf_limit = config::PrefetchableMemoryLimit.ReadFrom(cfg_.get());
+  // 64-bit memory window
+  auto mem64_base = config::Memory64Base.ReadFrom(cfg_.get());
+  auto mem64_limit = config::Memory64Limit.ReadFrom(cfg_.get());
 
-  bool supports_64bit_pf_mem =
-      (pf_base.address_type() == 0x1) && (pf_base.address_type() == pf_limit.address_type());
-  pf_mem_base_ = static_cast<uint64_t>(pf_base.address()) << 20u;
-  pf_mem_limit_ = (static_cast<uint64_t>(pf_limit.address()) << 20u) | 0xFFFFFu;
-  if (supports_64bit_pf_mem) {
-    pf_mem_base_ |=
-        static_cast<uint64_t>(config::PrefetchableMemoryBaseUpper.ReadFrom(cfg_.get()).reg_value())
-        << 32u;
-    pf_mem_limit_ |=
-        static_cast<uint64_t>(config::PrefetchableMemoryLimitUpper.ReadFrom(cfg_.get()).reg_value())
-        << 32u;
+  bool supports_64bit_mem = (mem64_base.address_type() == 0x1) &&
+                            (mem64_base.address_type() == mem64_limit.address_type());
+  mmio64_base_ = static_cast<uint64_t>(mem64_base.address()) << 20u;
+  mmio64_limit_ = (static_cast<uint64_t>(mem64_limit.address()) << 20u) | 0xFFFFFu;
+  if (supports_64bit_mem) {
+    mmio64_base_ |=
+        static_cast<uint64_t>(config::Memory64BaseUpper.ReadFrom(cfg_.get()).reg_value()) << 32u;
+    mmio64_limit_ |=
+        static_cast<uint64_t>(config::Memory64LimitUpper.ReadFrom(cfg_.get()).reg_value()) << 32u;
   }
 
   return ZX_OK;
@@ -183,15 +180,13 @@ zx::result<> Bridge::AllocateBars() {
 zx::result<> Bridge::AllocateBridgeWindowsLocked() {
   ZX_DEBUG_ASSERT(upstream_);
 
-  // We are configuring a bridge.  We need to be able to allocate the MMIO and
-  // PIO regions this bridge is configured to manage.
+  // We are configuring a bridge.  We need to be able to allocate the I/O and
+  // MMIO regions this bridge is configured to manage.
   //
-  // Bridges support IO, MMIO, and PF-MMIO routing. Non-prefetchable MMIO is
-  // limited to 32 bit addresses, whereas PF-MMIO can be in a 64 bit window.
-  // Each bridge receives a set of PciAllocation objects from their upstrea
-  // that covers their address space windows for transactions, and then add
-  // those ranges to their own allocators. Those are then used to allocate for
-  // bridges and device endpoints further downstream.
+  // Bridges support I/O, 32-bit MMIO (mmio32), and 64-bit MMIO (mmio64)
+  // routing. Each bridge receives a set of PciAllocation objects from upstream
+  // that covers its address space windows for transactions, and then adds those
+  // ranges to its own allocators for downstream bridges and endpoints.
   //
   // TODO(cja) : support dynamic configuration of bridge windows.  It's going
   // to be important when we need to support hot-plugging.  See https://fxbug.dev/42105127
@@ -220,29 +215,30 @@ zx::result<> Bridge::AllocateBridgeWindowsLocked() {
   };
 
   // Configure the three windows
-  auto result = configure_window(upstream_->pio_regions(), pio_regions_, io_base_, io_limit_, "io");
+  auto result = configure_window(upstream_->io_regions(), io_regions_, io_base_, io_limit_, "io");
   if (result.is_error()) {
     fdf::trace("[{}] Error configuring I/O window ({}), I/O bars downstream will be unavailable!",
                cfg_->addr(), result);
   } else if (io_base_ <= io_limit_) {
     config::Command.ReadFrom(cfg_.get()).set_io_space(true).WriteTo(cfg_.get());
   }
-  result =
-      configure_window(upstream_->mmio_regions(), mmio_regions_, mem_base_, mem_limit_, "mmio");
-  if (result.is_error()) {
-    fdf::trace("[{}] Error configuring MMIO window ({}), MMIO bars downstream will be unavailable!",
-               cfg_->addr(), result);
-  } else if (mem_base_ <= mem_limit_) {
-    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
-  }
-  result = configure_window(upstream_->pf_mmio_regions(), pf_mmio_regions_, pf_mem_base_,
-                            pf_mem_limit_, "pf_mmio");
+  result = configure_window(upstream_->mmio32_regions(), mmio32_regions_, mmio32_base_,
+                            mmio32_limit_, "mmio32");
   if (result.is_error()) {
     fdf::trace(
-        "[{}] Error configuring PF-MMIO window ({}), PF-MMIO bars downstream will be "
+        "[{}] Error configuring MMIO32 window ({}), MMIO32 bars downstream will be unavailable!",
+        cfg_->addr(), result);
+  } else if (mmio32_base_ <= mmio32_limit_) {
+    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
+  }
+  result = configure_window(upstream_->mmio64_regions(), mmio64_regions_, mmio64_base_,
+                            mmio64_limit_, "mmio64");
+  if (result.is_error()) {
+    fdf::trace(
+        "[{}] Error configuring MMIO64 window ({}), MMIO64 bars downstream will be "
         "unavailable!",
         cfg_->addr(), result);
-  } else if (pf_mem_base_ <= pf_mem_limit_) {
+  } else if (mmio64_base_ <= mmio64_limit_) {
     config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
   }
 
@@ -305,8 +301,8 @@ void Bridge::Disable() {
     Device::DisableLocked();
 
     // Update the internal bookkeeping to indicate that the windows are closed.
-    pf_mem_limit_ = mem_limit_ = io_limit_ = 0u;
-    pf_mem_base_ = mem_base_ = io_base_ = 1u;
+    mmio64_limit_ = mmio32_limit_ = io_limit_ = 0u;
+    mmio64_base_ = mmio32_base_ = io_base_ = 1u;
   }
 }
 

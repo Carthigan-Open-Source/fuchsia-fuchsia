@@ -3,10 +3,10 @@
 // found in the LICENSE file.
 
 use super::*;
-use assert_matches::assert_matches;
 use chrono::prelude::*;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::assert_matches;
 use test_case::test_case;
 
 #[fuchsia::test]

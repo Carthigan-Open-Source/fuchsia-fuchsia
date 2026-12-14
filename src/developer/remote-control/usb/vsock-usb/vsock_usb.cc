@@ -22,7 +22,6 @@
 
 #include <fbl/auto_lock.h>
 #include <usb/descriptors.h>
-#include <usb/request-cpp.h>
 
 #include "fidl/fuchsia.hardware.vsockbridge/cpp/wire_types.h"
 #include "lib/async/cpp/wait.h"

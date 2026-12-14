@@ -15,23 +15,23 @@ class FakeUpstreamNode : public UpstreamNode {
  public:
   FakeUpstreamNode(Type type, uint32_t mbus_id)
       : UpstreamNode(type, mbus_id),
-        pf_mmio_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory),
-        mmio_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory),
+        mmio64_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory),
+        mmio32_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory),
 #ifdef __x86_64__
-        pio_alloc_(fuchsia_hardware_pci_root::AddressSpace::kIo)
+        io_alloc_(fuchsia_hardware_pci_root::AddressSpace::kIo)
 #elif defined(__aarch64__) || defined(__riscv)
-        pio_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory)
+        io_alloc_(fuchsia_hardware_pci_root::AddressSpace::kMemory)
 #endif
   {
   }
 
-  PciAllocator& pf_mmio_regions() final { return pf_mmio_alloc_; }
-  PciAllocator& mmio_regions() final { return mmio_alloc_; }
-  PciAllocator& pio_regions() final { return pio_alloc_; }
+  PciAllocator& mmio64_regions() final { return mmio64_alloc_; }
+  PciAllocator& mmio32_regions() final { return mmio32_alloc_; }
+  PciAllocator& io_regions() final { return io_alloc_; }
 
-  FakeAllocator& fake_pf_mmio_regions() { return pf_mmio_alloc_; }
-  FakeAllocator& fake_mmio_regions() { return mmio_alloc_; }
-  FakeAllocator& fake_pio_regions() { return pio_alloc_; }
+  FakeAllocator& fake_mmio64_regions() { return mmio64_alloc_; }
+  FakeAllocator& fake_mmio32_regions() { return mmio32_alloc_; }
+  FakeAllocator& fake_io_regions() { return io_alloc_; }
 
   void ConfigureDownstreamDevices() final { UpstreamNode::ConfigureDownstreamDevices(); }
   void UnplugDownstream() final { UpstreamNode::UnplugDownstream(); }
@@ -41,9 +41,9 @@ class FakeUpstreamNode : public UpstreamNode {
   PCI_IMPLEMENT_REFCOUNTED;
 
  private:
-  FakeAllocator pf_mmio_alloc_;
-  FakeAllocator mmio_alloc_;
-  FakeAllocator pio_alloc_;
+  FakeAllocator mmio64_alloc_;
+  FakeAllocator mmio32_alloc_;
+  FakeAllocator io_alloc_;
 };
 
 }  // namespace pci

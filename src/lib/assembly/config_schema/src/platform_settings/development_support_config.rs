@@ -235,12 +235,15 @@ pub struct StorageToolsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct HeapdumpConfig {
     /// Whether component manager will be instrumented.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub component_manager: bool,
 
     /// Whether driver_manager and driver_host will be instrumented.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub driver_framework: bool,
 
     /// Monikers that the ELF runner will inject the instrumentation into.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub monikers: Vec<String>,
 }
 
@@ -292,6 +295,46 @@ impl DevelopmentSupportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_serialization_development_support_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DevelopmentSupportConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_tools_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ToolsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_display_tools_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DisplayToolsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_audio_tools_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AudioToolsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_virtual_audio_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<VirtualAudioConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_connectivity_tools_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ConnectivityToolsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_storage_tools_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<StorageToolsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_heapdump_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HeapdumpConfig>();
+    }
 
     #[test]
     fn test_audio_tools_virtual_audio_none() {

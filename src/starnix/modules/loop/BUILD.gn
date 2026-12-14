@@ -44,6 +44,7 @@ rustc_library("loop") {
   ]
   deps = [
     "//sdk/rust/zx",
+    "//src/lib/fuchsia-rcu",
     "//src/starnix/kernel/core",
     "//src/starnix/lib/starnix_ext",
     "//src/starnix/lib/starnix_logging",
@@ -66,6 +67,7 @@ rustc_test("starnix_modules_loop_lib_test") {
   edition = "2024"
   deps = [
            "//sdk/rust/zx",
+           "//src/lib/fuchsia-rcu",
            "//src/starnix/kernel/core",
            "//src/starnix/lib/starnix_ext",
            "//src/starnix/lib/starnix_logging",

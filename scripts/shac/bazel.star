@@ -527,11 +527,9 @@ def _bazel_no_recursive_glob(ctx):
 # Reports an error when build settings are defined outside designated packages
 # via `@bazel_skylib//rules:common_settings.bzl`, `rule(build_setting = ...)`,
 # `label_flag()`, or `label_setting()`.
-# TODO(waynechou): Switch to "all" once rolled out.
 _bazel_build_settings = _make_bazel_lint_check(
     "bazel_build_settings",
     applies_to_globs = _BUILD_AND_BZL_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when a .bzl file does not declare top-level load
@@ -549,8 +547,8 @@ _bazel_disallowed_workspace_root_package_labels = _make_bazel_lint_check(
     applies_to_globs = _ALL_BAZEL_FILES,
 )
 
-# Reports an error when upstream C/C++ or Rust rules are loaded or called
-# instead of their Fuchsia-specific wrapper macros.
+# Reports an error when upstream rules are loaded or called instead of their
+# Fuchsia-specific wrapper macros.
 _bazel_fuchsia_wrappers = _make_bazel_lint_check(
     "bazel_fuchsia_wrappers",
     applies_to_globs = _BUILD_AND_BZL_FILES,
@@ -591,12 +589,10 @@ _bazel_no_test_suite_rollups = _make_bazel_lint_check(
 
 # Reports an error when a non-manual Bazel test target in BUILD.bazel is not
 # covered by any ancestor GN `bazel_test_suite()`.
-# TODO(https://fxbug.dev/595783778): Switch to "all" once rolled out.
 _bazel_no_undiscovered_test_targets = _make_bazel_lint_check(
     "bazel_no_undiscovered_test_targets",
     applies_to_globs = ["BUILD.bazel"],
     descendant_trigger_globs = ["BUILD.gn"],
-    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
 )
 
 # Reports an error when default_visibility in package() uses broad visibility
@@ -626,11 +622,9 @@ _bazel_target_visibility = _make_bazel_lint_check(
 
 # Reports an error when discoverable Bazel test targets specify non-private
 # `visibility`.
-# TODO(https://fxbug.dev/595783778): Switch to "all" once rolled out.
 _bazel_test_visibility = _make_bazel_lint_check(
     "bazel_test_visibility",
     applies_to_globs = _BUILD_FILES,
-    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
 )
 
 # Reports an error when public Fuchsia Bazel files reference private

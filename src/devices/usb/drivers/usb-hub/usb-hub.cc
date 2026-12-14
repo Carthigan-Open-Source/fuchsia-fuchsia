@@ -194,10 +194,12 @@ void UsbHubDevice::HandlePortStatusChanged(PortNumber port) {
   const auto& status = port_status_[PortNumberToIndex(port).value()];
   if (status.status.w_port_change & USB_C_PORT_CONNECTION) {
     if (status.status.w_port_status & USB_C_PORT_CONNECTION) {
-      HandleDeviceConnected(port);
-    }
-
-    if (status.connected && !(status.status.w_port_status & USB_C_PORT_CONNECTION)) {
+      if (HandleDeviceConnected(port)) {
+        // Wait for a post-reset GetPortStatus() instead of matching the stale
+        // pre-reset w_port_status snapshot against the new reset_pending.
+        return;
+      }
+    } else if (status.connected) {
       HandleDeviceDisconnected(port);
     }
   }
@@ -334,7 +336,8 @@ void UsbHubDevice::DisconnectAllPorts() {
     if (port_status_[i].connected) {
       port_status_[i].connected = false;
       port_status_[i].status.w_port_status &= ~USB_C_PORT_CONNECTION;
-      HandleDeviceDisconnected(IndexToPortNumber(PortArrayIndex(static_cast<uint8_t>(i))));
+      HandleDeviceDisconnected(IndexToPortNumber(PortArrayIndex(static_cast<uint8_t>(i))),
+                               DisconnectMode::kTeardown);
     }
   }
 }
@@ -384,9 +387,15 @@ void UsbHubDevice::BeginEnumeration(PortNumber port) {
   }
 }
 
-void UsbHubDevice::HandleDeviceConnected(PortNumber port) {
+bool UsbHubDevice::HandleDeviceConnected(PortNumber port) {
   auto& status = port_status_[PortNumberToIndex(port).value()];
   if (status.connected) {
+    if (status.reset_pending && ((uint32_t{status.status.w_port_status} &
+                                  (uint32_t{USB_PORT_ENABLE} | uint32_t{USB_PORT_RESET})) != 0)) {
+      // A reset is still active or just finished for the attached device; keep
+      // it at the head so two ports are not enabled at Address 0 together.
+      return false;
+    }
     // Disconnect existing device.
     HandleDeviceDisconnected(port);
   }
@@ -398,17 +407,23 @@ void UsbHubDevice::HandleDeviceConnected(PortNumber port) {
   if (was_empty) {
     EnumerateNext();
   }
+  return true;
 }
 
-void UsbHubDevice::HandleDeviceDisconnected(PortNumber port) {
+void UsbHubDevice::HandleDeviceDisconnected(PortNumber port, DisconnectMode mode) {
   auto& status = port_status_[PortNumberToIndex(port).value()];
+  bool was_front = false;
   if (status.InContainer()) {
+    was_front = (&pending_enumeration_list_.front() == &status);
     pending_enumeration_list_.erase(status);
   }
   bool link_status = status.link_active;
   status.Reset();
   if (link_status) {
     bus_.DeviceRemoved(port.value());
+  }
+  if (was_front && mode == DisconnectMode::kAdvanceEnumeration) {
+    EnumerateNext();
   }
 }
 

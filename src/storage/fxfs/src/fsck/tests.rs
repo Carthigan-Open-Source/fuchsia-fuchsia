@@ -7065,3 +7065,69 @@ async fn test_graveyard_trim_entry_fsck() {
             if *sid == store_id && *oid == bad_oid
     )));
 }
+
+#[fuchsia::test]
+async fn test_fragmentation_stats_max_and_graveyard() {
+    let mut test = FsckTest::new().await;
+    let store_id = {
+        let fs = test.filesystem();
+        let bs = fs.block_size().get();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("vol", NewChildStoreOptions::default()).await.expect("new_volume");
+        let store_id = store.store_object_id();
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_txn");
+        // Create a larger graveyard object before `live` and a smaller one after so the test
+        // exercises both in-loop and post-loop flush paths, max retention, and graveyard summing.
+        let doomed_first =
+            ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+                .await
+                .expect("create doomed_first");
+        let live = root_dir.create_child_file(&mut txn, "live").await.expect("create live");
+        let doomed_last =
+            ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+                .await
+                .expect("create doomed_last");
+        let doomed_empty =
+            ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+                .await
+                .expect("create doomed_empty");
+        store.add_to_graveyard(&mut txn, doomed_first.object_id());
+        store.add_to_graveyard(&mut txn, doomed_last.object_id());
+        store.add_to_graveyard(&mut txn, doomed_empty.object_id());
+        txn.commit().await.expect("commit");
+
+        // Write sparse non-adjacent extents (separated by holes) so they do not coalesce:
+        // 5 for `doomed_first`, 3 for `live`, 4 for `doomed_last`, 0 for `doomed_empty`.
+        for (handle, count) in [(&doomed_first, 5u64), (&live, 3u64), (&doomed_last, 4u64)] {
+            for i in 0..count {
+                let mut buf = handle.allocate_buffer(bs as usize).await;
+                buf.fill((i as u8) + 1);
+                handle.write_or_append(Some(i * 2 * bs), buf.as_ref()).await.expect("write");
+            }
+        }
+        store_id
+    };
+
+    test.remount().await.expect("remount");
+    let fs = test.filesystem();
+    let res = fsck_volume_with_options(
+        &fs,
+        &FsckOptions { quiet: true, ..Default::default() },
+        store_id,
+        None,
+    )
+    .await
+    .expect("fsck_volume");
+    assert_eq!(res.fragmentation.max_extent_count, 5);
+    assert_eq!(res.fragmentation.graveyard_objects, 2);
+    assert_eq!(res.fragmentation.graveyard_extents, 9);
+}

@@ -4,20 +4,8 @@
 
 import("//build/components.gni")
 
-# Kept above the sentinel so diagnostics-persistence-component can call
-# get_target_outputs() on :persistence-manifest (https://fxbug.dev/592360908).
-fuchsia_component_manifest("persistence-manifest") {
-  component_name = "diagnostics-persistence"
-  manifest = "meta/diagnostics-persistence.cml"
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/diagnostics/launcher:bin migrate
-fuchsia_component("diagnostics-persistence-component") {
-  cm_label = ":persistence-manifest"
-  deps = [ "//src/diagnostics/launcher:bin" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/diagnostics/launcher:bin migrate
+# Kept in GN because cutting this package over to Bazel exceeded the
+# binary size creep budget on smart_display_userdebug.astro-release-build_only.
 fuchsia_package("diagnostics-persistence") {
   deps = [ ":diagnostics-persistence-component" ]
 }
@@ -54,6 +42,20 @@ group("tests") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+fuchsia_component_manifest("persistence-manifest") {
+  component_name = "diagnostics-persistence"
+  manifest = "meta/diagnostics-persistence.cml"
+}
+
+fuchsia_component("diagnostics-persistence-component") {
+  cm_label = ":persistence-manifest"
+  visibility = [
+    ":*",
+    "//src/diagnostics/persistence/tests:*",
+  ]
+  deps = [ "//src/diagnostics/launcher:bin" ]
+}
 
 fuchsia_structured_config_rust_lib("persistence-build-config") {
   cm_label = ":persistence-manifest"

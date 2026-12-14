@@ -46,6 +46,23 @@ if (is_host) {
       ":*",
       "//build/bazel/scripts:*",
     ]
+    deps = [ "//build/scripts:luci" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("rs_profile") {
+    sources = [ "rs_profile.py" ]
+    visibility = [
+      ":*",
+      "//build/bazel/scripts:*",
+      "//build/rbe:*",
+      "//build/scripts:*",
+    ]
+    deps = [
+      "//build/python/modules/serialization",
+      "//build/scripts:service_profile",
+    ]
     enable_mypy = true
   }
 }

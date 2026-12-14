@@ -168,10 +168,10 @@ pub enum SubpackagesBuildManifestEntryKind {
 mod tests {
     use super::*;
     use crate::{MetaPackage, PackageBuilder};
-    use assert_matches::assert_matches;
     use camino::Utf8Path;
     use fuchsia_url::PackageName;
     use serde_json::json;
+    use std::assert_matches;
     use std::fs::File;
 
     const FAKE_ABI_REVISION: version_history::AbiRevision =

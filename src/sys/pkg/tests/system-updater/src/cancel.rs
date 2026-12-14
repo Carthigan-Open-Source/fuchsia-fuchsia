@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use super::*;
-use assert_matches::assert_matches;
 use fidl_fuchsia_update_installer_ext::{State, StateId};
 use pretty_assertions::assert_eq;
+use std::assert_matches;
 
 #[fuchsia::test]
 async fn cancel_update() {

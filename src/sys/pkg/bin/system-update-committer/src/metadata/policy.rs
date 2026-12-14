@@ -97,8 +97,8 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
+    use std::assert_matches;
     use std::sync::Arc;
 
     /// Test we should NOT verify and commit when when the device is in recovery.

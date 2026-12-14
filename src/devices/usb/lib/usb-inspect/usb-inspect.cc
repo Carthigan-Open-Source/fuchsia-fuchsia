@@ -5,22 +5,19 @@
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/clock.h>
 
+#include <algorithm>
+#include <cstring>
+#include <format>
+
 #include <usb-inspect/usb-inspect.h>
 #include <usb/descriptors.h>
-// We include this legacy Banjo header strictly to retrieve the C-struct layouts of standard
-// USB descriptors (usb_interface_descriptor_t, usb_endpoint_descriptor_t) to dynamically
-// parse and serialize the descriptor tree in our lazy inspect callback.
-#include <fuchsia/hardware/usb/c/banjo.h>
-
-#include <algorithm>
-#include <format>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_inspect {
 
-const char* SpeedToString(usb_speed_t speed) {
-  switch (static_cast<fdescriptor::UsbSpeed>(speed)) {
+const char* SpeedToString(fdescriptor::UsbSpeed speed) {
+  switch (speed) {
     case fdescriptor::UsbSpeed::kFull:
       return "full";
     case fdescriptor::UsbSpeed::kLow:
@@ -29,9 +26,12 @@ const char* SpeedToString(usb_speed_t speed) {
       return "high";
     case fdescriptor::UsbSpeed::kSuper:
       return "super";
-    default:
+    case fdescriptor::UsbSpeed::kEnhancedSuper:
+      return "enhanced_super";
+    case fdescriptor::UsbSpeed::kUndefined:
       return "undefined";
   }
+  return "undefined";
 }
 
 // ============================================================================
@@ -156,12 +156,11 @@ void EndpointInspect::SnapshotTransferStatsLocked(zx_instant_boot_t raw_time) {
   uint64_t max_rate = max_bytes_per_second_;
   transfer_snapshots_.push_back(TransferSnapshotEntry{
       .timestamp = raw_time,
-      .stats =
-          TransferStats{
-              .total_bytes_tx = tx,
-              .total_bytes_rx = rx,
-              .max_bytes_per_second = max_rate,
-          },
+      .stats = TransferStats{
+          .total_bytes_tx = tx,
+          .total_bytes_rx = rx,
+          .max_bytes_per_second = max_rate,
+      },
   });
   transfer_snapshots_index_++;
 }
@@ -274,12 +273,12 @@ void DciInspect::UpdateState(const std::string& state) {
   state_ = state;
 }
 
-void DciInspect::UpdateSpeed(usb_speed_t speed) {
+void DciInspect::UpdateSpeed(fdescriptor::UsbSpeed speed) {
   std::lock_guard<std::mutex> _(lock_);
   speed_ = SpeedToString(speed);
 }
 
-void DciInspect::UpdateConnectionStatus(bool connected, usb_speed_t speed) {
+void DciInspect::UpdateConnectionStatus(bool connected, fdescriptor::UsbSpeed speed) {
   std::lock_guard<std::mutex> _(lock_);
   if (connected && !connected_) {
     connect_count_++;
@@ -414,23 +413,22 @@ void FunctionInspect::Init(inspect::Node& parent, const std::string& name, uint8
           record_malformed("truncated_header");
           break;
         }
-        const usb_descriptor_header_t* header =
-            reinterpret_cast<const usb_descriptor_header_t*>(ptr);
-        if (header->b_length < sizeof(usb_descriptor_header_t)) {
-          record_malformed("invalid_header_length", static_cast<uint8_t>(header->b_descriptor_type),
-                           header->b_length, sizeof(usb_descriptor_header_t));
+        usb_descriptor_header_t header{};
+        std::memcpy(&header, ptr, sizeof(header));
+        if (header.b_length < sizeof(usb_descriptor_header_t)) {
+          record_malformed("invalid_header_length", header.b_descriptor_type, header.b_length,
+                           sizeof(usb_descriptor_header_t));
           break;
         }
-        if (ptr + header->b_length > end) {
-          record_malformed("buffer_overflow", static_cast<uint8_t>(header->b_descriptor_type),
-                           header->b_length);
+        if (ptr + header.b_length > end) {
+          record_malformed("buffer_overflow", header.b_descriptor_type, header.b_length);
           break;
         }
 
-        if (header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-          if (header->b_length < sizeof(usb_interface_descriptor_t)) {
-            record_malformed("interface", static_cast<uint8_t>(header->b_descriptor_type),
-                             header->b_length, sizeof(usb_interface_descriptor_t));
+        if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+          if (header.b_length < sizeof(usb_interface_info_descriptor_t)) {
+            record_malformed("interface", header.b_descriptor_type, header.b_length,
+                             sizeof(usb_interface_info_descriptor_t));
             break;
           }
           if (current_ep_node.has_value()) {
@@ -442,52 +440,50 @@ void FunctionInspect::Init(inspect::Node& parent, const std::string& name, uint8
             current_intf_node.reset();
           }
 
-          const usb_interface_descriptor_t* desc =
-              reinterpret_cast<const usb_interface_descriptor_t*>(header);
+          usb_interface_info_descriptor_t desc{};
+          std::memcpy(&desc, ptr, sizeof(desc));
           std::string intf_name = std::format("interface-{:03d}", interface_index++);
 
           current_intf_node = root.CreateChild(intf_name);
-          current_intf_node->CreateUint("interface_number", desc->b_interface_number, &inspector);
-          current_intf_node->CreateUint("alternate_setting", desc->b_alternate_setting, &inspector);
-          current_intf_node->CreateUint("num_endpoints", desc->b_num_endpoints, &inspector);
-          current_intf_node->CreateUint("interface_class", desc->b_interface_class, &inspector);
-          current_intf_node->CreateUint("interface_subclass", desc->b_interface_sub_class,
+          current_intf_node->CreateUint("interface_number", desc.b_interface_number, &inspector);
+          current_intf_node->CreateUint("alternate_setting", desc.b_alternate_setting, &inspector);
+          current_intf_node->CreateUint("num_endpoints", desc.b_num_endpoints, &inspector);
+          current_intf_node->CreateUint("interface_class", desc.b_interface_class, &inspector);
+          current_intf_node->CreateUint("interface_subclass", desc.b_interface_sub_class,
                                         &inspector);
-          current_intf_node->CreateUint("interface_protocol", desc->b_interface_protocol,
+          current_intf_node->CreateUint("interface_protocol", desc.b_interface_protocol,
                                         &inspector);
 
-        } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
-          if (header->b_length < sizeof(usb_endpoint_descriptor_t)) {
-            record_malformed("endpoint", static_cast<uint8_t>(header->b_descriptor_type),
-                             header->b_length, sizeof(usb_endpoint_descriptor_t));
+        } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
+          if (header.b_length < sizeof(usb_endpoint_info_descriptor_t)) {
+            record_malformed("endpoint", header.b_descriptor_type, header.b_length,
+                             sizeof(usb_endpoint_info_descriptor_t));
             break;
           }
           if (current_ep_node.has_value()) {
             inspector.emplace(std::move(*current_ep_node));
             current_ep_node.reset();
           }
-          const usb_endpoint_descriptor_t* desc =
-              reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-          std::string ep_name = std::format("endpoint-0x{:02x}", desc->b_endpoint_address);
+          usb_endpoint_info_descriptor_t desc{};
+          std::memcpy(&desc, ptr, sizeof(desc));
+          std::string ep_name = std::format("endpoint-0x{:02x}", desc.b_endpoint_address);
 
           if (!current_intf_node.has_value()) {
-            record_malformed("endpoint_without_interface",
-                             static_cast<uint8_t>(header->b_descriptor_type), header->b_length);
+            record_malformed("endpoint_without_interface", header.b_descriptor_type,
+                             header.b_length);
             break;
           }
           current_ep_node = current_intf_node->CreateChild(ep_name);
 
-          current_ep_node->CreateUint("endpoint_address", desc->b_endpoint_address, &inspector);
-          current_ep_node->CreateUint("attributes", desc->bm_attributes, &inspector);
-          current_ep_node->CreateUint("max_packet_size", le16toh(desc->w_max_packet_size),
+          current_ep_node->CreateUint("endpoint_address", desc.b_endpoint_address, &inspector);
+          current_ep_node->CreateUint("attributes", desc.bm_attributes, &inspector);
+          current_ep_node->CreateUint("max_packet_size", le16toh(desc.w_max_packet_size),
                                       &inspector);
-          current_ep_node->CreateUint("interval", desc->b_interval, &inspector);
+          current_ep_node->CreateUint("interval", desc.b_interval, &inspector);
 
-        } else if (header->b_descriptor_type ==
-                   fdescriptor::DescriptorType::kInterfaceAssociation) {
-          if (header->b_length < sizeof(usb_interface_assoc_descriptor_t)) {
-            record_malformed("interface_association",
-                             static_cast<uint8_t>(header->b_descriptor_type), header->b_length,
+        } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterfaceAssociation) {
+          if (header.b_length < sizeof(usb_interface_assoc_descriptor_t)) {
+            record_malformed("interface_association", header.b_descriptor_type, header.b_length,
                              sizeof(usb_interface_assoc_descriptor_t));
             break;
           }
@@ -500,55 +496,55 @@ void FunctionInspect::Init(inspect::Node& parent, const std::string& name, uint8
             current_intf_node.reset();
           }
 
-          const usb_interface_assoc_descriptor_t* desc =
-              reinterpret_cast<const usb_interface_assoc_descriptor_t*>(header);
-          std::string iad_name = std::format("iad-0x{:02x}", desc->b_first_interface);
+          usb_interface_assoc_descriptor_t desc{};
+          std::memcpy(&desc, ptr, sizeof(desc));
+          std::string iad_name = std::format("iad-0x{:02x}", desc.b_first_interface);
 
           inspect::Node iad_node = root.CreateChild(iad_name);
-          iad_node.CreateUint("first_interface", desc->b_first_interface, &inspector);
-          iad_node.CreateUint("interface_count", desc->b_interface_count, &inspector);
-          iad_node.CreateUint("function_class", desc->b_function_class, &inspector);
-          iad_node.CreateUint("function_subclass", desc->b_function_sub_class, &inspector);
-          iad_node.CreateUint("function_protocol", desc->b_function_protocol, &inspector);
+          iad_node.CreateUint("first_interface", desc.b_first_interface, &inspector);
+          iad_node.CreateUint("interface_count", desc.b_interface_count, &inspector);
+          iad_node.CreateUint("function_class", desc.b_function_class, &inspector);
+          iad_node.CreateUint("function_subclass", desc.b_function_sub_class, &inspector);
+          iad_node.CreateUint("function_protocol", desc.b_function_protocol, &inspector);
 
           inspector.emplace(std::move(iad_node));
 
-        } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kSsEpCompanion) {
-          if (header->b_length < sizeof(usb_ss_ep_comp_descriptor_t)) {
-            record_malformed("ss_companion", static_cast<uint8_t>(header->b_descriptor_type),
-                             header->b_length, sizeof(usb_ss_ep_comp_descriptor_t));
+        } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kSsEpCompanion) {
+          if (header.b_length < sizeof(usb_ss_ep_comp_descriptor_info_t)) {
+            record_malformed("ss_companion", header.b_descriptor_type, header.b_length,
+                             sizeof(usb_ss_ep_comp_descriptor_info_t));
             break;
           }
           if (!current_ep_node.has_value()) {
-            record_malformed("companion_without_endpoint",
-                             static_cast<uint8_t>(header->b_descriptor_type), header->b_length);
+            record_malformed("companion_without_endpoint", header.b_descriptor_type,
+                             header.b_length);
             break;
           }
-          const usb_ss_ep_comp_descriptor_t* desc =
-              reinterpret_cast<const usb_ss_ep_comp_descriptor_t*>(header);
+          usb_ss_ep_comp_descriptor_info_t desc{};
+          std::memcpy(&desc, ptr, sizeof(desc));
 
           inspect::Node comp_node = current_ep_node->CreateChild("ss_companion");
-          comp_node.CreateUint("max_burst", desc->b_max_burst, &inspector);
-          comp_node.CreateUint("attributes", desc->bm_attributes, &inspector);
-          comp_node.CreateUint("bytes_per_interval", le16toh(desc->w_bytes_per_interval),
+          comp_node.CreateUint("max_burst", desc.b_max_burst, &inspector);
+          comp_node.CreateUint("attributes", desc.bm_attributes, &inspector);
+          comp_node.CreateUint("bytes_per_interval", le16toh(desc.w_bytes_per_interval),
                                &inspector);
           inspector.emplace(std::move(comp_node));
-        } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kSsIsochEpCompanion) {
-          if (header->b_length < sizeof(usb_ss_isoch_ep_comp_descriptor_t)) {
-            record_malformed("ss_isoch_companion", static_cast<uint8_t>(header->b_descriptor_type),
-                             header->b_length, sizeof(usb_ss_isoch_ep_comp_descriptor_t));
+        } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kSsIsochEpCompanion) {
+          if (header.b_length < sizeof(usb_ss_isoch_ep_comp_descriptor_t)) {
+            record_malformed("ss_isoch_companion", header.b_descriptor_type, header.b_length,
+                             sizeof(usb_ss_isoch_ep_comp_descriptor_t));
             break;
           }
           if (!current_ep_node.has_value()) {
-            record_malformed("isoch_companion_without_endpoint",
-                             static_cast<uint8_t>(header->b_descriptor_type), header->b_length);
+            record_malformed("isoch_companion_without_endpoint", header.b_descriptor_type,
+                             header.b_length);
             break;
           }
-          const usb_ss_isoch_ep_comp_descriptor_t* desc =
-              reinterpret_cast<const usb_ss_isoch_ep_comp_descriptor_t*>(header);
+          usb_ss_isoch_ep_comp_descriptor_t desc{};
+          std::memcpy(&desc, ptr, sizeof(desc));
 
           inspect::Node comp_node = current_ep_node->CreateChild("ss_isoch_companion");
-          comp_node.CreateUint("bytes_per_interval", le32toh(desc->dw_bytes_per_interval),
+          comp_node.CreateUint("bytes_per_interval", le32toh(desc.dw_bytes_per_interval),
                                &inspector);
           inspector.emplace(std::move(comp_node));
         } else {
@@ -558,17 +554,14 @@ void FunctionInspect::Init(inspect::Node& parent, const std::string& name, uint8
           } else if (current_intf_node.has_value()) {
             parent_node = &(*current_intf_node);
           }
-          std::string node_name =
-              std::format("descriptor-0x{:02x}", static_cast<uint8_t>(header->b_descriptor_type));
+          std::string node_name = std::format("descriptor-0x{:02x}", header.b_descriptor_type);
           inspect::Node desc_node = parent_node->CreateChild(node_name);
-          desc_node.CreateUint("type_code", static_cast<uint8_t>(header->b_descriptor_type),
-                               &inspector);
-          desc_node.CreateUint("length", header->b_length, &inspector);
+          desc_node.CreateUint("type_code", header.b_descriptor_type, &inspector);
+          desc_node.CreateUint("length", header.b_length, &inspector);
           std::string payload_hex;
-          if (header->b_length > sizeof(usb_descriptor_header_t)) {
-            const uint8_t* payload_data =
-                reinterpret_cast<const uint8_t*>(header) + sizeof(usb_descriptor_header_t);
-            size_t payload_len = header->b_length - sizeof(usb_descriptor_header_t);
+          if (header.b_length > sizeof(usb_descriptor_header_t)) {
+            const uint8_t* payload_data = ptr + sizeof(usb_descriptor_header_t);
+            size_t payload_len = header.b_length - sizeof(usb_descriptor_header_t);
             for (size_t i = 0; i < payload_len; ++i) {
               if (i > 0) {
                 payload_hex += " ";
@@ -579,7 +572,7 @@ void FunctionInspect::Init(inspect::Node& parent, const std::string& name, uint8
           desc_node.CreateString("hex_payload", payload_hex, &inspector);
           inspector.emplace(std::move(desc_node));
         }
-        ptr += header->b_length;
+        ptr += header.b_length;
       }
       if (current_ep_node.has_value()) {
         inspector.emplace(std::move(*current_ep_node));

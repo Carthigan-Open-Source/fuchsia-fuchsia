@@ -135,6 +135,12 @@
 ##                         build directory.
 ##   --no-change-env       Configure the build graph without modifying global .fx-build-dir
 ##                         or out/default symlinks. Keep environment pristine.
+##   --prewarm[=true|false] Materialize a pre-warmed build directory via the checkout's
+##                         prewarm hook (e.g. `fx remote-build pull --lkgb`) when the
+##                         target build directory does not yet contain `build.ninja`.
+##                         Falls back to `gn gen` on a clean miss. Can also be enabled
+##                         via `FX_SET_PREWARM=1` or `.fx/config/prewarm` (overridden
+##                         by `--prewarm=false` or `FX_SET_PREWARM=0`).
 ##
 ## Example:
 ##

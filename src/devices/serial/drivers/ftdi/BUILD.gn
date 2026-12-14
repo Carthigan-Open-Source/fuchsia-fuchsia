@@ -54,12 +54,21 @@ source_set("common") {
     "//build/config/fuchsia:enable_zircon_asserts",
     "//build/cpp:fidl-wire-deprecated-mutable-tables",
   ]
+  deps = [
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+    "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    "//sdk/lib/stdcompat",
+    "//src/devices/lib/driver",
+    "//src/devices/lib/driver:driver_runtime",
+  ]
   visibility = [
     ":*",
     "//src/devices/serial/drivers/ftdi/test:*",
   ]
   public_deps = [
-    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
     "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
     "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
@@ -68,8 +77,6 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/lib/driver/outgoing/cpp",
     "//sdk/lib/stdcompat",
-    "//src/devices/lib/driver",
-    "//src/devices/lib/driver:driver_runtime",
     "//src/devices/usb/lib/usb",
     "//src/lib/ddk",
     "//src/lib/ddktl",

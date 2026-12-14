@@ -291,9 +291,9 @@ async fn test_port_config_and_minimal_trait_impl() {
         .set_role_control(RoleControl::STATIC_RD)
         .await
         .unwrap();
-    assert_eq!(*tcpc.role_writes.lock(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
+    assert_eq!(tcpc.role_writes(), vec![RoleControl::DRP_RD, RoleControl::STATIC_RD]);
     // A failed write keeps the previously recorded `ROLE_CONTROL`.
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(
         crate::actor::PortActor::new(&tcpc, None)
             .set_role_control(RoleControl::FORCE_OPEN)
@@ -301,7 +301,7 @@ async fn test_port_config_and_minimal_trait_impl() {
             .is_err()
     );
     assert_eq!(tcpc.role_control(), Some(RoleControl::STATIC_RD));
-    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Ok;
     assert!(!tcpc.is_connected());
     assert!(!tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.attached_power_role(), None);
@@ -313,7 +313,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(!tcpc.is_busy());
     assert!(!tcpc.is_detection_pending());
     assert_eq!(tcpc.active_debounce_direction(), None);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, zx::BootInstant::ZERO);
+    assert_eq!(tcpc.telemetry().last_updated_time, zx::BootInstant::ZERO);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Sink));
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -386,10 +386,10 @@ async fn test_refresh_role_control_adopts_hardware_value() {
     const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, CcStatus::default());
-    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+    tcpc.hw().hw_role = Some(BOOTLOADER_ROLE);
 
     // A failed read before any sync keeps `None` and Inspect's `unknown`.
-    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_read = Fault::Once;
     assert!(tcpc.refresh_role_control().await.is_err());
     assert_eq!(tcpc.role_control(), None);
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "unknown" });
@@ -399,12 +399,12 @@ async fn test_refresh_role_control_adopts_hardware_value() {
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
 
     // A failed read after a sync keeps the adopted value without issuing writes.
-    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
-    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    tcpc.hw().hw_role = Some(RoleControl::FORCE_OPEN);
+    tcpc.hw().faults.role_read = Fault::Once;
     assert!(tcpc.refresh_role_control().await.is_err());
     assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "DRP Rp" });
-    assert!(tcpc.role_writes.lock().is_empty());
+    assert!(tcpc.role_writes().is_empty());
 }
 
 /// Verifies that `role_control` and Inspect track `set_enabled` and `recover_from_reset`
@@ -421,13 +421,13 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     // When `read_role_control` returns `Ok(None)`, the previously recorded value is preserved.
-    *tcpc.hw_role.lock() = None;
+    tcpc.hw().hw_role = None;
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
-    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
+    tcpc.hw().hw_role = Some(RoleControl::FORCE_OPEN);
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "open" });
 
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(tcpc.set_enabled(true, None).await.is_err());
     assert!(!tcpc.is_role_control_synced());
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
@@ -436,7 +436,7 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
         role_control_synced: false,
     });
 
-    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Ok;
     tcpc.set_enabled(true, None).await.unwrap();
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
     let enabled_snapshot = inspect_snapshot(tcpc.as_ref());
@@ -446,7 +446,7 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
 
     // A read-only refresh after a failed reset recovery adopts hardware ROLE_CONTROL without
     // clearing `!is_role_control_synced()`.
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(tcpc.recover_from_reset(None).await.is_err());
     assert!(!tcpc.is_role_control_synced());
     assert_eq!(tcpc.role_control(), None);
@@ -455,7 +455,7 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
         role_control_synced: false,
     });
 
-    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+    tcpc.hw().hw_role = Some(BOOTLOADER_ROLE);
     tcpc.refresh_role_control().await.unwrap();
     assert_eq!(tcpc.role_control(), Some(BOOTLOADER_ROLE));
     assert!(!tcpc.is_role_control_synced());
@@ -485,13 +485,13 @@ async fn test_inspect_disabled_reason_tracks_disable_causes() {
     });
 
     // 2. Failing `set_enabled(true)` updates `disabled_reason` to `"enable_failed"`.
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(tcpc.set_enabled(true, None).await.is_err());
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "Disabled",
         disabled_reason: "enable_failed",
     });
-    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Ok;
     tcpc.set_enabled(true, None).await.unwrap();
     let reenabled = inspect_snapshot(tcpc.as_ref());
     let hierarchy = fuchsia_inspect::reader::read(&reenabled).await.expect("read Inspect");
@@ -500,14 +500,14 @@ async fn test_inspect_disabled_reason_tracks_disable_causes() {
     // 3. Stuck VBUS source reports `"vbus_source_stuck"` and keeps it across alert recovery while
     // disabled until an explicit `set_enabled(false)` or `set_enabled(true)` succeeds.
     settle_cc(&tcpc, SRC_CC1).await;
-    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Always;
     settle_cc(&tcpc, OPEN).await;
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
         typec_state: "Disabled",
         disabled_reason: "vbus_source_stuck",
     });
 
-    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(!tcpc.is_vbus_source_enabled());
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
@@ -535,9 +535,9 @@ async fn test_sync_initial_state_auto_refreshes_role_control() {
     const BOOTLOADER_ROLE: RoleControl = RoleControl::DRP_RP;
     let scope = fasync::Scope::new();
     let tcpc = FakeTcpc::new(&scope, CcStatus::new(CcPinState::SnkDefault, CcPinState::Open));
-    *tcpc.hw_role.lock() = Some(BOOTLOADER_ROLE);
+    tcpc.hw().hw_role = Some(BOOTLOADER_ROLE);
 
-    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_read = Fault::Once;
     assert!(tcpc.sync_initial_state(None).await.is_err());
     assert_eq!(tcpc.role_control(), None);
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -545,11 +545,11 @@ async fn test_sync_initial_state_auto_refreshes_role_control() {
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
-    assert_eq!(*tcpc.role_writes.lock(), vec![SINK_CC1_RD]);
+    assert_eq!(tcpc.role_writes(), vec![SINK_CC1_RD]);
     assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains { role_control: "Rd/Open" });
 
-    *tcpc.hw_role.lock() = Some(RoleControl::FORCE_OPEN);
-    tcpc.fail_role_read_once.store(true, Ordering::SeqCst);
+    tcpc.hw().hw_role = Some(RoleControl::FORCE_OPEN);
+    tcpc.hw().faults.role_read = Fault::Once;
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.role_control(), Some(SINK_CC1_RD));
 }

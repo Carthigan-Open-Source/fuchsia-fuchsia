@@ -62,7 +62,6 @@ rustc_test(
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
     ],
 )

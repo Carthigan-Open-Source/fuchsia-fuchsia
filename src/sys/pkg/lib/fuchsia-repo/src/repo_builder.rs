@@ -863,9 +863,9 @@ mod tests {
     use super::*;
     use crate::repository::{FileSystemRepository, PmRepository};
     use crate::test_utils;
-    use assert_matches::assert_matches;
     use fuchsia_pkg::PackageBuilder;
     use pretty_assertions::{assert_eq, assert_ne};
+    use std::assert_matches;
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     use test_case::test_case;

@@ -45,6 +45,7 @@ syscall_tests_without_deps = [
   "pidfd_test",
   "pipe_test",
   "poll_test",
+  "posix_acl_test",
   "pressure_test",
   "process_mrelease_test",
   "procfs_mem_test",
@@ -699,6 +700,7 @@ source_set("test_utils") {
     "binder_helper.cc",
     "capabilities_helper.cc",
     "io_uring_helper.cc",
+    "posix_acl_helper.cc",
     "test_helper.cc",
   ]
   public = [
@@ -712,6 +714,7 @@ source_set("test_utils") {
     "fault_test.h",
     "fault_test_suite.h",
     "io_uring_helper.h",
+    "posix_acl_helper.h",
     "proc_test_base.h",
     "syscall_matchers.h",
     "task_test.h",

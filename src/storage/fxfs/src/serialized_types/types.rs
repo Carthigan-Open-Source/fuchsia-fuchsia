@@ -13,27 +13,27 @@ use crate::object_store::allocator::{
 use crate::object_store::journal::super_block::{
     SuperBlockHeader, SuperBlockHeaderV32, SuperBlockHeaderV61, SuperBlockRecord,
     SuperBlockRecordV56, SuperBlockRecordV59, SuperBlockRecordV62, SuperBlockRecordV63,
-    SuperBlockRecordV65, SuperBlockRecordV66, SuperBlockRecordV68,
+    SuperBlockRecordV65, SuperBlockRecordV66, SuperBlockRecordV68, SuperBlockRecordV69,
 };
 use crate::object_store::journal::{
     JournalRecord, JournalRecordV56, JournalRecordV57, JournalRecordV59, JournalRecordV60,
     JournalRecordV61, JournalRecordV62, JournalRecordV63, JournalRecordV65, JournalRecordV66,
-    JournalRecordV68,
+    JournalRecordV68, JournalRecordV69,
 };
 use crate::object_store::object_record::{
     FsverityMetadata, FsverityMetadataV50, ObjectKey, ObjectKeyV54, ObjectKeyV63, ObjectKeyV68,
     ObjectValue, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
-    ObjectValueV68,
+    ObjectValueV68, ObjectValueV69,
 };
 use crate::object_store::transaction::{
     Mutation, MutationV56, MutationV57, MutationV59, MutationV61, MutationV62, MutationV63,
-    MutationV65, MutationV66, MutationV68,
+    MutationV65, MutationV66, MutationV68, MutationV69,
 };
 use crate::object_store::{
     EncryptedMutations, EncryptedMutationsV49, EncryptedTransaction, EncryptedTransactionV57,
     EncryptedTransactionV59, EncryptedTransactionV61, EncryptedTransactionV62,
     EncryptedTransactionV63, EncryptedTransactionV65, EncryptedTransactionV66,
-    EncryptedTransactionV68, StoreInfo, StoreInfoV52,
+    EncryptedTransactionV68, EncryptedTransactionV69, StoreInfo, StoreInfoV52, StoreInfoV69,
 };
 use crate::serialized_types::{Version, Versioned, VersionedLatest, versioned_type};
 use std::collections::BTreeMap;
@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 ///
 /// IMPORTANT: When changing this (major or minor), update the list of possible versions at
 /// https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/cobalt_config/fuchsia/local_storage/versions.txt.
-pub const LATEST_VERSION: Version = Version { major: 68, minor: 0 };
+pub const LATEST_VERSION: Version = Version { major: 69, minor: 0 };
 
 /// The last version of the filesystem where keys in layer files used the old serialization format
 /// (prior to SerializeKey and delta encoding).
@@ -88,6 +88,10 @@ pub const AES_JOURNAL_ENCRYPTION_VERSION: Version = Version { major: 57, minor: 
 /// requires a follow-up `ObjectValue` version bump whose migration strips both, followed by bumping
 /// `EARLIEST_SUPPORTED_VERSION` past V68.
 pub const ALLOCATED_SIZE_SPLIT_VERSION: Version = Version { major: 68, minor: 0 };
+
+// From this version forward, Fxfs uses two independent 256-bit keys (derived by the Crypt service)
+// for AES-256-XTS encryption across files, layers, and journal mutations.
+pub const TWO_KEY_XTS_VERSION: Version = Version { major: 69, minor: 0 };
 
 /// This trait prevents types from showing up in `versioned_types` multiple times. `versioned_types`
 /// implements this trait for every type passed to it. If a type is listed multiple times then this
@@ -158,6 +162,7 @@ versioned_types! {
         49.. => EncryptedMutationsV49,
     }
     EncryptedTransaction {
+        69.. => EncryptedTransactionV69,
         68.. => EncryptedTransactionV68,
         66.. => EncryptedTransactionV66,
         65.. => EncryptedTransactionV65,
@@ -171,6 +176,7 @@ versioned_types! {
         50.. => FsverityMetadataV50,
     }
     JournalRecord {
+        69.. => JournalRecordV69,
         68.. => JournalRecordV68,
         66.. => JournalRecordV66,
         65.. => JournalRecordV65,
@@ -183,6 +189,7 @@ versioned_types! {
         56.. => JournalRecordV56,
     }
     Mutation {
+        69.. => MutationV69,
         68.. => MutationV68,
         66.. => MutationV66,
         65.. => MutationV65,
@@ -199,6 +206,7 @@ versioned_types! {
         54.. => ObjectKeyV54,
     }
     ObjectValue {
+        69.. => ObjectValueV69,
         68.. => ObjectValueV68,
         66.. => ObjectValueV66,
         65.. => ObjectValueV65,
@@ -213,6 +221,7 @@ versioned_types! {
         39.. => PersistentLayerInfoV39,
     }
     StoreInfo {
+        69.. => StoreInfoV69,
         52.. => StoreInfoV52,
     }
     SuperBlockHeader {
@@ -220,6 +229,7 @@ versioned_types! {
         32.. => SuperBlockHeaderV32,
     }
     SuperBlockRecord {
+        69.. => SuperBlockRecordV69,
         68.. => SuperBlockRecordV68,
         66.. => SuperBlockRecordV66,
         65.. => SuperBlockRecordV65,

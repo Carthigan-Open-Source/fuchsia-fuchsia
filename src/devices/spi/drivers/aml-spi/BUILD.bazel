@@ -34,6 +34,7 @@ fx_cc_library(
         "registers.h",
     ],
     deps = [
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
         "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
         "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
@@ -53,7 +54,9 @@ fx_cc_library(
         "//src/devices/lib/amlogic",
         "//src/lib/ddk:ddk_metadata",
         "//src/lib/vmo_store",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/sync",
@@ -94,6 +97,14 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "aml-spi-test-bin",
     srcs = [
@@ -108,10 +119,14 @@ fx_cc_test_binary(
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp_testing",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/fake-mmio-reg/cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
         "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit-promise",
         "//src/devices/registers/testing/mock-registers",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",

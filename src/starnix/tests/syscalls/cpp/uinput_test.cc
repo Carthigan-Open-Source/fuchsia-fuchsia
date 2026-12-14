@@ -470,6 +470,13 @@ TEST_F(UinputTest, VirtualKeyboardNavigationKeys) {
     auto event_fd = fbl::unique_fd(open(("/dev/input/" + diff[0]).c_str(), O_RDONLY));
     ASSERT_TRUE(event_fd.is_valid()) << strerror(errno);
 
+    input_id got_input_id{0xffff, 0xffff, 0xffff, 0xffff};
+    ASSERT_EQ(ioctl(event_fd.get(), EVIOCGID, &got_input_id), 0) << strerror(errno);
+    EXPECT_EQ(got_input_id.bustype, BUS_VIRTUAL);
+    EXPECT_EQ(got_input_id.vendor, 0);
+    EXPECT_EQ(got_input_id.product, 0);
+    EXPECT_EQ(got_input_id.version, 0);
+
     uint8_t key_bits[(KEY_MAX / 8) + 1] = {};
     ASSERT_GE(ioctl(event_fd.get(), EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits), 0)
         << strerror(errno);
@@ -523,12 +530,13 @@ void VerifyCreatedUinputPhysAndSingleNode(fbl::unique_fd* uinput_fd, const uinpu
     ASSERT_GT(res, 0) << strerror(errno);
     EXPECT_EQ(std::string(phys_buf), expected_phys);
 
-    input_id got_input_id{};
+    input_id got_input_id{0xffff, 0xffff, 0xffff, 0xffff};
     res = ioctl(new_device_fd.get(), EVIOCGID, &got_input_id);
-    EXPECT_EQ(res, 0);
+    ASSERT_EQ(res, 0) << strerror(errno);
     EXPECT_EQ(got_input_id.bustype, usetup.id.bustype);
     EXPECT_EQ(got_input_id.vendor, usetup.id.vendor);
     EXPECT_EQ(got_input_id.product, usetup.id.product);
+    EXPECT_EQ(got_input_id.version, usetup.id.version);
   }
 
   std::string sysfs_phys;
@@ -597,6 +605,30 @@ TEST_F(UinputTest, UiSetPhysTouchscreenEviocgphysAndSingleNode) {
 
   uinput_setup usetup{.id = {.bustype = BUS_VIRTUAL, .vendor = GOOGLE_VENDOR_ID, .product = 9}};
   strcpy(usetup.name, "PhysTouchscreenDevice");
+  res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyCreatedUinputPhysAndSingleNode(&uinput_fd_, usetup, kPhys));
+}
+
+// Verifies the end-to-end uinput `UI_DEV_SETUP`/`UI_DEV_CREATE`/`EVIOCGID` contract when
+// `vendor = 0` and `product = 0` are explicitly specified.
+TEST_F(UinputTest, VirtualKeyboardZeroVendorProductId) {
+  const char kPhys[] = "virtualKeyboard:0";
+  int res = ioctl(uinput_fd_.get(), UI_SET_PHYS, kPhys);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_SYN);
+  ASSERT_EQ(res, 0) << strerror(errno);
+  res = ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY);
+  ASSERT_EQ(res, 0) << strerror(errno);
+  res = ioctl(uinput_fd_.get(), UI_SET_KEYBIT, KEY_BACK);
+  ASSERT_EQ(res, 0) << strerror(errno);
+
+  uinput_setup usetup{
+      .id = {.bustype = BUS_VIRTUAL, .vendor = 0, .product = 0, .version = 1},
+      .name = "VirtualZeroIdKeyboard",
+  };
   res = ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup);
   ASSERT_EQ(res, 0) << strerror(errno);
 

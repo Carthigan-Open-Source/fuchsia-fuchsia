@@ -438,9 +438,10 @@ void VirtioTests::RunGoldenAvailAllocationPattern(std::unique_ptr<virtio::Backen
   EXPECT_FALSE(desc[2].flags & VRING_DESC_F_NEXT);
 
   ring.SubmitChain(head_idx);
-  EXPECT_EQ(avail->idx, 0xa5a6);
-  EXPECT_EQ(avail_ring[1], 3);
-  EXPECT_EQ(avail_ring[0], 0xa5a5);
+  // Host-owned avail_idx_ ignores DMA tamper of avail->idx (0xa5a5).
+  EXPECT_EQ(avail->idx, 1u);
+  EXPECT_EQ(avail_ring[0], 3u);
+  EXPECT_EQ(avail_ring[1], 0xa5a5u);
 
   [[maybe_unused]] auto ptr_release = device.release();
 }
@@ -458,17 +459,7 @@ void VirtioTests::RunAvailUsedInterleavedOperations(std::unique_ptr<virtio::Back
   vring& vr = ring.vring_unsafe();
 
   auto free_chain = [&](struct vring_used_elem* used_elem) {
-    uint16_t desc_index = static_cast<uint16_t>(used_elem->id);
-    while (true) {
-      struct vring_desc* desc = ring.DescFromIndex(desc_index);
-      uint16_t next_index = desc->next;
-      bool has_next = desc->flags & VRING_DESC_F_NEXT;
-      ring.FreeDesc(desc_index);
-      if (!has_next) {
-        break;
-      }
-      desc_index = next_index;
-    }
+    EXPECT_TRUE(ring.FreeDescChain(static_cast<uint16_t>(used_elem->id)));
   };
 
   EXPECT_EQ(vr.free_count, 128);
@@ -1038,33 +1029,128 @@ TEST_F(RingTests, FreeDescRejectsOutOfBoundsAndDoubleFree) {
   EXPECT_FALSE(ring().FreeDesc(head));
   EXPECT_EQ(vr().free_count, kRingSize);
   EXPECT_EQ(vr().free_list, head);
+
+  // FreeDesc must reject both head and child of a multi-descriptor chain.
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
+  uint16_t child = head;
+  ASSERT_NOT_NULL(ring().NextDesc(&child));
+  EXPECT_FALSE(ring().FreeDesc(head));
+  EXPECT_FALSE(ring().FreeDesc(child));
+  EXPECT_EQ(vr().free_count, static_cast<uint16_t>(kRingSize - 2));
+  EXPECT_TRUE(ring().FreeDescChain(head));
+  EXPECT_EQ(vr().free_count, kRingSize);
 }
 
 TEST_F(RingTests, FreeDescChainHandlesMalformedChains) {
-  // Cyclic chain stops on the already-freed descriptor after freeing the head.
+  // Cyclic, out-of-bounds, and truncated DMA chains are reclaimed completely via host desc_meta_.
   uint16_t head = 0;
   ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
   vr().desc[head].next = head;
-  auto cyclic_result = ring().FreeDescChain(head);
-  EXPECT_TRUE(cyclic_result.freed_head);
-  EXPECT_FALSE(cyclic_result.chain_valid);
-  EXPECT_EQ(vr().free_count, 3u);
-
-  // Reclaim the remaining descriptor directly and verify a valid 2-descriptor chain.
-  const uint16_t orphan = (head == 3u) ? 2u : 3u;
-  EXPECT_TRUE(ring().FreeDesc(orphan));
-  ASSERT_EQ(vr().free_count, kRingSize);
+  EXPECT_TRUE(ring().FreeDescChain(head));
+  EXPECT_EQ(vr().free_count, kRingSize);
 
   ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
-  auto valid_result = ring().FreeDescChain(head);
-  EXPECT_TRUE(valid_result.freed_head);
-  EXPECT_TRUE(valid_result.chain_valid);
+  vr().desc[head].next = kRingSize;
+  EXPECT_TRUE(ring().FreeDescChain(head));
+  EXPECT_EQ(vr().free_count, kRingSize);
+
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
+  vr().desc[head].flags &= static_cast<uint16_t>(~VRING_DESC_F_NEXT);
+  EXPECT_TRUE(ring().FreeDescChain(head));
   EXPECT_EQ(vr().free_count, kRingSize);
 
   // Out-of-bounds head fails without freeing anything.
-  auto oob_result = ring().FreeDescChain(kRingSize);
-  EXPECT_FALSE(oob_result.freed_head);
-  EXPECT_FALSE(oob_result.chain_valid);
+  EXPECT_FALSE(ring().FreeDescChain(kRingSize));
+  EXPECT_EQ(vr().free_count, kRingSize);
+}
+
+TEST_F(RingTests, FreeDescChainHijack) {
+  uint16_t head_a = 0;
+  uint16_t head_b = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head_a));
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head_b));
+  ASSERT_EQ(vr().free_count, 0u);
+
+  uint16_t child_a = head_a;
+  uint16_t child_b = head_b;
+  ASSERT_NOT_NULL(ring().NextDesc(&child_a));
+  ASSERT_NOT_NULL(ring().NextDesc(&child_b));
+
+  // Non-head descriptors must not be accepted as chain heads.
+  EXPECT_FALSE(ring().FreeDescChain(child_a));
+  EXPECT_EQ(vr().free_count, 0u);
+
+  // Rewrite chain A's DMA next link to point at in-flight chain B.
+  vr().desc[head_a].next = head_b;
+  EXPECT_TRUE(ring().FreeDescChain(head_a));
+  EXPECT_EQ(vr().free_count, 2u);
+
+  // Chain B must remain allocated and reclaimable.
+  uint16_t next_b = head_b;
+  EXPECT_NOT_NULL(ring().NextDesc(&next_b));
+  EXPECT_EQ(next_b, child_b);
+  EXPECT_TRUE(ring().FreeDescChain(head_b));
+  EXPECT_EQ(vr().free_count, kRingSize);
+}
+
+TEST_F(RingTests, NextDescDmaTamper) {
+  uint16_t free_idx = 0;
+  uint16_t oob_idx = kRingSize;
+  EXPECT_NULL(ring().NextDesc(nullptr));
+  EXPECT_NULL(ring().NextDesc(&free_idx));
+  EXPECT_NULL(ring().NextDesc(&oob_idx));
+
+  uint16_t head = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
+  uint16_t expected_next = head;
+  ASSERT_NOT_NULL(ring().NextDesc(&expected_next));
+
+  // Corrupt both DMA chain links; host-owned NextDesc must ignore DMA changes.
+  vr().desc[head].flags = 0;
+  vr().desc[head].next = kRingSize;
+  vr().desc[expected_next].flags = VRING_DESC_F_NEXT;
+  vr().desc[expected_next].next = 0;
+
+  uint16_t cur = head;
+  EXPECT_EQ(ring().NextDesc(&cur), &vr().desc[expected_next]);
+  EXPECT_EQ(cur, expected_next);
+  EXPECT_NULL(ring().NextDesc(&cur));
+
+  EXPECT_TRUE(ring().FreeDescChain(head));
+  cur = head;
+  EXPECT_NULL(ring().NextDesc(&cur));
+}
+
+TEST_F(RingTests, OversizedUsedIdxJump) {
+  uint16_t valid_head = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(1, &valid_head));
+  ring().SubmitChain(valid_head);
+
+  // A used->idx jump exceeding ring size must be dropped without invoking the callback.
+  vr().used->ring[0] = {.id = valid_head, .len = 64};
+  vr().used->idx = kRingSize + 1;
+
+  uint32_t callback_count = 0;
+  ring().IrqRingUpdate([&](vring_used_elem*) { ++callback_count; });
+  EXPECT_EQ(callback_count, 0u);
+  EXPECT_EQ(vr().last_used, static_cast<uint16_t>(kRingSize + 1));
+  EXPECT_FALSE(ring().HasWork());
+  EXPECT_EQ(vr().free_count, static_cast<uint16_t>(kRingSize - 1));
+
+  // Subsequent in-range used entries still process normally.
+  const uint16_t next_slot = static_cast<uint16_t>((kRingSize + 1) & (kRingSize - 1));
+  vr().used->ring[next_slot] = {.id = valid_head, .len = 32};
+  vr().used->idx = kRingSize + 2;
+
+  uint32_t observed_len = 0;
+  ring().IrqRingUpdate([&](vring_used_elem* elem) {
+    ++callback_count;
+    observed_len = elem->len;
+    EXPECT_TRUE(ring().FreeDesc(static_cast<uint16_t>(elem->id)));
+  });
+  EXPECT_EQ(callback_count, 1u);
+  EXPECT_EQ(observed_len, 32u);
+  EXPECT_EQ(vr().free_count, kRingSize);
 }
 
 TEST_F(RingTests, AllocDescChainIgnoresDmaTamperedFreeDescNext) {

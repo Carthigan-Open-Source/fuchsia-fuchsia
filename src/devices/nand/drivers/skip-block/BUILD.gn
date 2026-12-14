@@ -64,6 +64,8 @@ source_set("common") {
     "skip-block.h",
   ]
   deps = [
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+    "//sdk/lib/zbi-format",
     "//src/lib/ddk:ddk_metadata",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/sync",
@@ -78,6 +80,7 @@ source_set("common") {
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
     "//src/devices/lib/dev-operation",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zircon-internal",
   ]
@@ -110,13 +113,19 @@ cc_test_executable("skip-block-test-bin") {
   include_dirs = [ "." ]
   deps = [
     ":common",
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+    "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fdio",
     "//src/lib/ddk:ddk_metadata",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false

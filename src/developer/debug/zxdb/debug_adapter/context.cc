@@ -127,6 +127,11 @@ DebugAdapterContext::DebugAdapterContext(Console* console, debug::StreamBuffer* 
         // Initialize request is processed.
         Init();
         dap_->send(dap::InitializedEvent());
+        // A session may already have attached processes before this DAP client connects (for
+        // example, a single-process core dump that auto-attaches during opendump, or a DAP client
+        // connecting to an existing zxdb session). Replay process and thread events so the client's
+        // state reflects those pre-attached targets.
+        SendInitialProcessEvents();
       });
 
   dap_->onError([](const char* msg) { LOGS(Error) << "dap::Session error:" << msg; });
@@ -387,6 +392,24 @@ void DebugAdapterContext::Init() {
   async_backtrace_subscription_.emplace(session()->GetWeakPtr(), dap_);
 
   init_done_ = true;
+}
+
+void DebugAdapterContext::SendInitialProcessEvents() {
+  for (Target* target : session()->system().GetTargets()) {
+    if (!target) {
+      continue;
+    }
+    Process* process = target->GetProcess();
+    if (!process) {
+      continue;
+    }
+    DidCreateProcess(process, 0);
+    for (Thread* thread : process->GetThreads()) {
+      if (thread) {
+        DidCreateThread(thread);
+      }
+    }
+  }
 }
 
 bool DebugAdapterContext::HasCompleteMessage() {

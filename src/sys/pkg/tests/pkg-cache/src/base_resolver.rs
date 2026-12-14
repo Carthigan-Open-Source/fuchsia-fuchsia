@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 
 use crate::TestEnv;
-use assert_matches::assert_matches;
 use fidl_fuchsia_component_decl as fcomponent_decl;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
 use fidl_fuchsia_pkg as fpkg;
 use fuchsia_pkg_testing::{PackageBuilder, SystemImageBuilder};
+use std::assert_matches;
 
 #[fuchsia::test]
 async fn resolve_base_package() {
@@ -36,7 +36,7 @@ async fn resolve_system_image() {
             .await
             .unwrap()
             .into_path(),
-        system_image::SystemImage::package_path()
+        system_image::package_path()
     );
 }
 

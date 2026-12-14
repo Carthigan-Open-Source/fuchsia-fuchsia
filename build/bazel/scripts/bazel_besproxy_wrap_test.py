@@ -17,8 +17,9 @@ from build.bazel.scripts import (
     bazel_invocation,
     build_utils,
 )
+from build.rbe import rbe_profile
 from build.resultstore import related_invocations as rel_inv
-from build.resultstore import rsclient
+from build.resultstore import rs_profile, rsclient
 
 
 class ShouldWrapWithBesproxyTest(unittest.TestCase):
@@ -201,6 +202,204 @@ class GenerateBesproxyPrefixTest(unittest.TestCase):
             res,
         )
 
+    @mock.patch.object(
+        auth_env,
+        "_probe_system_auth_type",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_prefix_with_custom_tls_profile(
+        self, mock_probe: mock.Mock
+    ) -> None:
+        profile = rs_profile.fake(
+            rs_service="grpcs://rs.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            bes_backend="grpcs://bes.example.com:8982",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="none",
+        )
+        env = profile.to_env_dict() | {
+            bazel_invocation.ENV_RESULTSTORE_BAZEL: "resultstore",
+        }
+        res = tuple(
+            bazel_besproxy_wrap._generate_besproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                log_dir=self.log_dir,
+                env=env,
+            )
+        )
+        expected = (
+            str(self.rsclient_bin / "besproxy-wrap.sh"),
+            "--besproxy",
+            str(self.rsclient_bin / "besproxy"),
+            "--log-dir",
+            str(self.log_dir / "besproxy"),
+            "--besproxy_options",
+            "--cas_backend=cas.example.com:8981",
+            "--cas_tls_server_name=cas.internal.example.com",
+            "--service_no_auth",
+            f"--tls_ca_cert={self.fuchsia_dir.absolute() / 'certs/bes-ca.pem'}",
+            "--bes_backend=bes.example.com:8982",
+            "--bes_tls_server_name=bes.example.com",
+            "--",
+            str(self.rsclient_bin / "rs-bazel.sh"),
+        )
+        self.assertSequenceEqual(res, expected)
+        mock_probe.assert_not_called()
+
+    def test_prefix_with_custom_plaintext_profile(self) -> None:
+        profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            bes_backend="grpc://localhost:1986",
+            auth_type="none",
+        )
+        env = profile.to_env_dict() | {
+            bazel_invocation.ENV_BAZEL_RBE_SOCKET: "/tmp/rbe.sock",
+            bazel_invocation.ENV_BAZEL_BES_SOCKET: "/tmp/bes.sock",
+            bazel_invocation.ENV_RESULTSTORE_BAZEL: "resultstore",
+        }
+        res = tuple(
+            bazel_besproxy_wrap._generate_besproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                log_dir=self.log_dir,
+                env=env,
+            )
+        )
+        expected = (
+            str(self.rsclient_bin / "besproxy-wrap.sh"),
+            "--besproxy",
+            str(self.rsclient_bin / "besproxy"),
+            "--log-dir",
+            str(self.log_dir / "besproxy"),
+            "--besproxy_options",
+            "--cas_backend=localhost:50051",
+            "--cas_proxy=unix:///tmp/rbe.sock",
+            "--service_no_auth",
+            "--service_no_security",
+            "--bes_backend=localhost:1986",
+            "--bes_proxy=unix:///tmp/bes.sock",
+            "--",
+            str(self.rsclient_bin / "rs-bazel.sh"),
+        )
+        self.assertSequenceEqual(res, expected)
+
+    def test_prefix_sink_mode_uses_rbe_profile_for_cas(self) -> None:
+        # Even if a default ResultStore profile exists on disk, --bes_sink mode
+        # (ResultStore disabled) uses the active RbeProfile for CAS settings
+        # and RBE auth (matching main_build.py --resultstore=none --tui).
+        rs_profiles_dir = (
+            self.fuchsia_dir / "build" / "resultstore" / "profiles"
+        )
+        rs_profiles_dir.mkdir(parents=True)
+        (rs_profiles_dir / "default.json").write_text(
+            '{"rs_instance": "projects/p/instances/rs", '
+            '"cas_instance": "projects/p/instances/cas", '
+            '"results_url": "http://rs", "auth_type": "google"}\n',
+            encoding="utf-8",
+        )
+
+        tls_rbe = rbe_profile.fake(
+            rbe_service="grpcs://rbe.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            tls_server_name="rbe.internal.example.com",
+            tls_ca_cert="certs/rbe-ca.pem",
+            auth_type="none",
+        )
+        tls_res = tuple(
+            bazel_besproxy_wrap._generate_besproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                log_dir=self.log_dir,
+                env=tls_rbe.to_env_dict()
+                | {bazel_invocation.ENV_RESULTSTORE_BAZEL: "0"},
+            )
+        )
+        self.assertSequenceEqual(
+            tls_res,
+            (
+                str(self.rsclient_bin / "besproxy-wrap.sh"),
+                "--besproxy",
+                str(self.rsclient_bin / "besproxy"),
+                "--log-dir",
+                str(self.log_dir / "besproxy"),
+                "--besproxy_options",
+                "--cas_backend=cas.example.com:8981",
+                "--cas_tls_server_name=rbe.internal.example.com",
+                "--service_no_auth",
+                f"--tls_ca_cert={self.fuchsia_dir.absolute() / 'certs/rbe-ca.pem'}",
+                "--bes_sink",
+                "--",
+                str(self.rsclient_bin / "rs-bazel.sh"),
+            ),
+        )
+
+        # Authenticated RbeProfile with --resultstore=none honors
+        # FX_BUILD_RBE_AUTH_TYPE rather than FX_BUILD_RS_AUTH_TYPE=none.
+        google_rbe = rbe_profile.fake(auth_type="google")
+        oauth_res = tuple(
+            bazel_besproxy_wrap._generate_besproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                log_dir=self.log_dir,
+                env=google_rbe.to_env_dict()
+                | {
+                    bazel_invocation.ENV_RESULTSTORE_BAZEL: "0",
+                    auth_env.ENV_RBE_AUTH_TYPE: "oauth",
+                    auth_env.ENV_RS_AUTH_TYPE: "none",
+                },
+            )
+        )
+        self.assertIn("--use_application_default_credentials", oauth_res)
+        self.assertNotIn("--service_no_auth", oauth_res)
+        self.assertIn("--bes_sink", oauth_res)
+
+    def test_prefix_mixed_schemes_allowed_in_sink_mode_but_rejected_when_forwarding(
+        self,
+    ) -> None:
+        profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            bes_backend="grpcs://bes.example.com:8982",
+            auth_type="none",
+        )
+        sink_res = tuple(
+            bazel_besproxy_wrap._generate_besproxy_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                log_dir=self.log_dir,
+                env=profile.to_env_dict()
+                | {bazel_invocation.ENV_RESULTSTORE_BAZEL: "0"},
+            )
+        )
+        self.assertIn("--cas_backend=localhost:50051", sink_res)
+        self.assertIn("--service_no_security", sink_res)
+        self.assertIn("--bes_sink", sink_res)
+        self.assertFalse(
+            any(arg.startswith("--bes_backend=") for arg in sink_res)
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            tuple(
+                bazel_besproxy_wrap._generate_besproxy_prefix(
+                    fuchsia_dir=self.fuchsia_dir,
+                    log_dir=self.log_dir,
+                    env=profile.to_env_dict()
+                    | {bazel_invocation.ENV_RESULTSTORE_BAZEL: "resultstore"},
+                )
+            )
+        self.assertIn("same scheme", str(ctx.exception))
+
+    def test_prefix_invalid_rs_profile_override_propagates_value_error(
+        self,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            tuple(
+                bazel_besproxy_wrap._generate_besproxy_prefix(
+                    fuchsia_dir=self.fuchsia_dir,
+                    log_dir=self.log_dir,
+                    env={rs_profile.ENV_PROFILE_NAME: "nonexistent"},
+                )
+            )
+
 
 class ComposeBesproxyCommandTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -300,45 +499,43 @@ class MainTest(unittest.TestCase):
 
     @mock.patch.object(os, "execvpe")
     def test_main_delegates_to_execvpe(self, mock_execvpe: mock.Mock) -> None:
-        argv = [
+        argv = (
             "--fuchsia-dir",
             str(self.fuchsia_dir),
             "--",
             "bazel",
             "version",
-        ]
-        with mock.patch.dict(
-            os.environ,
-            {rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "0"},
-            clear=False,
-        ):
-            ret = bazel_besproxy_wrap.main(argv)
+        )
+        env = {
+            "FOO": "bar",
+            "PYTHONPATH": "/usr/local/fuchsia",
+            rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "0",
+        }
+        ret = bazel_besproxy_wrap.main(argv, env=env)
         self.assertEqual(ret, 0)
-        expected_env = dict(os.environ)
-        expected_env.pop("PYTHONPATH", None)
-        expected_env[rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY] = "0"
         mock_execvpe.assert_called_once_with(
-            "bazel", ["bazel", "version"], expected_env
+            "bazel",
+            ["bazel", "version"],
+            {"FOO": "bar", rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "0"},
         )
 
     @mock.patch.object(os, "execvpe")
     def test_main_delegates_to_wrapped_when_active(
         self, mock_execvpe: mock.Mock
     ) -> None:
-        argv = [
+        argv = (
             "--fuchsia-dir",
             str(self.fuchsia_dir),
             "--",
             "bazel",
             "version",
-        ]
+        )
         env = {
             rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY: "1",
             bazel_invocation.ENV_RESULTSTORE_BAZEL: "0",
             auth_env.ENV_RS_AUTH_TYPE: "none",
         }
-        with mock.patch.dict(os.environ, env, clear=False):
-            ret = bazel_besproxy_wrap.main(argv)
+        ret = bazel_besproxy_wrap.main(argv, env=env)
         self.assertEqual(ret, 0)
         mock_execvpe.assert_called_once()
         called_cmd = mock_execvpe.call_args[0][1]

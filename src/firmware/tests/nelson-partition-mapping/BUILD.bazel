@@ -79,4 +79,8 @@ fx_package(
 fx_test(
     name = "partition-mapping-test",
     package = ":partition-mapping-test_package",
+    # TODO(https://fxbug.dev/595783778): Investigate whether this Nelson
+    # hardware test should be enabled on `nelson_env` or deleted; it was never
+    # wired into GN.
+    tags = ["manual"],
 )

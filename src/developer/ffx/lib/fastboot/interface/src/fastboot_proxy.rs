@@ -242,6 +242,20 @@ where
         }
     }
 
+    fn parse_continue_reply(reply: Reply) -> Result<(), FastbootError> {
+        match reply {
+            Reply::Okay(_) => {
+                log::debug!("Successfully sent continue");
+                Ok(())
+            }
+            Reply::Fail(s) => Err(FastbootError::ContinueBootFailed(s)),
+            r => Err(FastbootError::UnexpectedReply {
+                method: Command::Continue.to_string(),
+                reply: r.to_string(),
+            }),
+        }
+    }
+
     async fn interface(
         &mut self,
     ) -> Result<&mut T, crate::interface_factory::InterfaceFactoryError> {
@@ -679,17 +693,27 @@ where
                 )
                 .await,
             )?;
-            match reply {
-                Reply::Okay(_) => {
-                    log::debug!("Successfully sent continue");
-                    Ok(())
-                }
-                Reply::Fail(s) => return Err(FastbootError::ContinueBootFailed(s)),
-                r @ _ => Err(FastbootError::UnexpectedReply {
-                    method: Command::Continue.to_string(),
-                    reply: r.to_string(),
-                }),
-            }
+            Self::parse_continue_reply(reply)
+        })
+    }
+
+    fn continue_boot_and_wait(
+        &mut self,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        Box::pin(async move {
+            let res = send_with_timeout(
+                self.ctx.clone(),
+                Command::Continue,
+                self.interface().await?,
+                timeout.max(Duration::zero()),
+            )
+            .await
+            .map_err(FastbootError::from);
+            // Drop the cached transport on timeout or I/O failure so a late reply cannot desync
+            // subsequent commands on the same proxy.
+            let reply = self.invalidate_on_transport_error(res)?;
+            Self::parse_continue_reply(reply)
         })
     }
 
@@ -1608,6 +1632,93 @@ mod test {
 
         assert!(fastboot_client.continue_boot().await.is_err());
 
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct PendingReadTransport;
+
+    impl AsyncRead for PendingReadTransport {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PendingReadTransport {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_continue_boot_and_wait_ok_and_fail() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport.extend([
+            Reply::Okay("".to_string()),
+            Reply::Fail("Background sync failed".to_string()),
+        ]);
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        fastboot_client.continue_boot_and_wait(Duration::seconds(120)).await?;
+        let err = fastboot_client
+            .continue_boot_and_wait(Duration::seconds(120))
+            .await
+            .expect_err("expected Fail reply error");
+        assert!(matches!(
+            err,
+            FastbootError::ContinueBootFailed(ref msg) if msg == "Background sync failed"
+        ));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_continue_boot_and_wait_returns_timeout_error() -> Result<()> {
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(PendingReadTransport),
+            interface_factory: QueueTransportFactory::<PendingReadTransport>::new([]),
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let err = fastboot_client
+            .continue_boot_and_wait(Duration::milliseconds(20))
+            .await
+            .expect_err("timeout must return Err instead of Ok");
+        assert!(matches!(
+            err,
+            FastbootError::Fastboot(fastboot::FastbootError::Read(fastboot::ReadError::Timeout))
+        ));
+        assert!(
+            fastboot_client.interface.is_none(),
+            "read timeout must invalidate cached interface"
+        );
         Ok(())
     }
 

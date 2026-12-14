@@ -27,8 +27,7 @@ use starnix_core::vfs::{
     FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
     PeekBufferSegmentsCallback, RenameContext, RevalidateResult, SeekTarget, StatxFlags,
     SymlinkTarget, ValueOrSize, WeakFileHandle, XattrOp, default_eof_offset, default_fcntl,
-    default_seek, fileops_impl_nonseekable, fileops_impl_noop_sync, fs_args,
-    fs_node_impl_dir_readonly,
+    default_seek, fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly,
 };
 use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};
@@ -2048,6 +2047,10 @@ impl FsNodeOps for FuseNode {
         }
         let mut valid = 0u32;
         // Nb: There is no mechanism for 'FATTR_*TIME_NOW'.
+        // `FsNodeAttrFlags::TIME_CHANGE` is intentionally not mapped to `FATTR_CTIME`:
+        // `FATTR_CTIME` is only sent when `FUSE_WRITEBACK_CACHE` is negotiated; otherwise the
+        // FUSE server updates `ctime` itself on `FUSE_SETATTR` (including `valid == 0` for
+        // `chown(-1, -1)`).
         if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
             valid |= uapi::FATTR_MTIME;
         }

@@ -3130,7 +3130,7 @@ where
                                     core_ctx,
                                     bindings_ctx,
                                 ),
-                                Ok(NewlyClosed::Yes) => NewlyClosed::Yes,
+                                Ok(newly_closed @ NewlyClosed::Yes { .. }) => newly_closed,
                             };
                             // The connection transitions to closed because of
                             // this call, we need to unregister it from the
@@ -3283,7 +3283,7 @@ where
                             ) {
                                 Ok(newly_closed) => {
                                     let newly_closed = match newly_closed {
-                                        NewlyClosed::Yes => NewlyClosed::Yes,
+                                        newly_closed @ NewlyClosed::Yes { .. } => newly_closed,
                                         NewlyClosed::No => do_send_inner(
                                             id,
                                             socket_options,
@@ -3855,7 +3855,6 @@ where
                         + TcpDemuxContext<WireI, CC::WeakDeviceId, BC>
                         + TcpSocketContext<SockI, CC::WeakDeviceId, BC>,
                 {
-                    let time_wait = matches!(conn.state, State::TimeWait(_));
                     let newly_closed = do_send_inner(
                         id,
                         socket_options,
@@ -3866,31 +3865,18 @@ where
                         core_ctx,
                         bindings_ctx,
                     );
-                    match (newly_closed, time_wait) {
+                    match newly_closed {
                         // Moved to closed state, remove from demux and cancel
                         // timers.
-                        (NewlyClosed::Yes, time_wait) => {
-                            let result = core_ctx.with_demux_mut(|DemuxState { socketmap }| {
-                                socketmap.conns_mut().remove(demux_id, addr)
-                            });
-                            // Carve out an exception for time wait demux
-                            // removal, since it could've been removed from the
-                            // demux already as part of reuse.
-                            //
-                            // We can log rather silently because the demux will
-                            // not allow us to remove the wrong connection, the
-                            // panic is here to catch paths that are doing
-                            // cleanup in the wrong way.
-                            result.unwrap_or_else(|e| {
-                                if time_wait {
-                                    debug!(
-                                        "raced with timewait removal for {id:?} {addr:?}: {e:?}"
-                                    );
-                                } else {
-                                    panic!("failed to remove from socketmap: {e:?}");
-                                }
-                            });
-                            let _: Option<_> = bindings_ctx.cancel_timer(timer);
+                        NewlyClosed::Yes { .. } => {
+                            handle_newly_closed(
+                                core_ctx,
+                                bindings_ctx,
+                                newly_closed,
+                                demux_id,
+                                addr,
+                                timer,
+                            );
 
                             let Closed { reason } = assert_matches!(
                                 &conn.state, State::Closed(c) => c
@@ -3913,7 +3899,7 @@ where
                                 conn.defunct = true;
                             }
                         }
-                        (NewlyClosed::No, _) => {}
+                        NewlyClosed::No => {}
                     }
                     conn.defunct && matches!(conn.state, State::Closed(_))
                 }
@@ -5038,12 +5024,25 @@ fn handle_newly_closed<I, D, CC, BC>(
     CC: TcpDemuxContext<I, D, BC>,
     BC: TcpBindingsContext<D::Strong>,
 {
-    if newly_closed == NewlyClosed::Yes {
-        core_ctx.with_demux_mut(|DemuxState { socketmap }| {
-            socketmap.conns_mut().remove(demux_id, addr).expect("failed to remove from demux");
-            let _: Option<_> = bindings_ctx.cancel_timer(timer);
-        });
-    }
+    let NewlyClosed::Yes { from_time_wait } = newly_closed else {
+        return;
+    };
+    let result = core_ctx
+        .with_demux_mut(|DemuxState { socketmap }| socketmap.conns_mut().remove(demux_id, addr));
+    // Carve out an exception for time wait demux removal, since it
+    // could've been removed from the demux already as part of reuse.
+    //
+    // We can log rather silently because the demux will not allow us to
+    // remove the wrong connection, the panic is here to catch paths
+    // that are doing cleanup in the wrong way.
+    result.unwrap_or_else(|e| {
+        if from_time_wait {
+            debug!("raced with timewait removal for {demux_id:?} {addr:?}: {e:?}");
+        } else {
+            panic!("failed to remove from demux: {e:?}");
+        }
+    });
+    let _: Option<_> = bindings_ctx.cancel_timer(timer);
 }
 
 fn do_send_inner<SockI, WireI, CC, BC>(
@@ -5175,7 +5174,9 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for ReceiveBufferSize {
         }
     }
 
-    fn disable_drs(_socket_options: &mut SocketOptions) {}
+    fn disable_drs(socket_options: &mut SocketOptions) {
+        socket_options.receive_drs_enabled = false;
+    }
 
     fn allowed_range(settings: &TcpSettings) -> (usize, usize) {
         (settings.receive_buffer.min().get(), settings.receive_buffer.max().get())
@@ -6012,7 +6013,7 @@ mod tests {
         FakeAtomicInstant, FakeCoreCtx, FakeCryptoRng, FakeDeviceId, FakeInstant, FakeNetwork,
         FakeNetworkLinks, FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId,
         FakeTxMetadata, FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData,
-        StepResult, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
+        StepResult, TestAddrs, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
         run_with_many_seeds, set_logger_for_test,
     };
     use netstack3_base::{
@@ -6020,7 +6021,7 @@ mod tests {
         Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
         MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
         ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
-        UninstantiableWrapper, WindowSize,
+        UninstantiableWrapper, UnscaledWindowSize, WindowSize,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{
@@ -9839,6 +9840,146 @@ mod tests {
         });
     }
 
+    enum TimeWaitCloseTrigger {
+        Reset,
+        Expired,
+    }
+
+    // Regression test for https://fxbug.dev/587976539: processing an incoming
+    // segment that transitions a defunct TIME-WAIT connection to CLOSED must
+    // not panic if the connection was concurrently removed from the demux
+    // socketmap by TIME-WAIT reuse.
+    #[ip_test(I)]
+    #[test_case(TimeWaitCloseTrigger::Reset; "reset")]
+    #[test_case(TimeWaitCloseTrigger::Expired; "expired")]
+    fn time_wait_reuse_race_incoming_segment<I: TcpTestIpExt>(trigger: TimeWaitCloseTrigger)
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        const CLIENT_PORT: NonZeroU16 = NonZeroU16::new(2).unwrap();
+        const SERVER_PORT: NonZeroU16 = NonZeroU16::new(1).unwrap();
+        let (mut net, local, _local_snd_end, remote) = bind_listen_connect_accept_inner::<I>(
+            I::UNSPECIFIED_ADDRESS,
+            BindConfig {
+                client_port: Some(CLIENT_PORT),
+                server_port: SERVER_PORT,
+                client_reuse_addr: true,
+                send_test_data: false,
+            },
+            0,
+            0.0,
+        );
+
+        let weak_local = local.downgrade();
+        net.with_context(LOCAL, |ctx| {
+            ctx.tcp_api().close(local);
+        });
+        assert!(!net.step().is_idle());
+        assert!(!net.step().is_idle());
+        net.with_context(REMOTE, |ctx| {
+            ctx.tcp_api().close(remote);
+        });
+        assert!(!net.step().is_idle());
+        assert!(!net.step().is_idle());
+
+        let (tw_last_ack, tw_expiry, tw_addr) = assert_matches!(
+            &weak_local.upgrade().unwrap().get().deref().socket_state,
+            TcpSocketStateInner::Connected { conn, .. } => {
+                let (conn, addr) =
+                    assert_this_stack_conn::<I, _, TcpCoreCtx<_, _>>(conn, &I::converter());
+                assert_matches!(
+                    conn,
+                    Connection {
+                        state: State::TimeWait(TimeWait {
+                            last_seq: _,
+                            closed_rcv,
+                            expiry,
+                            snd_info: _,
+                        }),
+                        ..
+                    } => (closed_rcv.ack, *expiry, addr.clone())
+                )
+            }
+        );
+
+        net.with_context(LOCAL, |ctx| {
+            let TcpCtx { core_ctx, bindings_ctx } = ctx;
+            let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+                I::TEST_ADDRS;
+            let segment: Segment<&[u8]> = match trigger {
+                TimeWaitCloseTrigger::Reset => {
+                    Segment::rst_ack(tw_last_ack, tw_last_ack, Default::default()).into_empty()
+                }
+                TimeWaitCloseTrigger::Expired => {
+                    let now = bindings_ctx.now();
+                    bindings_ctx.timers.instant.sleep(tw_expiry.saturating_duration_since(now));
+                    Segment::ack(
+                        tw_last_ack,
+                        tw_last_ack,
+                        UnscaledWindowSize::from(u16::MAX),
+                        Default::default(),
+                    )
+                    .into_empty()
+                }
+            };
+            let (header, data) = segment.into_parts();
+            let buffer = tcp_serialize_segment::<I, _>(
+                &header,
+                data,
+                ConnIpAddr {
+                    local: (SocketIpAddr::try_from(remote_ip).unwrap(), SERVER_PORT),
+                    remote: (SocketIpAddr::try_from(local_ip).unwrap(), CLIENT_PORT),
+                },
+            )
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .unwrap_b();
+
+            // Obtain the early-demux socket handle before TIME-WAIT reuse
+            // removes the entry from the demux socketmap.
+            let early_demux_socket =
+                <TcpIpTransportContext as IpTransportContext<I, _, _>>::early_demux(
+                    core_ctx,
+                    &FakeDeviceId,
+                    *remote_ip,
+                    *local_ip,
+                    buffer.as_ref(),
+                );
+
+            // Simulate concurrent TIME-WAIT reuse removing the connection from
+            // the demux socketmap without transitioning its state out of
+            // TIME-WAIT.
+            TcpDemuxContext::<I, _, _>::with_demux_mut(core_ctx, |DemuxState { socketmap }| {
+                let tw_demux_id =
+                    early_demux_socket.as_ref().expect("TIME-WAIT socket should be in demux");
+                socketmap
+                    .conns_mut()
+                    .remove(tw_demux_id, &tw_addr)
+                    .expect("TIME-WAIT socket should be in demux");
+            });
+
+            <TcpIpTransportContext as IpTransportContext<I, _, _>>::receive_ip_packet(
+                core_ctx,
+                bindings_ctx,
+                &FakeDeviceId,
+                I::recv_src_addr(*remote_ip),
+                local_ip,
+                buffer,
+                &mut LocalDeliveryPacketInfo::default(),
+                early_demux_socket,
+            )
+            .expect("receive_ip_packet should succeed");
+        });
+
+        assert_eq!(weak_local.upgrade(), None);
+    }
+
     #[ip_test(I)]
     fn conn_addr_not_available<I: TcpTestIpExt + IcmpIpExt>()
     where
@@ -11901,6 +12042,7 @@ mod tests {
             let server = api.create(Default::default());
             api.with_socket_options_mut(&server, |so| {
                 so.send_drs_enabled = true;
+                so.receive_drs_enabled = true;
             });
             if let Some(size) = listener_recv_buf {
                 api.set_receive_buffer_size(&server, size);
@@ -11921,6 +12063,7 @@ mod tests {
             let socket = api.create(ProvidedBuffers::Buffers(client_ends.clone()));
             api.with_socket_options_mut(&socket, |so| {
                 so.send_drs_enabled = true;
+                so.receive_drs_enabled = true;
             });
             if let Some(size) = client_send_buf {
                 api.set_send_buffer_size(&socket, size);
@@ -12008,7 +12151,7 @@ mod tests {
     }
 
     #[ip_test(I)]
-    fn drs_grows_send_buffer<I: TcpTestIpExt>()
+    fn drs_grows_send_and_receive_buffers<I: TcpTestIpExt>()
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
                 I,
@@ -12020,28 +12163,33 @@ mod tests {
         set_logger_for_test();
         const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
         const TOTAL_BYTES: usize = 3 * 1024 * 1024;
-        // Give the peer a large receive buffer so `snd_wnd` does not cap send
-        // DRS growth before receive-side DRS is implemented.
-        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
 
         let (mut net, client, client_snd_end, accepted) =
-            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, Some(PEER_RCV_BUF));
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, None);
 
         let initial_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
         pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, true);
 
         let grown_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let grown_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
+        assert!(
+            grown_rcv_cap >= initial_rcv_cap * 4,
+            "expected receive buffer DRS growth: initial={initial_rcv_cap}, grown={grown_rcv_cap}"
+        );
         assert!(
             grown_snd_cap >= initial_snd_cap * 4,
             "expected send buffer DRS growth: initial={initial_snd_cap}, grown={grown_snd_cap}"
         );
 
         // Verify grow-only behavior: after the burst, sending a small trickle
-        // must not shrink the send buffer.
+        // must not shrink either buffer.
         client_snd_end.lock().extend(core::iter::repeat(0x42).take(1024));
         net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(&client));
         net.run_until_idle();
@@ -12049,18 +12197,96 @@ mod tests {
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap()),
             grown_snd_cap
         );
-    }
-
-    #[derive(Clone, Copy)]
-    enum SendDrsDisableMode {
-        BeforeConnect,
-        AfterEstablished,
+        assert_eq!(
+            net.with_context(REMOTE, |ctx| ctx
+                .tcp_api::<I>()
+                .receive_buffer_size(&accepted)
+                .unwrap()),
+            grown_rcv_cap
+        );
     }
 
     #[ip_test(I)]
-    #[test_case(SendDrsDisableMode::BeforeConnect; "before_connect")]
-    #[test_case(SendDrsDisableMode::AfterEstablished; "after_established")]
-    fn drs_send_disabled_by_explicit_buffer_size<I: TcpTestIpExt>(mode: SendDrsDisableMode)
+    fn drs_receive_backpressure_slow_reader<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        set_logger_for_test();
+        const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
+        const TOTAL_BYTES: usize = 256 * 1024;
+        // Read only 4 KiB per RTT (< initial_rcv_cap / 4), so 4 * read_window
+        // stays well below the initial receive buffer size.
+        const READ_PER_RTT: usize = 4096;
+
+        let (mut net, client, client_snd_end, accepted) =
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, None);
+
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
+
+        client_snd_end.lock().extend(core::iter::repeat(0xCD).take(TOTAL_BYTES));
+        net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(&client));
+
+        let mut last_read_at = net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now());
+        let mut total_read = 0usize;
+        // Run for 10 RTTs with a slow reader.
+        let end_time = last_read_at + ONE_WAY_LATENCY * 20;
+        while net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now()) < end_time
+            && total_read < TOTAL_BYTES
+        {
+            if net.step().is_idle() {
+                break;
+            }
+            let now = net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now());
+            if now.saturating_duration_since(last_read_at) >= ONE_WAY_LATENCY * 2 {
+                last_read_at = now;
+                let nread = net.with_context(REMOTE, |ctx| {
+                    ctx.tcp_api::<I>()
+                        .with_receive_buffer(&accepted, |buf| {
+                            buf.lock().read_with(|slices| {
+                                let avail: usize = slices.iter().map(|s| s.len()).sum();
+                                avail.min(READ_PER_RTT)
+                            })
+                        })
+                        .unwrap()
+                });
+                if nread > 0 {
+                    total_read += nread;
+                    net.with_context(REMOTE, |ctx| {
+                        ctx.tcp_api::<I>().on_receive_buffer_read(&accepted)
+                    });
+                }
+            }
+        }
+
+        assert!(total_read > 0);
+        assert_eq!(
+            net.with_context(REMOTE, |ctx| ctx
+                .tcp_api::<I>()
+                .receive_buffer_size(&accepted)
+                .unwrap()),
+            initial_rcv_cap,
+            "slow reader must not trigger receive buffer growth"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DrsDisableMode {
+        ClientSendBeforeConnect,
+        ListenerRecvBeforeAccept,
+        BothAfterEstablished,
+    }
+
+    #[ip_test(I)]
+    #[test_case(DrsDisableMode::ClientSendBeforeConnect; "disable_send_before_connect")]
+    #[test_case(DrsDisableMode::ListenerRecvBeforeAccept; "disable_recv_on_listener")]
+    #[test_case(DrsDisableMode::BothAfterEstablished; "disable_both_after_established")]
+    fn drs_disabled_by_explicit_buffer_size<I: TcpTestIpExt>(mode: DrsDisableMode)
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
                 I,
@@ -12072,27 +12298,62 @@ mod tests {
         set_logger_for_test();
         const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
         const EXPLICIT_BUF_SIZE: usize = 65536;
-        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
+        // Large enough for cwnd & read_window to exceed EXPLICIT_BUF_SIZE.
         const TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
-        let client_snd_opt = match mode {
-            SendDrsDisableMode::BeforeConnect => Some(EXPLICIT_BUF_SIZE),
-            SendDrsDisableMode::AfterEstablished => None,
+        let (client_snd_opt, listener_rcv_opt) = match mode {
+            DrsDisableMode::ClientSendBeforeConnect => (Some(EXPLICIT_BUF_SIZE), None),
+            DrsDisableMode::ListenerRecvBeforeAccept => (None, Some(EXPLICIT_BUF_SIZE * 2)),
+            DrsDisableMode::BothAfterEstablished => (None, None),
         };
 
         let (mut net, client, client_snd_end, accepted) =
-            establish_drs_connection::<I>(ONE_WAY_LATENCY, client_snd_opt, Some(PEER_RCV_BUF));
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, client_snd_opt, listener_rcv_opt);
 
-        if let SendDrsDisableMode::AfterEstablished = mode {
+        if let DrsDisableMode::BothAfterEstablished = mode {
             net.with_context(LOCAL, |ctx| {
                 ctx.tcp_api::<I>().set_send_buffer_size(&client, EXPLICIT_BUF_SIZE);
             });
+            net.with_context(REMOTE, |ctx| {
+                ctx.tcp_api::<I>().set_receive_buffer_size(&accepted, EXPLICIT_BUF_SIZE);
+            });
         }
+
+        let initial_snd_cap =
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
         pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, false);
 
         let final_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
-        assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must remain disabled");
+        let final_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
+
+        match mode {
+            DrsDisableMode::ClientSendBeforeConnect => {
+                assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must remain disabled");
+                assert!(
+                    final_rcv_cap > initial_rcv_cap,
+                    "receive DRS must still grow: initial={initial_rcv_cap}, final={final_rcv_cap}"
+                );
+            }
+            DrsDisableMode::ListenerRecvBeforeAccept => {
+                assert_eq!(
+                    final_rcv_cap,
+                    EXPLICIT_BUF_SIZE * 2,
+                    "receive DRS opt-out must propagate from listener to accepted socket"
+                );
+                assert!(
+                    final_snd_cap > initial_snd_cap,
+                    "send DRS must still grow: initial={initial_snd_cap}, final={final_snd_cap}"
+                );
+            }
+            DrsDisableMode::BothAfterEstablished => {
+                assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must be disabled");
+                assert_eq!(final_rcv_cap, EXPLICIT_BUF_SIZE, "receive DRS must be disabled");
+            }
+        }
     }
 }

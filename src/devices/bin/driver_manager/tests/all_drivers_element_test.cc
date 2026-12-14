@@ -25,6 +25,10 @@ class FakeTopology : public fidl::Server<fuchsia_power_broker::Topology> {
   }
 
   void AddElement(AddElementRequest& request, AddElementCompleter::Sync& completer) override {
+    if (add_element_error_.has_value()) {
+      completer.Reply(fit::error(*add_element_error_));
+      return;
+    }
     if (on_add_element_) {
       on_add_element_(request);
     }
@@ -36,6 +40,7 @@ class FakeTopology : public fidl::Server<fuchsia_power_broker::Topology> {
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 
   fit::function<void(AddElementRequest&)> on_add_element_;
+  std::optional<fuchsia_power_broker::AddElementError> add_element_error_;
   std::vector<LeaseRequest> lease_requests_;
   std::vector<AddElementRequest> added_elements_;
 };
@@ -44,6 +49,14 @@ class FakeElementControl : public fidl::Server<fuchsia_power_broker::ElementCont
  public:
   void RegisterDependencyToken(RegisterDependencyTokenRequest& request,
                                RegisterDependencyTokenCompleter::Sync& completer) override {
+    if (!auto_reply_register_token_) {
+      register_token_completers_.push_back(completer.ToAsync());
+      return;
+    }
+    if (register_token_error_.has_value()) {
+      completer.Reply(fit::error(*register_token_error_));
+      return;
+    }
     completer.Reply(fit::ok());
   }
 
@@ -135,6 +148,9 @@ class FakeElementControl : public fidl::Server<fuchsia_power_broker::ElementCont
 
   bool auto_reply_add_dependency_ = true;
   bool auto_reply_remove_dependency_ = true;
+  bool auto_reply_register_token_ = true;
+  std::optional<fuchsia_power_broker::RegisterDependencyTokenError> register_token_error_;
+  std::vector<RegisterDependencyTokenCompleter::Async> register_token_completers_;
   std::optional<fuchsia_power_broker::ModifyDependencyError> add_dependency_error_;
   std::optional<fuchsia_power_broker::ModifyDependencyError> remove_dependency_error_;
   std::optional<zx_koid_t> fail_remove_dependency_koid_;
@@ -1137,6 +1153,65 @@ TEST_F(PowerManagerBootupTest, TestTokensArriveAfterBootupComplete) {
   RunLoopUntilIdle();
   EXPECT_TRUE(IsPeerClosed(child_lease_peer));
   EXPECT_TRUE(IsPeerClosed(bootup_lease_peer));
+}
+
+TEST_F(PowerManagerBootupTest, TestCreatePowerElementFailurePaths) {
+  auto create_element = [&](std::string_view name,
+                            std::optional<zx::result<std::optional<PowerElementEndpoints>>>* out) {
+    zx::event token, cpu_override;
+    ASSERT_EQ(zx::event::create(0, &token), ZX_OK);
+    ASSERT_EQ(zx::event::create(0, &cpu_override), ZX_OK);
+    power_manager_->CreatePowerElement(
+        std::nullopt, name, std::move(token), {}, Collection::kBoot, std::move(cpu_override),
+        std::nullopt, /*is_hermetic_power_test=*/false,
+        [out](zx::result<std::optional<PowerElementEndpoints>> res) { *out = std::move(res); });
+  };
+
+  // 1. AddElement failure maps the Power Broker error and returns without endpoints.
+  {
+    fake_topology_.add_element_error_ = fuchsia_power_broker::AddElementError::kInvalid;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("add_fail", &res));
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), ZX_ERR_INVALID_ARGS);
+    fake_topology_.add_element_error_.reset();
+  }
+
+  // 2. RegisterDependencyToken failures map to ZX_ERR_ALREADY_EXISTS / ZX_ERR_INTERNAL.
+  for (const auto& [pb_err, expected] : std::initializer_list<
+           std::pair<fuchsia_power_broker::RegisterDependencyTokenError, zx_status_t>>{
+           {fuchsia_power_broker::RegisterDependencyTokenError::kAlreadyInUse,
+            ZX_ERR_ALREADY_EXISTS},
+           {fuchsia_power_broker::RegisterDependencyTokenError::kInternal, ZX_ERR_INTERNAL},
+       }) {
+    storage_control_.register_token_error_ = pb_err;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("reg_fail", &res));
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), expected);
+  }
+  storage_control_.register_token_error_.reset();
+
+  // 3. Destroying PowerManager while RegisterDependencyToken is in flight cancels cleanly.
+  {
+    storage_control_.auto_reply_register_token_ = false;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("destroyed_in_flight", &res));
+    RunLoopUntilIdle();
+    ASSERT_EQ(storage_control_.register_token_completers_.size(), 1u);
+    EXPECT_FALSE(res.has_value());
+
+    power_manager_bindings_.CloseAll(ZX_OK);
+    power_manager_.reset();
+    auto completer = std::move(storage_control_.register_token_completers_.front());
+    storage_control_.register_token_completers_.clear();
+    completer.Reply(fit::ok());
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), ZX_ERR_CANCELED);
+  }
 }
 
 TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
@@ -3130,6 +3205,109 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionCompositeNodeDirectly) {
   EXPECT_FALSE(element.HasDependency(parent_a));
   EXPECT_FALSE(element.HasDependency(parent_b));
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(composite));
+}
+
+TEST_F(AllDriversElementTest, StaleAddDependencyReplyAndStoppingNodesAreIgnored) {
+  AllDriversElement& element = CreateElement();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  AttachFakeControl(element, fake_control, bindings);
+  CompleteStartupTransition(element);
+  RunLoopUntilIdle();
+
+  // 1. Stale Attempt 1 AddDependency error reply must not decrement Attempt 2's dependency count.
+  auto restart_err = CreateNode("restart_err", root());
+  restart_err->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = false;
+  element.OnNodeBound(restart_err);
+  RunLoopUntilIdle();
+  ASSERT_EQ(1u, fake_control.add_dependency_completers_.size());
+  auto stale_completer = std::move(fake_control.add_dependency_completers_.front());
+  fake_control.add_dependency_completers_.clear();
+
+  element.OnNodeUnbinding(restart_err);
+  fake_control.RemoveDependencyOn(restart_err->DuplicatePowerToken());
+
+  restart_err->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = true;
+  element.OnNodeBound(restart_err);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(restart_err));
+
+  stale_completer.Reply(fit::error(fuchsia_power_broker::ModifyDependencyError::kNotFound));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(restart_err));
+
+  // 2. Stale Attempt 1 AddDependency ok reply after unbind must not remove ancestor dependencies.
+  auto parent = CreateNode("stale_ok_parent", root());
+  auto child = CreateNode("stale_ok_child", parent);
+  parent->UpdateBoundStateForTesting(true);
+  element.OnNodeBound(parent);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(parent));
+
+  child->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = false;
+  element.OnNodeBound(child);
+  RunLoopUntilIdle();
+  ASSERT_EQ(1u, fake_control.add_dependency_completers_.size());
+  auto stale_ok_completer = std::move(fake_control.add_dependency_completers_.front());
+  fake_control.add_dependency_completers_.clear();
+
+  child->UpdateBoundStateForTesting(false);
+  element.OnNodeUnbinding(child);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(parent));
+  ASSERT_FALSE(element.HasDependency(child));
+
+  fake_control.auto_reply_add_dependency_ = true;
+  stale_ok_completer.Reply(fit::ok());
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(parent));
+  EXPECT_FALSE(element.HasDependency(child));
+
+  // 3. Stopping nodes are skipped in OnNodeBound and ProcessStartupNode and drop startup leases.
+  auto stopping_bind = CreateNode("stopping_bind", root());
+  stopping_bind->UpdateBoundStateForTesting(true);
+  zx::eventpair stopping_lease, stopping_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &stopping_lease, &stopping_peer), ZX_OK);
+  stopping_bind->set_startup_lease_for_testing(std::move(stopping_lease));
+
+  stopping_bind->GetNodeShutdownCoordinator().UpdateAndNotifyState(NodeState::kDestroyed);
+  ASSERT_TRUE(stopping_bind->IsStoppingOrStopped());
+  element.OnNodeUnbinding(stopping_bind);
+
+  const size_t adds_before_stopping = fake_control.added_dependencies_.size();
+  element.OnNodeBound(stopping_bind);
+  RunLoopUntilIdle();
+  EXPECT_EQ(adds_before_stopping, fake_control.added_dependencies_.size());
+  EXPECT_FALSE(element.HasDependency(stopping_bind));
+  EXPECT_TRUE(IsPeerClosed(stopping_peer));
+
+  stopping_bind->GetNodeShutdownCoordinator().ResetShutdown();
+  ASSERT_FALSE(stopping_bind->IsStoppingOrStopped());
+  stopping_bind->UpdateBoundStateForTesting(true);
+  element.OnNodeBound(stopping_bind);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(stopping_bind));
+
+  auto stopping_startup = CreateNode("stopping_startup", root());
+  stopping_startup->UpdateBoundStateForTesting(true);
+  zx::eventpair startup_stopping_lease, startup_stopping_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &startup_stopping_lease, &startup_stopping_peer), ZX_OK);
+  stopping_startup->set_startup_lease_for_testing(std::move(startup_stopping_lease));
+  stopping_startup->GetNodeShutdownCoordinator().UpdateAndNotifyState(NodeState::kDestroyed);
+  ASSERT_TRUE(stopping_startup->IsStoppingOrStopped());
+
+  AllDriversElement& startup_element = CreateElement();
+  FakeElementControl startup_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> startup_bindings;
+  AttachFakeControl(startup_element, startup_control, startup_bindings);
+  CompleteStartupTransition(startup_element);
+  RunLoopUntilIdle();
+
+  EXPECT_FALSE(startup_element.HasDependency(stopping_startup));
+  EXPECT_TRUE(IsPeerClosed(startup_stopping_peer));
 }
 
 }  // namespace

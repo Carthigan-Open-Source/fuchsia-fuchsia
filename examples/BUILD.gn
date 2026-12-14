@@ -28,7 +28,6 @@ group("tests") {
     ":hermetic_tests",
 
     # All other tests.
-    "drivers/driver_test_realm:non_hermetic_tests",
     "intl:tests",
   ]
 }
@@ -56,6 +55,7 @@ if (is_fuchsia) {
       # Host tests, run by the :host_tests suite instead.
       "//examples/fidl/rust/...",
       "//examples/fuzzers/cpp/...",
+      "//examples/fuzzers/rust/...",
 
       # Not hermetic, so it runs from :tests through intl:tests instead.
       "//examples/intl/tz_version_parrot/...",
@@ -69,6 +69,7 @@ if (is_host) {
     tests = [
       "//examples/fidl/rust/...",
       "//examples/fuzzers/cpp/...",
+      "//examples/fuzzers/rust/...",
     ]
   }
 }

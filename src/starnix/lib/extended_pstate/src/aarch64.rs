@@ -117,11 +117,16 @@ impl State {
     /// This is used on `execve`, and matches Linux's `fpsimd_flush_thread`, which discards the
     /// FPSIMD and SVE register state but leaves `TIF_SVE_VL_INHERIT` untouched.
     pub fn reset(&mut self) {
-        let has_sve = self.has_sve;
-        let sve_vl_inherit = self.sve_vl_inherit;
-        *self = Default::default();
-        self.has_sve = has_sve;
-        self.sve_vl_inherit = sve_vl_inherit;
+        *self = Self {
+            q: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
+            p: [0; 16],
+            ffr: 0,
+            has_sve: self.has_sve,
+            sve_vl_inherit: self.sve_vl_inherit,
+            _pad: [0; 4],
+        };
     }
 }
 

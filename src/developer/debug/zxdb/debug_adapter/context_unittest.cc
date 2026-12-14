@@ -106,6 +106,51 @@ TEST_F(ContextTest, InitializeRequestNotConnected) {
   EXPECT_EQ(got.error, true);
 }
 
+TEST_F(ContextTest, InitializeRequestOnDump) {
+  session().set_dump_type_for_testing(Session::DumpType::kZxdump);
+
+  auto response = client().send(dap::InitializeRequest{});
+  context().OnStreamReadable();
+
+  RunClient();
+  auto got = response.get();
+  EXPECT_FALSE(got.error);
+}
+
+TEST_F(ContextTest, InitializeEmitsPreAttachedProcessAndThreads) {
+  session().set_dump_type_for_testing(Session::DumpType::kZxdump);
+  InjectProcess(kProcessKoid);
+  constexpr uint64_t kThreadKoid2 = kThreadKoid + 1;
+  InjectThread(kProcessKoid, kThreadKoid);
+  InjectThread(kProcessKoid, kThreadKoid2);
+
+  bool initialized_received = false;
+  std::optional<int64_t> process_id;
+  std::vector<int64_t> started_threads;
+
+  client().registerHandler([&](const dap::InitializedEvent&) { initialized_received = true; });
+  client().registerHandler(
+      [&](const dap::ProcessEvent& arg) { process_id = arg.systemProcessId.value(0); });
+  client().registerHandler([&](const dap::ThreadEvent& arg) {
+    if (arg.reason == "started") {
+      started_threads.push_back(arg.threadId);
+    }
+  });
+
+  auto response = client().send(dap::InitializeRequest{});
+  context().OnStreamReadable();
+  RunPendingClientCalls();
+
+  auto got = response.get();
+  EXPECT_FALSE(got.error);
+  EXPECT_TRUE(initialized_received);
+  ASSERT_TRUE(process_id.has_value());
+  EXPECT_EQ(*process_id, static_cast<int64_t>(kProcessKoid));
+  ASSERT_EQ(started_threads.size(), 2u);
+  EXPECT_EQ(started_threads[0], static_cast<int64_t>(kThreadKoid));
+  EXPECT_EQ(started_threads[1], static_cast<int64_t>(kThreadKoid2));
+}
+
 TEST_F(ContextTest, InitializedEvent) {
   bool event_received = false;
   client().registerHandler([&](const dap::InitializedEvent& arg) { event_received = true; });

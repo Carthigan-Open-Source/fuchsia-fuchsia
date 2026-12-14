@@ -12,18 +12,21 @@ set -euo pipefail
 # `<dir>/<subpkg>/` (with a package `BUILD.bazel`) rather than directly in
 # `<dir>/*.bzl`, preserving Gerrit `OWNERS` enforcement over the allowlist.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD~1}}"
 
-python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIRS" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
 import re
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.abspath(sys.argv[4]))
+import planter_check_lib as pcl
 
 GROUP_DEF_RE = re.compile(r'\bgroup\(\s*"([^"]+)"\s*\)\s*\{')
 
@@ -38,27 +41,19 @@ def strip_gn_comments(text):
 
 
 # Collect relative paths of `.bzl` files added or modified in the current change.
-def collect_changed_bzl_files(workdir, change_base):
+def collect_changed_bzl_files(workdir, git_root, repo_prefix, change_base):
     candidates = set()
     git_cmds = [
         ["diff", "--name-only", "--diff-filter=ACMR", change_base],
         ["diff", "--name-only", "--diff-filter=ACMR", "HEAD"],
         ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
         ["show", "--name-only", "--pretty=format:", "HEAD"],
+        ["ls-files", "--others", "--exclude-standard"],
     ]
     for args in git_cmds:
-        proc = subprocess.run(
-            ["git", "-C", workdir] + args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            for raw in proc.stdout.splitlines():
-                rel = raw.strip()
-                if rel.endswith(".bzl") and os.path.isfile(os.path.join(workdir, rel)):
-                    candidates.add(rel)
+        for rel in pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix):
+            if rel.endswith(".bzl") and os.path.isfile(os.path.join(workdir, rel)):
+                candidates.add(rel)
     return sorted(candidates)
 
 
@@ -168,9 +163,18 @@ def audit_bzl_file(workdir, bzl_rel):
 
 def main():
     workdir = os.path.abspath(sys.argv[1])
-    change_base = sys.argv[3].strip() or "HEAD~1"
+    target_dirs = pcl.parse_target_dirs(sys.argv[2], workdir)
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=target_dirs or None
+    )
+    raw_base = sys.argv[3].strip() or "HEAD~1"
+    change_base = pcl.resolve_change_base(
+        workdir, raw_base, target_dirs=target_dirs or None
+    )
     findings = []
-    for bzl_rel in collect_changed_bzl_files(workdir, change_base):
+    for bzl_rel in collect_changed_bzl_files(
+        workdir, git_root, repo_prefix, change_base
+    ):
         findings.extend(audit_bzl_file(workdir, bzl_rel))
     print(json.dumps(findings, indent=2))
 

@@ -44,6 +44,7 @@ rustc_library("layeredfs") {
   ]
   deps = [
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_uapi",
   ]
@@ -55,6 +56,7 @@ rustc_test("starnix_modules_layeredfs_lib_test") {
   edition = "2024"
   deps = [
            "//src/starnix/kernel/core",
+           "//src/starnix/lib/fs_args",
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_uapi",
          ] + [ "//src/lib/fuchsia" ]

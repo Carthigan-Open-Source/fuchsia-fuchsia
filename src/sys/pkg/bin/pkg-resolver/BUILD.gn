@@ -69,7 +69,6 @@ rustc_test("lib_test") {
     "//src/sys/pkg/lib/work-queue",
     "//third_party/cobalt/src/lib/client/rust:cobalt-client",
     "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:async-lock",
     "//third_party/rust_crates:async-trait",
     "//third_party/rust_crates:derive_builder",

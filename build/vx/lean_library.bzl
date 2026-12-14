@@ -86,6 +86,11 @@ def _lean_library_impl(ctx):
                 transitive = [deps.module_roles],
             ),
             direct_olean = out_olean,
+            src = src,
+            stage_rel = mod_paths.stage_rel,
+            dep_oleans = deps.oleans,
+            dep_olean_roots = deps.olean_roots,
+            warnings_as_errors = ctx.attr.warnings_as_errors,
         ),
     ]
 

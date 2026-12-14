@@ -100,9 +100,9 @@ impl Mapping {
         self.flags = new_flags;
     }
 
-    /// Maximum [`Access`] permissions allowed for this mapping, used by [`Mapping::may_write`],
-    /// [`Mapping::may_exec`], and [`Mapping::write_vm_flags`] (to report `mr`, `mw`, and `me` in
-    /// `/proc/[pid]/smaps`; see `proc_pid_smaps(5)`).
+    /// Maximum [`Access`] permissions allowed for this mapping, used by [`Mapping::may_read`],
+    /// [`Mapping::may_write`], [`Mapping::may_exec`], and [`Mapping::write_vm_flags`] (to report
+    /// `mr`, `mw`, and `me` in `/proc/[pid]/smaps`; see `proc_pid_smaps(5)`).
     fn max_access(&self) -> Access {
         let mut access = match self.name() {
             MappingNameRef::None
@@ -128,7 +128,14 @@ impl Mapping {
                 access
             }
         };
+        if self.flags.contains(MappingFlags::NO_MAY_READ) {
+            access -= Access::READ;
+        }
         if let MappingBacking::Memory(backing) = &self.backing {
+            // Skip `Vvar`: it is always read-only kernel data, and its backing may be a
+            // `MemoryMappedClock`, where `get_rights()` performs an uncached `basic_info()`
+            // syscall (and panics on invalid test clock handles).
+            let check_read = access.contains(Access::READ) && !self.name().is_vvar();
             let check_write = access.contains(Access::WRITE)
                 && !self.flags.contains(MappingFlags::LAZY_PRIVATE_FILE);
             // Non-file mappings cannot upgrade a non-executable backing handle on `mprotect()`.
@@ -143,8 +150,11 @@ impl Mapping {
                 && !self.flags.contains(MappingFlags::ANONYMOUS)
                 && !access.contains(Access::EXEC);
             let check_non_file_exec = !is_file && access.contains(Access::EXEC);
-            if check_write || preserve_file_exec || check_non_file_exec {
+            if check_read || check_write || preserve_file_exec || check_non_file_exec {
                 let rights = backing.memory().get_rights();
+                if check_read && !rights.contains(zx::Rights::READ) {
+                    access -= Access::READ;
+                }
                 // Note: `RemoteFileObject` `O_RDWR` `MAP_SHARED` `PROT_READ` mappings still fetch a
                 // read-only handle in `default_mmap`, so they also lack `zx::Rights::WRITE` until
                 // `RemoteFileObject` supports lazy writable handle upgrades on `mprotect`.
@@ -228,6 +238,12 @@ impl Mapping {
 
     pub fn can_exec(&self) -> bool {
         self.flags.contains(MappingFlags::EXEC)
+    }
+
+    /// Returns whether this mapping is allowed to be readable, as reported by `mr` in
+    /// `/proc/[pid]/smaps`.
+    pub fn may_read(&self) -> bool {
+        self.max_access().contains(Access::READ)
     }
 
     /// Returns whether this mapping is allowed to be writable, as reported by `mw` in
@@ -320,7 +336,7 @@ impl Mapping {
     }
 
     // Linux defines ~38 three-byte VmFlags mnemonics ("xx ", <= 114 bytes), of which Starnix
-    // currently emits at most 15 (45 bytes).
+    // currently emits at most 16 (48 bytes).
     pub(super) const MAX_VM_FLAGS_LEN: usize = 64;
 
     /// Formats this mapping's `/proc/[pid]/smaps` `VmFlags` mnemonics into `buf` and returns the
@@ -413,6 +429,9 @@ impl Mapping {
             push(b"wf ");
         }
         // dd   -   do not include area into core dump
+        if self.flags.contains(MappingFlags::DONTDUMP) {
+            push(b"dd ");
+        }
         // sd   -   soft-dirty flag (since Linux 3.13)
         // mm   -   mixed map area
         // hg   -   huge page advise flag
@@ -600,10 +619,15 @@ bitflags! {
         /// `MemoryManagerState::promote_to_private_child`). Writable ones are mapped without
         /// `WRITE` in the user VMAR, so that the first write faults.
         const LAZY_PRIVATE_FILE = 1 << 12;
-        const LOCKED            = 1 << 13;
-        const UFFD              = 1 << 14;
-        const UFFD_MISSING      = 1 << 15;
-        const MAPPED_IN_VMAR    = 1 << 16;
+        const DONTDUMP          = 1 << 13;
+        /// Disallows granting `PROT_READ` on this mapping (clears `mr` / `VM_MAYREAD`) even when
+        /// the backing Zircon handle retains `zx::Rights::READ` (required by Zircon for writable
+        /// or executable mappings).
+        const NO_MAY_READ       = 1 << 14;
+        const LOCKED            = 1 << 15;
+        const UFFD              = 1 << 16;
+        const UFFD_MISSING      = 1 << 17;
+        const MAPPED_IN_VMAR    = 1 << 18;
     }
 }
 
@@ -626,6 +650,8 @@ const_assert_eq!(
     MappingFlags::LAZY_PRIVATE_FILE.bits(),
     MappingOptions::LAZY_PRIVATE_FILE.bits() << 3
 );
+const_assert_eq!(MappingFlags::DONTDUMP.bits(), MappingOptions::DONTDUMP.bits() << 3);
+const_assert_eq!(MappingFlags::NO_MAY_READ.bits(), MappingOptions::NO_MAY_READ.bits() << 3);
 
 /// `MappingOptions` that only affect how a mapping is created. They have no corresponding
 /// `MappingFlags` bit and are dropped when converting between the two.
@@ -645,6 +671,8 @@ const_assert_eq!(
         | MappingFlags::DONT_SPLIT.bits()
         | MappingFlags::DONT_EXPAND.bits()
         | MappingFlags::LAZY_PRIVATE_FILE.bits()
+        | MappingFlags::DONTDUMP.bits()
+        | MappingFlags::NO_MAY_READ.bits()
 );
 
 impl MappingFlags {
@@ -926,6 +954,85 @@ mod tests {
                 MappingMode::Eager,
             );
             assert!(!anon_file_mapping.may_exec());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn no_may_read_and_handle_rights_control_may_read() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let mount = {
+                let mounts = current_task.kernel().mounts_lock();
+                Mount::new(&mounts, WhatToMount::Fs(fs.clone()), MountpointFlags::empty())
+                    .expect("mount tmpfs")
+            };
+            let root = NamespaceNode::new(mount, fs.root().clone());
+            let node = root
+                .create_node(
+                    current_task,
+                    "no_read_map".into(),
+                    mode!(IFREG, 0o600),
+                    DeviceId::NONE,
+                )
+                .expect("create file");
+            let file = node.open(current_task, OpenFlags::RDWR).expect("open RDWR");
+            let file_mapping = file.to_mapping(None).expect("to_mapping");
+
+            let rw = Arc::new(MemoryObject::from(zx::Vmo::create(0x10000).expect("create VMO")));
+            let no_read = Arc::new(
+                rw.duplicate_handle(rw.get_rights() - zx::Rights::READ).expect("strip read right"),
+            );
+            let base = UserAddress::from(0x200000u64);
+
+            let vm_flags_of = |mapping: &Mapping| {
+                let mut sink = DynamicFileBuf::default();
+                mapping.write_vm_flags(&mut sink);
+                String::from_utf8(sink.into()).unwrap()
+            };
+
+            let flags_no_may_read = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::WRITE,
+                MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+            );
+            assert!(flags_no_may_read.options().contains(MappingOptions::NO_MAY_READ));
+
+            let no_may_read_mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(base, rw.clone(), 0)),
+                flags_no_may_read,
+                MappingName::Ashmem("region".into()),
+                MappingMode::Eager,
+            );
+            assert!(!no_may_read_mapping.may_read());
+            assert!(no_may_read_mapping.may_write());
+            let vm_flags = vm_flags_of(&no_may_read_mapping);
+            assert!(!vm_flags.contains("mr "), "unexpected mr in {vm_flags}");
+            assert!(vm_flags.contains("mw "), "missing mw in {vm_flags}");
+
+            let no_read_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::empty(),
+                MappingOptions::SHARED,
+            );
+            for (label, name) in
+                [("none", MappingName::None), ("file", MappingName::File(file_mapping))]
+            {
+                let no_read_handle_mapping = Mapping::with_name(
+                    MappingBacking::Memory(MappingBackingMemory::new(
+                        base,
+                        Arc::clone(&no_read),
+                        0,
+                    )),
+                    no_read_flags,
+                    name,
+                    MappingMode::Eager,
+                );
+                assert!(
+                    !no_read_handle_mapping.may_read(),
+                    "{label}: expected may_read to be false"
+                );
+                let vm_flags = vm_flags_of(&no_read_handle_mapping);
+                assert!(!vm_flags.contains("mr "), "{label}: unexpected mr in {vm_flags}");
+            }
         })
         .await;
     }

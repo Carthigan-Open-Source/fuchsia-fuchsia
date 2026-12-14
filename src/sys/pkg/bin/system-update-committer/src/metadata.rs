@@ -153,12 +153,12 @@ fn unblock_fidl_server(
 mod tests {
     use super::errors::HealthVerificationError;
     use super::*;
-    use assert_matches::assert_matches;
     use configuration_without_recovery::ConfigurationWithoutRecovery;
     use fasync::OnSignals;
     use fuchsia_async as fasync;
     use mock_health_verification::MockHealthVerificationService;
     use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
+    use std::assert_matches;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use zx::Status;

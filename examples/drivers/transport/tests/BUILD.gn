@@ -17,6 +17,7 @@ test("transport_test_v2") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zxtest",
   ]
@@ -30,6 +31,7 @@ test("transport_test_v1") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//zircon/system/ulib/zxtest",
   ]
 }

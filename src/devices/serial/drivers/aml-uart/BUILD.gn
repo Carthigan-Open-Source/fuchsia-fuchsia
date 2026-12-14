@@ -81,6 +81,7 @@ source_set("aml-uart-source") {
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/metadata/cpp",
@@ -90,6 +91,7 @@ source_set("aml-uart-source") {
     "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/zircon-internal",
@@ -117,17 +119,24 @@ cc_test_executable("aml-uart-test-bin") {
   output_name = "aml-uart-test"
   deps = [
     ":aml-uart-source",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/syslog/cpp",
     "//src/devices/testing/fake-mmio-reg",
     "//src/lib/ddk",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
+  public = []
 }
 
 fuchsia_unittest_package("aml-uart-test") {

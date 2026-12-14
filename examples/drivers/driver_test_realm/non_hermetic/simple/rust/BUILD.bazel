@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# [START example]
+rustc_test(
+    name = "driver_test_realm_example_simple_rust",
+    srcs = ["test.rs"],
+    aspect_hints = [
+        "//sdk/lib/driver_test_realm:client_includes",
+        "//sdk/lib/driver_test_realm/simple:client_includes",
+    ],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/device-watcher/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "driver_test_realm_example_simple_rust_component",
+    binary = ":driver_test_realm_example_simple_rust",
+    component_name = "driver_test_realm_example_simple_rust",
+)
+
+fx_package(
+    name = "package",
+    package_name = "driver_test_realm_example_simple_rust",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//sdk/lib/driver_test_realm/simple:simple_component",
+        "//src/devices/misc/drivers/test-parent",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":driver_test_realm_example_simple_rust_component"],
+)
+
+fx_test(
+    name = "driver_test_realm_example_simple_rust_test",
+    package = ":package",
+)
+# [END example]

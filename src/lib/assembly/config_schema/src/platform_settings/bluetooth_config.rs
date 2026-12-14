@@ -396,6 +396,7 @@ pub struct HfpConfig {
 #[serde(default)]
 pub struct MapConfig {
     /// Enable message access client equipment (`bt-map-mce`).
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub mce_enabled: bool,
 }
 
@@ -476,6 +477,12 @@ impl BluetoothProfilesConfig {
     }
 }
 
+const DEFAULT_LE_ADVERTISING_MAX_TX_POWER: i8 = 127;
+
+fn is_default_le_advertising_max_tx_power(val: &i8) -> bool {
+    *val == DEFAULT_LE_ADVERTISING_MAX_TX_POWER
+}
+
 /// Platform configuration for Bluetooth Low Energy advertising.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default)]
@@ -487,7 +494,7 @@ pub struct LeAdvertisingConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub interval_max: u16,
     /// advertising interval max tx power
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "is_default_le_advertising_max_tx_power")]
     pub max_tx_power: i8,
 }
 
@@ -496,9 +503,15 @@ impl Default for LeAdvertisingConfig {
         Self {
             interval_min: 0,
             interval_max: 0,
-            max_tx_power: 127, // 127 (0x7F) indicates no preference
+            max_tx_power: DEFAULT_LE_ADVERTISING_MAX_TX_POWER, // 127 (0x7F) indicates no preference
         }
     }
+}
+
+const DEFAULT_LE_SCAN_BATCH_MAX_READ_DELAY_SECONDS: u8 = 3;
+
+fn is_default_le_scan_batch_max_read_delay_seconds(val: &u8) -> bool {
+    *val == DEFAULT_LE_SCAN_BATCH_MAX_READ_DELAY_SECONDS
 }
 
 /// Platform configuration for Bluetooth Low Energy scanning.
@@ -517,7 +530,7 @@ pub struct LeScanConfig {
     pub batched: bool,
 
     /// Maximum read delay in seconds for batched scanning.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "is_default_le_scan_batch_max_read_delay_seconds")]
     pub batch_max_read_delay_seconds: u8,
 
     /// Whether offloaded packet filtering is enabled for scanning; bt-host checks for firmware
@@ -533,10 +546,21 @@ impl Default for LeScanConfig {
             active_interval: 0,
             active_window: 0,
             batched: false,
-            batch_max_read_delay_seconds: 3,
+            batch_max_read_delay_seconds: DEFAULT_LE_SCAN_BATCH_MAX_READ_DELAY_SECONDS,
             offload_filters_enabled: false,
         }
     }
+}
+
+const DEFAULT_SCO_OFFLOAD_PATH_INDEX: u8 = 6;
+const DEFAULT_HCI_COMMAND_TIMEOUT: u16 = 10;
+
+fn is_default_sco_offload_path_index(val: &u8) -> bool {
+    *val == DEFAULT_SCO_OFFLOAD_PATH_INDEX
+}
+
+fn is_default_hci_command_timeout(val: &u16) -> bool {
+    *val == DEFAULT_HCI_COMMAND_TIMEOUT
 }
 
 /// Platform configuration for Bluetooth core features.
@@ -547,14 +571,14 @@ pub struct BluetoothCoreConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub legacy_pairing_enabled: bool,
     /// Which index should be used when we ask SCO traffic to be offloaded.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "is_default_sco_offload_path_index")]
     pub sco_offload_path_index: u8,
     // TODO(https://fxbug.dev/450278813): Remove this assembly config
     /// What we should override the Vendor Capabilities version to, if necessary
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub override_vendor_capabilities_version: u16,
     /// Whether the device is BR/EDR connectable by default on boot.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub start_connectable: bool,
     /// slow advertising parameters
     #[serde(skip_serializing_if = "crate::common::is_default")]
@@ -569,7 +593,7 @@ pub struct BluetoothCoreConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub scan: LeScanConfig,
     /// HCI command timeout in seconds.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "is_default_hci_command_timeout")]
     pub hci_command_timeout: u16,
 }
 
@@ -577,14 +601,14 @@ impl Default for BluetoothCoreConfig {
     fn default() -> Self {
         Self {
             legacy_pairing_enabled: Default::default(),
-            sco_offload_path_index: 6,
+            sco_offload_path_index: DEFAULT_SCO_OFFLOAD_PATH_INDEX,
             override_vendor_capabilities_version: 0,
             start_connectable: true,
             slow_advertising: LeAdvertisingConfig::default(),
             fast_advertising: LeAdvertisingConfig::default(),
             very_fast_advertising: LeAdvertisingConfig::default(),
             scan: LeScanConfig::default(),
-            hci_command_timeout: 10,
+            hci_command_timeout: DEFAULT_HCI_COMMAND_TIMEOUT,
         }
     }
 }
@@ -646,8 +670,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<BluetoothConfig>();
+    fn test_default_serialization_bluetooth_config() {
+        crate::common::tests::assert_default_fields_omitted_from_serialization(
+            BluetoothConfig::default(),
+            serde_json::json!({ "type": "coreless" }),
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_bluetooth_config_standard() {
+        crate::common::tests::assert_default_fields_omitted_from_serialization(
+            BluetoothConfig::Standard {
+                profiles: Default::default(),
+                core: Default::default(),
+                snoop: Default::default(),
+            },
+            serde_json::json!({ "type": "standard" }),
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_avrcp_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AvrcpConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_device_id_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DeviceIdConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_audio_gateway_enabled_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AudioGatewayEnabledConfig>(
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_hands_free_enabled_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HandsFreeEnabledConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_hfp_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HfpConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_map_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<MapConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_rfcomm_enabled_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<RfcommEnabledConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_bluetooth_profiles_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BluetoothProfilesConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_le_advertising_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<LeAdvertisingConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_le_scan_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<LeScanConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_bluetooth_core_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BluetoothCoreConfig>();
     }
 
     #[test]
@@ -667,7 +762,7 @@ mod tests {
             core: BluetoothCoreConfig::default(),
             snoop: Snoop::Lazy,
         };
-        crate::common::tests::value_serialization_helper(config);
+        crate::common::tests::assert_serialization_round_trips(config);
     }
 
     #[test]

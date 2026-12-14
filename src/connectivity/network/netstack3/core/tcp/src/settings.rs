@@ -31,7 +31,7 @@ impl Default for TcpSettings {
         let max = NonZeroUsize::new(16 << 20).unwrap();
         let default = NonZeroUsize::new(netstack3_base::WindowSize::DEFAULT.into()).unwrap();
         let sizes = BufferSizeSettings::new(min, default, max).unwrap();
-        // TODO(https://fxbug.dev/565891068): Default `gso_enabled` to true.
+        // TODO(https://fxbug.dev/596163487): Default `gso_enabled` to true.
         Self { receive_buffer: sizes, send_buffer: sizes, gso_enabled: false }
     }
 }

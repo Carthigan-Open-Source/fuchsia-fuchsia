@@ -591,7 +591,7 @@ mod tests {
     use super::*;
     use crate::package::PackageBuilder;
     use crate::repo::RepositoryBuilder;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[fuchsia::test]
     #[ignore]

@@ -7,88 +7,6 @@ import("//build/test.gni")
 import("//src/storage/testing/driver_test_realm.gni")
 import("//src/storage/volume_image/fvm/generate_fvm.gni")
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image:volume-descriptor migrate
-source_set("options") {
-  public = [ "options.h" ]
-  public_deps = [ "//src/storage/volume_image:volume-descriptor" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image:partition, //src/storage/volume_image:volume-descriptor migrate
-source_set("fvm-descriptor") {
-  sources = [ "fvm_descriptor.cc" ]
-  public = [ "fvm_descriptor.h" ]
-  public_deps = [
-    ":options",
-    "//sdk/lib/fit-promise",
-    "//src/storage/fvm",
-    "//src/storage/volume_image:partition",
-  ]
-  deps = [ "//src/storage/volume_image/utils:block-utils" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image:volume-descriptor migrate
-source_set("fvm-image-extend") {
-  sources = [ "fvm_image_extend.cc" ]
-  public = [ "fvm_image_extend.h" ]
-  public_deps = [
-    ":options",
-    "//src/storage/volume_image/utils:io-interfaces",
-  ]
-  deps = [ ":fvm-metadata" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:lz4-compression, //src/storage/volume_image/utils:lz4-decompress-reader, //src/storage/volume_image:partition, //src/storage/volume_image:volume-descriptor migrate
-source_set("fvm-sparse-image") {
-  sources = [
-    "fvm_sparse_image.cc",
-    "fvm_sparse_image_reader.cc",
-  ]
-  public = [
-    "fvm_sparse_image.h",
-    "fvm_sparse_image_reader.h",
-  ]
-  public_deps = [
-    ":fvm-descriptor",
-    "//sdk/lib/fit-promise",
-    "//src/storage/fvm",
-    "//src/storage/volume_image/utils:compression-interfaces",
-    "//src/storage/volume_image/utils:io-interfaces",
-  ]
-  deps = [
-    "//src/storage/volume_image/utils:block-utils",
-    "//src/storage/volume_image/utils:lz4-compression",
-    "//src/storage/volume_image/utils:lz4-decompress-reader",
-  ]
-}
-
-# This source set is included in the volume image test package in the directory
-# above.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/serialization:schema, //src/storage/volume_image/utils:lz4-compression, //src/storage/volume_image/utils:lz4-decompress-reader, //src/storage/volume_image:partition migrate
-source_set("fvm-test") {
-  testonly = true
-  sources = [
-    "fvm_descriptor_test.cc",
-    "fvm_image_extend_test.cc",
-    "fvm_sparse_image_test.cc",
-    "fvm_unpack_test.cc",
-  ]
-  deps = [
-    ":fvm-descriptor",
-    ":fvm-image-extend",
-    ":fvm-sparse-image",
-    ":fvm-unpack",
-    "//src/lib/json_parser",
-    "//src/storage/fvm",
-    "//src/storage/volume_image/serialization:schema",
-    "//src/storage/volume_image/utils:block-utils",
-    "//src/storage/volume_image/utils:guid",
-    "//src/storage/volume_image/utils:lz4-compression",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-    "//third_party/lz4",
-  ]
-}
-
 test_data_image_path = "$target_out_dir/test_data.blk"
 test_blob_image_path = "$target_out_dir/test_blob.blk"
 
@@ -159,7 +77,7 @@ resource("test_fvm.sparse.blk-resource") {
   deps = [ ":test_fvm.sparse.blk" ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/lib/fs_management:fs_management, //src/storage/testing:storage_driver_test_support, //src/storage/volume_image/ftl:ftl-image, //src/storage/volume_image/utils:lz4-compression migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/lib/fs_management:fs_management, //src/storage/volume_image/ftl:ftl-image migrate
 test("fvm_sparse_image_reader_test") {
   testonly = true
   sources = [ "fvm_sparse_image_reader_test.cc" ]
@@ -232,6 +150,45 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+source_set("options") {
+  public = [ "options.h" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/adapter:*",
+  ]
+  public_deps = [ "//src/storage/volume_image:volume-descriptor" ]
+}
+
+source_set("fvm-descriptor") {
+  sources = [ "fvm_descriptor.cc" ]
+  public = [ "fvm_descriptor.h" ]
+  deps = [ "//src/storage/volume_image/utils:block-utils" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/adapter:*",
+  ]
+  public_deps = [
+    ":options",
+    "//sdk/lib/fit-promise",
+    "//src/storage/fvm",
+    "//src/storage/volume_image:partition",
+  ]
+}
+
+source_set("fvm-image-extend") {
+  sources = [ "fvm_image_extend.cc" ]
+  public = [ "fvm_image_extend.h" ]
+  deps = [ ":fvm-metadata" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/adapter:*",
+  ]
+  public_deps = [
+    ":options",
+    "//src/storage/volume_image/utils:io-interfaces",
+  ]
+}
+
 source_set("fvm-metadata") {
   sources = [ "fvm_metadata.cc" ]
   public = [ "fvm_metadata.h" ]
@@ -239,6 +196,35 @@ source_set("fvm-metadata") {
   public_deps = [
     "//sdk/lib/fit-promise",
     "//src/storage/fvm",
+    "//src/storage/volume_image/utils:io-interfaces",
+  ]
+}
+
+source_set("fvm-sparse-image") {
+  sources = [
+    "fvm_sparse_image.cc",
+    "fvm_sparse_image_reader.cc",
+  ]
+  public = [
+    "fvm_sparse_image.h",
+    "fvm_sparse_image_reader.h",
+  ]
+  deps = [
+    "//src/storage/volume_image/utils:block-utils",
+    "//src/storage/volume_image/utils:lz4-compression",
+    "//src/storage/volume_image/utils:lz4-decompress-reader",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/bin/fvm:*",
+    "//src/storage/volume_image/adapter:*",
+    "//src/storage/volume_image/utils:*",
+  ]
+  public_deps = [
+    ":fvm-descriptor",
+    "//sdk/lib/fit-promise",
+    "//src/storage/fvm",
+    "//src/storage/volume_image/utils:compression-interfaces",
     "//src/storage/volume_image/utils:io-interfaces",
   ]
 }
@@ -259,5 +245,33 @@ source_set("fvm-unpack") {
     "//sdk/lib/fit-promise",
     "//src/storage/fvm",
     "//src/storage/volume_image/utils:io-interfaces",
+  ]
+}
+
+source_set("fvm-test") {
+  testonly = true
+  sources = [
+    "fvm_descriptor_test.cc",
+    "fvm_image_extend_test.cc",
+    "fvm_sparse_image_test.cc",
+    "fvm_unpack_test.cc",
+  ]
+  deps = [
+    ":fvm-descriptor",
+    ":fvm-image-extend",
+    ":fvm-sparse-image",
+    ":fvm-unpack",
+    "//src/lib/json_parser",
+    "//src/storage/fvm",
+    "//src/storage/volume_image/serialization:schema",
+    "//src/storage/volume_image/utils:block-utils",
+    "//src/storage/volume_image/utils:guid",
+    "//src/storage/volume_image/utils:lz4-compression",
+    "//third_party/googletest:gtest",
+    "//third_party/lz4",
+  ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image:*",
   ]
 }

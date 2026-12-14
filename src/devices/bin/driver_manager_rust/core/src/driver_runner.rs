@@ -9,7 +9,7 @@ use crate::offer_injection::OfferInjector;
 use crate::runner::Runner;
 use crate::{DriverRunnerBridge, LoaderServiceFactory, perform_bfs, to_collection};
 use driver_manager_bind::BindManagerHandle;
-use driver_manager_composite::{CompositeNodeSpec, CompositeNodeSpecManager};
+use driver_manager_composite::CompositeNodeSpecManager;
 use driver_manager_devfs::Devfs;
 use driver_manager_driver_host::{DriverHost, DriverHostComponent};
 use driver_manager_node::Node;
@@ -129,7 +129,7 @@ impl DriverRunner {
                         let Some(this) = weak_self.upgrade() else {
                             return;
                         };
-                        let _ = this.bind_manager.try_bind_all_available().await;
+                        let _ = this.try_bind_all_available().await;
                     }
                 }
             }
@@ -141,8 +141,24 @@ impl DriverRunner {
         self.root_node.clone()
     }
 
+    pub async fn try_bind_all_available(&self) -> Vec<fdd::NodeBindingInfo> {
+        self.composite_node_spec_manager.match_unmatched_specs().await;
+        self.bind_manager.try_bind_all_available().await
+    }
+
+    pub fn match_parent_specs(
+        &self,
+        properties: &[fdf::NodeProperty2],
+    ) -> Vec<fdf::CompositeParent> {
+        self.composite_node_spec_manager.match_parent_specs(properties)
+    }
+
     pub fn get_composite_list_info(&self) -> Vec<fdd::CompositeNodeInfo> {
         self.composite_node_spec_manager.get_composite_info()
+    }
+
+    pub fn get_composite_specs_info(&self, name_filter: Option<&str>) -> Vec<fdf::CompositeInfo> {
+        self.composite_node_spec_manager.get_composite_specs_info(name_filter)
     }
 
     pub fn driver_hosts(&self) -> Vec<Rc<dyn DriverHost>> {
@@ -551,32 +567,13 @@ impl DriverRunner {
         }
     }
 
-    async fn add_spec(
+    pub async fn add_spec(
         self: &Rc<Self>,
         spec: fdf::CompositeNodeSpec,
     ) -> Result<(), fdf::CompositeNodeSpecError> {
-        let name = spec.name.clone().ok_or(fdf::CompositeNodeSpecError::MissingArgs)?;
-
-        if spec.parents2.is_none() {
-            return Err(fdf::CompositeNodeSpecError::MissingArgs);
-        }
-
-        let parents2 = spec.parents2.as_ref().unwrap();
-        if parents2.is_empty() {
-            return Err(fdf::CompositeNodeSpecError::EmptyNodes);
-        }
-        let parents2 = parents2.clone();
-
-        let driver_host_name_for_colocation = spec.driver_host.clone().unwrap_or_default();
-
-        let spec_for_manager = CompositeNodeSpec::new(
-            name,
-            parents2,
-            Box::new(DriverRunnerBridge(Rc::downgrade(self))),
-            driver_host_name_for_colocation,
-        );
-
-        self.composite_node_spec_manager.add_spec(spec, spec_for_manager).await
+        self.composite_node_spec_manager
+            .add_spec(spec, Box::new(DriverRunnerBridge(Rc::downgrade(self))))
+            .await
     }
 
     pub fn serve_node_bus_topology(self: &Rc<Self>, mut stream: fdt::NodeBusTopologyRequestStream) {
@@ -684,22 +681,7 @@ impl DriverRunner {
     }
 
     pub async fn rebind_composites_with_driver(&self, driver_url: &str) -> u32 {
-        let mut names = HashSet::new();
-        perform_bfs(self.root_node(), async |node| {
-            if node.is_composite() && node.driver_url() == driver_url {
-                names.insert(node.name().to_string());
-                return false; // Do not visit children
-            }
-            true // Continue to children
-        })
-        .await;
-
-        let count = names.len() as u32;
-        for name in names {
-            let _ = self.composite_node_spec_manager.rebind(name, None).await;
-        }
-
-        count
+        self.composite_node_spec_manager.rebind_composites_with_driver(driver_url).await
     }
 
     pub async fn restart_nodes_colocated_with_driver_url(
@@ -1247,5 +1229,1164 @@ mod tests {
             }])
             .await;
         assert_eq!(none_result, Err(zx::Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
+    async fn test_local_composite_matching_and_rebind() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+
+        let match_driver_calls = Rc::new(RefCell::new(0u32));
+        let match_driver_calls_srv = match_driver_calls.clone();
+        let match_spec_enabled = Rc::new(RefCell::new(false));
+        let match_spec_enabled_srv = match_spec_enabled.clone();
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                match req {
+                    fdi::DriverIndexRequest::MatchDriver { responder, .. } => {
+                        *match_driver_calls_srv.borrow_mut() += 1;
+                        let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                    }
+                    fdi::DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                        let name = payload.name.as_deref().unwrap_or("");
+                        if name == "matched-spec"
+                            || (name == "late-spec" && *match_spec_enabled_srv.borrow())
+                        {
+                            let mut match_info = make_test_composite_match(
+                                &format!("{}-comp", name),
+                                "fuchsia-boot:///#meta/composite.cm",
+                            );
+                            if name == "matched-spec" {
+                                match_info.parent_names = Some(vec![
+                                    "p0".to_string(),
+                                    "p1".to_string(),
+                                    "p2".to_string(),
+                                ]);
+                            }
+                            let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                                driver: Some(match_info),
+                                ..Default::default()
+                            }));
+                        } else {
+                            let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Duplicate bind rule keys in a parent must fail validation.
+        let dup_spec = fdf::CompositeNodeSpec {
+            name: Some("dup-rules".to_string()),
+            parents2: Some(vec![fdf::ParentSpec2 {
+                bind_rules: vec![
+                    fdf::BindRule2 {
+                        key: "k".to_string(),
+                        condition: fdf::Condition::Accept,
+                        values: vec![fdf::NodePropertyValue::IntValue(1)],
+                    },
+                    fdf::BindRule2 {
+                        key: "k".to_string(),
+                        condition: fdf::Condition::Accept,
+                        values: vec![fdf::NodePropertyValue::IntValue(2)],
+                    },
+                ],
+                properties: vec![],
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            driver_runner.add_spec(dup_spec).await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+
+        // Add one matched spec and one initially unmatched spec.
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("matched-spec".to_string()),
+                    parents2: Some(vec![
+                        make_test_parent_spec(1),
+                        make_test_parent_spec(2),
+                        make_test_parent_spec(3),
+                    ]),
+                    ..Default::default()
+                })
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("late-spec".to_string()),
+                    parents2: Some(vec![make_test_parent_spec(3), make_test_parent_spec(4)]),
+                    ..Default::default()
+                })
+                .await,
+            Ok(())
+        );
+
+        let all = driver_runner.get_composite_specs_info(None);
+        assert_eq!(all.len(), 2);
+        let filtered = driver_runner.get_composite_specs_info(Some("matched-spec"));
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].matched_driver.is_some());
+        assert!(
+            driver_runner.get_composite_specs_info(Some("late-spec"))[0].matched_driver.is_none()
+        );
+
+        // A normal node matching "matched-spec" binds locally with 0 MatchDriver calls.
+        let (_ctrl0, ctrl_srv0) = fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node0, node_srv0) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let child0 = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("child0".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(1),
+                    }]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv0),
+                Some(node_srv0),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        let tracker = Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx)));
+        driver_runner.bind_manager.bind(&child0, "", tracker);
+        let _ = rx.await;
+        assert_eq!(*match_driver_calls.borrow(), 0);
+
+        // Binding with a non-empty driver_url_suffix bypasses local composite matching.
+        let (_ctrl1, ctrl_srv1) = fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node1, node_srv1) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let child1 = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("child1".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(2),
+                    }]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv1),
+                Some(node_srv1),
+            )
+            .await
+            .unwrap();
+        let (tx2, rx2) = oneshot::channel();
+        let tracker2 = Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx2)));
+        driver_runner.bind_manager.bind(&child1, "some_driver.cm", tracker2);
+        let _ = rx2.await;
+        assert_eq!(*match_driver_calls.borrow(), 1);
+
+        // Enable matching for "late-spec" and rebind composites matching composite.cm / unmatched.
+        *match_spec_enabled.borrow_mut() = true;
+        let count =
+            driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/composite.cm").await;
+        assert_eq!(count, 2);
+        assert!(
+            driver_runner.get_composite_specs_info(Some("late-spec"))[0].matched_driver.is_some()
+        );
+
+        // Disabling matching and rebinding rematches affected specs to None.
+        *match_spec_enabled.borrow_mut() = false;
+        let disabled_count =
+            driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/composite.cm").await;
+        assert_eq!(disabled_count, 2);
+        assert!(
+            driver_runner.get_composite_specs_info(Some("late-spec"))[0].matched_driver.is_none()
+        );
+    }
+
+    // Exercises AddSpec AlreadyExists and composite child start without a live Realm server,
+    // which emit expected ERROR logs in CompositeNodeSpecManager/Runner.
+    #[fuchsia::test(logging = false)]
+    async fn test_add_spec_validation_sync_bind_and_composite_node_skip() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+
+        let match_driver_calls = Rc::new(RefCell::new(0u32));
+        let match_driver_calls_srv = match_driver_calls.clone();
+        let spec_index_error = Rc::new(RefCell::new(false));
+        let spec_index_error_srv = spec_index_error.clone();
+        let driver_disabled = Rc::new(RefCell::new(false));
+        let driver_disabled_srv = driver_disabled.clone();
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                match req {
+                    fdi::DriverIndexRequest::MatchDriver { responder, .. } => {
+                        *match_driver_calls_srv.borrow_mut() += 1;
+                        let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                    }
+                    fdi::DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                        if *spec_index_error_srv.borrow() {
+                            let _ = responder.send(Err(zx::Status::INTERNAL.into_raw()));
+                            continue;
+                        }
+                        if *driver_disabled_srv.borrow() {
+                            let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                            continue;
+                        }
+                        let name = payload.name.as_deref().unwrap_or("");
+                        let match_info = make_test_composite_match(
+                            &format!("{}-comp", name),
+                            "fuchsia-boot:///#meta/comp2.cm",
+                        );
+                        let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                            driver: Some(match_info),
+                            ..Default::default()
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Invalid AddSpec inputs.
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("".to_string()),
+                    parents2: Some(vec![make_test_parent_spec(1)]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::MissingArgs)
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("bad/name".to_string()),
+                    parents2: Some(vec![make_test_parent_spec(1)]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("empty-rules".to_string()),
+                    parents2: Some(vec![fdf::ParentSpec2 {
+                        bind_rules: vec![],
+                        properties: vec![],
+                    }]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("empty-values".to_string()),
+                    parents2: Some(vec![fdf::ParentSpec2 {
+                        bind_rules: vec![fdf::BindRule2 {
+                            key: "k".to_string(),
+                            condition: fdf::Condition::Accept,
+                            values: vec![],
+                        }],
+                        properties: vec![],
+                    }]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("mixed-types".to_string()),
+                    parents2: Some(vec![fdf::ParentSpec2 {
+                        bind_rules: vec![fdf::BindRule2 {
+                            key: "k".to_string(),
+                            condition: fdf::Condition::Accept,
+                            values: vec![
+                                fdf::NodePropertyValue::IntValue(1),
+                                fdf::NodePropertyValue::StringValue("s".to_string()),
+                            ],
+                        }],
+                        properties: vec![],
+                    }]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("unknown-cond".to_string()),
+                    parents2: Some(vec![fdf::ParentSpec2 {
+                        bind_rules: vec![fdf::BindRule2 {
+                            key: "k".to_string(),
+                            condition: fdf::Condition::Unknown,
+                            values: vec![fdf::NodePropertyValue::IntValue(1)],
+                        }],
+                        properties: vec![],
+                    }]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::DriverIndexFailure)
+        );
+
+        // Add orphaned nodes before adding the spec so add_spec binds them before returning.
+        let (_ctrl0, ctrl_srv0) = fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node0, node_srv0) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let p0 = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("p0".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(10),
+                    }]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv0),
+                Some(node_srv0),
+            )
+            .await
+            .unwrap();
+        let (_ctrl1, ctrl_srv1) = fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node1, node_srv1) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let p1 = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("p1".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(20),
+                    }]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv1),
+                Some(node_srv1),
+            )
+            .await
+            .unwrap();
+
+        let (tx0, rx0) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            &p0,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx0))),
+        );
+        let _ = rx0.await;
+        let (tx1, rx1) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            &p1,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx1))),
+        );
+        let _ = rx1.await;
+        let match_calls_before_spec = *match_driver_calls.borrow();
+
+        // Adding a matching spec immediately assembles the composite node before add_spec returns.
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("sync-spec".to_string()),
+                    parents2: Some(vec![make_test_parent_spec(10), make_test_parent_spec(20)]),
+                    ..Default::default()
+                })
+                .await,
+            Ok(())
+        );
+        assert_eq!(*match_driver_calls.borrow(), match_calls_before_spec);
+        let composite_children = p0.children();
+        assert_eq!(composite_children.len(), 1);
+        let composite_node = &composite_children[0];
+        assert!(composite_node.is_composite());
+
+        // Binding a composite (non-Normal) node with empty driver_url_suffix skips MatchDriver.
+        let (tx_comp, rx_comp) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            composite_node,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx_comp))),
+        );
+        let _ = rx_comp.await;
+        assert_eq!(*match_driver_calls.borrow(), match_calls_before_spec);
+
+        // Failing MatchCompositeNodeSpec during rebind_composites_with_driver yields 0.
+        *spec_index_error.borrow_mut() = true;
+        assert_eq!(
+            driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/comp2.cm").await,
+            0
+        );
+        *spec_index_error.borrow_mut() = false;
+
+        // Add an unmatched orphan node so we can verify rebind_composites_with_driver triggers
+        // bind_nodes_for_composite_node_spec after rematching sync-spec to None.
+        let (_ctrl_orphan, ctrl_srv_orphan) =
+            fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node_orphan, node_srv_orphan) =
+            fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let orphan = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("orphan".to_string()),
+                    properties2: Some(vec![fdf::NodeProperty2 {
+                        key: "k".to_string(),
+                        value: fdf::NodePropertyValue::IntValue(99),
+                    }]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv_orphan),
+                Some(node_srv_orphan),
+            )
+            .await
+            .unwrap();
+        let (tx_orphan, rx_orphan) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            &orphan,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx_orphan))),
+        );
+        let _ = rx_orphan.await;
+        let match_calls_before_rebind = *match_driver_calls.borrow();
+
+        // Disabling comp2.cm rematches sync-spec to None and retries orphaned nodes.
+        *driver_disabled.borrow_mut() = true;
+        assert_eq!(
+            driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/comp2.cm").await,
+            1
+        );
+        assert!(
+            driver_runner.get_composite_specs_info(Some("sync-spec"))[0].matched_driver.is_none()
+        );
+        assert!(*match_driver_calls.borrow() > match_calls_before_rebind);
+    }
+
+    // Duplicate-spec AddSpec emits an ERROR log in CompositeNodeSpecManager; disable logging in
+    // this isolated test case so the error-severity check does not fail the test package.
+    #[fuchsia::test(logging = false)]
+    async fn test_add_duplicate_spec_before_bind_rule_validation() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                if let fdi::DriverIndexRequest::MatchCompositeNodeSpec { responder, .. } = req {
+                    let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                }
+            }
+        });
+
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("dup-spec".to_string()),
+                    parents2: Some(vec![make_test_parent_spec(1)]),
+                    ..Default::default()
+                })
+                .await,
+            Ok(())
+        );
+        // Duplicate spec check runs before bind-rule validation -> AlreadyExists.
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("dup-spec".to_string()),
+                    parents2: Some(vec![fdf::ParentSpec2 {
+                        bind_rules: vec![],
+                        properties: vec![],
+                    }]),
+                    ..Default::default()
+                })
+                .await,
+            Err(fdf::CompositeNodeSpecError::AlreadyExists)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_try_bind_for_parent_specs_post_wave_and_none_properties() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+
+        let match_driver_calls = Rc::new(RefCell::new(0u32));
+        let match_driver_calls_srv = match_driver_calls.clone();
+        let hold_next_match = Rc::new(RefCell::new(false));
+        let hold_next_match_srv = hold_next_match.clone();
+        let (held_match_tx, mut held_match_rx) =
+            mpsc::unbounded::<fdi::DriverIndexMatchDriverResponder>();
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                match req {
+                    fdi::DriverIndexRequest::MatchDriver { responder, .. } => {
+                        *match_driver_calls_srv.borrow_mut() += 1;
+                        if *hold_next_match_srv.borrow() {
+                            *hold_next_match_srv.borrow_mut() = false;
+                            let _ = held_match_tx.unbounded_send(responder);
+                        } else {
+                            let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                        }
+                    }
+                    fdi::DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                        let name = payload.name.as_deref().unwrap_or("");
+                        let match_info = make_test_composite_match(
+                            &format!("{}-comp", name),
+                            "fuchsia-boot:///#meta/comp2.cm",
+                        );
+                        let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                            driver: Some(match_info),
+                            ..Default::default()
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // 1. Node with None properties matches a Condition::Reject parent spec via
+        // unwrap_or_default().
+        assert_eq!(
+            driver_runner
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("reject-absent-spec".to_string()),
+                    parents2: Some(vec![
+                        fdf::ParentSpec2 {
+                            bind_rules: vec![fdf::BindRule2 {
+                                key: "missing".to_string(),
+                                condition: fdf::Condition::Reject,
+                                values: vec![fdf::NodePropertyValue::BoolValue(false)],
+                            }],
+                            properties: vec![],
+                        },
+                        fdf::ParentSpec2 {
+                            bind_rules: vec![fdf::BindRule2 {
+                                key: "k".to_string(),
+                                condition: fdf::Condition::Accept,
+                                values: vec![fdf::NodePropertyValue::IntValue(88)],
+                            }],
+                            properties: vec![],
+                        },
+                    ]),
+                    ..Default::default()
+                })
+                .await,
+            Ok(())
+        );
+        let raw_node = Node::new(
+            "raw-no-props",
+            Rc::downgrade(&driver_runner.root_node),
+            Box::new(MockNodeManager),
+        );
+        assert!(raw_node.get_node_properties(None).is_none());
+        driver_runner.root_node.add_child_to_children_for_testing(raw_node.clone());
+        let (tx_raw, rx_raw) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            &raw_node,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx_raw))),
+        );
+        let _ = rx_raw.await;
+        assert_eq!(*match_driver_calls.borrow(), 0);
+        let reject_info = driver_runner
+            .get_composite_list_info()
+            .into_iter()
+            .find(|info| {
+                matches!(
+                    &info.composite,
+                    Some(fdd::CompositeInfo::Composite(c))
+                        if c.spec.as_ref().and_then(|s| s.name.as_deref())
+                            == Some("reject-absent-spec")
+                )
+            })
+            .expect("reject-absent-spec info");
+        assert_eq!(
+            reject_info.parent_topological_paths.as_deref(),
+            Some(&[Some("dev/raw-no-props".to_string()), None][..])
+        );
+
+        // 2. try_bind_for_parent_specs queued while a matching node's MatchDriver is in-flight must
+        // commit newly orphaned nodes before filtering, so the node binds to the new spec once
+        // MatchDriver completes with NOT_FOUND.
+        let (_ctrl_d, ctrl_srv_d) =
+            fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+        let (_node_d, node_srv_d) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+        let delayed = driver_runner
+            .root_node
+            .add_child(
+                fdf::NodeAddArgs {
+                    name: Some("delayed".to_string()),
+                    properties2: Some(vec![
+                        fdf::NodeProperty2 {
+                            key: "k".to_string(),
+                            value: fdf::NodePropertyValue::IntValue(77),
+                        },
+                        fdf::NodeProperty2 {
+                            key: "missing".to_string(),
+                            value: fdf::NodePropertyValue::BoolValue(false),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+                Some(ctrl_srv_d),
+                Some(node_srv_d),
+            )
+            .await
+            .unwrap();
+        *hold_next_match.borrow_mut() = true;
+        let (tx_d, rx_d) = oneshot::channel();
+        driver_runner.bind_manager.bind(
+            &delayed,
+            "",
+            Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx_d))),
+        );
+        let delayed_responder = held_match_rx.next().await.expect("held MatchDriver responder");
+        let calls_after_initial_match = *match_driver_calls.borrow();
+
+        let runner_for_spec = driver_runner.clone();
+        let add_spec_task = fasync::Task::local(async move {
+            runner_for_spec
+                .add_spec(fdf::CompositeNodeSpec {
+                    name: Some("delayed-spec".to_string()),
+                    parents2: Some(vec![
+                        fdf::ParentSpec2 {
+                            bind_rules: vec![fdf::BindRule2 {
+                                key: "k".to_string(),
+                                condition: fdf::Condition::Accept,
+                                values: vec![fdf::NodePropertyValue::IntValue(77)],
+                            }],
+                            properties: vec![],
+                        },
+                        fdf::ParentSpec2 {
+                            bind_rules: vec![fdf::BindRule2 {
+                                key: "k".to_string(),
+                                condition: fdf::Condition::Accept,
+                                values: vec![fdf::NodePropertyValue::IntValue(99)],
+                            }],
+                            properties: vec![],
+                        },
+                    ]),
+                    ..Default::default()
+                })
+                .await
+        });
+        while driver_runner.get_composite_specs_info(Some("delayed-spec")).is_empty() {
+            fasync::yield_now().await;
+        }
+
+        let _ = delayed_responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+        let _ = rx_d.await;
+        assert_eq!(add_spec_task.await, Ok(()));
+        while driver_runner.bind_manager.has_ongoing_bind() {
+            fasync::yield_now().await;
+        }
+        assert_eq!(*match_driver_calls.borrow(), calls_after_initial_match);
+        let delayed_info = driver_runner
+            .get_composite_list_info()
+            .into_iter()
+            .find(|info| {
+                matches!(
+                    &info.composite,
+                    Some(fdd::CompositeInfo::Composite(c))
+                        if c.spec.as_ref().and_then(|s| s.name.as_deref()) == Some("delayed-spec")
+                )
+            })
+            .expect("delayed-spec info");
+        assert_eq!(
+            delayed_info.parent_topological_paths.as_deref(),
+            Some(&[Some("dev/delayed".to_string()), None][..])
+        );
+    }
+
+    fn make_test_composite_match(comp_name: &str, url: &str) -> fdf::CompositeDriverMatch {
+        fdf::CompositeDriverMatch {
+            composite_driver: Some(fdf::CompositeDriverInfo {
+                composite_name: Some(comp_name.to_string()),
+                driver_info: Some(fdf::DriverInfo {
+                    url: Some(url.to_string()),
+                    name: Some(comp_name.to_string()),
+                    colocate: Some(true),
+                    package_type: Some(fdf::DriverPackageType::Boot),
+                    is_fallback: Some(false),
+                    device_categories: Some(vec![]),
+                    bind_rules_bytecode: Some(vec![]),
+                    driver_framework_version: Some(2),
+                    is_disabled: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            parent_names: Some(vec!["p0".to_string(), "p1".to_string()]),
+            primary_parent_index: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn make_test_parent_spec(val: u32) -> fdf::ParentSpec2 {
+        fdf::ParentSpec2 {
+            bind_rules: vec![fdf::BindRule2 {
+                key: "k".to_string(),
+                condition: fdf::Condition::Accept,
+                values: vec![fdf::NodePropertyValue::IntValue(val)],
+            }],
+            properties: vec![fdf::NodeProperty2 {
+                key: "k".to_string(),
+                value: fdf::NodePropertyValue::IntValue(val),
+            }],
+        }
+    }
+
+    fn make_test_spec(
+        name: &str,
+        driver_host: Option<&str>,
+        vals: [u32; 2],
+    ) -> fdf::CompositeNodeSpec {
+        fdf::CompositeNodeSpec {
+            name: Some(name.to_string()),
+            parents2: Some(vec![make_test_parent_spec(vals[0]), make_test_parent_spec(vals[1])]),
+            driver_host: driver_host.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn create_test_runner_with_index() -> (Rc<DriverRunner>, fdi::DriverIndexRequestStream) {
+        let (realm, _) = fidl::endpoints::create_proxy::<fcomponent::RealmMarker>();
+        let (introspector, _) = fidl::endpoints::create_proxy::<fcomponent::IntrospectorMarker>();
+        let (driver_index, index_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let (capabilities, _) = fidl::endpoints::create_proxy::<fruntime::CapabilitiesMarker>();
+        let (loader_service_factory, _) = mpsc::unbounded();
+
+        let runner = DriverRunner::new(
+            realm,
+            introspector,
+            DictionaryUtil::new(capabilities),
+            driver_index,
+            loader_service_factory,
+            false,
+            OfferInjector::new(crate::offer_injection::PowerOffersConfig {
+                power_inject_offer: false,
+                power_suspend_enabled: false,
+            }),
+            Devfs::new(mpsc::unbounded().0),
+        );
+        (runner, index_stream)
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn test_get_stripped_composite_spec_info_and_overlapping_add_spec() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+        let (blocked_tx, mut blocked_rx) = mpsc::unbounded();
+
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                match req {
+                    fdi::DriverIndexRequest::MatchDriver { responder, .. } => {
+                        let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                    }
+                    fdi::DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                        if payload.name.as_deref() == Some("blocked-spec") {
+                            let _ = blocked_tx.unbounded_send((payload, responder));
+                            continue;
+                        }
+                        let match_info = make_test_composite_match(
+                            "stripped-comp",
+                            "fuchsia-boot:///#meta/stripped.cm",
+                        );
+                        let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                            driver: Some(match_info),
+                            ..Default::default()
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Verify MatchParentSpecs returns stripped CompositeInfo (bind_rules/properties cleared
+        // while preserving parent count, name, driver_host, and matched_driver), whereas
+        // get_composite_specs_info retains the full parent specs.
+        assert_eq!(
+            driver_runner
+                .add_spec(make_test_spec("stripped-spec", Some("#host-a"), [10, 20]))
+                .await,
+            Ok(())
+        );
+        let matched =
+            driver_runner.composite_node_spec_manager.match_parent_specs(&[fdf::NodeProperty2 {
+                key: "k".to_string(),
+                value: fdf::NodePropertyValue::IntValue(10),
+            }]);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].index, Some(0));
+        let stripped_composite = matched[0].composite.as_ref().expect("stripped composite");
+        assert!(stripped_composite.matched_driver.is_some());
+        let stripped_spec = stripped_composite.spec.as_ref().expect("stripped spec");
+        assert_eq!(stripped_spec.name.as_deref(), Some("stripped-spec"));
+        assert_eq!(stripped_spec.driver_host.as_deref(), Some("#host-a"));
+        let stripped_parents = stripped_spec.parents2.as_ref().expect("stripped parents");
+        assert_eq!(stripped_parents.len(), 2);
+        assert!(
+            stripped_parents.iter().all(|p| p.bind_rules.is_empty() && p.properties.is_empty())
+        );
+        let full_specs = driver_runner.get_composite_specs_info(Some("stripped-spec"));
+        let full_parents = full_specs[0].spec.as_ref().unwrap().parents2.as_ref().unwrap();
+        assert!(full_parents.iter().all(|p| !p.bind_rules.is_empty() && !p.properties.is_empty()));
+
+        // Start add_spec("blocked-spec"), then drop/cancel it before its IPC completes and fail a
+        // second attempt with INTERNAL so a subsequent add_spec can still insert the spec.
+        let mut add1 =
+            Box::pin(driver_runner.add_spec(make_test_spec("blocked-spec", None, [1, 2])));
+        assert!(futures::poll!(add1.as_mut()).is_pending());
+        let (_payload1, responder1) = blocked_rx.next().await.expect("first blocked request");
+        drop(add1);
+
+        let mut add2 =
+            Box::pin(driver_runner.add_spec(make_test_spec("blocked-spec", None, [1, 2])));
+        assert!(futures::poll!(add2.as_mut()).is_pending());
+        let (_payload2, responder2) = blocked_rx.next().await.expect("second blocked request");
+        let _ = responder1.send(Err(zx::Status::NOT_FOUND.into_raw()));
+        let _ = responder2.send(Err(zx::Status::INTERNAL.into_raw()));
+        assert_eq!(add2.await, Err(fdf::CompositeNodeSpecError::DriverIndexFailure));
+
+        let mut add3 =
+            Box::pin(driver_runner.add_spec(make_test_spec("blocked-spec", None, [1, 2])));
+        assert!(futures::poll!(add3.as_mut()).is_pending());
+        let (_payload3, responder3) = blocked_rx.next().await.expect("third blocked request");
+        let match_info =
+            make_test_composite_match("blocked-comp", "fuchsia-boot:///#meta/blocked.cm");
+        let _ = responder3.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+            driver: Some(match_info),
+            ..Default::default()
+        }));
+        assert_eq!(add3.await, Ok(()));
+        assert_eq!(
+            driver_runner.add_spec(make_test_spec("blocked-spec", None, [1, 2])).await,
+            Ok(())
+        );
+        assert_eq!(
+            driver_runner.add_spec(make_test_spec("blocked-spec", None, [1, 3])).await,
+            Err(fdf::CompositeNodeSpecError::AlreadyExists)
+        );
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn test_composite_rebind_and_match_unmatched_skip_while_rebinding() {
+        let (driver_runner, mut index_stream) = create_test_runner_with_index();
+
+        type SpecResult = Result<Option<fdf::CompositeDriverMatch>, zx::Status>;
+        let park_specs: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+        let spec_responses: Rc<RefCell<std::collections::HashMap<String, SpecResult>>> =
+            Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let match_calls = Rc::new(RefCell::new(Vec::<(String, Option<String>)>::new()));
+        let (parked_tx, mut parked_rx) = mpsc::unbounded();
+
+        let park_specs_srv = park_specs.clone();
+        let spec_responses_srv = spec_responses.clone();
+        let match_calls_srv = match_calls.clone();
+        driver_runner.scope.spawn_local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                match req {
+                    fdi::DriverIndexRequest::MatchDriver { responder, .. } => {
+                        let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                    }
+                    fdi::DriverIndexRequest::MatchCompositeNodeSpec { payload, responder } => {
+                        let name = payload.name.unwrap_or_default();
+                        let suffix = payload.driver_url_suffix;
+                        match_calls_srv.borrow_mut().push((name.clone(), suffix.clone()));
+                        if park_specs_srv.borrow().contains(&name) {
+                            let _ = parked_tx.unbounded_send((name, suffix, responder));
+                            continue;
+                        }
+                        let res =
+                            spec_responses_srv.borrow().get(&name).cloned().unwrap_or_else(|| {
+                                Ok(Some(make_test_composite_match(
+                                    "default-comp",
+                                    "fuchsia-boot:///#meta/v1.cm",
+                                )))
+                            });
+                        match res {
+                            Ok(Some(driver)) => {
+                                let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                                    driver: Some(driver),
+                                    ..Default::default()
+                                }));
+                            }
+                            Ok(None) => {
+                                let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+                            }
+                            Err(status) => {
+                                let _ = responder.send(Err(status.into_raw()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let respond_spec = |responder: fdi::DriverIndexMatchCompositeNodeSpecResponder,
+                            res: SpecResult| match res {
+            Ok(Some(driver)) => {
+                let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult {
+                    driver: Some(driver),
+                    ..Default::default()
+                }));
+            }
+            Ok(None) => {
+                let _ = responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+            }
+            Err(status) => {
+                let _ = responder.send(Err(status.into_raw()));
+            }
+        };
+
+        // 1. rebind: unknown spec returns NOT_FOUND; suffix is forwarded; INTERNAL error preserves
+        // existing match; DriverIndex NOT_FOUND clears matched_driver.
+        assert_eq!(
+            driver_runner
+                .composite_node_spec_manager
+                .rebind("missing-spec".to_string(), None)
+                .await,
+            Err(zx::Status::NOT_FOUND)
+        );
+        assert_eq!(driver_runner.add_spec(make_test_spec("comp-spec", None, [1, 2])).await, Ok(()));
+        match_calls.borrow_mut().clear();
+
+        spec_responses.borrow_mut().insert(
+            "comp-spec".to_string(),
+            Ok(Some(make_test_composite_match("comp-v2", "fuchsia-boot:///#meta/v2.cm"))),
+        );
+        assert_eq!(
+            driver_runner
+                .composite_node_spec_manager
+                .rebind("comp-spec".to_string(), Some("v2.cm".to_string()))
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            match_calls.borrow().as_slice(),
+            &[("comp-spec".to_string(), Some("v2.cm".to_string()))]
+        );
+        assert_eq!(
+            driver_runner.get_composite_specs_info(Some("comp-spec"))[0]
+                .matched_driver
+                .as_ref()
+                .and_then(|m| m.composite_driver.as_ref())
+                .and_then(|d| d.driver_info.as_ref())
+                .and_then(|i| i.url.as_deref()),
+            Some("fuchsia-boot:///#meta/v2.cm")
+        );
+
+        spec_responses.borrow_mut().insert("comp-spec".to_string(), Err(zx::Status::INTERNAL));
+        assert_eq!(
+            driver_runner.composite_node_spec_manager.rebind("comp-spec".to_string(), None).await,
+            Err(zx::Status::INTERNAL)
+        );
+        assert!(
+            driver_runner.get_composite_specs_info(Some("comp-spec"))[0].matched_driver.is_some()
+        );
+
+        spec_responses.borrow_mut().insert("comp-spec".to_string(), Ok(None));
+        assert_eq!(
+            driver_runner
+                .composite_node_spec_manager
+                .rebind("comp-spec".to_string(), Some("absent.cm".to_string()))
+                .await,
+            Ok(())
+        );
+        assert!(
+            driver_runner.get_composite_specs_info(Some("comp-spec"))[0].matched_driver.is_none()
+        );
+        // Rematch comp-spec via match_unmatched_specs so it does not stay unmatched in later
+        // subtests.
+        spec_responses.borrow_mut().insert(
+            "comp-spec".to_string(),
+            Ok(Some(make_test_composite_match("comp-only", "fuchsia-boot:///#meta/comp-only.cm"))),
+        );
+        driver_runner.composite_node_spec_manager.match_unmatched_specs().await;
+        assert!(
+            driver_runner.get_composite_specs_info(Some("comp-spec"))[0].matched_driver.is_some()
+        );
+
+        // 2. match_unmatched_specs must skip a spec currently in rebind while spec.remove is in
+        // flight (matched_driver is already None while rx.await is still pending).
+        let mut parent_node_endpoints = Vec::new();
+        for (name, val) in [("p0", 10u32), ("p1", 20u32)] {
+            let (c, c_srv) = fidl::endpoints::create_endpoints::<fdf::NodeControllerMarker>();
+            let (n, n_srv) = fidl::endpoints::create_endpoints::<fdf::NodeMarker>();
+            parent_node_endpoints.push((c, n));
+            let node = driver_runner
+                .root_node
+                .add_child(
+                    fdf::NodeAddArgs {
+                        name: Some(name.to_string()),
+                        properties2: Some(vec![fdf::NodeProperty2 {
+                            key: "k".to_string(),
+                            value: fdf::NodePropertyValue::IntValue(val),
+                        }]),
+                        ..Default::default()
+                    },
+                    Some(c_srv),
+                    Some(n_srv),
+                )
+                .await
+                .unwrap();
+            let (tx, rx) = oneshot::channel();
+            driver_runner.bind_manager.bind(
+                &node,
+                "",
+                Rc::new(RefCell::new(driver_manager_types::BindResultTracker::new(1, tx))),
+            );
+            let _ = rx.await;
+        }
+        assert_eq!(
+            driver_runner.add_spec(make_test_spec("assembled-spec", None, [10, 20])).await,
+            Ok(())
+        );
+        while driver_runner.bind_manager.has_ongoing_bind() {
+            fasync::yield_now().await;
+        }
+
+        spec_responses.borrow_mut().insert("unmatched-other".to_string(), Ok(None));
+        assert_eq!(
+            driver_runner.add_spec(make_test_spec("unmatched-other", None, [30, 40])).await,
+            Ok(())
+        );
+
+        park_specs.borrow_mut().insert("assembled-spec".to_string());
+        spec_responses.borrow_mut().insert(
+            "unmatched-other".to_string(),
+            Ok(Some(make_test_composite_match("other-comp", "fuchsia-boot:///#meta/other.cm"))),
+        );
+        match_calls.borrow_mut().clear();
+
+        let mut rebind_fut = Box::pin(
+            driver_runner.composite_node_spec_manager.rebind("assembled-spec".to_string(), None),
+        );
+        assert!(futures::poll!(rebind_fut.as_mut()).is_pending());
+        let (req_name, _suffix, rebind_resp) = parked_rx.next().await.expect("rebind request");
+        assert_eq!(req_name, "assembled-spec");
+
+        respond_spec(
+            rebind_resp,
+            Ok(Some(make_test_composite_match("v2-comp", "fuchsia-boot:///#meta/v2.cm"))),
+        );
+        // Poll once to advance rebind into spec.remove(tx) -> rx.await. At this exact point
+        // matched_driver has been cleared to None while composite node removal is still in flight.
+        assert!(futures::poll!(rebind_fut.as_mut()).is_pending());
+        assert!(
+            driver_runner.get_composite_specs_info(Some("assembled-spec"))[0]
+                .matched_driver
+                .is_none()
+        );
+
+        driver_runner.composite_node_spec_manager.match_unmatched_specs().await;
+        assert_eq!(
+            match_calls.borrow().as_slice(),
+            &[("assembled-spec".to_string(), None), ("unmatched-other".to_string(), None),]
+        );
+        assert!(
+            driver_runner.get_composite_specs_info(Some("unmatched-other"))[0]
+                .matched_driver
+                .is_some()
+        );
+        assert_eq!(rebind_fut.await, Ok(()));
+        while driver_runner.bind_manager.has_ongoing_bind() {
+            fasync::yield_now().await;
+        }
+
+        // 3. Post-.await guard: if rebind starts while match_unmatched_specs already had a
+        // MatchCompositeNodeSpec IPC in flight, match_unmatched_specs must not commit the stale
+        // match, and rebind_composites_with_driver must skip the rebinding spec as well.
+        spec_responses.borrow_mut().insert("race-spec".to_string(), Ok(None));
+        assert_eq!(
+            driver_runner.add_spec(make_test_spec("race-spec", None, [50, 60])).await,
+            Ok(())
+        );
+
+        park_specs.borrow_mut().insert("race-spec".to_string());
+        match_calls.borrow_mut().clear();
+
+        let mut match_fut =
+            Box::pin(driver_runner.composite_node_spec_manager.match_unmatched_specs());
+        assert!(futures::poll!(match_fut.as_mut()).is_pending());
+        let (_n, _s, match_resp) = parked_rx.next().await.expect("match_unmatched request");
+
+        let mut race_rebind_fut = Box::pin(
+            driver_runner.composite_node_spec_manager.rebind("race-spec".to_string(), None),
+        );
+        assert!(futures::poll!(race_rebind_fut.as_mut()).is_pending());
+        let (_n, _s, race_rebind_resp) = parked_rx.next().await.expect("race rebind request");
+
+        respond_spec(
+            match_resp,
+            Ok(Some(make_test_composite_match("stale", "fuchsia-boot:///#meta/stale.cm"))),
+        );
+        match_fut.await;
+        assert!(
+            driver_runner.get_composite_specs_info(Some("race-spec"))[0].matched_driver.is_none()
+        );
+
+        assert_eq!(
+            driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/unrelated.cm").await,
+            0
+        );
+        assert_eq!(
+            match_calls.borrow().as_slice(),
+            &[("race-spec".to_string(), None), ("race-spec".to_string(), None)]
+        );
+
+        respond_spec(
+            race_rebind_resp,
+            Ok(Some(make_test_composite_match("fresh", "fuchsia-boot:///#meta/fresh.cm"))),
+        );
+        assert_eq!(race_rebind_fut.await, Ok(()));
+        assert_eq!(
+            driver_runner.get_composite_specs_info(Some("race-spec"))[0]
+                .matched_driver
+                .as_ref()
+                .and_then(|m| m.composite_driver.as_ref())
+                .and_then(|d| d.driver_info.as_ref())
+                .and_then(|i| i.url.as_deref()),
+            Some("fuchsia-boot:///#meta/fresh.cm")
+        );
+
+        // 4. rebind_composites_with_driver also holds RebindSpecGuard while a target spec's
+        // spec.remove(tx) is in flight, preventing match_unmatched_specs from racing with it.
+        match_calls.borrow_mut().clear();
+        let mut driver_rebind_fut =
+            Box::pin(driver_runner.rebind_composites_with_driver("fuchsia-boot:///#meta/v2.cm"));
+        assert!(futures::poll!(driver_rebind_fut.as_mut()).is_pending());
+        let (req_name, _s, drv_resp) = parked_rx.next().await.expect("driver rebind request");
+        assert_eq!(req_name, "assembled-spec");
+
+        respond_spec(
+            drv_resp,
+            Ok(Some(make_test_composite_match("v3-comp", "fuchsia-boot:///#meta/v3.cm"))),
+        );
+        assert!(futures::poll!(driver_rebind_fut.as_mut()).is_pending());
+        assert!(
+            driver_runner.get_composite_specs_info(Some("assembled-spec"))[0]
+                .matched_driver
+                .is_none()
+        );
+
+        match_calls.borrow_mut().clear();
+        driver_runner.composite_node_spec_manager.match_unmatched_specs().await;
+        assert!(match_calls.borrow().is_empty());
+
+        assert_eq!(driver_rebind_fut.await, 1);
+        assert_eq!(
+            driver_runner.get_composite_specs_info(Some("assembled-spec"))[0]
+                .matched_driver
+                .as_ref()
+                .and_then(|m| m.composite_driver.as_ref())
+                .and_then(|d| d.driver_info.as_ref())
+                .and_then(|i| i.url.as_deref()),
+            Some("fuchsia-boot:///#meta/v3.cm")
+        );
+        assert_eq!(parent_node_endpoints.len(), 2);
     }
 }

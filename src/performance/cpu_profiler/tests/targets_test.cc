@@ -4,15 +4,19 @@
 
 #include "src/performance/cpu_profiler/targets.h"
 
+#include <elf-search.h>
+#include <lib/fit/defer.h>
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/result.h>
 #include <lib/zx/thread.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <set>
 #include <span>
 #include <thread>
@@ -25,6 +29,9 @@
 #include "zircon/types.h"
 
 namespace {
+
+constexpr zx_rights_t kRightsWithoutGetProperty =
+    ZX_RIGHT_DUPLICATE | ZX_RIGHT_INSPECT | ZX_RIGHT_READ;
 
 TEST(TargetsTest, OwnJob) {
   profiler::TargetTree tree;
@@ -516,6 +523,51 @@ TEST(TargetsTest, TargetTreeGetJob) {
   zx::result<const profiler::JobTarget*> nested = tree.GetJob(2);
   ASSERT_TRUE(nested.is_error());
   EXPECT_EQ(nested.status_value(), ZX_ERR_NOT_FOUND);
+}
+
+// Verify MakeProcessTarget records whether ZX_PROP_PROCESS_DEBUG_ADDR was non-zero when the
+// initial module scan ran.
+TEST(TargetsTest, MakeProcessTargetRecordsProcessDebugAddrState) {
+  uintptr_t orig_debug_addr = 0;
+  ASSERT_EQ(ZX_OK, zx::process::self()->get_property(ZX_PROP_PROCESS_DEBUG_ADDR, &orig_debug_addr,
+                                                     sizeof(orig_debug_addr)));
+  ASSERT_NE(orig_debug_addr, 0u);
+  auto restore_debug_addr = fit::defer([orig_debug_addr] {
+    zx::process::self()->set_property(ZX_PROP_PROCESS_DEBUG_ADDR, &orig_debug_addr,
+                                      sizeof(orig_debug_addr));
+  });
+
+  elf_search::Searcher searcher;
+  constexpr uintptr_t kUnsetDebugAddr = 0;
+  ASSERT_EQ(ZX_OK, zx::process::self()->set_property(ZX_PROP_PROCESS_DEBUG_ADDR, &kUnsetDebugAddr,
+                                                     sizeof(kUnsetDebugAddr)));
+  zx::process self_before;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self_before));
+  zx::result<profiler::ProcessTarget> target_before =
+      profiler::MakeProcessTarget(std::move(self_before), searcher);
+  ASSERT_TRUE(target_before.is_ok());
+  EXPECT_FALSE(target_before->modules.empty());
+  EXPECT_FALSE(target_before->debug_addr_set);
+
+  ASSERT_EQ(ZX_OK, zx::process::self()->set_property(ZX_PROP_PROCESS_DEBUG_ADDR, &orig_debug_addr,
+                                                     sizeof(orig_debug_addr)));
+  zx::process self_after;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self_after));
+  zx::result<profiler::ProcessTarget> target_after =
+      profiler::MakeProcessTarget(std::move(self_after), searcher);
+  ASSERT_TRUE(target_after.is_ok());
+  EXPECT_FALSE(target_after->modules.empty());
+  EXPECT_TRUE(target_after->debug_addr_set);
+}
+
+// Verify HasProcessDebugAddr reports an error rather than false when ZX_RIGHT_GET_PROPERTY is
+// missing on the process handle.
+TEST(TargetsTest, HasProcessDebugAddrReturnsErrorWithoutGetPropertyRight) {
+  zx::process no_get_property;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(kRightsWithoutGetProperty, &no_get_property));
+  zx::result<bool> has_debug_addr = profiler::HasProcessDebugAddr(no_get_property);
+  ASSERT_TRUE(has_debug_addr.is_error());
+  EXPECT_EQ(has_debug_addr.status_value(), ZX_ERR_ACCESS_DENIED);
 }
 
 }  // namespace

@@ -147,10 +147,10 @@ zx_status_t Astro::VideoInit() {
 
   auto video_tee = fuchsia_driver_framework::ParentSpec2{{
       .bind_rules = {
-          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.DriverService"),
       },
       .properties = {
-          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.DriverService"),
       },
   }};
 

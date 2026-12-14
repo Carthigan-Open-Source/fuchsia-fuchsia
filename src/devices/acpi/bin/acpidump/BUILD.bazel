@@ -13,10 +13,15 @@ fx_cc_library(
     name = "src",
     srcs = ["acpidump.cc"],
     hdrs = ["acpidump.h"],
+    implementation_deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/zircon/lib/zircon",
+    ],
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
         "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/stdcompat",
         "//src/lib/cmdline",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
@@ -34,12 +39,10 @@ fx_cc_binary(
     deps = [":src"],
 )
 
-# GN's bootfs_test() expects the binary at test/acpidump-test via distribution_entries metadata, which cc_test_executable() omits.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/acpidump-test", root_build_dir) destination = "test/acpidump-test" label = get_label_info(":test", "label_with_toolchain") } ] }
+# @bazel2gn:skip
 fx_cc_test_binary(
     name = "test",
     srcs = ["acpidump_test.cc"],
-    gn_output_name = "acpidump-test",
     deps = [
         ":src",
         "//zircon/system/ulib/zxtest",
@@ -50,4 +53,5 @@ fx_bootfs_test(
     name = "acpidump-test-bootfs-test",
     binary = ":test",
     test_name = "acpidump-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

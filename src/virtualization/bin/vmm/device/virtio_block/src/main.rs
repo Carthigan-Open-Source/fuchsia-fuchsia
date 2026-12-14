@@ -26,7 +26,6 @@ use fidl_fuchsia_virtualization::{BlockFormat, BlockMode, BlockSpec};
 use fidl_fuchsia_virtualization_hardware::VirtioBlockRequestStream;
 use fuchsia_component::server;
 use fuchsia_trace as ftrace;
-use fuchsia_trace_provider::trace_provider_create_with_fdio;
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use virtio_device::chain::ReadableChain;
 
@@ -107,9 +106,8 @@ async fn run_virtio_block(
     Ok(())
 }
 
-#[fuchsia::main(logging = true)]
+#[fuchsia::main(logging = true, tracing = true)]
 async fn main() -> Result<(), anyhow::Error> {
-    trace_provider_create_with_fdio();
     let mut fs = server::ServiceFs::new();
     fs.dir("svc").add_fidl_service(|stream: VirtioBlockRequestStream| stream);
     fs.take_and_serve_directory_handle().context("Error starting server")?;

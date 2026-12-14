@@ -1219,7 +1219,6 @@ mod stub {
 mod tests {
     use super::*;
     use crate::app_set::{AppIdSource, AppMetadata};
-    use assert_matches::assert_matches;
     use channel_config::ChannelConfig;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::{create_endpoints, create_proxy_and_stream, create_request_stream};
@@ -1236,6 +1235,7 @@ mod tests {
     use futures::{TryStreamExt, pin_mut};
     use omaha_client::common::App;
     use omaha_client::protocol::Cohort;
+    use std::assert_matches;
     use std::task::Poll;
     use test_case::test_case;
 

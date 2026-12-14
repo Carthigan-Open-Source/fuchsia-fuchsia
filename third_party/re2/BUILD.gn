@@ -26,6 +26,10 @@ config("re2_skipped_warnings") {
 # Tests depend on this target instead of ":re2" because the .so exports a
 # limited set of symbols and tests need access to the full symbol list.
 source_set("re2_source") {
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   visibility = [ ":*" ]
   sources = [
     "src/re2/bitmap256.cc",
@@ -88,6 +92,10 @@ source_set("re2_source") {
 # Building as a shared library to reduce space usage in production images.
 # See space analysis in fxrev.dev/532721.
 target(default_library_type, "re2_lib") {
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   output_name = "re2"
   public_deps = [ ":re2_source" ]
   public = [ "src/re2/re2.h" ]

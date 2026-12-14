@@ -37,7 +37,7 @@
         },
         {
             name: "tee",
-            service: "fuchsia.hardware.tee.Service",
+            service: "fuchsia.hardware.tee.DriverService",
             availability: "optional",
         },
         {

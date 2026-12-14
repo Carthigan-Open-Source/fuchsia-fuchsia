@@ -17,7 +17,10 @@ fx_cc_library(
     name = "common",
     srcs = ["serialutil.cc"],
     hdrs = ["serialutil.h"],
-    implementation_deps = ["//sdk/lib/component/incoming/cpp"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
     ],
@@ -29,7 +32,10 @@ fx_cc_binary(
     name = "serialutil",
     srcs = ["main.cc"],
     visibility = ["//visibility:private"],
-    deps = [":common"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    ],
 )
 
 # Tests for the `serialutil` program.
@@ -47,6 +53,7 @@ fx_cc_test_binary(
         ":common",
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
         "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
         "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fit",

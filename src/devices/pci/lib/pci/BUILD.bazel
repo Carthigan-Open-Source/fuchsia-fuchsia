@@ -28,8 +28,10 @@ fx_cc_source_library_zx(
         "//zircon/system/ulib/acpica:__pkg__",
     ],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
         "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
         "//src/devices/pci/lib/cpp:headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/inspect",
@@ -47,13 +49,17 @@ fx_cc_test_binary(
     deps = [
         ":pci",
         "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+        "//sdk/lib/fit-promise",
         "//sdk/lib/inspect/testing/cpp",
         "//src/devices/testing/fake-msi",
         "//src/devices/testing/fake-resource",
         "//src/devices/testing/mock-ddk",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",
     ],
 )

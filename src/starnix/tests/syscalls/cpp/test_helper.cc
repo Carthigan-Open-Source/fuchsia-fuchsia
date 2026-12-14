@@ -21,10 +21,12 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1412,5 +1414,49 @@ testing::AssertionResult WaitForCtimeTick(const struct timespec &prev,
     }
   }
 }
+
+namespace {
+
+template <typename Syscall>
+fit::result<int, std::vector<std::string>> ListXattrsImpl(Syscall &&syscall_fn) {
+  auto buf = ReadXattrBuffer<char>(std::forward<Syscall>(syscall_fn));
+  if (buf.is_error()) {
+    return buf.take_error();
+  }
+  return ParseXattrList(std::string_view(buf.value().data(), buf.value().size()));
+}
+
+}  // namespace
+
+fit::result<int, std::vector<std::string>> ParseXattrList(std::string_view buf) {
+  std::vector<std::string> names;
+  size_t pos = 0;
+  while (pos < buf.size()) {
+    size_t nul = buf.find('\0', pos);
+    if (nul == std::string_view::npos || nul == pos) {
+      return fit::error(EINVAL);
+    }
+    names.emplace_back(buf.substr(pos, nul - pos));
+    pos = nul + 1;
+  }
+  return fit::ok(std::move(names));
+}
+
+fit::result<int, std::vector<std::string>> ListXattrs(const std::string &path) {
+  return ListXattrsImpl([&](char *data, size_t len) { return listxattr(path.c_str(), data, len); });
+}
+
+fit::result<int, std::vector<std::string>> LListXattrs(const std::string &path) {
+  return ListXattrsImpl(
+      [&](char *data, size_t len) { return llistxattr(path.c_str(), data, len); });
+}
+
+fit::result<int, std::vector<std::string>> FListXattrs(int fd) {
+  return ListXattrsImpl([&](char *data, size_t len) { return flistxattr(fd, data, len); });
+}
+
+ScopedUmask::ScopedUmask(mode_t mask) : prev_(umask(mask)) {}
+
+ScopedUmask::~ScopedUmask() { umask(prev_); }
 
 }  // namespace test_helper

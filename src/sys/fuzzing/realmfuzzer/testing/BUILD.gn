@@ -2,33 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# This source set contains various fakes used in realmfuzzer unit tests.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sys/fuzzing/realmfuzzer/engine:engine-lib, //src/sys/fuzzing/realmfuzzer/target:no_hooks migrate
-source_set("testing") {
-  visibility = [ "../*" ]
-  testonly = true
-  sources = [
-    "adapter.cc",
-    "adapter.h",
-    "coverage.cc",
-    "coverage.h",
-    "module.cc",
-    "module.h",
-    "target-main.h",
-    "target.cc",
-    "target.h",
-  ]
-  public_deps = [
-    "../engine:engine-lib",
-    "../target:no_hooks",
-    "//src/sys/fuzzing/common",
-    "//src/sys/fuzzing/common/testing",
-    "//zircon/system/ulib/sync",
-    "//zircon/system/ulib/zx",
-  ]
-  deps = [ "//sdk/lib/fdio" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -54,6 +27,37 @@ source_set("testing") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_fuchsia) {
+  source_set("testing") {
+    testonly = true
+    sources = [
+      "adapter.cc",
+      "coverage.cc",
+      "module.cc",
+      "target-main.h",
+      "target.cc",
+    ]
+    public = [
+      "adapter.h",
+      "coverage.h",
+      "module.h",
+      "target.h",
+    ]
+    deps = [ "//sdk/lib/fdio" ]
+    visibility = [
+      ":*",
+      "//src/sys/fuzzing/realmfuzzer/*",
+    ]
+    public_deps = [
+      "//src/sys/fuzzing/common",
+      "//src/sys/fuzzing/common/testing",
+      "//src/sys/fuzzing/realmfuzzer/engine:engine-lib",
+      "//src/sys/fuzzing/realmfuzzer/target:no_hooks",
+      "//zircon/system/ulib/sync",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
 if (is_fuchsia) {
   cc_test_executable("test-target") {
     sources = [

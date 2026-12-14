@@ -80,8 +80,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_pkg_http as fpkg_http;
+    use std::assert_matches;
 
     #[test]
     fn http_errors_aborts_on_io_error() {

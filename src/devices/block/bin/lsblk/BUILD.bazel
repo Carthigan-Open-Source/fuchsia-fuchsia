@@ -8,6 +8,7 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "lsblk",
     srcs = [
@@ -36,6 +37,7 @@ fx_cc_binary(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "lsblk_test_bin",
     srcs = [

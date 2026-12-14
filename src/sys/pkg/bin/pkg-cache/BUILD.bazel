@@ -46,6 +46,7 @@ rustc_binary(
         "src/blob_fetcher.rs",
         "src/blob_fetcher/queue.rs",
         "src/blob_fetcher/retry.rs",
+        "src/blob_storage.rs",
         "src/cache_service.rs",
         "src/cache_service/missing_blobs.rs",
         "src/compat.rs",
@@ -164,10 +165,8 @@ rustc_test(
         "//src/sys/pkg/lib/fuchsia-pkg",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/blobfs-ramdisk",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:maplit",
         "//third_party/rust_crates/vendor:scopeguard",
-        "//third_party/rust_crates/vendor:tempfile",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

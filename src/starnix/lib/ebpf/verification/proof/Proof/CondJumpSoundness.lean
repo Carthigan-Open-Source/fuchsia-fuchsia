@@ -934,7 +934,7 @@ private theorem TypeRel2_non_map_ptr_bounds
     (hshape : match t with
       | .PtrToStack _ | .PtrToMemory _ _ _ _ | .PtrToStruct _ _ _
       | .PtrToArray _ _ | .PtrToEndArray _ | .Releasable _ _ => True
-      | .NullOr nullId _ => isNullId (renameMemId ρ.mem nullId) = false
+      | .NullOr nullId _ _ => isNullId (renameMemId ρ.mem nullId) = false
       | _ => False) :
     v₁ = v₂ ∧
     0#64 < v₁.toBits l arrayLen ∧
@@ -977,7 +977,7 @@ private theorem TypeRel2_non_map_ptr_bounds
       have hb := ValidHostLayout_structBase hl (renameMemId ρ.mem id)
       exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
     | _ => exact False.elim hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rcases ht with ⟨_, hinnerShape, hinnerValid⟩
     simp only [TypeRel2, hshape, Bool.false_eq_true, ↓reduceIte] at hrel
     cases inner <;> try exact False.elim hinnerShape
@@ -1155,7 +1155,7 @@ theorem compute_branch_ok_sound
             rcases hrel_t1 with ⟨x₁, x₂, rfl, rfl, hx_rel⟩
             rcases hrel_t2 with ⟨y₁, y₂, rfl, rfl, hy_rel⟩
             exact ⟨ht1_ne, ht2_ne, BranchCondOp_eval_ok_sound heval hx_rel hy_rel⟩
-        | NullOr id2 sub2 =>
+        | NullOr id2 sub2 _ =>
           dsimp only at hbranch
           rcases bind_eq_ok hbranch with ⟨b_unk, hb_unk, hbranch⟩; have hb_unk_eq : b_unk = decide (op = .set) := by { cases op <;> cases ok_inj hb_unk <;> rfl }; subst b_unk
           by_cases hop_set : op = .set
@@ -1281,7 +1281,7 @@ theorem compute_branch_ok_sound
                   simp only [↓reduceIte, Type_is_non_zero_false_of_map, bind_ok] at hres
                   cases ok_inj hres
             | _ => simp at hbranch
-      | NullOr id1 sub1 =>
+      | NullOr id1 sub1 _ =>
         dsimp only at hbranch
         rcases bind_eq_ok hbranch with ⟨b_unk, hb_unk, hbranch⟩; have hb_unk_eq : b_unk = decide (op = .set) := by { cases op <;> cases ok_inj hb_unk <;> rfl }; subst b_unk
         by_cases hop_set : op = .set
@@ -2057,14 +2057,14 @@ private theorem Type_constrain_equal_offsets_spec_rel2
 private theorem NullOr_zero_iff_isNull
     {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
-    {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
+    {l : HostLayout} {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v₁ v₂ : RuntimeVal}
     (hl : ValidHostLayout l)
-    (ht : TypeValid env vCounter (.NullOr id inner))
-    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
+    (ht : TypeValid env vCounter (.NullOr id inner uon))
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner uon) v₁ v₂)
     (hz : v₁.toBits l arr = 0#64) :
     isNullId (renameMemId ρ.mem id) = true ∧
-    nullInnerInactive ρ resActive inner ∧
+    (if uon then nullInnerInactive ρ resActive inner else True) ∧
     v₁ = .scalar 0#64 ∧ v₂ = .scalar 0#64 := by
   cases h : isNullId (renameMemId ρ.mem id) with
   | false =>
@@ -2076,9 +2076,9 @@ private theorem NullOr_zero_iff_isNull
 private theorem NullOr_nonzero_iff_not_isNull
     {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
-    {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
+    {l : HostLayout} {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v₁ v₂ : RuntimeVal}
-    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
+    (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner uon) v₁ v₂)
     (hne : v₁.toBits l arr ≠ 0#64) :
     isNullId (renameMemId ρ.mem id) = false ∧
     TypeRel2 env ρ resActive isNullId arrayEpoch arr inner v₁ v₂ := by
@@ -2103,11 +2103,11 @@ private theorem unwrap_eq_of_scalar {env : ExecEnv} {vCounter : Nat}
   | _ => cases hu
 
 private theorem unwrap_eq_of_nullOr {env : ExecEnv} {vCounter : Nat}
-    {op : verifier.Type} {id : MemoryId} {inner : verifier.Type}
-    (ht : TypeValid env vCounter op) (hu : pureUnwrapReleasable op = .NullOr id inner) :
-    op = .NullOr id inner := by
+    {op : verifier.Type} {id : MemoryId} {inner : verifier.Type} {uon : Bool}
+    (ht : TypeValid env vCounter op) (hu : pureUnwrapReleasable op = .NullOr id inner uon) :
+    op = .NullOr id inner uon := by
   cases op with
-  | NullOr _ _ => exact hu
+  | NullOr _ _ _ => exact hu
   | Releasable _ sub =>
     cases sub <;> try exact False.elim ht
     all_goals cases hu
@@ -3696,7 +3696,7 @@ private theorem nullOr_set_zero_valid
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner fallback_other : verifier.Type}
+    {id : MemoryId} {inner fallback_other : verifier.Type} {uon : Bool}
     (hctx : CompCtxValid env vCounter context)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
@@ -3705,7 +3705,7 @@ private theorem nullOr_set_zero_valid
       let b ← U64ScalarValueData.is_zero data
       if b then
         let id_cloned ← verifier.MemoryId.Insts.CoreCloneClone.clone id
-        let c1 ← verifier.Type.unregister_resource inner context
+        let c1 ← if uon then verifier.Type.unregister_resource inner context else ok context
         let c2 ← verifier.ComputationContext.set_null c1 id_cloned true
         let usvd ← U64ScalarValueData.from_known 0#u64
         let t2 ← verifier.Type.Insts.CoreCloneClone.clone (verifier.Type.ScalarValue usvd)
@@ -3739,11 +3739,17 @@ private theorem nullOr_set_zero_valid
   | true =>
     simp only [↓reduceIte] at h
     rw [bind_ok_eq (MemoryId_clone_spec id)] at h
-    obtain ⟨c1, hunreg, hpc1, hregs1, hstk1, hbm1, hresV1, _⟩ :=
-      Type_unregister_resource_spec hctx.2.2.2 inner
-    rw [bind_ok_eq hunreg] at h
-    have hc1_valid : CompCtxValid env vCounter c1 :=
-      ⟨hregs1 ▸ hctx.1, hstk1 ▸ hctx.2.1, hbm1 ▸ hctx.2.2.1, hresV1⟩
+    obtain ⟨c1, hc1_eq, hpc1, hc1_valid⟩ :
+        ∃ c1,
+          (if uon then verifier.Type.unregister_resource inner context else ok context) = ok c1 ∧
+          c1.pc = context.pc ∧ CompCtxValid env vCounter c1 := by
+      cases uon with
+      | false => exact ⟨context, rfl, rfl, hctx⟩
+      | true =>
+        obtain ⟨c1, hunreg, hpc1, hregs1, hstk1, hbm1, hresV1, _⟩ :=
+          Type_unregister_resource_spec hctx.2.2.2 inner
+        exact ⟨c1, hunreg, hpc1, ⟨hregs1 ▸ hctx.1, hstk1 ▸ hctx.2.1, hbm1 ▸ hctx.2.2.1, hresV1⟩⟩
+    rw [bind_ok_eq hc1_eq] at h
     obtain ⟨c2, hsn, hpc2, _, _, _, _, hc2_valid⟩ :=
       ComputationContext_set_null_spec hc1_valid id true
     rw [bind_ok_eq hsn, bind_ok_eq (from_known_64_eq 0#u64),
@@ -3757,7 +3763,7 @@ private theorem nullOr_lhs_set_zero_valid
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     (hctx : CompCtxValid env vCounter context)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
@@ -3766,7 +3772,7 @@ private theorem nullOr_lhs_set_zero_valid
       let b ← U64ScalarValueData.is_zero data
       if b then
         let id_cloned ← verifier.MemoryId.Insts.CoreCloneClone.clone id
-        let c1 ← verifier.Type.unregister_resource inner context
+        let c1 ← if uon then verifier.Type.unregister_resource inner context else ok context
         let c2 ← verifier.ComputationContext.set_null c1 id_cloned true
         let usvd ← U64ScalarValueData.from_known 0#u64
         let t2 ← verifier.Type.Insts.CoreCloneClone.clone (verifier.Type.ScalarValue usvd)
@@ -3800,11 +3806,17 @@ private theorem nullOr_lhs_set_zero_valid
   | true =>
     simp only [↓reduceIte] at h
     rw [bind_ok_eq (MemoryId_clone_spec id)] at h
-    obtain ⟨c1, hunreg, hpc1, hregs1, hstk1, hbm1, hresV1, _⟩ :=
-      Type_unregister_resource_spec hctx.2.2.2 inner
-    rw [bind_ok_eq hunreg] at h
-    have hc1_valid : CompCtxValid env vCounter c1 :=
-      ⟨hregs1 ▸ hctx.1, hstk1 ▸ hctx.2.1, hbm1 ▸ hctx.2.2.1, hresV1⟩
+    obtain ⟨c1, hc1_eq, hpc1, hc1_valid⟩ :
+        ∃ c1,
+          (if uon then verifier.Type.unregister_resource inner context else ok context) = ok c1 ∧
+          c1.pc = context.pc ∧ CompCtxValid env vCounter c1 := by
+      cases uon with
+      | false => exact ⟨context, rfl, rfl, hctx⟩
+      | true =>
+        obtain ⟨c1, hunreg, hpc1, hregs1, hstk1, hbm1, hresV1, _⟩ :=
+          Type_unregister_resource_spec hctx.2.2.2 inner
+        exact ⟨c1, hunreg, hpc1, ⟨hregs1 ▸ hctx.1, hstk1 ▸ hctx.2.1, hbm1 ▸ hctx.2.2.1, hresV1⟩⟩
+    rw [bind_ok_eq hc1_eq] at h
     obtain ⟨c2, hsn, hpc2, _, _, _, _, hc2_valid⟩ :=
       ComputationContext_set_null_spec hc1_valid id true
     rw [bind_ok_eq hsn, bind_ok_eq (from_known_64_eq 0#u64),
@@ -3820,7 +3832,7 @@ private theorem nullOr_rhs_set_zero_sound
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v1_1 v1_2 v2_1 v2_2 : RuntimeVal}
     (hl₁ : ValidHostLayout l₁)
     (hctx : CompCtxValid env vCounter context)
@@ -3828,7 +3840,7 @@ private theorem nullOr_rhs_set_zero_sound
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data)
-    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner)
+    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner uon)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
     (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (hnot_strict : verifier.JumpType.is_strict jt = ok false)
@@ -3838,7 +3850,7 @@ private theorem nullOr_rhs_set_zero_sound
       let b ← U64ScalarValueData.is_zero data
       if b then
         let id_cloned ← verifier.MemoryId.Insts.CoreCloneClone.clone id
-        let c1 ← verifier.Type.unregister_resource inner context
+        let c1 ← if uon then verifier.Type.unregister_resource inner context else ok context
         let c2 ← verifier.ComputationContext.set_null c1 id_cloned true
         let usvd ← U64ScalarValueData.from_known 0#u64
         let t2 ← verifier.Type.Insts.CoreCloneClone.clone (verifier.Type.ScalarValue usvd)
@@ -3883,9 +3895,19 @@ private theorem nullOr_rhs_set_zero_sound
     subst hx1_0; subst hx2_0
     obtain ⟨hisNull, hinact, rfl, rfl⟩ := NullOr_zero_iff_isNull hl₁ ht2 hrel2 (himp rfl)
     rw [bind_ok_eq (MemoryId_clone_spec id)] at h
-    obtain ⟨c1, hunreg, _, _, _, _, hc1_valid, hc1_rel⟩ :=
-      StateRel2Deps_unregister_resource_inactive hctx hinact hrel_ctx
-    rw [bind_ok_eq hunreg] at h
+    obtain ⟨c1, hc1_eq, hc1_valid, hc1_rel⟩ :
+        ∃ c1,
+          (if uon then verifier.Type.unregister_resource inner context else ok context) = ok c1 ∧
+          CompCtxValid env vCounter c1 ∧
+          StateRel2Deps env c1 deps ρ resActive isNullId st₁ st₂ := by
+      cases uon with
+      | false => exact ⟨context, rfl, hctx, hrel_ctx⟩
+      | true =>
+        simp only [↓reduceIte] at hinact ⊢
+        obtain ⟨c1, hunreg, _, _, _, _, hc1_valid, hc1_rel⟩ :=
+          StateRel2Deps_unregister_resource_inactive hctx hinact hrel_ctx
+        exact ⟨c1, hunreg, hc1_valid, hc1_rel⟩
+    rw [bind_ok_eq hc1_eq] at h
     obtain ⟨c2, hsn, _, _, hc2_valid, hc2_rel⟩ :=
       StateRel2Deps_set_null hc1_valid hisNull hc1_rel
     rw [bind_ok_eq hsn, bind_ok_eq (from_known_64_eq 0#u64),
@@ -3903,14 +3925,14 @@ private theorem nullOr_lhs_set_zero_sound
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v1_1 v1_2 v2_1 v2_2 : RuntimeVal}
     (hl₁ : ValidHostLayout l₁)
     (hctx : CompCtxValid env vCounter context)
     (hrel_ctx : StateRel2Deps env context deps ρ resActive isNullId st₁ st₂)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
-    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner)
+    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner uon)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
     (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
@@ -3921,7 +3943,7 @@ private theorem nullOr_lhs_set_zero_sound
       let b ← U64ScalarValueData.is_zero data
       if b then
         let id_cloned ← verifier.MemoryId.Insts.CoreCloneClone.clone id
-        let c1 ← verifier.Type.unregister_resource inner context
+        let c1 ← if uon then verifier.Type.unregister_resource inner context else ok context
         let c2 ← verifier.ComputationContext.set_null c1 id_cloned true
         let usvd ← U64ScalarValueData.from_known 0#u64
         let t2 ← verifier.Type.Insts.CoreCloneClone.clone (verifier.Type.ScalarValue usvd)
@@ -3966,9 +3988,19 @@ private theorem nullOr_lhs_set_zero_sound
     subst hy1_0; subst hy2_0
     obtain ⟨hisNull, hinact, rfl, rfl⟩ := NullOr_zero_iff_isNull hl₁ ht1 hrel1 (himp rfl)
     rw [bind_ok_eq (MemoryId_clone_spec id)] at h
-    obtain ⟨c1, hunreg, _, _, _, _, hc1_valid, hc1_rel⟩ :=
-      StateRel2Deps_unregister_resource_inactive hctx hinact hrel_ctx
-    rw [bind_ok_eq hunreg] at h
+    obtain ⟨c1, hc1_eq, hc1_valid, hc1_rel⟩ :
+        ∃ c1,
+          (if uon then verifier.Type.unregister_resource inner context else ok context) = ok c1 ∧
+          CompCtxValid env vCounter c1 ∧
+          StateRel2Deps env c1 deps ρ resActive isNullId st₁ st₂ := by
+      cases uon with
+      | false => exact ⟨context, rfl, hctx, hrel_ctx⟩
+      | true =>
+        simp only [↓reduceIte] at hinact ⊢
+        obtain ⟨c1, hunreg, _, _, _, _, hc1_valid, hc1_rel⟩ :=
+          StateRel2Deps_unregister_resource_inactive hctx hinact hrel_ctx
+        exact ⟨c1, hunreg, hc1_valid, hc1_rel⟩
+    rw [bind_ok_eq hc1_eq] at h
     obtain ⟨c2, hsn, _, _, hc2_valid, hc2_rel⟩ :=
       StateRel2Deps_set_null hc1_valid hisNull hc1_rel
     rw [bind_ok_eq hsn, bind_ok_eq (from_known_64_eq 0#u64),
@@ -3984,11 +4016,11 @@ private theorem nullOr_rhs_set_nonnull_valid
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     (hctx : CompCtxValid env vCounter context)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
-    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner)
+    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner uon)
     (h : (do
       let b ← verifier.JumpType.is_strict jt
       if b then
@@ -4039,11 +4071,11 @@ private theorem nullOr_lhs_set_nonnull_valid
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     (hctx : CompCtxValid env vCounter context)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
-    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner)
+    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner uon)
     (h : (do
       let b ← verifier.JumpType.is_strict jt
       if b then
@@ -4096,14 +4128,14 @@ private theorem nullOr_rhs_set_nonnull_sound
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v1_1 v1_2 v2_1 v2_2 : RuntimeVal}
     (hctx : CompCtxValid env vCounter context)
     (hrel_ctx : StateRel2Deps env context deps ρ resActive isNullId st₁ st₂)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
     (hu1 : pureUnwrapReleasable type1 = .ScalarValue data)
-    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner)
+    (hu2 : pureUnwrapReleasable type2 = .NullOr id inner uon)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
     (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
     (himp : verifier.JumpType.is_strict jt = ok true →
@@ -4170,13 +4202,13 @@ private theorem nullOr_lhs_set_nonnull_sound
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
     {jt : verifier.JumpType} {data : U64ScalarValueData}
-    {id : MemoryId} {inner : verifier.Type}
+    {id : MemoryId} {inner : verifier.Type} {uon : Bool}
     {v1_1 v1_2 v2_1 v2_2 : RuntimeVal}
     (hctx : CompCtxValid env vCounter context)
     (hrel_ctx : StateRel2Deps env context deps ρ resActive isNullId st₁ st₂)
     (ht1 : TypeValid env vCounter type1)
     (ht2 : TypeValid env vCounter type2)
-    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner)
+    (hu1 : pureUnwrapReleasable type1 = .NullOr id inner uon)
     (hu2 : pureUnwrapReleasable type2 = .ScalarValue data)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type1 v1_1 v1_2)
     (hrel2 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen type2 v2_1 v2_2)
@@ -4840,7 +4872,7 @@ theorem Type_constraint_ok_valid
             dsimp only at h
             cases t1 with
             | ScalarValue data2 => exact constraint_w64_eq_scalars_ok_valid hctx ht1 ht2 h
-            | NullOr id inner => exact nullOr_set_zero_valid hctx ht1 ht2 rfl h
+            | NullOr id inner uon => exact nullOr_set_zero_valid hctx ht1 ht2 rfl h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
@@ -4896,7 +4928,7 @@ theorem Type_constraint_ok_valid
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_zero_valid hctx ht1 ht2 rfl h
@@ -4915,7 +4947,7 @@ theorem Type_constraint_ok_valid
             dsimp only at h
             cases t1 with
             | ScalarValue rhs => exact constraint_w64_ge_scalars_ok_valid hctx ht1 ht2 h
-            | NullOr id inner => exact nullOr_set_zero_valid hctx ht1 ht2 rfl h
+            | NullOr id inner uon => exact nullOr_set_zero_valid hctx ht1 ht2 rfl h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
@@ -4929,7 +4961,7 @@ theorem Type_constraint_ok_valid
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_nonnull_valid hctx ht1 ht2 hu1 h
@@ -4948,7 +4980,7 @@ theorem Type_constraint_ok_valid
             dsimp only at h
             cases t1 with
             | ScalarValue rhs => exact constraint_w64_gt_scalars_ok_valid hctx ht1 ht2 h
-            | NullOr id inner => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
+            | NullOr id inner uon => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
@@ -4962,7 +4994,7 @@ theorem Type_constraint_ok_valid
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_nonnull_valid hctx ht1 ht2 hu1 h
@@ -4981,7 +5013,7 @@ theorem Type_constraint_ok_valid
             dsimp only at h
             cases t1 with
             | ScalarValue rhs => exact constraint_w64_le_scalars_ok_valid hctx ht1 ht2 h
-            | NullOr id inner => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
+            | NullOr id inner uon => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
@@ -4995,7 +5027,7 @@ theorem Type_constraint_ok_valid
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_zero_valid hctx ht1 ht2 rfl h
@@ -5014,7 +5046,7 @@ theorem Type_constraint_ok_valid
             dsimp only at h
             cases t1 with
             | ScalarValue rhs => exact constraint_w64_lt_scalars_ok_valid hctx ht1 ht2 h
-            | NullOr id inner => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
+            | NullOr id inner uon => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
@@ -5028,7 +5060,7 @@ theorem Type_constraint_ok_valid
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_nonnull_valid hctx ht1 ht2 hu1 h
@@ -5046,12 +5078,12 @@ theorem Type_constraint_ok_valid
           | ScalarValue data =>
             dsimp only at h
             cases t1 with
-            | NullOr id inner => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
+            | NullOr id inner uon => exact nullOr_rhs_set_nonnull_valid hctx ht1 ht2 hu2 h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨rfl, hctx, ht1, ht2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data => exact nullOr_lhs_set_nonnull_valid hctx ht1 ht2 hu1 h
@@ -5135,7 +5167,7 @@ theorem Type_constraint_ok_sound
             cases t1 with
             | ScalarValue data2 =>
               exact constraint_w64_eq_scalars_ok_sound hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 hjt h
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_zero_sound hl₁ hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 rfl
                 (fun hz => hjt.symm.trans hz) h
             | _ =>
@@ -5191,7 +5223,7 @@ theorem Type_constraint_ok_sound
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5213,7 +5245,7 @@ theorem Type_constraint_ok_sound
             cases t1 with
             | ScalarValue rhs =>
               exact constraint_w64_ge_scalars_ok_sound hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 hjt h
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_zero_sound hl₁ hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 rfl
                 (fun hz => by change _ ≤ _ at hjt; rw [hz] at hjt; revert hjt; bv_decide) h
             | _ =>
@@ -5229,7 +5261,7 @@ theorem Type_constraint_ok_sound
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5251,7 +5283,7 @@ theorem Type_constraint_ok_sound
             cases t1 with
             | ScalarValue rhs =>
               exact constraint_w64_gt_scalars_ok_sound hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 hjt h
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .Gt) hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2
                 (fun _ hz => by change _ < _ at hjt; rw [hz] at hjt; revert hjt; bv_decide) h
             | _ =>
@@ -5267,7 +5299,7 @@ theorem Type_constraint_ok_sound
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5289,7 +5321,7 @@ theorem Type_constraint_ok_sound
             cases t1 with
             | ScalarValue rhs =>
               exact constraint_w64_le_scalars_ok_sound hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 hjt h
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .Le) hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2
                 (fun hs => by cases ok_inj hs) h
             | _ =>
@@ -5305,7 +5337,7 @@ theorem Type_constraint_ok_sound
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5327,7 +5359,7 @@ theorem Type_constraint_ok_sound
             cases t1 with
             | ScalarValue rhs =>
               exact constraint_w64_lt_scalars_ok_sound hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2 hjt h
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .Lt) hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2
                 (fun _ hz => by change _ < _ at hjt; rw [hz] at hjt; revert hjt; bv_decide) h
             | _ =>
@@ -5343,7 +5375,7 @@ theorem Type_constraint_ok_sound
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5363,14 +5395,14 @@ theorem Type_constraint_ok_sound
           | ScalarValue data =>
             dsimp only at h
             cases t1 with
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .Ne) hctx hrel_ctx ht1 ht2 hu1 hu2 hrel1 hrel2
                 (fun _ hz hc => hjt (hz.trans hc.symm)) h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5390,14 +5422,14 @@ theorem Type_constraint_ok_sound
           | ScalarValue data =>
             dsimp only at h
             cases t1 with
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .StrictComparaison) hctx hrel_ctx ht1 ht2
                 hu1 hu2 hrel1 hrel2 (fun _ hz hc => hjt (hz.trans hc.symm)) h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5417,14 +5449,14 @@ theorem Type_constraint_ok_sound
           | ScalarValue data =>
             dsimp only at h
             cases t1 with
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .LooseComparaison) hctx hrel_ctx ht1 ht2
                 hu1 hu2 hrel1 hrel2 (fun hs => by cases ok_inj hs) h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>
@@ -5444,14 +5476,14 @@ theorem Type_constraint_ok_sound
           | ScalarValue data =>
             dsimp only at h
             cases t1 with
-            | NullOr id inner =>
+            | NullOr id inner uon =>
               exact nullOr_rhs_set_nonnull_sound (l₁ := l₁) (jt := .Unknown) hctx hrel_ctx ht1 ht2
                 hu1 hu2 hrel1 hrel2 (fun hs => by cases ok_inj hs) h
             | _ =>
               rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
               rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
               exact ⟨hctx, hrel_ctx, ht1, ht2, hrel1, hrel2⟩
-          | NullOr id inner =>
+          | NullOr id inner uon =>
             dsimp only at h
             cases t1 with
             | ScalarValue data =>

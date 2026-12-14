@@ -43,6 +43,8 @@ test("registers-test") {
   sources = [ "registers-test.cc" ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/mock-mmio/cpp",
     "//sdk/lib/driver/testing/cpp",

@@ -20,21 +20,21 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
 
     // `Looking4Connection == 1` in `Unattached` is a no-op; `Looking4Connection == 0` invokes
     // `on_unattached()` to re-arm `COMMAND.Look4Connection`.
-    let before_ts = tcpc.port.state.lock().machine.telemetry.last_updated_time;
-    let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
+    let before_ts = tcpc.telemetry().last_updated_time;
+    let before_unattached = tcpc.hw().unattached_count;
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, before_ts);
+    assert_eq!(tcpc.hw().unattached_count, before_unattached);
+    assert_eq!(tcpc.telemetry().last_updated_time, before_ts);
     assert!(!tcpc.is_busy());
 
-    tcpc.toggling.store(false, Ordering::SeqCst);
+    tcpc.hw().toggling = false;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached + 1);
-    assert!(tcpc.toggling.load(Ordering::SeqCst));
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, before_ts);
+    assert_eq!(tcpc.hw().unattached_count, before_unattached + 1);
+    assert!(tcpc.hw().toggling);
+    assert_eq!(tcpc.telemetry().last_updated_time, before_ts);
     assert!(!tcpc.is_busy());
 
     // 1. Source attach debounce aborted via `Open` while in flight returns immediately to
@@ -66,19 +66,22 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
 
     // 3. Active CC pin change (`CC1 -> CC2`) during `tCCDebounce` without an IRQ restarts
     // `AttachWait.SRC` in-place without going through `Unattached`.
-    tcpc.events.lock().clear();
-    let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
+    tcpc.clear_events();
+    let before_unattached = tcpc.hw().unattached_count;
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(src_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.set_cc(src);
     drop(gate);
     tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached);
+    assert_eq!(tcpc.hw().unattached_count, before_unattached);
     assert!(tcpc.is_connected());
     assert!(tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(*tcpc.events.lock(), vec!["attached:Source:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Source, lease: false }]
+    );
     let inspector = fuchsia_inspect::Inspector::default();
     tcpc.record_typec_inspect(inspector.root());
     assert_data_tree!(inspector, root: contains {
@@ -119,19 +122,18 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     // 5. An `on_partner_attached` error holds the partner, whose `Rp` is still present, in
     // `AttachWait.SNK` (USB Type-C R2.5 §4.5.2.2.4.2) rather than retrying or returning to
     // `Unattached`.
-    tcpc.fail_attach.store(true, Ordering::SeqCst);
-    let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
+    tcpc.hw().faults.attach = Fault::Always;
+    let before_unattached = tcpc.hw().unattached_count;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached);
-    tcpc.fail_attach.store(false, Ordering::SeqCst);
+    assert!(tcpc.hold_reason().is_some());
+    assert_eq!(tcpc.hw().unattached_count, before_unattached);
+    tcpc.hw().faults.attach = Fault::Ok;
     tcpc.reset_to_disconnected();
 
     // The superseded attach task releases its wake lease; the replacement task holds the new one.
-    tcpc.events.lock().clear();
     let gate = tcpc.port.debounce_gate().lock().await;
     let (lease1, lease1_peer) = zx::EventPair::create();
     let (lease2, lease2_peer) = zx::EventPair::create();
@@ -139,7 +141,7 @@ async fn test_attach_debounce_cancellation_and_pin_swap() {
     tcpc.handle_cc_status(Some(lease1)).await.unwrap();
     tcpc.set_cc(snk_cc2);
     tcpc.handle_cc_status(Some(lease2)).await.unwrap();
-    assert!(tcpc.events.lock().is_empty());
+    assert!(tcpc.events().is_empty());
     fasync::OnSignals::new(&lease1_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
     assert_eq!(
         lease2_peer
@@ -162,14 +164,14 @@ async fn test_cc_read_errors_propagate_and_recover() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, CcStatus::default());
 
-    tcpc.set_cc_err("cc read error");
+    tcpc.hw().faults.cc_read = Fault::Always;
     assert!(tcpc.handle_cc_status(None).await.is_err());
     assert!(tcpc.sample_attachable_role().await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
 
     // A single transient `CC_STATUS` read error during `handle_cc_status` is retried once.
     tcpc.set_cc(CcStatus::default());
-    tcpc.set_cc_err_once("transient alert cc read error");
+    tcpc.hw().faults.cc_read = Fault::Once;
     tcpc.handle_cc_status(None).await.unwrap();
 
     // A `handle_cc_status` call while disabled returns `Ok(())` without reading `CC_STATUS`.
@@ -181,7 +183,7 @@ async fn test_cc_read_errors_propagate_and_recover() {
     // `set_disabled(true)` return `Ok(None)`.
     tcpc.port.state.lock().set_disabled(false);
     tcpc.set_cc(snk_cc1);
-    let (hold, started_rx) = tcpc.cc_read.arm().await;
+    let (hold, started_rx) = tcpc.cc_read_gate().arm().await;
     let mut query = pin!(tcpc.sample_attachable_role());
     poll_until_oneshot(query.as_mut(), started_rx).await;
     tcpc.port.state.lock().set_disabled(true);
@@ -189,8 +191,8 @@ async fn test_cc_read_errors_propagate_and_recover() {
     assert_eq!(query.await.unwrap(), None);
 
     tcpc.port.state.lock().set_disabled(false);
-    tcpc.set_cc_err("cc query error before disable");
-    let (hold, started_rx) = tcpc.cc_read.arm().await;
+    tcpc.hw().faults.cc_read = Fault::Always;
+    let (hold, started_rx) = tcpc.cc_read_gate().arm().await;
     let mut query = pin!(tcpc.sample_attachable_role());
     poll_until_oneshot(query.as_mut(), started_rx).await;
     tcpc.port.state.lock().set_disabled(true);
@@ -201,19 +203,19 @@ async fn test_cc_read_errors_propagate_and_recover() {
     // a one-shot recovery `CC_STATUS` recheck preserving the caller's wake lease, so a static
     // partner still plugged in attaches with that wake lease without needing a new IRQ edge.
     tcpc.port.state.lock().set_disabled(false);
-    tcpc.events.lock().clear();
+    tcpc.clear_events();
     tcpc.set_cc(snk_cc1);
     let gate = tcpc.port.debounce_gate().lock().await;
     let (lease, _lease_peer) = zx::EventPair::create();
     tcpc.handle_cc_status(Some(lease)).await.unwrap();
-    let before_unattached = tcpc.unattached_count.load(Ordering::SeqCst);
-    tcpc.set_cc_err_once("transient cc read error");
+    let before_unattached = tcpc.hw().unattached_count;
+    tcpc.hw().faults.cc_read = Fault::Once;
     drop(gate);
     tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.unattached_count.load(Ordering::SeqCst), before_unattached + 1);
+    assert_eq!(tcpc.hw().unattached_count, before_unattached + 1);
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=true"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
     tcpc.reset_to_disconnected();
 
     // A persistent `CC_STATUS` read error terminates cleanly in `Unattached` with `Open`
@@ -221,7 +223,7 @@ async fn test_cc_read_errors_propagate_and_recover() {
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.set_cc_err("persistent cc read error");
+    tcpc.hw().faults.cc_read = Fault::Always;
     drop(gate);
     tcpc.wait_for_debounce().await;
     assert!(!tcpc.is_busy());

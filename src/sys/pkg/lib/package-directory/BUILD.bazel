@@ -70,7 +70,6 @@ rustc_test(
         "//src/lib/fuchsia-url",
         "//src/sys/pkg/lib/fuchsia-merkle",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:pretty_assertions",
     ],
 )

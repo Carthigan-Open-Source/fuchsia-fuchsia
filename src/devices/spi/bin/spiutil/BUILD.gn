@@ -38,6 +38,7 @@ executable("spiutil") {
   configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/lib/component/incoming/cpp",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/spi",
   ]
   deps += [ "//src/lib/ddk" ]

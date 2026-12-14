@@ -28,6 +28,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "aml-cpu-legacy-driver",
     srcs = [
@@ -54,6 +56,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
@@ -83,6 +86,8 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "aml-cpu-legacy-test-bin",
     srcs = [
@@ -105,13 +110,16 @@ fx_cc_test_binary(
         "//sdk/lib/driver/fake-mmio-reg/cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
         "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
         "//sdk/lib/fidl",
         "//sdk/lib/inspect/testing/cpp:zxtest",
         "//src/devices/lib/amlogic",
         "//src/devices/testing/mock-ddk",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/mock-function",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zircon-internal",

@@ -72,9 +72,14 @@ if script_dir and os.path.isdir(script_dir) and script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 try:
     import planter_check_lib as pcl
-
-    change_base = pcl.resolve_change_base(workdir, raw_change_base)
 except Exception:
+    pcl = None
+
+if pcl is not None:
+    git_root, repo_prefix = pcl.resolve_git_context(workdir)
+    change_base = pcl.resolve_change_base(workdir, raw_change_base)
+else:
+    git_root, repo_prefix = workdir, ""
     change_base = raw_change_base
 findings = []
 
@@ -180,18 +185,26 @@ SELECT_REMEDIES = {"compare": f"{ONLY_NONE}."}
 
 
 def git(args):
+    if pcl is not None:
+        return pcl.git_output(git_root, args, default="")
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
         return ""
 
 
+def git_ws_lines(args):
+    if pcl is not None:
+        return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+    return [l.strip() for l in git(args).splitlines() if l.strip()]
+
+
 def git_ok(args):
     try:
         res = subprocess.run(
-            ["git", "-C", workdir] + args,
+            ["git", "-C", git_root] + args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -250,20 +263,52 @@ def is_checked_path(path):
 def changed_files():
     env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
     if env_changed:
-        files = {l.strip() for l in env_changed.splitlines() if l.strip()}
+        files = set(
+            pcl.normalize_workspace_paths(
+                env_changed.splitlines(),
+                workdir,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+            )
+            if pcl is not None
+            else [l.strip() for l in env_changed.splitlines() if l.strip()]
+        )
     else:
         files = set(
-            git(["diff", "--name-only", "--diff-filter=AMR", change_base]).split()
+            git_ws_lines(["diff", "--name-only", "--diff-filter=AMR", change_base])
         )
-        files |= set(git(["ls-files", "--others", "--exclude-standard"]).split())
+        files |= set(git_ws_lines(["ls-files", "--others", "--exclude-standard"]))
     return sorted(f for f in files if is_checked_path(f))
 
 
 def get_diff_info(path, line_count):
-    if not git_ok(["cat-file", "-e", f"{change_base}:{path}"]):
-        return True, "", set(range(1, line_count + 1))
-    base_text = git(["show", f"{change_base}:{path}"])
-    diff_out = git(["diff", "-U0", change_base, "--", path])
+    if pcl is not None:
+        repo_rel = pcl.to_repo_path(path, repo_prefix)
+        if repo_prefix and repo_rel is None:
+            if not pcl.git_cat_file_exists(workdir, "HEAD", path):
+                return True, "", set(range(1, line_count + 1))
+            base_text = pcl.git_show(workdir, "HEAD", path, default="")
+            diff_out = pcl.git_output(
+                workdir, ["diff", "-U0", "HEAD", "--", path], default=""
+            )
+        else:
+            if not pcl.git_cat_file_exists(
+                git_root, change_base, path, repo_prefix=repo_prefix
+            ):
+                return True, "", set(range(1, line_count + 1))
+            base_text = pcl.git_show(
+                git_root, change_base, path, repo_prefix=repo_prefix, default=""
+            )
+            diff_out = (
+                git(["diff", "-U0", change_base, "--", repo_rel])
+                if repo_rel
+                else ""
+            )
+    else:
+        if not git_ok(["cat-file", "-e", f"{change_base}:{path}"]):
+            return True, "", set(range(1, line_count + 1))
+        base_text = git(["show", f"{change_base}:{path}"])
+        diff_out = git(["diff", "-U0", change_base, "--", path])
     changed = set()
     for raw in diff_out.splitlines():
         m = HUNK_RE.match(raw)

@@ -69,8 +69,7 @@ func checkBitVecRange(name string, val *big.Int, bitWidth int, signed bool) erro
 	}
 	half := new(big.Int).Lsh(big.NewInt(1), uint(bitWidth-1))
 	lower := new(big.Int).Neg(half)
-	upper := new(big.Int).Lsh(big.NewInt(1), uint(bitWidth))
-	if val.Cmp(lower) < 0 || val.Cmp(upper) >= 0 {
+	if val.Cmp(lower) < 0 || val.Cmp(half) >= 0 {
 		return fmt.Errorf("constant %s: signed value %s out of %d-bit range", name, val.String(), bitWidth)
 	}
 	return nil
@@ -365,9 +364,15 @@ func renderLeanSchema(abi *loweredABI) ([]byte, error) {
 		"",
 	}
 
-	if len(abi.Aliases)+len(abi.Bits)+len(abi.Enums) > 0 {
+	var scalarAliases []loweredScalar
+	for _, a := range abi.Aliases {
+		if _, ok := resolveScalarPrim(a.RustType); ok {
+			scalarAliases = append(scalarAliases, a)
+		}
+	}
+	if len(scalarAliases)+len(abi.Bits)+len(abi.Enums) > 0 {
 		lines = append(lines, "/-! ## Scalar, Bits, and Enum Type Aliases -/", "")
-		for _, a := range abi.Aliases {
+		for _, a := range scalarAliases {
 			line, err := emitScalarAbbrev(a)
 			if err != nil {
 				return nil, err

@@ -76,6 +76,7 @@ if (current_cpu == "x64") {
       "//zircon/third_party/ulib/safemath",
     ]
     legacy = true
+    public = []
   }
 }
 if (current_cpu == "x64") {
@@ -118,6 +119,7 @@ if (current_cpu == "x64") {
     ]
     testonly = true
     emit_tool_path = false
+    public = []
   }
 }
 
@@ -134,6 +136,7 @@ if (current_cpu == "x64") {
       "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
       "//sdk/lib/component/incoming/cpp",
       "//src/lib/ddk",
+      "//zircon/system/public",
       "//zircon/system/ulib/hwreg",
       "//zircon/system/ulib/zx",
       "//zircon/system/ulib/zxtest",

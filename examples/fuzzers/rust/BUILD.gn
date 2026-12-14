@@ -3,57 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components/fuchsia_package_with_single_component.gni")
-import("//build/rust/rustc_fuzzer.gni")
-
-# Defaults should generally work if the fuzz target function name matches the
-# fuzzer name.
-rustc_fuzzer("toy_example_arbitrary") {
-  edition = "2024"
-  sources = [ "src/lib.rs" ]
-  deps = [
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-}
-
-# If the fuzz target function name differs from the fuzzer name, provide it via
-# the `rustfunction` parameter.
-rustc_fuzzer("toy_example_raw_bytes") {
-  edition = "2024"
-  rustfunction = "toy_example_u8"
-
-  sources = [ "src/lib.rs" ]
-  deps = [
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-}
-
-# If it is infeasible to refactor a Rust binary into a library, set the
-# `source_root` explicitly and conditionally exclude symbols like `main` from
-# compilation using `#[cfg(not(fuzz))]`.
-rustc_fuzzer("toy_example_with_main") {
-  edition = "2024"
-  source_root = "src/main.rs"
-  deps = [
-    ":helper",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-
-  sources = [ "src/main.rs" ]
-}
-
-rustc_fuzzer("toy_example_same_name") {
-  edition = "2024"
-  deps = [
-    ":helper",
-    "//src/lib/fuzzing/rust:fuzz",
-    "//third_party/rust_crates:arbitrary",
-  ]
-
-  sources = [ "src/lib.rs" ]
-}
 
 # //examples/fuzzers:fuzzers builds this package from GN.
 fuchsia_package_with_single_component("toy-example") {
@@ -85,6 +34,54 @@ fuchsia_package_with_single_component("toy-example") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+rustc_fuzzer("toy_example_arbitrary") {
+  sources = [ "src/lib.rs" ]
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  visibility = [
+    ":*",
+    "//examples/fuzzers:*",
+  ]
+  deps = [ "//third_party/rust_crates:arbitrary" ]
+}
+
+rustc_fuzzer("toy_example_raw_bytes") {
+  sources = [ "src/lib.rs" ]
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  rustfunction = "toy_example_u8"
+  visibility = [
+    ":*",
+    "//examples/fuzzers:*",
+  ]
+  deps = [ "//third_party/rust_crates:arbitrary" ]
+}
+
+rustc_fuzzer("toy_example_with_main") {
+  sources = [ "src/main.rs" ]
+  source_root = "src/main.rs"
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  visibility = [
+    ":*",
+    "//examples/fuzzers:*",
+  ]
+  deps = [
+    ":helper",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
+
+rustc_fuzzer("toy_example_same_name") {
+  sources = [ "src/lib.rs" ]
+  edition = "2024"
+  proc_macro_deps = [ "//src/lib/fuzzing/rust:fuzz" ]
+  deps = [
+    ":helper",
+    "//third_party/rust_crates:arbitrary",
+  ]
+}
 
 rustc_library("helper") {
   sources = [ "helper/lib.rs" ]

@@ -5,7 +5,6 @@
 use crate::mm::{
     MappingOptions, MemoryManager, PAGE_SIZE, VMEX_RESOURCE, ZX_VM_SPECIFIC_OVERWRITE,
 };
-use fuchsia_rcu::RcuDroppable;
 use fuchsia_runtime::UtcClock;
 use mapped_clock::{CLOCK_SIZE, MappedClock};
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, set_zx_name};
@@ -23,7 +22,7 @@ use zx::Koid;
 // the same rights can share a single Zircon handle instead of each owning its own duplicate.
 // Sharing a handle this way is equivalent to duplicating it with `ZX_RIGHT_SAME_RIGHTS`: the
 // kernel object and the rights are identical, only the handle value differs.
-#[derive(Debug, RcuDroppable)]
+#[derive(Debug)]
 pub struct VmoAndBasicInfo {
     vmo: Arc<zx::Vmo>,
     /// Cached kernel object ID (`ZX_KOID_INVALID == 0` when uninitialized).
@@ -161,7 +160,7 @@ impl Drop for VmoAndBasicInfo {
     }
 }
 
-#[derive(Debug, RcuDroppable)]
+#[derive(Debug)]
 pub enum MemoryObject {
     Vmo(VmoAndBasicInfo),
     /// The memory object is a bpf ring buffer. The layout it represents is:

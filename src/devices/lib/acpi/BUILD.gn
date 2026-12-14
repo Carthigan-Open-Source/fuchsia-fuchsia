@@ -32,13 +32,25 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+source_set("util") {
+  public = [ "util.h" ]
+  visibility = [
+    ":*",
+    "//src/devices/*",
+    "//src/graphics/*",
+    "//src/media/*",
+  ]
+  public_deps = [
+    "//src/zircon/lib/zircon:headers",
+    "//zircon/system/ulib/zx",
+  ]
+}
 if (is_fuchsia) {
   source_set("acpi") {
     sources = [ "client.cc" ]
     public = [
       "client.h",
       "object.h",
-      "util.h",
     ]
     deps = [
       "//src/devices/lib/driver",
@@ -51,6 +63,7 @@ if (is_fuchsia) {
       "//src/media/*",
     ]
     public_deps = [
+      ":util",
       "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
       "//src/lib/ddk",
       "//src/zircon/lib/zircon:headers",

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::Container;
+use crate::{Container, MemoryAttributionManager};
 use anyhow::{Context as _, Error};
 use fidl::endpoints::{RequestStream, ServerEnd};
 use fidl_fuchsia_component_runner as frunner;
@@ -464,9 +464,9 @@ pub fn serve_input_device_registry(
 /// Serves the memory attribution provider for the Container component.
 pub fn serve_memory_attribution_provider_container(
     mut request_stream: fattribution::ProviderRequestStream,
-    kernel: &Kernel,
+    memory_attribution_manager: &MemoryAttributionManager,
 ) -> impl Future<Output = ()> + use<> {
-    let observer = kernel.new_memory_attribution_observer(request_stream.control_handle());
+    let observer = memory_attribution_manager.new_observer(request_stream.control_handle());
     async move {
         while let Some(event) = request_stream
             .try_next()

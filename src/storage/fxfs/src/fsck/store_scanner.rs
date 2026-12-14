@@ -140,6 +140,15 @@ impl ScannedObject {
             _ => None,
         }
     }
+
+    fn in_graveyard(&self) -> bool {
+        match self {
+            ScannedObject::Directory(dir) => dir.attributes.in_graveyard,
+            ScannedObject::File(file) => file.attributes.in_graveyard,
+            ScannedObject::Symlink(symlink) => symlink.attributes.in_graveyard,
+            ScannedObject::Graveyard | ScannedObject::Tombstone => false,
+        }
+    }
 }
 
 /// Live usage accumulated from objects during fsck.
@@ -275,7 +284,7 @@ impl<K: Copy + Ord> UsageTracker<K> {
 /// a hardware key token is absent even if the wrapping key is loaded for directories.
 fn dir_wrapping_key_id(key: &WrappedKey) -> Option<WrappingKeyId> {
     match key {
-        WrappedKey::Fxfs(key) => Some(key.wrapping_key_id),
+        WrappedKey::Fxfs(key) | WrappedKey::FxfsSingleKey(key) => Some(key.wrapping_key_id),
         WrappedKey::FscryptInoLblk32Dir(key) | WrappedKey::FscryptInoLblk64Dir(key) => {
             Some(key.key_identifier)
         }
@@ -566,7 +575,9 @@ impl<'a> ScannedStore<'a> {
                                     *key_id,
                                 ))?;
                             }
-                            if self.is_root_store && key_type != KeyType::Fxfs {
+                            if self.is_root_store
+                                && !matches!(key_type, KeyType::Fxfs | KeyType::FxfsSingleKey)
+                            {
                                 self.fsck.error(FsckError::IllegalKeyInRootStore(
                                     self.store_id,
                                     key.object_id,
@@ -599,7 +610,7 @@ impl<'a> ScannedStore<'a> {
                                         ))?;
                                     }
                                 }
-                                KeyType::Fxfs => {}
+                                KeyType::Fxfs | KeyType::FxfsSingleKey => {}
                             }
                             if *key_id == FSCRYPT_KEY_ID {
                                 let wrapping_key_id = encryption_key.wrapping_key_id();
@@ -1498,10 +1509,11 @@ async fn scan_extents_and_directory_children<'a>(
 
                     if previous_object_id != *object_id {
                         if previous_object_id != INVALID_OBJECT_ID {
-                            result.fragmentation.extent_count
-                                [FragmentationStats::get_histogram_bucket_for_count(
-                                    extent_count,
-                                )] += 1;
+                            let in_graveyard = scanned
+                                .objects
+                                .get(&previous_object_id)
+                                .is_some_and(ScannedObject::in_graveyard);
+                            result.fragmentation.record_object(extent_count, in_graveyard);
                         }
                         extent_count = 0;
                         previous_object_id = *object_id;
@@ -1546,8 +1558,9 @@ async fn scan_extents_and_directory_children<'a>(
         iter.advance().await?;
     }
     if extent_count != 0 && previous_object_id != INVALID_OBJECT_ID {
-        result.fragmentation.extent_count
-            [FragmentationStats::get_histogram_bucket_for_count(extent_count)] += 1;
+        let in_graveyard =
+            scanned.objects.get(&previous_object_id).is_some_and(ScannedObject::in_graveyard);
+        result.fragmentation.record_object(extent_count, in_graveyard);
     }
     scanned.fsck.verbose(format!(
         "Store {} has {} bytes allocated",

@@ -141,7 +141,6 @@ impl CompletionResponderState {
 mod tests {
     use super::*;
     use crate::CompletionResponder;
-    use assert_matches::assert_matches;
     use core::task::Poll;
     use fidl_fuchsia_update::{
         ListenerMarker, ListenerNotifyOnFirstUpdateCheckRequest, ListenerProxy, NotifierMarker,
@@ -152,6 +151,7 @@ mod tests {
     };
     use fuchsia_async::{self as fasync, TestExecutor};
     use futures::pin_mut;
+    use std::assert_matches;
     use test_case::test_case;
 
     // Don't drop tasks until the end of the test.

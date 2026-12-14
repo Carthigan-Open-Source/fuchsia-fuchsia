@@ -7,6 +7,7 @@ group("usb-peripheral") {
   visibility = [
     ":*",
     "//build/bazel/rules/drivers:*",
+    "//src/camera/*",
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",
@@ -100,8 +101,8 @@ source_set("common") {
     "//sdk/lib/fidl",
     "//sdk/lib/fit-promise",
     "//src/devices/usb/lib/usb:cdc",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb:peripheral",
-    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/trace",
@@ -118,6 +119,7 @@ fuchsia_driver_component("driver") {
   visibility = [
     ":*",
     "//build/bazel/rules/drivers:*",
+    "//src/camera/*",
     "//src/connectivity/*",
     "//src/developer/*",
     "//src/devices/*",
@@ -154,7 +156,6 @@ cc_test_executable("usb-peripheral-unittest-bin") {
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb:peripheral",
-    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",

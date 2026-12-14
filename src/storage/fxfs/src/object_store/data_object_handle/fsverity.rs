@@ -24,6 +24,7 @@ use fsverity_merkle::{
     MerkleTree, MerkleTreeBuilder, Sha256Hash, Sha512Hash,
 };
 use futures::TryStreamExt;
+use fxfs_crypto::XtsKey;
 use fxfs_trace::trace;
 use std::cmp::min;
 use std::fmt;
@@ -45,17 +46,9 @@ pub struct FsverityDriverInfo {
     /// Allocated metadata extents (`AttributeId::FSVERITY_MERKLE`), sorted by logical offset and
     /// contiguously covering `0..metadata_size`.
     pub metadata_extents: Vec<FileExtent>,
-    /// Unwrapped 32-byte `FxfsCipher` key if the file is encrypted, or `None` if unencrypted.
-    pub raw_key: Option<[u8; 32]>,
-}
-
-impl Drop for FsverityDriverInfo {
-    fn drop(&mut self) {
-        if let Some(key) = &mut self.raw_key {
-            key.fill(0);
-            std::hint::black_box(key);
-        }
-    }
+    /// Unwrapped 64-byte two-key `FxfsCipher` key if the file is encrypted, or `None` if
+    /// unencrypted.
+    pub raw_key: Option<XtsKey>,
 }
 
 impl fmt::Debug for FsverityDriverInfo {

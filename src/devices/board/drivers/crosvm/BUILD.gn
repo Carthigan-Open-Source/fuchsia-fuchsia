@@ -4,7 +4,6 @@
 
 import("//build/bind/bind.gni")
 import("//build/components.gni")
-import("//build/devicetree/devicetree.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
@@ -31,7 +30,9 @@ test("crosvm-pciroot-test-bin") {
     "pciroot-test.cc",
     "pciroot.cc",
   ]
+  public = []
   deps = [
+    "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
     "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
@@ -48,6 +49,7 @@ test("crosvm-pciroot-test-bin") {
     "//src/devices/pci/lib/pci",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//zircon/system/public",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
@@ -65,6 +67,7 @@ fuchsia_cc_driver("driver") {
     "pciroot.cc",
   ]
   deps = [
+    "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
     "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
@@ -73,13 +76,14 @@ fuchsia_cc_driver("driver") {
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devicetree/manager",
-    "//sdk/lib/driver/devicetree/visitors:load-visitors",
+    "//sdk/lib/driver/devicetree/visitors:registry",
     "//sdk/lib/driver/devicetree/visitors/default/bind-property",
     "//sdk/lib/driver/devicetree/visitors/drivers/pci",
     "//sdk/lib/driver/metadata/cpp",
     "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/pci/lib/pci",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",

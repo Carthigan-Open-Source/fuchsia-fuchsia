@@ -148,7 +148,7 @@ project_dir = os.path.realpath(
 
 SOURCE = vtp.SOURCE
 # Bump when the cached baseline format or test normalization changes.
-BASELINE_VERSION = "6"
+BASELINE_VERSION = "7"
 # A change touching more files than this is not a migration on top of
 # $PLANTER_CHANGE_BASE (e.g. a stale base); reverting it would be slow and risky.
 MAX_REVERTED_PATHS = 2000
@@ -1112,8 +1112,18 @@ product_target_roots, product_host_roots = vtp.resolve_product_roots(
     target_dirs=sorted(touched_dirs),
     repo_prefix=repo_prefix,
     workdir=workdir,
+    original_args=base_sanitized_args,
 )
 primary_product_roots = list(product_target_roots) + list(product_host_roots)
+fallback_target_roots, fallback_host_roots = vtp.resolve_product_roots(
+    target_dirs=sorted(touched_dirs),
+    repo_prefix=repo_prefix,
+    workdir=workdir,
+    original_args=base_sanitized_args,
+    prefer_size_limited_vendor_core=True,
+)
+fallback_primary_roots = list(fallback_target_roots) + list(fallback_host_roots)
+has_size_limited_fallback = fallback_target_roots != product_target_roots
 product_args = vtp.build_product_args_gn(
     original_args,
     gn_by_dir=base_gn_by_dir,
@@ -1495,7 +1505,38 @@ if baseline is None:
     writes[args_gn_rel] = (product_args.encode(), "100644")
 
     def _compute_baseline(rewrite_file):
+        active_roots = list(primary_product_roots)
+        active_product_args = product_args
+        used_size_limited_fallback = False
         primary_res = gen_and_load()
+        if (
+            primary_res.get("error") is not None
+            and has_size_limited_fallback
+            and vtp.is_missing_prebuilt_read_file_error(primary_res["error"])
+        ):
+            fallback_base_args = vtp.build_product_args_gn(
+                original_args,
+                gn_by_dir=base_gn_by_dir,
+                target_dirs=sorted(touched_dirs),
+                repo_prefix=repo_prefix,
+                workdir=workdir,
+                prefer_size_limited_vendor_core=True,
+            )
+            rewrite_file(args_gn_rel, fallback_base_args.encode(), "100644")
+            fallback_res = gen_and_load()
+            if fallback_res.get("error") is None:
+                primary_res = fallback_res
+                active_roots = list(fallback_primary_roots)
+                active_product_args = fallback_base_args
+                used_size_limited_fallback = True
+            else:
+                return {
+                    "error": (
+                        f"{primary_res['error']}\n"
+                        "Fallback to :size-limited also failed "
+                        f"({fallback_res['error']})"
+                    )
+                }
         if primary_res.get("error") is not None:
             return primary_res
         merged_tests = primary_res["tests"]
@@ -1505,6 +1546,18 @@ if baseline is None:
         scoped_host_roots = []
         scoped_dev_roots = []
         if uncovered:
+            scoped_source_args = original_args
+            if used_size_limited_fallback:
+                for root_lbl in fallback_target_roots:
+                    if root_lbl.endswith("/bundles/buildbot/core:size-limited"):
+                        vp = vtp._vendor_prefix_for_dir(root_lbl)
+                        if vp:
+                            scoped_source_args = (
+                                vtp._replace_vendor_core_with_size_limited(
+                                    scoped_source_args, vp
+                                )
+                            )
+
             def _read_gn_dir(rel_dir):
                 txt = read(f"{rel_dir}/BUILD.gn" if rel_dir else "BUILD.gn")
                 if (
@@ -1521,13 +1574,13 @@ if baseline is None:
                     run_gn_refs,
                     {d: t for d, t in base_gn_by_dir.items() if t},
                     read_gn_fn=_read_gn_dir,
-                    product_roots=primary_product_roots,
+                    product_roots=active_roots,
                 )
             )
             # Drop roots already covered by the primary CQ product pass
-            # (including normalized `:core` / `:host` labels).
+            # (including normalized `:core` / `:host` / `:size-limited` labels).
             primary_covered_roots = set()
-            for root_lbl in primary_product_roots:
+            for root_lbl in active_roots:
                 primary_covered_roots.add(root_lbl)
                 primary_covered_roots.add(vtp.normalize_label(root_lbl))
             scoped_host_roots = [
@@ -1537,13 +1590,13 @@ if baseline is None:
                 r for r in scoped_dev_roots if r not in primary_covered_roots
             ]
             scoped_args = vtp.build_scoped_args_gn(
-                original_args,
+                scoped_source_args,
                 scoped_host_roots,
                 scoped_dev_roots,
                 gn_by_dir=base_gn_by_dir,
             )
             if (scoped_host_roots or scoped_dev_roots) and (
-                scoped_args != product_args
+                scoped_args != active_product_args
             ):
                 rewrite_file(args_gn_rel, scoped_args.encode(), "100644")
                 scoped_res = gen_and_load()
@@ -1558,7 +1611,10 @@ if baseline is None:
                     if 1 < total_scoped <= 8:
                         for hr in scoped_host_roots:
                             cand_a = vtp.build_scoped_args_gn(
-                                original_args, [hr], [], gn_by_dir=base_gn_by_dir
+                                scoped_source_args,
+                                [hr],
+                                [],
+                                gn_by_dir=base_gn_by_dir,
                             )
                             rewrite_file(args_gn_rel, cand_a.encode(), "100644")
                             r_res = gen_and_load()
@@ -1569,7 +1625,10 @@ if baseline is None:
                                 )
                         for dr in scoped_dev_roots:
                             cand_a = vtp.build_scoped_args_gn(
-                                original_args, [], [dr], gn_by_dir=base_gn_by_dir
+                                scoped_source_args,
+                                [],
+                                [dr],
+                                gn_by_dir=base_gn_by_dir,
                             )
                             rewrite_file(args_gn_rel, cand_a.encode(), "100644")
                             r_res = gen_and_load()
@@ -1593,6 +1652,8 @@ if baseline is None:
             "tests": merged_tests,
             "scoped_host_roots": scoped_host_roots,
             "scoped_dev_roots": scoped_dev_roots,
+            "used_size_limited_fallback": used_size_limited_fallback,
+            "primary_product_roots": active_roots,
         }
 
     ran_revert_or_custom_args = True
@@ -1607,6 +1668,40 @@ if baseline is None:
 
 after = None
 if baseline.get("error") is None:
+    used_size_limited_fallback = bool(
+        baseline.get("used_size_limited_fallback")
+    )
+    if used_size_limited_fallback:
+        fallback_roots_desc = ", ".join(
+            baseline.get("primary_product_roots") or fallback_primary_roots
+        )
+        add(
+            "tests_json_parity_size_limited_fallback",
+            "INFO",
+            "Baseline `fx gen` with vendor `:core` failed on a missing "
+            "prebuilt `read_file`; fell back to "
+            f"{fallback_roots_desc} (preserving off-CQ `fx gn refs` "
+            "discovery for tests outside `:size-limited`).",
+        )
+        after_product_args = vtp.build_product_args_gn(
+            original_args,
+            gn_by_dir=after_gn_by_dir,
+            target_dirs=sorted(touched_dirs),
+            repo_prefix=repo_prefix,
+            workdir=workdir,
+            prefer_size_limited_vendor_core=True,
+        )
+    after_scoped_source_args = original_args
+    if used_size_limited_fallback:
+        for root_lbl in fallback_target_roots:
+            if root_lbl.endswith("/bundles/buildbot/core:size-limited"):
+                vp = vtp._vendor_prefix_for_dir(root_lbl)
+                if vp:
+                    after_scoped_source_args = (
+                        vtp._replace_vendor_core_with_size_limited(
+                            after_scoped_source_args, vp
+                        )
+                    )
     scoped_host = [
         r
         for r in (baseline.get("scoped_host_roots") or [])
@@ -1619,7 +1714,10 @@ if baseline.get("error") is None:
     ]
     scoped_after_args = (
         vtp.build_scoped_args_gn(
-            original_args, scoped_host, scoped_dev, gn_by_dir=after_gn_by_dir
+            after_scoped_source_args,
+            scoped_host,
+            scoped_dev,
+            gn_by_dir=after_gn_by_dir,
         )
         if (scoped_host or scoped_dev)
         else after_product_args

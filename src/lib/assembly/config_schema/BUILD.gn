@@ -73,7 +73,6 @@ rustc_test("config_schema_test") {
     "//src/ui/lib/input-device-constants:lib",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:camino",
-    "//third_party/rust_crates:derivative",
     "//third_party/rust_crates:schemars",
     "//third_party/rust_crates:serde",
     "//third_party/rust_crates:serde_json",
@@ -210,10 +209,7 @@ if (is_host) {
     non_rust_deps = [ ":git_info_json" ]
     edition = "2024"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
-    proc_macro_deps = [
-      "//src/lib/include_str_from_working_dir",
-      "//third_party/rust_crates:derivative",
-    ]
+    proc_macro_deps = [ "//src/lib/include_str_from_working_dir" ]
     rustenv =
         [ "ICU_GIT_INFO_JSON_FILE=" +
           rebase_path("$target_gen_dir/icu_git_info.json", root_build_dir) ]

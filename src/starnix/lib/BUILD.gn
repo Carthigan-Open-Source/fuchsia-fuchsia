@@ -35,6 +35,7 @@ group("tests") {
     "expando:tests",
     "extended_pstate:tests",
     "features:tests",
+    "fs_args:tests",
     "line_discipline:tests",
     "linux_uapi:tests",
     "memory_pinning:tests",

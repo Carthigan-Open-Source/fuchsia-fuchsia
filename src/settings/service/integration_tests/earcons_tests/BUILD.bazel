@@ -1,0 +1,279 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "common",
+    testonly = True,
+    srcs = [
+        "src/common.rs",
+        "src/mock_audio_core_service.rs",
+        "src/mock_discovery.rs",
+        "src/mock_input_device_registry.rs",
+        "src/mock_sound_player_service.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/common.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+        "//sdk/fidl/fuchsia.media.sounds:fuchsia.media.sounds_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/settings/service/integration_tests/utils",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "volume_change_earcons_integration_test",
+    srcs = ["src/volume_change_earcons_tests.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/volume_change_earcons_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    testonly = True,
+    binary = ":volume_change_earcons_integration_test",
+    binary_name = "volume_change_earcons_integration_test",
+)
+
+fx_component_manifest(
+    name = "volume_change_earcons_integration_test_manifest",
+    testonly = True,
+    component_name = "volume_change_earcons_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/volume_change_earcons_integration_test.cml",
+)
+
+fx_test_component(
+    name = "volume_change_earcons_integration_test_component",
+    compiled_manifest = ":volume_change_earcons_integration_test_manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+resource(
+    name = "tests_config",
+    srcs = [
+        "testdata/agent_configuration.json",
+        "testdata/interface_configuration.json",
+        "testdata/volume-changed.wav",
+        "testdata/volume-max.wav",
+    ],
+    outputs = ["volume_change_earcons_integration_test_pkg/{{source_file_part}}"],
+)
+
+fx_package(
+    name = "volume_change_earcons_integration_test_pkg",
+    package_name = "volume_change_earcons_integration_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_v2",
+    ],
+    resources = [
+        ":tests_config",
+        "//src/intl:icudtl",
+    ],
+    subpackages = ["//src/sys/stash:pkg"],
+    test_components = [":volume_change_earcons_integration_test_component"],
+)
+
+fx_test(
+    name = "volume_change_earcons_integration_test_test",
+    # test_media_sounds_system_source is expected to panic and emit Error logs.
+    # BluetoothHandler is expected to setup failed.
+    max_log_severity = "ERROR",
+    package = ":volume_change_earcons_integration_test_pkg",
+)
+
+# Tests with input device registry.
+rustc_test(
+    name = "earcons_with_input_integration_test",
+    srcs = ["src/earcons_with_input_device_registry_tests.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/earcons_with_input_device_registry_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
+        "//src/lib/fuchsia",
+        "//src/settings/service/integration_tests/utils",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_with_input_packaged_bin",
+    testonly = True,
+    binary = ":earcons_with_input_integration_test",
+    binary_name = "earcons_with_input_integration_test",
+)
+
+fx_component_manifest(
+    name = "earcons_with_input_integration_test_manifest",
+    testonly = True,
+    component_name = "earcons_with_input_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/earcons_with_input_integration_test.cml",
+)
+
+fx_test_component(
+    name = "earcons_with_input_integration_test_component",
+    compiled_manifest = ":earcons_with_input_integration_test_manifest",
+    deps = [":bin_with_input_packaged_bin"],
+)
+
+resource(
+    name = "with_input_tests_config",
+    srcs = [
+        "testdata/interface_configuration.json",
+        "testdata/volume-changed.wav",
+        "testdata/volume-max.wav",
+        "testdata/with_media_button/agent_configuration.json",
+    ],
+    outputs = ["earcons_with_input_integration_test_pkg/{{source_file_part}}"],
+)
+
+fx_package(
+    name = "earcons_with_input_integration_test_pkg",
+    package_name = "earcons_with_input_integration_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_v2",
+    ],
+    resources = [
+        ":with_input_tests_config",
+        "//src/intl:icudtl",
+    ],
+    subpackages = ["//src/sys/stash:pkg"],
+    test_components = [":earcons_with_input_integration_test_component"],
+)
+
+fx_test(
+    name = "earcons_with_input_integration_test_test",
+    package = ":earcons_with_input_integration_test_pkg",
+)
+
+rustc_test(
+    name = "bluetooth_earcons_integration_test",
+    srcs = ["src/bluetooth_earcons_tests.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/bluetooth_earcons_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bluetooth_test_bin_packaged_bin",
+    testonly = True,
+    binary = ":bluetooth_earcons_integration_test",
+    binary_name = "bluetooth_earcons_integration_test",
+)
+
+fx_component_manifest(
+    name = "bluetooth_earcons_integration_test_manifest",
+    testonly = True,
+    component_name = "bluetooth_earcons_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/bluetooth_earcons_integration_test.cml",
+)
+
+fx_test_component(
+    name = "bluetooth_earcons_integration_test_component",
+    compiled_manifest = ":bluetooth_earcons_integration_test_manifest",
+    deps = [":bluetooth_test_bin_packaged_bin"],
+)
+
+resource(
+    name = "bluetooth_tests_config",
+    srcs = [
+        "testdata/agent_configuration.json",
+        "testdata/bluetooth-connected.wav",
+        "testdata/bluetooth-disconnected.wav",
+        "testdata/interface_configuration.json",
+        "testdata/volume-changed.wav",
+        "testdata/volume-max.wav",
+    ],
+    outputs = ["bluetooth_earcons_integration_test_pkg/{{source_file_part}}"],
+)
+
+fx_package(
+    name = "bluetooth_earcons_integration_test_pkg",
+    package_name = "bluetooth_earcons_integration_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_v2",
+    ],
+    resources = [
+        ":bluetooth_tests_config",
+        "//src/intl:icudtl",
+    ],
+    subpackages = ["//src/sys/stash:pkg"],
+    test_components = [":bluetooth_earcons_integration_test_component"],
+)
+
+fx_test(
+    name = "bluetooth_earcons_integration_test_test",
+    package = ":bluetooth_earcons_integration_test_pkg",
+)

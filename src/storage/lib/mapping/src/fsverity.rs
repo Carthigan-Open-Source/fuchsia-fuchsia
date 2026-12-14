@@ -214,7 +214,7 @@ mod tests {
         RawMappingCommand, process_mapping_command,
     };
     use fuchsia_sync::Mutex;
-    use fxfs_crypto::{FxfsCipher, UnwrappedKey};
+    use fxfs_crypto::{FxfsCipher, derive_xts_key};
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering};
     use storage_ptr_slice::MutPtrByteSlice;
@@ -313,8 +313,8 @@ mod tests {
             serialize_fsverity_metadata(&plaintext[..stored_size as usize], stored_size, &salt);
         assert_eq!(merkle_attr.len(), (2 * BLOCK_SIZE) as usize);
 
-        let key_bytes = [0x42u8; ENCRYPTION_KEY_SIZE];
-        let cipher = FxfsCipher::new(&UnwrappedKey::new(key_bytes.to_vec()));
+        let key_bytes = derive_xts_key(&[0x42u8; 32]).unwrap();
+        let cipher = FxfsCipher::from(&key_bytes);
         let mut device_data = vec![0u8; (4 * BLOCK_SIZE) as usize];
         device_data[0..4096].copy_from_slice(&plaintext[0..4096]);
         cipher
@@ -368,7 +368,7 @@ mod tests {
             stored_size,
             &extents,
             &metadata_extents,
-            Some(&key_bytes),
+            Some(key_bytes.as_bytes()),
         )
         .unwrap();
 
@@ -402,7 +402,7 @@ mod tests {
             stored_size,
             &extents,
             &metadata_extents,
-            Some(&key_bytes),
+            Some(key_bytes.as_bytes()),
         )
         .unwrap();
         assert!(
@@ -735,8 +735,8 @@ mod tests {
         );
         assert_eq!(merkle_attr.len(), (4 * BLOCK_SIZE) as usize);
 
-        let key_bytes = [0x99u8; ENCRYPTION_KEY_SIZE];
-        let cipher = FxfsCipher::new(&UnwrappedKey::new(key_bytes.to_vec()));
+        let key_bytes = derive_xts_key(&[0x99u8; 32]).unwrap();
+        let cipher = FxfsCipher::from(&key_bytes);
         let mut device_data = vec![0u8; aligned_size as usize + merkle_attr.len()];
         device_data[..aligned_size as usize].copy_from_slice(&plaintext);
 
@@ -780,7 +780,7 @@ mod tests {
             stored_size,
             &data_extents,
             &meta_extents,
-            Some(&key_bytes),
+            Some(key_bytes.as_bytes()),
         )
         .unwrap();
 

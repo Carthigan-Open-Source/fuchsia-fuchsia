@@ -135,18 +135,19 @@ impl RetainedIndex {
     }
 }
 
-/// Constructs a new [`RetainedIndex`] from the given blobfs client and set of package meta.far
-/// hashes, populating blob hashes for any packages with a meta.far present in blobfs.
-/// Packages whose meta.far or any transitive subpackage meta.far is unreadable in blobfs are
-/// recorded as [`RequiredBlobs::Partial`].
+/// Constructs a new [`RetainedIndex`] from the given `root_dir_factory` and set of package
+/// meta.far hashes, populating blob hashes for any packages whose meta.far is readable.
+/// Packages whose meta.far or any transitive subpackage meta.far is unreadable are recorded as
+/// [`RequiredBlobs::Partial`].
 pub async fn populate_retained_index(
-    blobfs: &blobfs::Client,
+    root_dir_factory: &crate::RootDirFactory,
     meta_hashes: HashSet<Hash>,
 ) -> RetainedIndex {
     let mut packages = HashMap::with_capacity(meta_hashes.len());
     let memoized_packages = async_lock::RwLock::new(HashMap::new());
     for meta_hash in meta_hashes {
-        let found = find_required_blobs_best_effort(blobfs, &meta_hash, &memoized_packages).await;
+        let found =
+            find_required_blobs_best_effort(root_dir_factory, &meta_hash, &memoized_packages).await;
         packages.insert(meta_hash, found);
     }
     RetainedIndex { packages }
@@ -561,7 +562,11 @@ mod tests {
     async fn populate_retained_index_maps_missing_packages_to_empty_partial_blobs() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
 
-        let index = populate_retained_index(&blobfs, [hash(0), hash(1), hash(2)].into()).await;
+        let index = populate_retained_index(
+            &crate::root_dir::new_test(blobfs).0,
+            [hash(0), hash(1), hash(2)].into(),
+        )
+        .await;
 
         assert_eq!(
             index,
@@ -592,7 +597,11 @@ mod tests {
             [],
         );
 
-        let index = populate_retained_index(&blobfs, [hash(0), hash(10)].into()).await;
+        let index = populate_retained_index(
+            &crate::root_dir::new_test(blobfs).0,
+            [hash(0), hash(10)].into(),
+        )
+        .await;
 
         assert_eq!(
             index,
@@ -624,7 +633,11 @@ mod tests {
             [],
         );
 
-        let index = populate_retained_index(&blobfs, [hash(0), hash(10)].into()).await;
+        let index = populate_retained_index(
+            &crate::root_dir::new_test(blobfs).0,
+            [hash(0), hash(10)].into(),
+        )
+        .await;
 
         assert_eq!(
             index,
@@ -645,7 +658,8 @@ mod tests {
 
         add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", vec![hash(1), hash(1)], []);
 
-        let index = populate_retained_index(&blobfs, [hash(0)].into()).await;
+        let index =
+            populate_retained_index(&crate::root_dir::new_test(blobfs).0, [hash(0)].into()).await;
 
         assert_eq!(
             index,
@@ -662,7 +676,8 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [], [hash(1)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(2)], []);
 
-        let index = populate_retained_index(&blobfs, [hash(0)].into()).await;
+        let index =
+            populate_retained_index(&crate::root_dir::new_test(blobfs).0, [hash(0)].into()).await;
 
         assert_eq!(
             index,
@@ -680,7 +695,8 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(3)], []);
 
-        let index = populate_retained_index(&blobfs, [hash(0)].into()).await;
+        let index =
+            populate_retained_index(&crate::root_dir::new_test(blobfs).0, [hash(0)].into()).await;
 
         assert_eq!(
             index,
@@ -697,7 +713,8 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [], [hash(1), hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(3)], []);
 
-        let index = populate_retained_index(&blobfs, [hash(0)].into()).await;
+        let index =
+            populate_retained_index(&crate::root_dir::new_test(blobfs).0, [hash(0)].into()).await;
 
         assert_eq!(
             index,
@@ -716,7 +733,11 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [], [hash(3)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(3), "pkg-3", [], []);
 
-        let index = populate_retained_index(&blobfs, [hash(0), hash(1)].into()).await;
+        let index = populate_retained_index(
+            &crate::root_dir::new_test(blobfs).0,
+            [hash(0), hash(1)].into(),
+        )
+        .await;
 
         assert_eq!(
             index,
@@ -738,7 +759,11 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [], [hash(3)]);
 
-        let index = populate_retained_index(&blobfs, [hash(0), hash(1)].into()).await;
+        let index = populate_retained_index(
+            &crate::root_dir::new_test(blobfs).0,
+            [hash(0), hash(1)].into(),
+        )
+        .await;
 
         assert_eq!(
             index,

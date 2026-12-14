@@ -50,6 +50,7 @@ executable("pwmctl") {
     "//sdk/lib/component/incoming/cpp",
     "//src/devices/lib/amlogic",
   ]
+  public = []
 }
 
 cc_test_executable("pwmctl-test-bin") {
@@ -67,6 +68,7 @@ cc_test_executable("pwmctl-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("pwmctl-test") {

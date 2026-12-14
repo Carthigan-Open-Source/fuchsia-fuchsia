@@ -42,7 +42,7 @@ using zx_result_t = int32_t;
 // - `const MAX_CPUS` in zx_common.fidl corresponds to `ZX_CPU_SET_MAX_CPUS` in
 //   <zircon/types.h>.
 #ifdef ZX_MAX_CPUS
-#error "ZX_MAX_CPUS is now defined in <zircon/*.h>; remove this shim."
+#error "ZX_MAX_CPUS is now defined in <zircon/types.h>; remove this shim."
 #endif
 constexpr uint64_t ZX_MAX_CPUS = ZX_CPU_SET_MAX_CPUS;
 

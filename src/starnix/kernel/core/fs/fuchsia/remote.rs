@@ -13,7 +13,6 @@ use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use crate::vfs::buffers::{InputBuffer, OutputBuffer, with_iovec_segments};
 use crate::vfs::file_server::serve_file_tagged;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, new_pipe_file};
 use crate::vfs::socket::{Socket, SocketFile, SocketHandle, ZxioBackedSocket};
@@ -21,16 +20,18 @@ use crate::vfs::{
     Anon, AppendLockWriteGuard, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType,
     DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
     FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
-    FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, RenameContext,
-    SeekTarget, StatxFlags, SymlinkTarget, XattrOp, XattrStorage, default_seek,
-    fileops_impl_directory, fileops_impl_nonseekable, fileops_impl_noop_sync,
-    fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink, fs_node_impl_xattr_delegate,
+    FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, PosixAcl, PosixAclKind,
+    PosixAclSetOp, RenameContext, SeekTarget, StatxFlags, SymlinkTarget, TimestampPolicy, XattrOp,
+    XattrStorage, default_seek, fileops_impl_directory, fileops_impl_nonseekable,
+    fileops_impl_noop_sync, fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink,
+    fs_node_impl_xattr_delegate,
 };
 use bstr::ByteSlice;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_unknown as funknown;
+use fs_args::MountParams;
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::SYNC_IOC_MAGIC;
 use smallvec::{SmallVec, smallvec};
@@ -38,7 +39,7 @@ use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
-    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, WriteProofToken,
+    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
@@ -54,7 +55,7 @@ use starnix_uapi::{
     mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
@@ -179,6 +180,9 @@ pub struct RemoteFs<I> {
     /// Whether this mount is exclusive or immutable, allowing negative dentry caching.
     cache_negative_dentries: bool,
 
+    /// Whether the underlying remote filesystem supports POSIX.1e ACLs (only Fxfs as of 2026-12-14).
+    supports_posix_acl: bool,
+
     name: &'static str,
 
     _ns_lease: Option<NsMountLease>,
@@ -272,6 +276,10 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
         self.cache_negative_dentries
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        self.supports_posix_acl
+    }
+
     fn rename(
         &self,
         _fs: &FileSystem,
@@ -287,8 +295,8 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
         self.root_io.sync().map_err(map_sync_error)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        true
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::FilesystemManaged
     }
 
     fn reconfigure(
@@ -333,7 +341,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        (Box::new(RemoteNode::new(io, dirty)), id)
+        (Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id)
     }
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
@@ -357,7 +365,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        (Box::new(RemoteNode::new(io, dirty)), id)
+        (Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time)), id)
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
@@ -366,9 +374,9 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
         let attrs = get_attributes(&info.attributes);
         let id = attrs.immutable_attributes.id.unwrap_or(fio::INO_UNKNOWN);
         let ops: Box<dyn FsNodeOps> = if is_special_node {
-            Box::new(RemoteSpecialNode::new(io, dirty))
+            Box::new(RemoteSpecialNode::new(io, dirty, attrs.immutable_attributes.change_time))
         } else {
-            Box::new(RemoteNode::new(io, dirty))
+            Box::new(RemoteNode::new(io, dirty, attrs.immutable_attributes.change_time))
         };
         update_info_from_fidl(
             self.node_info,
@@ -388,7 +396,13 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
             &attrs.mutable_attributes,
             &attrs.immutable_attributes,
         );
-        (Box::new(RemoteSymlink::new(BaseNode::new(io, dirty), target)), id)
+        (
+            Box::new(RemoteSymlink::new(
+                BaseNode::new(io, dirty, attrs.immutable_attributes.change_time),
+                target,
+            )),
+            id,
+        )
     }
 }
 
@@ -463,7 +477,13 @@ impl<'a> LookupFactory<'a> {
             Ok(child)
         })?;
 
-        node.update_info(|info| update_info_from_fidl(info, mutable, immutable));
+        node.update_info(|info| {
+            let prev_ctime = info.time_status_change;
+            update_info_from_fidl(info, mutable, immutable);
+            if let Ok(base) = <&BaseNode<I>>::try_from(&**node) {
+                base.clamp_ctime(info, immutable.change_time.is_some(), prev_ctime);
+            }
+        });
 
         Ok(node)
     }
@@ -474,13 +494,13 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
 
     fn create_node(self, io: I, info: fio::NodeInfo) -> Self::Result {
         self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteNode::new(io, false))
+            Box::new(RemoteNode::new(io, false, None))
         })
     }
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
         self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteNode::new(io, false))
+            Box::new(RemoteNode::new(io, false, None))
         })
     }
 
@@ -488,9 +508,9 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
         let is_special_node = is_special(&info);
         self.get_node(io, get_attributes(&info.attributes), |io| {
             if is_special_node {
-                Box::new(RemoteSpecialNode::new(io, false))
+                Box::new(RemoteSpecialNode::new(io, false, None))
             } else {
-                Box::new(RemoteNode::new(io, false))
+                Box::new(RemoteNode::new(io, false, None))
             }
         })
     }
@@ -501,7 +521,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
             return error!(EIO);
         }
         let node = self.get_node(io, get_attributes(&info.attributes), |io| {
-            Box::new(RemoteSymlink::new(BaseNode::new(io, false), target.take().unwrap()))
+            Box::new(RemoteSymlink::new(BaseNode::new(io, false, None), target.take().unwrap()))
         })?;
         // Encrypted symlinks that use fscrypt can be read as encrypted links when no key is
         // available.  When no key is available, directories will not cache their entries.  When,
@@ -542,10 +562,10 @@ impl<I: SyncIo> RemoteFs<I> {
             .query_filesystem()
             .ok()
             .and_then(|i| fidl_fuchsia_fs::VfsType::from_primitive(i.fs_type));
-        let (use_remote_ids, supports_casefold) = match vfs_type {
-            Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true),
-            Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false),
-            _ => (false, false),
+        let (use_remote_ids, supports_casefold, supports_posix_acl) = match vfs_type {
+            Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true, true),
+            Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false, false),
+            _ => (false, false, false),
         };
         if casefold && !supports_casefold {
             return error!(EINVAL);
@@ -587,6 +607,7 @@ impl<I: SyncIo> RemoteFs<I> {
                 root_rights,
                 casefold,
                 cache_negative_dentries: false,
+                supports_posix_acl,
                 name,
                 _ns_lease: None,
             },
@@ -670,11 +691,45 @@ struct BaseNode<I> {
     /// The number of active dirty operations on this node and whether the node info is in sync.
     /// See the `will_dirty` function for semantics.
     info_state: InfoState,
+
+    /// Monotonic nanosecond floor for `info.time_status_change` seeded from creation
+    /// `immutable.change_time` (when available) and updated by attribute mutations, POSIX ACL
+    /// mutations, and `attr_get` / lookup refreshes carrying `immutable.change_time`, so lagging
+    /// unlocked refreshes or backward backing clock steps cannot regress `ctime`. Initialized to
+    /// `i64::MIN` when no creation `change_time` is provided so existing on-disk timestamps are
+    /// never altered before the first refresh or mutation occurs.
+    ctime_floor: LockGuarded<AtomicI64, FsNodeInfo>,
 }
 
 impl<I> BaseNode<I> {
-    fn new(io: I, dirty: bool) -> Self {
-        Self { io, info_state: InfoState::new(dirty) }
+    fn new(io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
+        let initial_floor =
+            initial_change_time.map_or(i64::MIN, |ct| i64::try_from(ct).unwrap_or(i64::MAX));
+        Self {
+            io,
+            info_state: InfoState::new(dirty),
+            ctime_floor: LockGuarded::new(AtomicI64::new(initial_floor)),
+        }
+    }
+
+    fn clamp_ctime(
+        &self,
+        info: &mut LockDepWriteGuard<'_, FsNodeInfo>,
+        has_change_time: bool,
+        prev_ctime: UtcInstant,
+    ) {
+        let nanos = info.time_status_change.into_nanos();
+        let prev_floor = if has_change_time {
+            self.ctime_floor.write(info).fetch_max(nanos, Ordering::AcqRel)
+        } else {
+            self.ctime_floor.load(Ordering::Acquire)
+        };
+        if prev_floor != i64::MIN {
+            let floor = prev_floor.max(prev_ctime.into_nanos());
+            if nanos < floor {
+                info.time_status_change = UtcInstant::from_nanos(floor);
+            }
+        }
     }
 }
 
@@ -698,7 +753,9 @@ impl<I: SyncIo> BaseNode<I> {
                     self.io.attr_get(query).map_err(map_sync_io_client_error)?;
                 let mut info = info.write();
                 info.pending_time_access_update = false;
+                let prev_ctime = info.time_status_change;
                 update_info_from_fidl(&mut info, &mutable, &immutable);
+                self.clamp_ctime(&mut info, immutable.change_time.is_some(), prev_ctime);
                 Ok(LockDepWriteGuard::downgrade(info))
             },
             |info| Ok(info.read()),
@@ -737,6 +794,74 @@ impl<I: SyncIo> BaseNode<I> {
             res.map_err(|status| from_status_like_fdio!(status))
         })
     }
+
+    fn update_attributes_with_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        let supports_posix_acl = node.fs().supports_posix_acl();
+        let res = if has.contains(FsNodeAttrFlags::MODE) && supports_posix_acl {
+            node.xattr_sync_posix_acl_on_chmod(current_task, info.mode, info_write_proof, || {
+                self.update_attributes(info, has)
+            })
+        } else {
+            self.update_attributes(info, has)
+        };
+        if res.is_ok() {
+            self.ctime_floor
+                .write(&info_write_proof)
+                .fetch_max(info.time_status_change.into_nanos(), Ordering::Release);
+        }
+        res
+    }
+
+    fn set_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        node.xattr_set_posix_acl(
+            current_task,
+            kind,
+            op,
+            |new_info, _mode_changed, info_write_proof| {
+                let min_prev_ctime = new_info
+                    .time_status_change
+                    .into_nanos()
+                    .max(self.ctime_floor.load(Ordering::Acquire));
+                // TODO(https://fxbug.dev/595543696): Fxfs's `set_extended_attribute` and
+                // `remove_extended_attribute` do not advance `change_time` on their own, so persist
+                // `MODE` even when `!_mode_changed` while `node.info.write()` is held. Remove this
+                // extra `attr_set(MODE)` IPC on mode-preserving updates once Fxfs updates
+                // `change_time` natively on xattr mutations.
+                self.update_attributes(new_info, FsNodeAttrFlags::MODE)?;
+                // Refresh `change_time` from the backing filesystem while `node.info.write()` is
+                // still held and record a monotonic floor so stacked filesystems (`OverlayFs`) and
+                // concurrent `fetch_and_refresh_info` calls cannot observe a stale, regressed, or
+                // ABA `ctime`.
+                if let Ok((_, immutable)) = self.io.attr_get(fio::NodeAttributesQuery::CHANGE_TIME)
+                    && let Some(ct) = immutable.change_time
+                {
+                    new_info.time_status_change =
+                        UtcInstant::from_nanos(ct.try_into().unwrap_or(i64::MAX));
+                }
+                if new_info.time_status_change.into_nanos() <= min_prev_ctime {
+                    new_info.time_status_change =
+                        UtcInstant::from_nanos(min_prev_ctime.saturating_add(1));
+                }
+                self.ctime_floor
+                    .write(&info_write_proof)
+                    .fetch_max(new_info.time_status_change.into_nanos(), Ordering::Release);
+                Ok(())
+            },
+        )
+    }
 }
 
 impl<'a, I: SyncIo> TryFrom<&'a FsNode> for &'a BaseNode<I> {
@@ -762,8 +887,11 @@ struct RemoteNode<I> {
 }
 
 impl<I> RemoteNode<I> {
-    fn new(io: I, dirty: bool) -> Self {
-        Self { node: BaseNode::new(io, dirty), memory: RemoteMemoryCache::default() }
+    fn new(io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
+        Self {
+            node: BaseNode::new(io, dirty, initial_change_time),
+            memory: RemoteMemoryCache::default(),
+        }
     }
 }
 
@@ -1127,8 +1255,8 @@ impl FileSystemOps for RemoteNullFs {
         RemoteNode::<RemoteIo>::rename(current_task, context, old_name, new_name)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        true
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::FilesystemManaged
     }
 }
 
@@ -1198,7 +1326,8 @@ fn new_remote_fs_node_file(
         }
         _ => None,
     };
-    let node = fs.create_node_and_allocate_node_id(RemoteNode::new(io, false), info);
+    let node = fs
+        .create_node_and_allocate_node_id(RemoteNode::new(io, false, immutable.change_time), info);
     if let Some(data) = selinux_context {
         security::fs_node_notify_security_context(current_task, &node, FsStr::new(&data));
     }
@@ -1599,15 +1728,15 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
 
     fn update_attributes(
         &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
+        node: &FsNode,
+        current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
-        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of regular remote nodes (files, directory) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
-        self.node.update_attributes(info, has)
+        self.node.update_attributes_with_posix_acl(node, current_task, info, has, info_write_proof)
     }
 
     fn unlink(
@@ -1660,7 +1789,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         };
         Ok(fs.create_node(
             node_id,
-            RemoteSymlink::new(BaseNode::new(io, true), target.as_bytes()),
+            RemoteSymlink::new(BaseNode::new(io, true, None), target.as_bytes()),
             FsNodeInfo {
                 size: target.len(),
                 ..FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner)
@@ -1806,6 +1935,25 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         .try_into()
         .map_err(|_| errno!(EINVAL))
     }
+
+    fn get_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        node.xattr_get_posix_acl(current_task, kind)
+    }
+
+    fn set_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        self.node.set_posix_acl(node, current_task, kind, op)
+    }
 }
 
 struct RemoteSpecialNode<I> {
@@ -1813,12 +1961,12 @@ struct RemoteSpecialNode<I> {
 }
 
 impl<I: SyncIo> RemoteSpecialNode<I> {
-    fn new(mut io: I, dirty: bool) -> Self {
+    fn new(mut io: I, dirty: bool, initial_change_time: Option<u64>) -> Self {
         // Special nodes (devices, FIFOs, sockets) are opened as `PROTOCOL_FILE` for metadata and
         // xattr operations only and never perform remote file I/O, so release any `zx::Stream`
         // returned in `FileInfo.stream`.
         io.discard_stream();
-        Self { node: BaseNode::new(io, dirty) }
+        Self { node: BaseNode::new(io, dirty, initial_change_time) }
     }
 }
 
@@ -1848,15 +1996,34 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
 
     fn update_attributes(
         &self,
-        _node: &FsNode,
-        _current_task: &CurrentTask,
+        node: &FsNode,
+        current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
-        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of special remote nodes (sockets, devices, etc.) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
-        self.node.update_attributes(info, has)
+        self.node.update_attributes_with_posix_acl(node, current_task, info, has, info_write_proof)
+    }
+
+    fn get_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        node.xattr_get_posix_acl(current_task, kind)
+    }
+
+    fn set_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        self.node.set_posix_acl(node, current_task, kind, op)
     }
 }
 
@@ -4562,7 +4729,7 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, false);
+            let node = BaseNode::new(io, false, None);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             // 1. Initial fetch. Should return cached info immediately.
@@ -4688,7 +4855,7 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, true);
+            let node = BaseNode::new(io, true, None);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             std::thread::scope(|s| {
@@ -4754,8 +4921,8 @@ mod test {
         let (client, mut stream) = create_request_stream::<fio::DirectoryMarker>();
         let get_attrs_count = Arc::new(AtomicU32::new(0));
         let get_attrs_count_clone = get_attrs_count.clone();
-        let update_attrs_count = Arc::new(AtomicU32::new(0));
-        let update_attrs_count_clone = update_attrs_count.clone();
+        let update_attrs_payloads = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+        let update_attrs_payloads_clone = update_attrs_payloads.clone();
         const DIR_MODE: FileMode = mode!(IFDIR, 0o755);
 
         let server_task = fasync::Task::spawn(async move {
@@ -4765,7 +4932,7 @@ mod test {
                     fio::DirectoryRequest::Open { path, object, flags, .. } => {
                         assert_eq!(path, ".", "Unexpected open() for non-self");
                         let get_attrs_count = get_attrs_count_clone.clone();
-                        let update_attrs_count = update_attrs_count_clone.clone();
+                        let update_attrs_payloads = update_attrs_payloads_clone.clone();
                         sub_tasks.push(fasync::Task::spawn(async move {
                             let (mut stream, control_handle) =
                                 ServerEnd::<fio::DirectoryMarker>::new(object)
@@ -4820,10 +4987,10 @@ mod test {
                                             .unwrap();
                                     }
                                     fio::DirectoryRequest::UpdateAttributes {
-                                        payload: _,
+                                        payload,
                                         responder,
                                     } => {
-                                        update_attrs_count.fetch_add(1, Ordering::SeqCst);
+                                        update_attrs_payloads.lock().push(payload);
                                         responder.send(Ok(())).unwrap();
                                     }
                                     fio::DirectoryRequest::Close { responder } => {
@@ -4877,7 +5044,11 @@ mod test {
                     Ok(())
                 })
                 .expect("update_attributes failed");
-            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            {
+                let payloads = update_attrs_payloads.lock();
+                assert_eq!(payloads.len(), 1);
+                assert!(payloads[0].modification_time.is_some());
+            }
 
             // 3a. `AT_STATX_DONT_SYNC` returns cached info without refreshing while dirty.
             {
@@ -4904,28 +5075,52 @@ mod test {
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
-            // 5. Updates with no mutable remote attributes skip `UpdateAttributes` and keep cache
-            // clean.
-            root.entry.node.update_info(|info| {
-                root.entry
-                    .node
-                    .ops()
-                    .update_attributes(
-                        &root.entry.node,
-                        current_task,
-                        info,
-                        FsNodeAttrFlags::SIZE,
-                        WriteProofToken::from(&*info),
-                    )
-                    .expect("empty update_attributes failed");
-            });
-            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            // 5. `TIME_CHANGE`-only `chown(None, None)` skips `UpdateAttributes`, bumps cached
+            // `time_status_change` by `+1ns` for monotonicity, and keeps the attribute cache clean.
+            root.entry.node.chown(current_task, &root.mount, None, None).expect("chown failed");
+            assert_eq!(update_attrs_payloads.lock().len(), 1);
             {
                 let info =
                     root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
-                assert_eq!(info.time_status_change, ctime_after_first_refresh);
+                assert_eq!(
+                    info.time_status_change,
+                    UtcInstant::from_nanos(ctime_after_first_refresh.into_nanos() + 1)
+                );
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
+
+            // 6. Same-UID/GID `chown` still issues `UpdateAttributes` and invalidates the cache.
+            root.entry
+                .node
+                .chown(current_task, &root.mount, Some(0), Some(0))
+                .expect("same-owner chown failed");
+            assert_eq!(
+                update_attrs_payloads.lock().as_slice()[1..],
+                [fio::MutableNodeAttributes { uid: Some(0), gid: Some(0), ..Default::default() }]
+            );
+            let ctime_after_chown = {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert!(info.time_status_change > ctime_after_first_refresh);
+                info.time_status_change
+            };
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
+
+            // 7. Same-mode `chmod` still issues `UpdateAttributes` and invalidates the cache.
+            root.entry
+                .node
+                .chmod(current_task, &root.mount, DIR_MODE)
+                .expect("same-mode chmod failed");
+            assert_eq!(
+                update_attrs_payloads.lock().as_slice()[2..],
+                [fio::MutableNodeAttributes { mode: Some(DIR_MODE.bits()), ..Default::default() }]
+            );
+            {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert!(info.time_status_change > ctime_after_chown);
+            }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
         })
         .await;
 

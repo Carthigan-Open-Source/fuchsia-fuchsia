@@ -441,6 +441,8 @@ func (l lowerer) lowerConst(c zither.Const) (loweredConst, error) {
 		Comments: c.Comments,
 		Name:     l.constName(zither.UpperCaseWithUnderscores(&c)),
 	}
+	// Built-in FIDL root aliases (such as `byte` or `usize64`) carry
+	// unqualified names and fall back to their underlying primitive `c.Type`.
 	if c.Alias != "" {
 		if name, err := fidlgen.ReadName(c.Alias); err == nil {
 			lowered.AliasType = l.typeName(name)

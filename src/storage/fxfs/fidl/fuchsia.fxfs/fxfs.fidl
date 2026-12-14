@@ -39,10 +39,11 @@ type FscryptKeyIdentifier = struct {
 };
 
 type WrappedKey = flexible union {
-    /// Fxfs's default crypto (AES256GCM-SIV wrapped key using AES256XTS encryption)
+    /// Legacy Fxfs crypto (AES-256-GCM-SIV wrapped 32-byte key reused for both data and tweak
+    /// in single-key AES-256-XTS, or used directly for legacy FF1 / ChaCha20).
     ///   In: 16-byte wrapping_key_id + 48-byte wrapped key.
     ///   Out: 32-byte unwrapped key.
-    1: fxfs FxfsKey;
+    1: fxfs_single_key FxfsKey;
 
     /// Zxcrypt (For use with FVM/Minfs only)
     ///   In: 132-byte request blob.
@@ -68,6 +69,12 @@ type WrappedKey = flexible union {
     ///   In: 16-byte key_identifier.
     ///   Out: empty unwrapped_key (hardware key slot is registered via `key_token`).
     6: fscrypt_ino_lblk64_file FscryptKeyIdentifier;
+
+    /// Fxfs's default two-key AES-256-XTS crypto (AES-256-GCM-SIV wrapped 32-byte seed expanded
+    /// via HKDF-SHA512 by the Crypt service into two independent 32-byte AES-256 keys).
+    ///   In: 16-byte wrapping_key_id + 48-byte wrapped key.
+    ///   Out: 64-byte unwrapped key (32-byte data key || 32-byte tweak key).
+    7: fxfs FxfsKey;
 };
 
 @discoverable

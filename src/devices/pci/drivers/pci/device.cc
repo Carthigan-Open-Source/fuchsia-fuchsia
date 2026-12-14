@@ -262,10 +262,10 @@ zx_status_t Device::Publish() {
   });
 
   std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec;
-  // Devices described by the devicetree get their composite from the devicetree
-  // (pci-child-visitor), which already aggregates this fragment with the
-  // device's sideband resources. Publishing a composite here too would race the
-  // devicetree's composite for the same device, so we stop at the fragment.
+  // Devices described by the board configuration get their composite from the
+  // board driver, which already aggregates this fragment with the device's
+  // sideband resources. Publishing a composite here too would race the board
+  // driver's composite for the same device, so we stop at the fragment.
   if (!has_devicetree()) {
     auto pci_info = CompositeInfo{
         .vendor_id = vendor_id(),
@@ -379,7 +379,6 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
   bar.bar_id = bar_id;
   bar.is_mmio = !reg.is_io_space();
   bar.is_64bit = bar.is_mmio && (reg.mmio().type() == config::MmioBaseAddressReg::kType64Bit);
-  bar.is_prefetchable = bar.is_mmio && reg.mmio().is_prefetchable();
 
   // Check the read-only configuration of the BAR. If it's invalid then don't add it to our BAR
   // list.
@@ -393,7 +392,7 @@ zx::result<> Device::ProbeBar(uint8_t bar_id) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
 
-  // Disable MMIO & PIO access while we perform the probe. We don't want the
+  // Disable MMIO & I/O access while we perform the probe. We don't want the
   // addresses written during probing to conflict with anything else on the
   // bus. Note: No drivers should have access to this device's registers
   // during the probe process as the device should not have been published
@@ -479,43 +478,33 @@ void Device::ProbeBars() {
 zx::result<std::unique_ptr<PciAllocation>> Device::AllocateFromUpstream(
     const Bar& bar, std::optional<zx_paddr_t> base) {
   ZX_DEBUG_ASSERT(bar.size > 0);
-  zx_paddr_t start = base.value_or(0);
 
-  // On all platforms if a BAR is not marked in its register as MMIO then it
-  // goes through the Root Host IO/PIO allocator, regardless of whether the
-  // platform's IO is actually MMIO backed.
+  // I/O BARs always go through the I/O space allocator, regardless of whether
+  // the platform backs I/O space with MMIO.
   if (!bar.is_mmio) {
-    return upstream_->pio_regions().Allocate(base, bar.size);
+    return upstream_->io_regions().Allocate(base, bar.size);
   }
 
-  // If a BAR is prefetchable and we're attached to a bridge then the highly preferred
-  // allocation option is to use the PF-MMIO window. Otherwise, when
-  // attached to a root we can use either MMIO allocator.
-  if (upstream_->type() == pci::UpstreamNode::Type::BRIDGE && bar.is_prefetchable) {
-    if (auto result = upstream_->pf_mmio_regions().Allocate(base, bar.size); result.is_ok()) {
-      return result;
-    }
-    // Fall back to allocating from non-prefetchable window; this is valid but unoptimal.
-    return upstream_->mmio_regions().Allocate(base, bar.size);
+  // PCIe Base Spec r7.0, Section 7.5.1.2.1: 32-bit memory BARs can only hold
+  // addresses below 4 GiB, so allocate exclusively from mmio32.
+  if (!bar.is_64bit) {
+    return upstream_->mmio32_regions().Allocate(base, bar.size);
   }
 
-  // If the allocation fits within the low MMIO window then attempt to allocate
-  // it there. Ensure it can't cross the low to high boundary between 4GB and
-  // beyond. Any prefetchable BARs at this point are downstream of a root so it
-  // doesn't matter which allocator we use for prefetchability specifically.
-  // It's worth noting that if a BAR did not have an existing allocation then
-  // its start address will be 0, so we'll always try to allocate from the low
-  // MMIO allocator first in that case.
+  // PCIe Base Spec r7.0, Section 7.5.1.2.1. Prefer mmio64 for 64-bit memory
+  // BARs regardless of Undefined bit 3 to save mmio32 space. Fall back to
+  // mmio32 if mmio64 is absent or full and the range fits below 4 GiB.
+  if (auto result = upstream_->mmio64_regions().Allocate(base, bar.size); result.is_ok()) {
+    return result;
+  }
+
   zx_paddr_t end_offset = 0;
-  if (!add_overflow(start, bar.size - 1, &end_offset) &&
-      end_offset <= std::numeric_limits<uint32_t>::max()) {
-    if (auto result = upstream_->mmio_regions().Allocate(base, bar.size); result.is_ok()) {
-      return result.take_value();
-    }
+  if (!base || (!add_overflow(*base, bar.size - 1, &end_offset) &&
+                end_offset <= std::numeric_limits<uint32_t>::max())) {
+    return upstream_->mmio32_regions().Allocate(base, bar.size);
   }
 
-  // Otherwise, try to use the high MMIO allocator.
-  return upstream_->pf_mmio_regions().Allocate(base, bar.size);
+  return zx::error(ZX_ERR_NOT_FOUND);
 }
 
 // Higher level method to allocate address space a previously probed BAR id
@@ -605,11 +594,11 @@ zx::result<> Device::AllocateBars() {
   // Preserve any decode bits already enabled on a bridge for its downstream
   // I/O or memory windows before we manipulate the command register for BARs.
   bool enable_mmio = false;
-  bool enable_pio = false;
+  bool enable_io = false;
   if (is_bridge()) {
     auto cmd = config::Command.ReadFrom(cfg_.get());
     enable_mmio = cmd.memory_space();
-    enable_pio = cmd.io_space();
+    enable_io = cmd.io_space();
   }
 
   AllocatePreassignedBarsLocked();
@@ -649,16 +638,16 @@ zx::result<> Device::AllocateBars() {
       if (bar->is_mmio) {
         enable_mmio = true;
       } else {
-        enable_pio = true;
+        enable_io = true;
       }
     }
   }
-  if (enable_mmio || enable_pio) {
+  if (enable_mmio || enable_io) {
     auto cmd = config::Command.ReadFrom(cfg_.get());
     if (enable_mmio) {
       cmd.set_memory_space(true);
     }
-    if (enable_pio) {
+    if (enable_io) {
       cmd.set_io_space(true);
     }
     cmd.WriteTo(cfg_.get());

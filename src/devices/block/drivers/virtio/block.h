@@ -164,7 +164,8 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
 
   void CompleteTxn(block_txn_t*, zx_status_t status);
 
-  // Frees the descriptor chain starting at `index` and returns whether the full chain was valid.
+  // Frees the descriptor chain starting at `index` using host metadata and returns whether `index`
+  // was an allocated chain head.
   bool FreeDescChainLocked(uint16_t index) __TA_REQUIRES(ring_lock_);
 
   // The main virtio ring.

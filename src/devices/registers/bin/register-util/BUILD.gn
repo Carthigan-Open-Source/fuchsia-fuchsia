@@ -58,6 +58,7 @@ cc_test_executable("bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 renamed_binary("bin_packaged") {
@@ -95,4 +96,5 @@ executable("register-util") {
     "//sdk/lib/fdio",
     "//zircon/system/ulib/pretty",
   ]
+  public = []
 }

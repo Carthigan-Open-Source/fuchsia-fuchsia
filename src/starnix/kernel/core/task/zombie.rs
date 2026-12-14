@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::signals::syscalls::WaitingOptions;
-use crate::signals::{SignalDetail, SignalInfo};
+use crate::signals::{SignalDetail, SignalInfo, WaitingOptions};
 use crate::task::{
     ExitStatus, Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, ThreadGroupStateRef,
 };

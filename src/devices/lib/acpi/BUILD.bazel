@@ -7,12 +7,26 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
+    name = "util",
+    hdrs = ["util.h"],
+    visibility = [
+        "//src/devices:__subpackages__",
+        "//src/graphics:__subpackages__",
+        "//src/media:__subpackages__",
+    ],
+    deps = [
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "acpi",
     srcs = ["client.cc"],
     hdrs = [
         "client.h",
         "object.h",
-        "util.h",
     ],
     implementation_deps = [
         "//src/devices/lib/driver",
@@ -26,6 +40,7 @@ fx_cc_library(
         "//src/media:__subpackages__",
     ],
     deps = [
+        ":util",
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//src/lib/ddk",
         "//src/zircon/lib/zircon:headers",

@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import TextIO
 
 from build.auth import gcloud, loas
+from build.scripts import luci
 
 
 @enum.unique
@@ -54,11 +55,6 @@ def _msg(text: str, file: TextIO | None = None) -> None:
 def _is_executable(path: pathlib.Path) -> bool:
     """Checks if a path exists and is executable."""
     return path.exists() and os.access(path, os.X_OK)
-
-
-def _is_infra_env(env: Mapping[str, str]) -> bool:
-    """Checks if the environment is a bot/infrastructure environment."""
-    return "BUILDBUCKET_ID" in env or "SWARMING_TASK_ID" in env
 
 
 def _has_gcloud_or_adc(env: Mapping[str, str]) -> bool:
@@ -105,11 +101,11 @@ def select_auth_method(
             _msg(text)
 
     # 1. Infrastructure environment
-    if _is_infra_env(env):
+    if luci.is_infra_env(env):
         vmsg(
-            f"Detected infrastructure/bot environment (BUILDBUCKET_ID="
-            f"{env.get('BUILDBUCKET_ID', '')}, SWARMING_TASK_ID="
-            f"{env.get('SWARMING_TASK_ID', '')}). Selecting machine credentials."
+            "Detected infrastructure/bot environment "
+            f"({luci.display_info(env)}). "
+            "Selecting machine credentials."
         )
         return AuthType.MACHINE
 

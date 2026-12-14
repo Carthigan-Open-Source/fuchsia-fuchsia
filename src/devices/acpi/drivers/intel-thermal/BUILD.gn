@@ -59,7 +59,9 @@ fuchsia_cc_driver("driver") {
   ]
   output_name = "intel-thermal"
   deps = [
+    "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
     "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/lib/acpi",
     "//src/devices/lib/driver",
@@ -70,6 +72,7 @@ fuchsia_cc_driver("driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("component") {
@@ -88,6 +91,7 @@ cc_test_executable("intel-thermal-unit-tests") {
     "unit-tests.cc",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
     "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
@@ -104,6 +108,7 @@ cc_test_executable("intel-thermal-unit-tests") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("intel-thermal-tests") {

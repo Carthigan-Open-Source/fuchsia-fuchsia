@@ -16,8 +16,6 @@ rustc_library(
     # removed.
     build_flags = [":unused"],
     crate_name = "fuchsia_zbi_abi",
-    # @bazel2gn:skip
-    disable_clippy = True,
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:num-derive"],
     visibility = ["//src/sys/lib/fuchsia-zbi:__pkg__"],

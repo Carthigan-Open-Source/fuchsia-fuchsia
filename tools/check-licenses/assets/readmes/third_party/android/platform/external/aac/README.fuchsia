@@ -4,6 +4,6 @@ Revision: dab6322079437f9a20fbc4cc061ca915efa45ba4
 Security Critical: yes
 
 License: Apache-2.0, FDK-AAC
-License File: NOTICE
+License File: src/NOTICE
 Generated Notice File: NOTICE.fuchsia
-Non-License File: MODULE_LICENSE_FRAUNHOFER
+Non-License File: src/MODULE_LICENSE_FRAUNHOFER

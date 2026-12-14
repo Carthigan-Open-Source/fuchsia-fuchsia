@@ -49,6 +49,7 @@ from build.resultstore import rs_profile
 from build.scripts import (
     build_timeout,
     lock_utils,
+    luci,
     properties,
     pstree,
     python_subprocess,
@@ -1014,16 +1015,14 @@ class FuchsiaBuildContext(object):
             "FX_BUILD_QUIET",
             "FX_REMOTE_BUILD_METRICS",  # Honor environment variable to disable RBE build metrics.
             _HOST_TOOL_BUILDING_ENV,  # Preserve active fx host tool build guard across main_build.py.
-            "BUILDBUCKET_ID",  # Propagated in infra environments to tag ResultStore/BES uploads
-            "BUILDBUCKET_BUILDER",
-            "SWARMING_TASK_ID",
+            # Propagated in infra environments to tag ResultStore/BES uploads.
+            *luci.INFRA_ENV_VARS,
             # Forward LUCI authentication settings so build-time
             # `jiri fetch-package -output-dir` actions (such as
             # build/prebuilt/fetch_cipd_prebuilt.sh) can authenticate to private
             # CIPD packages (e.g., via sso-cred-helper on workstations or
             # LUCI_CONTEXT on bots).
-            "LUCI_AUTH_CREDENTIAL_HELPER",
-            "LUCI_CONTEXT",
+            *luci.AUTH_ENV_VARS,
             # @fuchsia_build_config re-runs, reloading every package that
             # loads from it, whenever this differs from the previous Bazel
             # command's value. Forward only the caller's value, even an empty
@@ -1052,7 +1051,7 @@ class FuchsiaBuildContext(object):
             bazel_inv.resultstore_bazel_config(
                 resultstore_mode=resultstore,
                 resultstore_auth_type=self.resultstore_auth_type.value,
-                in_infra="BUILDBUCKET_ID" in self.env,
+                in_infra=luci.is_buildbucket_env(self.env),
             )
             or "0"
         )

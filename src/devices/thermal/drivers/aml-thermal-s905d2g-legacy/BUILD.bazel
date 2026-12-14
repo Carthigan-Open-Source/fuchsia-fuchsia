@@ -28,6 +28,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "aml-thermal-s905d2g-legacy-driver",
     srcs = [
@@ -62,6 +64,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/sync",
@@ -90,6 +93,8 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "aml-thermal-s905d2g-legacy-test-bin",
     srcs = [
@@ -108,7 +113,9 @@ fx_cc_test_binary(
     gn_output_name = "aml-thermal-s905d2g-legacy-test",
     tags = ["manual"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
         "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
         "//sdk/lib/async-default",
@@ -125,6 +132,7 @@ fx_cc_test_binary(
         "//src/devices/testing/no_ddk",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/mock-function",

@@ -294,6 +294,7 @@ class TestLifecycleCommands(CLITestCase):
                 socket_path=UDS_PATH,
                 port=None,
                 connect_to_existing=False,
+                core_file=None,
             )
             output = json.loads(stderr.getvalue())
             self.assertFalse(output["success"])
@@ -318,6 +319,67 @@ class TestLifecycleCommands(CLITestCase):
         self.assertIn(
             "Failed to start daemon: Unexpected error", output["message"]
         )
+
+    @patch("cli.commands.start.DaemonManager")
+    async def test_start_command_core_file(
+        self, mock_manager_class: Mock
+    ) -> None:
+        mock_manager = mock_manager_class.return_value
+        mock_manager.start = AsyncMock(return_value=mock.MagicMock())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            core_path = pathlib.Path(tmpdir) / "crash.zst"
+            core_path.write_bytes(b"dump")
+            stdout = StringIO()
+            with patch("sys.stdout", stdout):
+                exit_code = await main(["start", "--core-file", str(core_path)])
+
+        self.assertEqual(exit_code, 0)
+        mock_manager_class.assert_called_once_with(
+            socket_path=UDS_PATH,
+            port=None,
+            connect_to_existing=False,
+            core_file=core_path.resolve(),
+        )
+        self.assertTrue(json.loads(stdout.getvalue())["success"])
+
+    @patch("cli.commands.start.DaemonManager")
+    async def test_start_command_core_file_validation_errors(
+        self, mock_manager_class: Mock
+    ) -> None:
+        stderr = StringIO()
+        with patch("sys.stderr", stderr):
+            exit_code = await main(
+                ["start", "--connect", "--core-file", "/tmp/missing.dmp"]
+            )
+        self.assertEqual(exit_code, 1)
+        self.assertIn(
+            "Cannot specify both --connect and --core-file",
+            json.loads(stderr.getvalue())["message"],
+        )
+        mock_manager_class.assert_not_called()
+
+        stderr = StringIO()
+        with patch("sys.stderr", stderr):
+            exit_code = await main(
+                ["start", "--core-file", "/tmp/does-not-exist-zxdb-core.zst"]
+            )
+        self.assertEqual(exit_code, 1)
+        self.assertIn(
+            "Core file not found",
+            json.loads(stderr.getvalue())["message"],
+        )
+        mock_manager_class.assert_not_called()
+
+        stderr = StringIO()
+        with patch("sys.stderr", stderr):
+            exit_code = await main(["start", "--core-file", "/tmp/bad\x00path"])
+        self.assertEqual(exit_code, 1)
+        self.assertIn(
+            "Invalid core file path",
+            json.loads(stderr.getvalue())["message"],
+        )
+        mock_manager_class.assert_not_called()
 
 
 if __name__ == "__main__":

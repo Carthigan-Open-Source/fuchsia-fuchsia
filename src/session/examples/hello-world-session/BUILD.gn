@@ -6,7 +6,7 @@
 # is located at `//tools/create/templates/component-default/BUILD.gn.tmpl-rust`.
 # If you find something broken, we are eager to review fixes.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("tests") {
   testonly = true
@@ -14,8 +14,12 @@ group("tests") {
 }
 
 # [START component_package]
-fuchsia_package("hello-world-session") {
-  deps = [ ":component" ]
+# The package is defined as `fx_package` in BUILD.bazel. This GN wrapper is
+# kept because //src/session/examples and //src/session/tests/session_manager
+# still depend on this package in GN.
+# TODO(https://fxbug.dev/570694755): Remove once GN callers migrate to Bazel.
+bazel_fuchsia_package("hello-world-session") {
+  bazel_config = "fuchsia_platform"
 }
 
 # [END component_package]

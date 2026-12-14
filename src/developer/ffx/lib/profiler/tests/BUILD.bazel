@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "print_symbolize_data_bin",
+    srcs = ["print_symbolize_data.rs"],
+    crate_root = "print_symbolize_data.rs",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:paste",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/developer/ffx/lib/symbolize/test-utils:symbolize_test_utils",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "print_symbolize_data_bin_packaged",
+    binary = ":print_symbolize_data_bin",
+    binary_name = "print_symbolize_data_bin",
+)
+
+fx_component_manifest(
+    name = "print_symbolize_data_manifest",
+    testonly = True,
+    component_name = "print_symbolize_data",
+    manifest = "meta/print_symbolize_data.cml",
+)
+
+fx_component(
+    name = "print_symbolize_data",
+    testonly = True,
+    compiled_manifest = ":print_symbolize_data_manifest",
+    deps = [":print_symbolize_data_bin_packaged"],
+)

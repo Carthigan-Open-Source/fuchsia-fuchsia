@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 
 mod checks;
+mod e1000e;
+mod edu;
 mod pci_testdev;
+mod virtio_balloon;
 
 use fdf_component::{Driver, DriverContext, DriverError, Node, ServiceInstance, driver_register};
 use fidl_next::Client;
@@ -48,6 +51,9 @@ impl Driver for PciQemuTestDriver {
 
         match (info.vendor_id, info.device_id) {
             (pci_testdev::VID, pci_testdev::DID) => pci_testdev::run(&pci, &info).await,
+            (virtio_balloon::VID, virtio_balloon::DID) => virtio_balloon::run(&pci, &info).await,
+            (edu::VID, edu::DID) => edu::run(&pci, &info).await,
+            (e1000e::VID, e1000e::DID) => e1000e::run(&pci, &info).await,
             (vid, did) => {
                 error!(
                     "PCI_QEMU_TEST {} unknown FAIL unexpected device {vid:#06x}:{did:#06x}",

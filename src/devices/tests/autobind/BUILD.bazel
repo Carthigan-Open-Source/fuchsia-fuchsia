@@ -33,6 +33,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "driver",
     srcs = [

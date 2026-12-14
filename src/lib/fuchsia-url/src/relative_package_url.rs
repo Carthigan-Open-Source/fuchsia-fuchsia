@@ -125,55 +125,36 @@ impl<'de> serde::Deserialize<'de> for RelativePackageUrl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use crate::test::assert_parse_err;
     use std::convert::TryFrom as _;
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            ("fuchsia-boot://example.org/name", ParseError::CannotContainScheme),
-            ("fuchsia-pkg://", ParseError::CannotContainScheme),
-            ("fuchsia-pkg://name", ParseError::CannotContainScheme),
-            ("fuchsia-pkg:///name", ParseError::CannotContainScheme),
-            ("//example.org/name", ParseError::HostMustBeEmpty),
-            ("///name", ParseError::AbsolutePathNotSupported),
-            ("example.org/name", ParseError::RelativePathCannotSpecifyVariant),
-            ("fuchsia-pkg://example.org/name", ParseError::CannotContainScheme),
-            ("name/variant", ParseError::RelativePathCannotSpecifyVariant),
-            ("name#resource", ParseError::CannotContainResource),
-            ("/name", ParseError::AbsolutePathNotSupported),
-            ("/", ParseError::AbsolutePathNotSupported),
-            ("/name#resource", ParseError::AbsolutePathNotSupported),
-            (".", ParseError::MissingName),
-            ("..", ParseError::MissingName),
-            ("/.", ParseError::MissingName),
-            (
-                "name?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::CannotContainHash,
-            ),
-        ] {
-            assert_matches!(
-                RelativePackageUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}, expected: {:?}", url, err
-            );
-            assert_matches!(
-                url.parse::<RelativePackageUrl>(),
-                Err(e) if e == err,
-                "the url {:?}, expected: {:?}", url, err
-            );
-            assert_matches!(
-                RelativePackageUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}, expected: {:?}", url, err
-            );
-            assert_matches!(
-                serde_json::from_str::<RelativePackageUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            RelativePackageUrl,
+            [
+                ("fuchsia-boot://example.org/name", ParseError::CannotContainScheme),
+                ("fuchsia-pkg://", ParseError::CannotContainScheme),
+                ("fuchsia-pkg://name", ParseError::CannotContainScheme),
+                ("fuchsia-pkg:///name", ParseError::CannotContainScheme),
+                ("//example.org/name", ParseError::HostMustBeEmpty),
+                ("///name", ParseError::AbsolutePathNotSupported),
+                ("example.org/name", ParseError::RelativePathCannotSpecifyVariant),
+                ("fuchsia-pkg://example.org/name", ParseError::CannotContainScheme),
+                ("name/variant", ParseError::RelativePathCannotSpecifyVariant),
+                ("name#resource", ParseError::CannotContainResource),
+                ("/name", ParseError::AbsolutePathNotSupported),
+                ("/", ParseError::AbsolutePathNotSupported),
+                ("/name#resource", ParseError::AbsolutePathNotSupported),
+                (".", ParseError::MissingName),
+                ("..", ParseError::MissingName),
+                ("/.", ParseError::MissingName),
+                (
+                    "name?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::CannotContainHash,
+                ),
+            ]
+        );
     }
 
     #[test]

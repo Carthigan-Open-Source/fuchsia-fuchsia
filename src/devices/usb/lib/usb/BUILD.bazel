@@ -79,6 +79,7 @@ fx_cc_library(
         ":descriptors",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
         "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -298,12 +299,20 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
-        "//src/connectivity/ethernet/drivers:__subpackages__",
-        "//src/developer/adb/testing/client:__pkg__",
+        "//src/connectivity/ethernet/drivers/aml-ethernet:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
         "//src/devices/block/drivers/usb-mass-storage:__pkg__",
-        "//src/devices/board/drivers:__subpackages__",
-        "//src/devices/serial/drivers:__subpackages__",
-        "//src/devices/usb:__subpackages__",
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/serial/drivers/ftdi:__pkg__",
+        "//src/devices/serial/drivers/ftdi/test:__pkg__",
+        "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+        "//src/devices/usb/lib/usb/tests:__pkg__",
+        "//src/devices/usb/testing/descriptor-builder:__pkg__",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
     ],
     deps = [
         ":descriptors",
@@ -359,13 +368,25 @@ fx_cc_library(
     # Depends on Fuchsia-only :descriptors, Banjo, DDK, and Zircon headers.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
-        "//src/camera:__subpackages__",
-        "//src/connectivity:__subpackages__",
-        "//src/developer:__subpackages__",
-        "//src/devices:__subpackages__",
-        "//src/firmware:__subpackages__",
-        "//src/media:__subpackages__",
-        "//src/ui:__subpackages__",
+        "//src/camera/drivers/usb_video:__pkg__",
+        "//src/camera/drivers/usb_video/tests:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+        "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
+        "//src/devices/usb/drivers/usb-bus:__pkg__",
+        "//src/devices/usb/drivers/usb-composite:__pkg__",
+        "//src/devices/usb/drivers/usb-hub:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester-function:__pkg__",
+        "//src/devices/usb/drivers/xhci:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
+        "//src/media/audio/drivers/usb-audio:__pkg__",
+        "//src/media/audio/drivers/usb-audio/tests:__pkg__",
+        "//src/ui/input/drivers/usb-hid:__pkg__",
     ],
     deps = [
         ":descriptors",
@@ -380,27 +401,6 @@ fx_cc_library(
         "//sdk/lib/fit",
         "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
         "//src/devices/lib/io-buffer",
-    ],
-    alwayslink = True,
-)
-
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
-fx_cc_library(
-    name = "usb-header",
-    hdrs = ["include/usb/usb.h"],
-    includes = ["include"],
-    public_configs = [":includes"],
-    # Depends on Fuchsia-only :descriptors, Banjo, and Zircon headers.
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//sdk/lib/driver/devicetree/visitors/drivers/usb/aml-usb-phy:__pkg__"],
-    deps = [
-        ":descriptors",
-        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
     ],
     alwayslink = True,
 )

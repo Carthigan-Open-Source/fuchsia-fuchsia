@@ -13,14 +13,6 @@ group("cpu-manager") {
   ]
 }
 
-# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
-# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
-# Astro's zircon_a partition (b/583936559).
-fuchsia_package("package") {
-  package_name = "cpu-manager"
-  deps = [ ":component" ]
-}
-
 group("tests") {
   testonly = true
   deps = [

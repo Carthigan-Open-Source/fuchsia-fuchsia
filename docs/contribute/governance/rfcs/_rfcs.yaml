@@ -3821,3 +3821,16 @@
   reviewers: ['claridge@google.com', 'eieio@google.com', 'jamesr@google.com', 'lindkvist@google.com']
   submitted: '2026-11-01'
   reviewed: '2026-12-07'
+
+- name: 'RFC-0291'
+  title: 'Direct Futex Handoff and Execution Lending via zx_futex_swap'
+  short_description: 'Proposes a synchronous handoff futex system call alongside scheduler execution lending allowing handoffs to run on the caller''s scheduling resources.'
+  authors: ['drewry@google.com']
+  file: '0291_futex_swap.md'
+  area: ['Kernel', 'Performance', 'Security']
+  issue: ['568710256']
+  gerrit_change_id: ['1864215']
+  status: 'Accepted'
+  reviewers: ['eieio@google.com', 'mvanotti@google.com']
+  submitted: '2026-10-02'
+  reviewed: '2026-12-11'

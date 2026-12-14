@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// documentation and testing. The example subsystem is only configured
 /// when the example enabled option is set.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExampleConfig {
     // Whether to include the example AIB in the build.
     #[serde(skip_serializing_if = "crate::common::is_default")]
@@ -18,6 +19,11 @@ pub struct ExampleConfig {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ExampleConfig>();
+    }
 
     #[test]
     fn test_example_config_deserialize() {

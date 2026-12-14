@@ -88,7 +88,7 @@ rustc_library(
     lint_config = "//build/config/rust/lints:clippy_warn_production",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
         "//src/lib/fidl/rust/fidl",
     ],
 )
@@ -100,7 +100,7 @@ host_rustc_test(
     edition = "2024",
     deps = [
         ":strict_parser_test_lib",
-        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
         "//src/lib/fidl/rust/fidl",
     ],
 )

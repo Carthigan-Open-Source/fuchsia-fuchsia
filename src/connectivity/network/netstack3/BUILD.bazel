@@ -416,6 +416,7 @@ fx_package(
         "//src/connectivity/openthread/third_party/openthread/platform/tests:__pkg__",
         "//src/connectivity/policy/reachability/core:__pkg__",
         "//src/developer/adb/bin/adb-sideload:__pkg__",
+        "//src/lib/http-sse:__pkg__",
         "//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__",
     ],
 )

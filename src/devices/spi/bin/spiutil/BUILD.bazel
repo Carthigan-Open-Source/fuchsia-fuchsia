@@ -15,6 +15,7 @@ fx_cc_binary(
     copts = ["-Wno-vla-cxx-extension"],
     deps = [
         "//sdk/lib/component/incoming/cpp",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/spi",
     ],
 )

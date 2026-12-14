@@ -213,7 +213,7 @@ fn parse_rule_config(config: &str) -> Result<RuleConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     const REPO_URL: &str = "fuchsia-pkg://fuchsia.com";
     const CONFIG_JSON: &str = r#"{"version": "1", "content": []}"#;

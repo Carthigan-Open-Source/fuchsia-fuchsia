@@ -159,6 +159,7 @@ source_set("lib") {
   ]
   public_deps = [
     "//sdk/lib/fit",
+    "//sdk/lib/stdcompat",
     "//src/lib/cmdline",
     "//src/lib/fxl",
     "//third_party/re2",
@@ -201,7 +202,12 @@ if (is_host) {
       "cmd/fidl-lint/main.cc",
     ]
     visibility = [ "*" ]
-    deps = [ ":lib" ]
+    deps = [
+      ":lib",
+      "//sdk/lib/zircon-assert",
+      "//src/lib/cmdline",
+    ]
+    public = []
   }
 }
 if (is_host) {

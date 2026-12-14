@@ -69,7 +69,7 @@ use zx::Task as _;
 
 use std::sync::Weak;
 
-use crate::serve_memory_attribution_provider_container;
+use crate::{MemoryAttributionManager, serve_memory_attribution_provider_container};
 use attribution_server::{AttributionServer, AttributionServerHandle};
 
 /// Manages the memory attribution protocol for a Starnix container.
@@ -82,12 +82,12 @@ impl ContainerMemoryAttributionManager {
     /// Creates a new [ContainerMemoryAttributionManager] from a Starnix kernel and the moniker
     /// token of the container component.
     pub fn new(kernel: Weak<Kernel>, component_instance: zx::Event) -> Self {
+        let process_attribution = MemoryAttributionManager::new(kernel.clone());
         let memory_attribution_server = AttributionServer::new(Box::new(move || {
-            let kernel_ref = match kernel.upgrade() {
-                None => return vec![],
-                Some(k) => k,
-            };
-            attribution_info_for_kernel(kernel_ref.as_ref(), &component_instance)
+            if kernel.upgrade().is_none() {
+                return vec![];
+            }
+            attribution_info_for_kernel(&process_attribution, &component_instance)
         }));
 
         ContainerMemoryAttributionManager { memory_attribution_server }
@@ -106,7 +106,7 @@ impl ContainerMemoryAttributionManager {
 /// information for the container is handled by the container component, not the kernel
 /// component itself, even if both are hosted within the same kernel process.
 fn attribution_info_for_kernel(
-    kernel: &Kernel,
+    memory_attribution_manager: &MemoryAttributionManager,
     component_instance: &zx::Event,
 ) -> Vec<fattribution::AttributionUpdate> {
     // Start the server to handle the memory attribution requests for the container, and provide
@@ -114,8 +114,11 @@ fn attribution_info_for_kernel(
     // independent.
     let (client_end, server_end) =
         fidl::endpoints::create_request_stream::<fattribution::ProviderMarker>();
-    fuchsia_async::Task::spawn(serve_memory_attribution_provider_container(server_end, kernel))
-        .detach();
+    fuchsia_async::Task::spawn(serve_memory_attribution_provider_container(
+        server_end,
+        memory_attribution_manager,
+    ))
+    .detach();
 
     let starnix_kernel_id = Some(1);
     let starnix_kernel_principal = fattribution::NewPrincipal {

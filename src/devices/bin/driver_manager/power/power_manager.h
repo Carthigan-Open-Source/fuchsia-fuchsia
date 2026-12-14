@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "src/devices/bin/driver_manager/driver_host.h"
 #include "src/devices/bin/driver_manager/node_types.h"
 
 namespace driver_manager {
@@ -96,12 +97,10 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
+      std::vector<fuchsia_power_broker::LevelDependency> deps, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb);
+      fit::callback<void(zx::result<std::optional<PowerElementEndpoints>>)> cb);
 
   fidl::Client<fuchsia_power_broker::Topology>& power_topology() { return power_topology_; }
   bool SuspendEnabled() const { return power_topology_.is_valid(); }
@@ -121,6 +120,28 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
  private:
+  struct ElementSpec {
+    std::string name;
+    fuchsia_power_broker::PowerLevel initial_level;
+    std::vector<fuchsia_power_broker::PowerLevel> valid_levels;
+    fuchsia_power_broker::DependencyToken token;
+    std::vector<fuchsia_power_broker::LevelDependency> dependencies;
+    std::optional<zx::eventpair> initial_lease_token;
+  };
+
+  void ResolvePowerDependencies(
+      bool has_topology_override, std::vector<fuchsia_power_broker::LevelDependency> deps,
+      Collection for_collection,
+      std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
+      bool is_hermetic_power_test,
+      fit::callback<
+          void(zx::result<std::optional<std::vector<fuchsia_power_broker::LevelDependency>>>)>
+          cb);
+
+  void CreateAndRegisterElement(
+      std::shared_ptr<fidl::Client<fuchsia_power_broker::Topology>> driver_topology,
+      ElementSpec spec, fit::callback<void(zx::result<PowerElementEndpoints>)> cb);
+
   // Called when the CPU or storage token arrives, and from OnBootupComplete().
   // Does not create the element if suspend is disabled, it was already created, required tokens
   // (CPU, and storage if expected) are not yet available, or |root_node_| is null/expired.
@@ -153,6 +174,7 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
   std::optional<fuchsia_power_broker::DependencyToken> all_drivers_token_;
   std::shared_ptr<AllDriversElement> all_drivers_;
   std::vector<zx::eventpair> reboot_leases_;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 }  // namespace driver_manager

@@ -160,7 +160,9 @@ bitflags! {
       const DONT_SPLIT        = 1 << 7;
       const DONT_EXPAND       = 1 << 8;
       const LAZY_PRIVATE_FILE = 1 << 9;
-      const POPULATE          = 1 << 10;
+      const DONTDUMP          = 1 << 10;
+      const NO_MAY_READ       = 1 << 11;
+      const POPULATE          = 1 << 12;
     }
 }
 
@@ -1133,6 +1135,13 @@ impl MemoryManagerState {
         if !mapped_addr.is_aligned(*PAGE_SIZE) || memory_offset % *PAGE_SIZE != 0 {
             return error!(EINVAL);
         }
+        if flags.contains(MappingFlags::READ)
+            && (flags.contains(MappingFlags::NO_MAY_READ)
+                || (!matches!(name, MappingName::Vvar)
+                    && !memory.get_rights().contains(zx::Rights::READ)))
+        {
+            return error!(EPERM);
+        }
         if flags.contains(MappingFlags::WRITE)
             && !flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
             && !memory.get_rights().contains(zx::Rights::WRITE)
@@ -1190,6 +1199,9 @@ impl MemoryManagerState {
 
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
         let selected_addr = self.select_address(addr, length, flags)?;
+        if flags.contains(MappingFlags::READ) && flags.contains(MappingFlags::NO_MAY_READ) {
+            return error!(EPERM);
+        }
         let mapped_addr = selected_addr.addr();
         let backing_memory_offset = selected_addr.addr().ptr();
 
@@ -2337,8 +2349,15 @@ impl MemoryManagerState {
             let intersection = range.intersect(&prot_range);
             let prot_flags = effective_prot_flags(mapping, prot_flags, personality, probes);
 
-            // Mappings that can't be writable (e.g. shared mappings of read-only files) or
-            // executable (e.g. of files on a `noexec` mount) can't be granted those permissions.
+            // Mappings that can't be readable (e.g. ashmem with `PROT_READ` cleared from its
+            // protection mask), writable (e.g. shared mappings of read-only files), or executable
+            // (e.g. of files on a `noexec` mount) can't be granted those permissions.
+            if prot_flags.contains(ProtectionFlags::READ)
+                && !mapping.can_read()
+                && !mapping.may_read()
+            {
+                return error!(EACCES);
+            }
             if prot_flags.contains(ProtectionFlags::WRITE)
                 && !mapping.can_write()
                 && !mapping.may_write()
@@ -2622,7 +2641,6 @@ impl MemoryManagerState {
     /// `self.mappings` are handled by [`Self::madvise_read_only`].
     fn madvise_update_flags(
         &mut self,
-        context: &MappingContext,
         addr: UserAddress,
         length: usize,
         advice: MadviseFlagAdvice,
@@ -2634,39 +2652,56 @@ impl MemoryManagerState {
 
         let end_addr =
             addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?.round_up(*PAGE_SIZE)?;
-        if end_addr > context.max_address() {
-            return error!(EFAULT);
-        }
 
         let mut updates = vec![];
+        let mut last_end = addr;
+        let mut result = Ok(());
         let range_for_op = addr..end_addr;
         for (range, mapping) in self.mappings.range(range_for_op.clone()) {
-            let range_to_zero = range.intersect(&range_for_op);
-            if range_to_zero.is_empty() {
+            let range_to_update = range.intersect(&range_for_op);
+            if range_to_update.is_empty() {
                 continue;
             }
-            // WIPEONFORK is only supported on private anonymous mappings per madvise(2).
-            // KEEPONFORK can be specified on ranges that cover other sorts of mappings. It should
-            // have no effect on mappings that are not private and anonymous as such mappings cannot
-            // have the WIPEONFORK option set.
-            if advice == MadviseFlagAdvice::WipeOnFork && !mapping.private_anonymous() {
-                return error!(EINVAL);
+            // Per madvise(2), unmapped gaps are skipped while continuing to apply the advice to
+            // mapped subranges, and the call returns ENOMEM after processing the range.
+            if range_to_update.start > last_end && result.is_ok() {
+                result = error!(ENOMEM);
             }
+            last_end = range_to_update.end;
+
             let new_flags = match advice {
                 MadviseFlagAdvice::DontFork => mapping.flags() | MappingFlags::DONTFORK,
+                // On Linux, MADV_DOFORK is rejected with EINVAL on special non-expandable mappings
+                // (such as `[vdso]`, `[vvar]`, AIO rings, binder, and io_uring rings).
+                MadviseFlagAdvice::DoFork
+                    if mapping.flags().contains(MappingFlags::DONT_EXPAND) =>
+                {
+                    result = error!(EINVAL);
+                    break;
+                }
                 MadviseFlagAdvice::DoFork => mapping.flags() & MappingFlags::DONTFORK.complement(),
+                // WIPEONFORK is only supported on private anonymous mappings per madvise(2).
+                // KEEPONFORK can be specified on ranges that cover other sorts of mappings. It
+                // should have no effect on mappings that are not private and anonymous as such
+                // mappings cannot have the WIPEONFORK option set.
+                MadviseFlagAdvice::WipeOnFork if !mapping.private_anonymous() => {
+                    result = error!(EINVAL);
+                    break;
+                }
                 MadviseFlagAdvice::WipeOnFork => mapping.flags() | MappingFlags::WIPEONFORK,
                 MadviseFlagAdvice::KeepOnFork => {
                     mapping.flags() & MappingFlags::WIPEONFORK.complement()
                 }
-                MadviseFlagAdvice::DontDump => {
-                    track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_DONTDUMP");
-                    mapping.flags()
+                MadviseFlagAdvice::DontDump => mapping.flags() | MappingFlags::DONTDUMP,
+                // On Linux, MADV_DODUMP is rejected with EINVAL on special non-expandable mappings
+                // (such as `[vdso]`, `[vvar]`, AIO rings, binder, and io_uring rings).
+                MadviseFlagAdvice::DoDump
+                    if mapping.flags().contains(MappingFlags::DONT_EXPAND) =>
+                {
+                    result = error!(EINVAL);
+                    break;
                 }
-                MadviseFlagAdvice::DoDump => {
-                    track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_DODUMP");
-                    mapping.flags()
-                }
+                MadviseFlagAdvice::DoDump => mapping.flags() & MappingFlags::DONTDUMP.complement(),
                 MadviseFlagAdvice::Mergeable => {
                     track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_MERGEABLE");
                     mapping.flags()
@@ -2676,15 +2711,28 @@ impl MemoryManagerState {
                     mapping.flags()
                 }
             };
+            if new_flags == mapping.flags() {
+                continue;
+            }
+            // Reject partial flag changes that would split a `DONT_SPLIT` mapping (such as
+            // `[vdso]`).
+            if range_to_update != *range && mapping.flags().contains(MappingFlags::DONT_SPLIT) {
+                result = error!(EINVAL);
+                break;
+            }
             let mut new_mapping = mapping.clone();
             new_mapping.set_flags(new_flags);
-            updates.push((range_to_zero, new_mapping));
+            updates.push((range_to_update, new_mapping));
+        }
+        if last_end < end_addr && result.is_ok() {
+            result = error!(ENOMEM);
         }
         // Use a separate loop to avoid mutating the mappings structure while iterating over it.
+        // Applying updates accumulated before an early error matches Linux's per-mapping walk.
         for (range, mapping) in updates {
             released_mappings.extend(self.mappings.insert(range, mapping));
         }
-        Ok(())
+        result
     }
 
     /// Applies `madvise(2)` advice that operates on backing VMOs or provides paging hints without
@@ -3061,13 +3109,36 @@ impl MemoryManagerState {
     ) -> Result<(), Errno> {
         let Range { start: start_addr, end: end_addr } = range;
         // Batch the same operation on the nearby ranges together.
-        let mut current_op: Option<(zx::VmarOp, UserAddress, usize)> = None;
+        let mut current_op: Option<(zx::VmarOp, Range<UserAddress>)> = None;
+        let flush = |op: zx::VmarOp, range: Range<UserAddress>| -> Result<(), Errno> {
+            match context.user_vmar.op_range(op, range.start.ptr(), range.end - range.start) {
+                Ok(()) => Ok(()),
+                // `ZX_VMAR_OP_PREFETCH` requires `ZX_RIGHT_READ` on the backing VMO, which an
+                // execute-only mapping on XOM-capable architectures may lack. Fall back to
+                // prefetching each locked mapping individually and skip those that return
+                // `ACCESS_DENIED`, so `mlock()` still succeeds and populates subsequent mappings.
+                Err(zx::Status::ACCESS_DENIED) if op == zx::VmarOp::PREFETCH => {
+                    for (sub_range, mapping) in self.mappings.range(range.clone()) {
+                        if !mapping.flags().contains(MappingFlags::LOCKED) {
+                            continue;
+                        }
+                        let sub_start = std::cmp::max(sub_range.start, range.start);
+                        let sub_end = std::cmp::min(sub_range.end, range.end);
+                        match context.user_vmar.op_range(op, sub_start.ptr(), sub_end - sub_start) {
+                            Ok(()) | Err(zx::Status::ACCESS_DENIED) => {}
+                            Err(e) => return Err(Self::mlock_op_range_status_to_errno(e)),
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(Self::mlock_op_range_status_to_errno(e)),
+            }
+        };
 
         for (range, mapping) in self.mappings.range(start_addr..end_addr) {
             let sub_start = std::cmp::max(range.start, start_addr);
             let sub_end = std::cmp::min(range.end, end_addr);
             debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
-            let sub_len = sub_end - sub_start;
 
             if !mapping.flags().contains(MappingFlags::LOCKED) {
                 continue;
@@ -3093,30 +3164,18 @@ impl MemoryManagerState {
                 break;
             };
 
-            match current_op {
-                Some((cur_op, cur_start, cur_len))
-                    if cur_op == new_op && cur_start.checked_add(cur_len) == Some(sub_start) =>
-                {
-                    current_op = Some((cur_op, cur_start, cur_len + sub_len));
-                }
-                Some((cur_op, cur_start, cur_len)) => {
-                    context
-                        .user_vmar
-                        .op_range(cur_op, cur_start.ptr(), cur_len)
-                        .map_err(Self::mlock_op_range_status_to_errno)?;
-                    current_op = Some((new_op, sub_start, sub_len));
-                }
-                None => {
-                    current_op = Some((new_op, sub_start, sub_len));
-                }
+            if let Some((op, range)) = &mut current_op
+                && *op == new_op
+                && range.end == sub_start
+            {
+                range.end = sub_end;
+            } else if let Some((op, range)) = current_op.replace((new_op, sub_start..sub_end)) {
+                flush(op, range)?;
             }
         }
 
-        if let Some((cur_op, cur_start, cur_len)) = current_op {
-            context
-                .user_vmar
-                .op_range(cur_op, cur_start.ptr(), cur_len)
-                .map_err(Self::mlock_op_range_status_to_errno)?;
+        if let Some((op, range)) = current_op {
+            flush(op, range)?;
         }
 
         Ok(())
@@ -3126,17 +3185,17 @@ impl MemoryManagerState {
         match e {
             // mlock(2): EAGAIN if some or all of the range could not be locked.
             zx::Status::NO_MEMORY => errno!(EAGAIN),
-            // Includes errors a pager can return while paging in file contents.
-            zx::Status::BAD_STATE
+            // Includes errors a pager can return while paging in file contents, and a defensive
+            // mapping for ACCESS_DENIED in case a mapped VMO lacks the rights required by an
+            // op_range operation (rather than panicking with unreachable!()).
+            zx::Status::ACCESS_DENIED
+            | zx::Status::BAD_STATE
             | zx::Status::NOT_SUPPORTED
             | zx::Status::IO
             | zx::Status::IO_DATA_INTEGRITY
             | zx::Status::NO_SPACE
             | zx::Status::BUFFER_TOO_SMALL => errno!(ENOMEM),
             zx::Status::INVALID_ARGS | zx::Status::OUT_OF_RANGE => errno!(EINVAL),
-            zx::Status::ACCESS_DENIED => {
-                unreachable!("user vmar should always have needed rights")
-            }
             zx::Status::BAD_HANDLE => {
                 unreachable!("user vmar should always be a valid handle")
             }
@@ -6534,13 +6593,8 @@ impl MemoryManager {
             MadviseAdvice::UpdateFlags(advice) => {
                 let mut state = self.state.write();
                 let mut released_mappings = ReleasedMappings::default();
-                let result = state.madvise_update_flags(
-                    &self.mapping_context,
-                    addr,
-                    length,
-                    advice,
-                    &mut released_mappings,
-                );
+                let result =
+                    state.madvise_update_flags(addr, length, advice, &mut released_mappings);
                 released_mappings.finalize(state);
                 result
             }
@@ -7725,15 +7779,17 @@ mod tests {
         assert!(str_flags.contains("mr "));
         assert!(str_flags.contains("mw "));
         assert!(str_flags.contains("ac "));
+        assert!(!str_flags.contains("dd "));
 
-        // Exhaustive test covering all 15 VM flags:
-        // rd, wr, ex, sh, mr, mw, me, ms, gd, lo, wf, dc, de, ac, and um.
+        // Exhaustive test covering all 16 VM flags:
+        // rd, wr, ex, sh, mr, mw, me, ms, gd, lo, dc, de, ac, wf, dd, and um.
         let all_access = ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC;
         let all_options = MappingOptions::SHARED
             | MappingOptions::GROWSDOWN
             | MappingOptions::DONTFORK
             | MappingOptions::WIPEONFORK
-            | MappingOptions::DONT_EXPAND;
+            | MappingOptions::DONT_EXPAND
+            | MappingOptions::DONTDUMP;
         let mut exhaustive_flags =
             MappingFlags::from_access_flags_and_options(all_access, all_options);
         exhaustive_flags |= MappingFlags::LOCKED | MappingFlags::UFFD_MISSING;
@@ -7750,7 +7806,7 @@ mod tests {
         let str_all = std::str::from_utf8(&bytes_all).unwrap();
 
         // Verify the exact full sequence
-        assert_eq!(str_all, "rd wr ex sh mr mw me ms gd lo dc de ac wf um ");
+        assert_eq!(str_all, "rd wr ex sh mr mw me ms gd lo dc de ac wf dd um ");
     }
 
     #[::fuchsia::test]
@@ -10619,6 +10675,131 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_mlock_vmo_without_read_right() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+
+                // A VMO handle lacking `ZX_RIGHT_READ` can be mapped `PROT_NONE` and pinned in
+                // `ShadowProcess` via `mlock2(..., MLOCK_ONFAULT)`. `PROT_NONE` mappings report
+                // `ENOMEM` from `mlock()`/`mlock2()` while still being locked and pinned.
+                let map_only_vmo = zx::Vmo::create(*PAGE_SIZE)
+                    .unwrap()
+                    .replace_handle(
+                        zx::Rights::MAP | zx::Rights::DUPLICATE | zx::Rights::GET_PROPERTY,
+                    )
+                    .unwrap();
+                let map_only_koid = map_only_vmo.koid().unwrap();
+                let prot_none_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        Arc::new(MemoryObject::from(map_only_vmo)),
+                        0,
+                        page_size,
+                        ProtectionFlags::empty(),
+                        MappingOptions::SHARED,
+                        MappingName::None,
+                    )
+                    .expect("map_memory PROT_NONE failed");
+                assert_eq!(mm.mlock(current_task, prot_none_addr, page_size, true), error!(ENOMEM));
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    vec![map_only_koid]
+                );
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+                assert_eq!(stats.vm_lck, page_size);
+                assert_eq!(mm.munlock(current_task, prot_none_addr, page_size), Ok(()));
+                assert!(MlockShadowProcess::pinned_vmo_koids(current_task.kernel()).is_empty());
+
+                // Map a `ZX_RIGHT_MAP`-only VMO (lacking `ZX_RIGHT_READ`) as `PROT_NONE` at page 0
+                // so the underlying Zircon mapping lacks `CAN_MAP_READ` on all architectures, then
+                // mark page 0's Starnix flags with `MappingFlags::EXEC` and place a pager-backed
+                // `PROT_READ | MAP_SHARED` mapping at page 1. Both pages select
+                // `ZX_VMAR_OP_PREFETCH` and coalesce into a single `op_range(PREFETCH, ...)` call;
+                // `mlock()` must tolerate `ACCESS_DENIED` on page 0 and fall back to prefetching
+                // page 1 (triggering the pager request and populating it).
+                let prefetch_vmo = zx::Vmo::create(*PAGE_SIZE)
+                    .unwrap()
+                    .replace_handle(
+                        zx::Rights::MAP | zx::Rights::DUPLICATE | zx::Rights::GET_PROPERTY,
+                    )
+                    .unwrap();
+                let range_base = do_mmap(
+                    current_task,
+                    UserAddress::default(),
+                    page_size * 2,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+                .expect("mmap reservation failed");
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite(range_base),
+                    Arc::new(MemoryObject::from(prefetch_vmo)),
+                    0,
+                    page_size,
+                    ProtectionFlags::empty(),
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory map-only VMO failed");
+                mm.state
+                    .write()
+                    .mappings
+                    .update_exact(&(range_base..(range_base + page_size).unwrap()), |mapping| {
+                        mapping.set_flags(mapping.flags() | MappingFlags::EXEC);
+                        Ok::<_, Errno>(())
+                    })
+                    .expect("update_exact failed");
+
+                let pager = zx::Pager::create(zx::PagerOptions::empty()).unwrap();
+                let port = zx::Port::create();
+                let pager_vmo =
+                    pager.create_vmo(zx::VmoOptions::empty(), &port, 1, *PAGE_SIZE).unwrap();
+                let pager_child =
+                    pager_vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite((range_base + page_size).unwrap()),
+                    Arc::new(MemoryObject::from(pager_child)),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory pager VMO failed");
+
+                let pager_vmo_for_thread =
+                    pager_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let pager_thread = std::thread::spawn(move || {
+                    let packet = port
+                        .wait(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(10)))
+                        .expect("expected pager request from PREFETCH fallback");
+                    assert_eq!(packet.key(), 1);
+                    let aux_vmo = zx::Vmo::create(*PAGE_SIZE).unwrap();
+                    aux_vmo.write(&[0x42; 16], 0).unwrap();
+                    pager.supply_pages(&pager_vmo_for_thread, 0..*PAGE_SIZE, &aux_vmo, 0).unwrap();
+                });
+
+                assert_eq!(mm.mlock(current_task, range_base, page_size * 2, false), Ok(()));
+                pager_thread.join().expect("pager thread panicked");
+                assert_eq!(pager_vmo.info().unwrap().committed_bytes, *PAGE_SIZE);
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+                assert_eq!(stats.vm_lck, page_size * 2);
+                assert_eq!(mm.munlock(current_task, range_base, page_size * 2), Ok(()));
+            },
+            KernelFeatures {
+                mlock_pin_flavor: MlockPinFlavor::ShadowProcess,
+                cached_zx_map_info_bytes: *PAGE_SIZE as u32,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_mlock_unmodified_private_file() {
         spawn_kernel_with_features_and_run(
             async |current_task| {
@@ -12201,6 +12382,7 @@ mod tests {
             MappingName::Vvar,
             MappingMode::Lazy,
         );
+        assert!(vvar_clock_mapping.may_read());
         assert!(!vvar_clock_mapping.may_write());
         assert!(!vvar_clock_mapping.may_exec());
         let mut vvar_sink = DynamicFileBuf::default();
@@ -12249,6 +12431,216 @@ mod tests {
                 ),
                 error!(EPERM),
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_map_memory_no_may_read_rejects_read_and_mprotect_read() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+            let no_read_memory =
+                Arc::new(memory.duplicate_handle(memory.get_rights() - zx::Rights::READ).unwrap());
+
+            // Mapping `PROT_READ` with `NO_MAY_READ` or a handle lacking `Rights::READ` fails,
+            // including private and shared anonymous mappings.
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    memory.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    no_read_memory.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+
+            // Private anonymous `PROT_WRITE` with `NO_MAY_READ` succeeds while disallowing
+            // `mprotect(PROT_READ)`.
+            let anon_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(anon_addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, anon_addr, page_size, ProtectionFlags::READ),
+                error!(EACCES),
+            );
+
+            // Mapping a handle lacking `Rights::READ` as `PROT_NONE` clears `may_read()` and
+            // rejects `mprotect(PROT_READ)` with `EACCES`.
+            let no_read_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    no_read_memory,
+                    0,
+                    page_size,
+                    ProtectionFlags::empty(),
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(no_read_addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, no_read_addr, page_size, ProtectionFlags::READ),
+                error!(EACCES),
+            );
+
+            // Mapping `PROT_WRITE` with `NO_MAY_READ` succeeds while disallowing `mprotect(READ)`.
+            let addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    memory,
+                    0,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::Ashmem("write_only".into()),
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, addr, page_size, ProtectionFlags::READ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mm.protect(
+                    &current_task,
+                    addr,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES),
+            );
+            mm.protect(&current_task, addr, page_size, ProtectionFlags::empty()).unwrap();
+            assert_eq!(
+                mm.protect(&current_task, addr, page_size, ProtectionFlags::READ),
+                error!(EACCES)
+            );
+            mm.protect(&current_task, addr, page_size, ProtectionFlags::WRITE).unwrap();
+
+            // TODO(https://fxbug.dev/418975186): Re-enable execute-only `PROT_EXEC` testing once
+            // Zircon either supports execute-only mappings on `riscv64` or stops reporting
+            // `ZX_VM_FEATURE_CAN_MAP_XOM`.
+            #[cfg(not(target_arch = "riscv64"))]
+            let exec_addr = {
+                let exec_memory = Arc::new(MemoryObject::from(
+                    zx::Vmo::create(page_size as u64)
+                        .unwrap()
+                        .replace_as_executable(&VMEX_RESOURCE)
+                        .unwrap(),
+                ));
+                // Mapping `PROT_EXEC` with `NO_MAY_READ` succeeds while disallowing
+                // `mprotect(READ)`.
+                let exec_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        exec_memory,
+                        0,
+                        page_size,
+                        ProtectionFlags::EXEC,
+                        MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                        MappingName::Ashmem("exec_only".into()),
+                    )
+                    .unwrap();
+                {
+                    let state = mm.state.read();
+                    let mapping = state.mappings.get(exec_addr).unwrap().1;
+                    assert!(!mapping.may_read());
+                    assert!(mapping.may_exec());
+                }
+                assert_eq!(
+                    mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                );
+                assert_eq!(
+                    mm.protect(
+                        &current_task,
+                        exec_addr,
+                        page_size,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                );
+                mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::empty()).unwrap();
+                mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::EXEC).unwrap();
+                exec_addr
+            };
+
+            // Fork (`snapshot_of`) preserves `!may_read()` and `mprotect(PROT_READ)` rejection
+            // across private anonymous, shared `NO_MAY_READ`, and no-read-handle mappings.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            let targets = [
+                ("private_anon", anon_addr),
+                ("no_read_handle", no_read_addr),
+                ("shared_write", addr),
+                #[cfg(not(target_arch = "riscv64"))]
+                ("shared_exec", exec_addr),
+            ];
+            for (label, target) in targets {
+                assert!(
+                    !child_mm.state.read().mappings.get(target).unwrap().1.may_read(),
+                    "{label}: expected child may_read to be false"
+                );
+                assert_eq!(
+                    child_mm.protect(&child, target, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                    "{label}: expected child mprotect(PROT_READ) to fail with EACCES"
+                );
+            }
+
+            // With `READ_IMPLIES_EXEC`, `mprotect(PROT_READ)` still returns `EACCES` even when
+            // `effective_prot_flags()` implies `PROT_EXEC`.
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            for (label, target) in targets {
+                assert_eq!(
+                    mm.protect(&current_task, target, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                    "{label}: expected READ_IMPLIES_EXEC mprotect(PROT_READ) to fail with EACCES"
+                );
+            }
         })
         .await;
     }
@@ -12483,6 +12875,65 @@ mod tests {
                 ),
                 Ok(dont_split_addr)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_madvise_dont_split() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            // Reserve 3 contiguous pages: 1 normal page followed by a 2-page `DONT_SPLIT` mapping.
+            let base = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .expect("reserve 3 pages");
+            let dont_split_addr = (base + page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::FixedOverwrite(dont_split_addr),
+                2 * page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::DONT_SPLIT,
+                MappingName::None,
+            )
+            .expect("map 2-page DONT_SPLIT");
+
+            // Spanning the normal page and half of the `DONT_SPLIT` mapping applies the update
+            // to the normal page before failing with EINVAL on the partial `DONT_SPLIT` split.
+            assert_eq!(
+                mm.madvise(current_task, base, 2 * page_size, MADV_DONTFORK),
+                error!(EINVAL)
+            );
+            {
+                let state = mm.state.read();
+                let (_, normal_mapping) = state.mappings.get(base).expect("normal mapping");
+                assert!(normal_mapping.flags().contains(MappingFlags::DONTFORK));
+                let (ds_range, ds_mapping) =
+                    state.mappings.get(dont_split_addr).expect("DONT_SPLIT mapping");
+                assert_eq!(ds_range.end - ds_range.start, 2 * page_size);
+                assert!(!ds_mapping.flags().contains(MappingFlags::DONTFORK));
+            }
+
+            // Full update succeeds, and a subsequent partial call with the same flag is a no-op.
+            assert_eq!(
+                mm.madvise(current_task, dont_split_addr, 2 * page_size, MADV_DONTFORK),
+                Ok(())
+            );
+            assert_eq!(mm.madvise(current_task, dont_split_addr, page_size, MADV_DONTFORK), Ok(()));
+            {
+                let state = mm.state.read();
+                let (ds_range, ds_mapping) =
+                    state.mappings.get(dont_split_addr).expect("DONT_SPLIT mapping");
+                assert_eq!(ds_range.end - ds_range.start, 2 * page_size);
+                assert!(ds_mapping.flags().contains(MappingFlags::DONTFORK));
+            }
         })
         .await;
     }

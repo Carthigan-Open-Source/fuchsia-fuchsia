@@ -44,6 +44,7 @@ pub use kernel::*;
 pub use kernel_stats::*;
 pub use kernel_threads::*;
 pub use limits::*;
+pub use memory_attribution::*;
 pub use pid_table::*;
 pub use run_state::*;
 pub use scheduler::*;
@@ -61,3 +62,5 @@ pub use zombie::*;
 
 pub mod limits;
 pub mod syscalls;
+
+pub type RUsagePtr = starnix_uapi::user_address::UserRef<starnix_uapi::uapi::rusage>;

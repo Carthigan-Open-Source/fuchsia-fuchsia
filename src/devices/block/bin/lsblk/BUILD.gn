@@ -55,6 +55,7 @@ if (is_fuchsia) {
       "//zircon/system/public",
       "//zircon/system/ulib/zx",
     ]
+    public = []
   }
 }
 if (is_fuchsia) {
@@ -80,6 +81,7 @@ if (is_fuchsia) {
     ]
     testonly = true
     emit_tool_path = false
+    public = []
   }
 }
 

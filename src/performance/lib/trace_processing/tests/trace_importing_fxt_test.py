@@ -23,6 +23,7 @@ from trace_processing import (
     trace_model,
     trace_time,
 )
+from trace_writing import fxt
 
 # Shorthands for building expected scheduling records.
 _IDLE = trace_model.INT32_MIN  # Priority of the idle thread.
@@ -209,6 +210,7 @@ class QueriesTest(unittest.TestCase):
             if c[0][0] is trace_importing_fxt._SliceRow
         ]
         self.assertEqual(len(slice_calls), 1)
+        self.assertIn("ORDER BY slice.id ASC", slice_calls[0][0][1])
 
         fresh_importer._restore_slice_hierarchy(
             slice_parent_map, slice_id_to_event
@@ -1189,6 +1191,68 @@ class QueriesTest(unittest.TestCase):
             self,
             events,
             [exp_great_grandparent, exp_grandparent, exp_child],
+        )
+
+    def test_get_events_preserves_same_timestamp_slice_order(self) -> None:
+        # Zero-duration slices become InstantEvents while positive-duration
+        # slices become DurationEvents. When a zero-duration slice is emitted
+        # immediately before a positive-duration slice at the same timestamp
+        # (e.g., perftest's trailing zero-tick test_run followed by
+        # test_teardown), get_events() must preserve emission order rather than
+        # sorting DurationEvents ahead of InstantEvents.
+        builder = fxt.Builder()
+        builder.add_process(1, "perftest_proc")
+        builder.add_thread(1, 1, "main")
+        builder.add_duration_begin("perftest", "test_group", 100_000, 1, 1)
+        builder.add_duration_begin("perftest", "test_setup", 100_000, 1, 1)
+        builder.add_duration_end("perftest", "test_setup", 150_000, 1, 1)
+        builder.add_duration_begin("perftest", "test_run", 150_000, 1, 1)
+        builder.add_duration_end("perftest", "test_run", 150_000, 1, 1)
+        builder.add_duration_begin("perftest", "test_teardown", 150_000, 1, 1)
+        builder.add_duration_end("perftest", "test_teardown", 200_000, 1, 1)
+        builder.add_duration_end("perftest", "test_group", 200_000, 1, 1)
+
+        with tempfile.NamedTemporaryFile(suffix=".fxt") as tmp:
+            builder.write_to_file(tmp.name)
+            with PerfettoTraceProcessor(trace_path=tmp.name) as session:
+                model = trace_importing_fxt.create_model_from_tp_session(
+                    session
+                )
+
+        exp_group = self._make_duration(
+            "test_group", start_us=100.0, duration_us=100.0, category="perftest"
+        )
+        exp_setup = self._make_duration(
+            "test_setup",
+            start_us=100.0,
+            duration_us=50.0,
+            category="perftest",
+            parent=exp_group,
+        )
+        exp_run = trace_model.InstantEvent(
+            scope=trace_model.InstantEventScope.THREAD,
+            category="perftest",
+            name="test_run",
+            start=trace_time.TimePoint.from_epoch_delta(
+                trace_time.TimeDelta.from_microseconds(150.0)
+            ),
+            pid=1,
+            tid=1,
+            args={},
+        )
+        exp_teardown = self._make_duration(
+            "test_teardown",
+            start_us=150.0,
+            duration_us=50.0,
+            category="perftest",
+            parent=exp_group,
+        )
+        exp_group.child_durations = [exp_setup, exp_teardown]
+
+        test_utils.assertEventListsEqual(
+            self,
+            list(model.all_events()),
+            [exp_group, exp_setup, exp_run, exp_teardown],
         )
 
     def test_tp_session_query_and_create_model(self) -> None:

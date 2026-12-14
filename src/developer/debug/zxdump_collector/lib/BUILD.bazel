@@ -4,6 +4,17 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -41,4 +52,72 @@ fx_cc_test_binary(
     srcs = ["test_data/zxdump_test_child.cc"],
     disable_instrumentation = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_test_binary(
+    name = "unit_tests",
+    srcs = ["zxdump_collector_unittest.cc"],
+    gn_output_name = "zxdump_collector_lib_unit_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":lib",
+        "//sdk/lib/fdio",
+        "//src/developer/debug/debug_agent:zircon_utils",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/zxdump",
+        "//third_party/zstd",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "unit_tests_packaged",
+    testonly = True,
+    binary = ":unit_tests",
+    binary_name = "zxdump_collector_lib_unit_tests",
+    install_root = "test/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "zxdump_test_child_packaged",
+    testonly = True,
+    binary = ":zxdump_test_child",
+    binary_name = "zxdump_test_child",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "zxdump_collector_lib_unit_tests_manifest",
+    testonly = True,
+    component_name = "zxdump_collector_lib_unit_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/zxdump_collector_lib_unit_tests.cml",
+)
+
+fx_test_component(
+    name = "zxdump_collector_lib_unit_tests_component",
+    compiled_manifest = ":zxdump_collector_lib_unit_tests_manifest",
+    deps = [
+        ":unit_tests_packaged",
+        ":zxdump_test_child_packaged",
+    ],
+)
+
+fx_package(
+    name = "zxdump_collector_lib_unit_tests_package",
+    package_name = "zxdump_collector_lib_unit_tests",
+    testonly = True,
+    test_components = [":zxdump_collector_lib_unit_tests_component"],
+)
+
+fx_test(
+    name = "zxdump_collector_lib_unit_tests",
+    package = ":zxdump_collector_lib_unit_tests_package",
 )

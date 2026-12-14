@@ -668,6 +668,13 @@ alias Signals = uint32;
 alias Time = int64;
 alias MonoTime = Time;
 alias Flag = bool;
+alias Bytes16 = array<uint8, 16>;
+
+type Pair = struct {
+    a uint32;
+    b uint32;
+};
+alias PairAlias = Pair;
 
 type Rights = strict bits : uint32 {
     DUPLICATE = 0x1;
@@ -730,6 +737,15 @@ const NAME string = "zx";
 		}
 	}
 
+	for _, unexpected := range []string{
+		"abbrev ZxBytes16",
+		"abbrev ZxPairAlias",
+	} {
+		if strings.Contains(schema, unexpected) {
+			t.Errorf("zx.lean unexpectedly emitted non-scalar alias %q:\n%s", unexpected, schema)
+		}
+	}
+
 	overflowABI := &loweredABI{
 		Library: "zx",
 		Consts: []loweredConst{
@@ -738,5 +754,31 @@ const NAME string = "zx";
 	}
 	if _, err := renderLeanSchema(overflowABI); err == nil {
 		t.Error("expected out-of-range u32 constant to fail")
+	}
+
+	statusAlias := []loweredScalar{
+		{IRName: "zx/Status", RustName: "ZxStatus", AliasName: "zx_status_t", RustType: "i32"},
+	}
+	for _, badVal := range []string{"2147483648", "-2147483649"} {
+		signedOverflowABI := &loweredABI{
+			Library: "zx",
+			Aliases: statusAlias,
+			Consts: []loweredConst{
+				{Name: "ZX_BAD_I32", RustType: "i32", AliasType: "ZxStatus", Value: badVal},
+			},
+		}
+		if _, err := renderLeanSchema(signedOverflowABI); err == nil {
+			t.Errorf("expected out-of-range signed i32 constant %s to fail", badVal)
+		}
+	}
+	maxI32ABI := &loweredABI{
+		Library: "zx",
+		Aliases: statusAlias,
+		Consts: []loweredConst{
+			{Name: "ZX_MAX_I32", RustType: "i32", AliasType: "ZxStatus", Value: "2147483647"},
+		},
+	}
+	if _, err := renderLeanSchema(maxI32ABI); err != nil {
+		t.Errorf("expected max signed i32 constant to succeed, got: %v", err)
 	}
 }

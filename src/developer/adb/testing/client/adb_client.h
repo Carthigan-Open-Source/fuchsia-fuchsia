@@ -50,6 +50,12 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   // leaving headroom for the FIDL transactional header and result envelope within 64 KiB.
   static constexpr size_t kMaxReplyPayloadBytes = ZX_CHANNEL_MAX_MSG_BYTES - 1024;
 
+  struct AdbBulkEndpoints {
+    uint8_t bulk_in = 0;
+    uint8_t bulk_out = 0;
+  };
+  static zx::result<AdbBulkEndpoints> ParseAdbBulkEndpoints(std::span<const uint8_t> descriptors);
+
   // Binds endpoint channels and the bulk IN/OUT VMOs directly for unit testing.
   void SetEndpointsForTesting(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in,
                               fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
@@ -102,8 +108,7 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void ClearWritePool();
   zx_status_t DiscoverAndConnect();
   zx_status_t ProcessDevice(fidl::SyncClient<fuchsia_hardware_usb_device::Device>& device);
-  zx_status_t FindAdbInterface(const uint8_t* data, size_t len);
-  zx_status_t ConnectEndpoints();
+  zx_status_t ConnectEndpoints(const AdbBulkEndpoints& endpoints);
   zx_status_t SendPacket(apacket* p);
   zx_status_t SendOkay();
   zx_status_t QueueReadRequest();
@@ -124,8 +129,6 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   bool usb_connected_ = false;
   bool handshake_complete_ = false;
   std::optional<ConnectCompleter::Async> connect_completer_;
-  uint8_t bulk_in_addr_ = 0;
-  uint8_t bulk_out_addr_ = 0;
   BulkOutEventHandler bulk_out_handler_{this};
   UsbEventHandler usb_handler_{this};
   // Kept bound so device teardown on USB disconnect closes the channel even if no bulk transfer is

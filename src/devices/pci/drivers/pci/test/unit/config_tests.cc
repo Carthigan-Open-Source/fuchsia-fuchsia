@@ -280,12 +280,10 @@ void ConfigReadWriteIntegrationImpl(pci::Config* cfg, FakePciType0Config* dev) {
       .FromValue(0)
       .mmio()
       .set_base_address(0xABCD0000)
-      .set_is_prefetchable(1)
       .set_type(config::MmioBaseAddressReg::kType64Bit)
       .WriteTo(cfg);
   auto read_bar = config::BaseAddress(0).ReadFrom(cfg);
   EXPECT_FALSE(read_bar.is_io_space());
-  EXPECT_TRUE(read_bar.mmio().is_prefetchable());
   EXPECT_EQ(read_bar.mmio().type(), config::MmioBaseAddressReg::kType64Bit);
   EXPECT_EQ(0xABCD0000u, read_bar.mmio().base_address());
   EXPECT_EQ(read_bar.reg_value(), dev->base_address[0].mmio64);
@@ -344,26 +342,25 @@ void BridgeConfigReadWriteIntegrationImpl(pci::Config* cfg, FakePciType1Config* 
   auto mem_limit = config::MemoryLimit.ReadFrom(cfg);
   EXPECT_EQ(0x456u, mem_limit.address());
 
-  config::PrefetchableMemoryBase.FromValue(0).set_address(0x789).set_address_type(0x1).WriteTo(cfg);
-  EXPECT_EQ(0x7891u, bridge->prefetchable_memory_base());
-  auto pf_base = config::PrefetchableMemoryBase.ReadFrom(cfg);
-  EXPECT_EQ(0x789u, pf_base.address());
-  EXPECT_EQ(0x1u, pf_base.address_type());
+  config::Memory64Base.FromValue(0).set_address(0x789).set_address_type(0x1).WriteTo(cfg);
+  EXPECT_EQ(0x7891u, bridge->memory64_base());
+  auto mem64_base = config::Memory64Base.ReadFrom(cfg);
+  EXPECT_EQ(0x789u, mem64_base.address());
+  EXPECT_EQ(0x1u, mem64_base.address_type());
 
-  config::PrefetchableMemoryLimit.FromValue(0).set_address(0xABC).set_address_type(0x1).WriteTo(
-      cfg);
-  EXPECT_EQ(0xABC1u, bridge->prefetchable_memory_limit());
-  auto pf_limit = config::PrefetchableMemoryLimit.ReadFrom(cfg);
-  EXPECT_EQ(0xABCu, pf_limit.address());
-  EXPECT_EQ(0x1u, pf_limit.address_type());
+  config::Memory64Limit.FromValue(0).set_address(0xABC).set_address_type(0x1).WriteTo(cfg);
+  EXPECT_EQ(0xABC1u, bridge->memory64_limit());
+  auto mem64_limit = config::Memory64Limit.ReadFrom(cfg);
+  EXPECT_EQ(0xABCu, mem64_limit.address());
+  EXPECT_EQ(0x1u, mem64_limit.address_type());
 
-  config::PrefetchableMemoryBaseUpper.FromValue(++value).WriteTo(cfg);
-  EXPECT_EQ(value, bridge->prfetchable_memory_base_upper());
-  EXPECT_EQ(value, config::PrefetchableMemoryBaseUpper.ReadFrom(cfg).reg_value());
+  config::Memory64BaseUpper.FromValue(++value).WriteTo(cfg);
+  EXPECT_EQ(value, bridge->memory64_base_upper());
+  EXPECT_EQ(value, config::Memory64BaseUpper.ReadFrom(cfg).reg_value());
 
-  config::PrefetchableMemoryLimitUpper.FromValue(++value).WriteTo(cfg);
-  EXPECT_EQ(value, bridge->prfetchable_memory_limit_upper());
-  EXPECT_EQ(value, config::PrefetchableMemoryLimitUpper.ReadFrom(cfg).reg_value());
+  config::Memory64LimitUpper.FromValue(++value).WriteTo(cfg);
+  EXPECT_EQ(value, bridge->memory64_limit_upper());
+  EXPECT_EQ(value, config::Memory64LimitUpper.ReadFrom(cfg).reg_value());
 
   config::IoBaseUpper.FromValue(static_cast<uint16_t>(++value)).WriteTo(cfg);
   EXPECT_EQ(value, bridge->io_base_upper());

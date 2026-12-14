@@ -1152,9 +1152,10 @@ TEST_F(PciBusTests, MultiFnAllFunctionsScanned) {
   ASSERT_EQ(bus->GetDeviceCount(), dev_cnt);
 }
 
-// A device whose BDF the platform reports as devicetree-described gets only a
-// fragment from the bus driver; the bus driver does not publish a composite node
-// spec for it (the devicetree owns the composite).
+// A device whose BDF the platform reports as described by the board
+// configuration gets only a fragment from the bus driver; the bus driver does
+// not publish a composite node spec for it (the board driver owns the
+// composite).
 TEST_F(PciBusTests, DevicetreeDeviceSkipsCompositeSpec) {
   ecam()
       .get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
@@ -1168,8 +1169,8 @@ TEST_F(PciBusTests, DevicetreeDeviceSkipsCompositeSpec) {
   EXPECT_EQ(GetCompositeSpecs().size(), 0u);
 }
 
-// The same topology without the devicetree entry: the bus driver publishes a
-// composite node spec as usual.
+// The same topology without the board configuration entry: the bus driver
+// publishes a composite node spec as usual.
 TEST_F(PciBusTests, NonDevicetreeDeviceAddsCompositeSpec) {
   ecam()
       .get_device({.bus_id = 0, .device_id = 0, .function_id = 0})
@@ -1430,8 +1431,8 @@ TEST_F(PciBusTests, BridgeWindowsSurviveBusRestart) {
   ASSERT_NE(bridge, nullptr);
   EXPECT_EQ(bridge->io_base(), 0x1000u);
   EXPECT_EQ(bridge->io_limit(), 0xFFFFu);
-  EXPECT_EQ(bridge->mem_base(), 0x10000000u);
-  EXPECT_EQ(bridge->mem_limit(), 0xBFFFFFFFu);
+  EXPECT_EQ(bridge->mmio32_base(), 0x10000000u);
+  EXPECT_EQ(bridge->mmio32_limit(), 0xBFFFFFFFu);
 }
 
 TEST_F(PciBusTests, ReadBar) {

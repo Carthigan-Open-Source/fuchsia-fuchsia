@@ -91,18 +91,19 @@ inline void WriteDataMemoryBarrier() {
 // Completion is as seen by this CPU. On AArch64, memory mapped as Device-nGnRE
 // (ZX_CACHE_POLICY_UNCACHED_DEVICE) permits early write acknowledgement. This
 // means that this barrier may complete before the write physically reaches the
-// target device. If a later access to a different device depends on the write,
-// rather than relying on this barrier alone, callers must read from the device
-// that was written and call ReadDataSynchronizationBarrier() before the later
-// access. The read will return only after the device has received the writes
-// issued prior to it, and the read barrier makes the later access wait for it.
+// target peripheral (register block). If a later access to a different
+// peripheral depends on the write, rather than relying on this barrier alone,
+// callers must read from the peripheral that was written and call
+// ReadDataSynchronizationBarrier() before the later access. The read will
+// return only after the peripheral has received the writes issued prior to it,
+// and the read barrier makes the later access wait for it.
 //
-// The read must target the same peripheral (register block) that received the
-// writes and a register whose read has no side effects (not a clear-on-read
-// status register or a FIFO). For example, a driver writes a firmware image to
-// a PHY SRAM region and then clears a mode bit in another register block.
-// Without a read-back from the SRAM region, the mode-bit write can arrive first
-// and the tail of the image is lost.
+// The read must target the peripheral that received the writes and a register
+// whose read has no side effects (not a clear-on-read status register or a
+// FIFO). The two peripherals can belong to the same driver. For example, a
+// driver writes a firmware image to a PHY SRAM region and then clears a mode
+// bit in another register block. Without a read-back from the SRAM region, the
+// mode-bit write can arrive first and the tail of the image is lost.
 inline void DataSynchronizationBarrier() {
 #ifdef __aarch64__
   __asm__ volatile("dsb sy" : : : "memory");
@@ -146,7 +147,7 @@ inline void ReadDataSynchronizationBarrier() {
 // As with DataSynchronizationBarrier(), completion on AArch64 Device-nGnRE
 // (ZX_CACHE_POLICY_UNCACHED_DEVICE) memory is subject to early write
 // acknowledgement and does not guarantee a device write has reached the target
-// peripheral before a dependent access to a different device.
+// peripheral before a dependent access to a different peripheral.
 inline void WriteDataSynchronizationBarrier() {
 #ifdef __aarch64__
   __asm__ volatile("dsb st" : : : "memory");

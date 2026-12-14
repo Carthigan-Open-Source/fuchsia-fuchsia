@@ -167,6 +167,13 @@ impl<T: Fastboot + Send> Fastboot for CachingFastboot<T> {
         self.inner.continue_boot()
     }
 
+    fn continue_boot_and_wait(
+        &mut self,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        self.inner.continue_boot_and_wait(timeout)
+    }
+
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>> {
         self.inner.get_staged(path)
     }
@@ -374,5 +381,15 @@ mod test {
             state.lock().unwrap().oem_timeouts,
             vec![("oem gbl-sync-tasks".to_string(), Duration::seconds(120))]
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_caching_forwards_continue_boot_and_wait() {
+        let (state, interface) = setup();
+        let mut caching = CachingFastboot::new(interface);
+        caching.continue_boot_and_wait(Duration::seconds(120)).await.unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.continue_boots, 1);
+        assert_eq!(state.continue_boot_timeouts, vec![Duration::seconds(120)]);
     }
 }

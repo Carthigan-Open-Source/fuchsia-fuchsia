@@ -4,9 +4,9 @@
 
 #![cfg(test)]
 
-use assert_matches::assert_matches;
 use fidl_fuchsia_io as fio;
 use fuchsia_archive::{ChunkType, DIR_CHUNK_TYPE, DIR_NAMES_CHUNK_TYPE, Error, Reader};
+use std::assert_matches;
 use std::fs::File;
 use std::path::Path;
 
@@ -33,7 +33,7 @@ macro_rules! tests {
             use {
                 super::*,
                 fuchsia_archive::AsyncReader,
-                assert_matches::assert_matches,
+                std::assert_matches,
             };
 
             $(

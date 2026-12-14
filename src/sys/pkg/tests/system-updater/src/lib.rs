@@ -8,7 +8,6 @@
 use self::SystemUpdaterInteraction::*;
 use ::update_package::manifest::{self, AssetType, OtaManifest};
 use anyhow::{Context as _, Error, anyhow};
-use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use cobalt_sw_delivery_registry as metrics;
 use fidl::endpoints::{DiscoverableProtocolMarker as _, ServerEnd};
@@ -43,6 +42,7 @@ use mock_reboot::MockRebootService;
 use mock_resolver::MockResolverService;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::assert_matches;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, create_dir};
 use std::io::Write;

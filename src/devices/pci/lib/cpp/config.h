@@ -101,7 +101,7 @@ struct BistReg : public hwreg::RegisterBase<BistReg, uint8_t> {
 inline const hwreg::RegisterAddr<BistReg> Bist(pci::kConfigBist);
 
 // The layout of a Base Address Register changes based on its type.
-// PCI Local Bus Spec section 6.2.5.1.
+// PCIe Base Spec r7.0, Section 7.5.1.2.1.
 struct IoBaseAddressReg : public hwreg::RegisterBase<IoBaseAddressReg, uint32_t> {
   DEF_UNSHIFTED_FIELD(31, 2, base_address);
   DEF_BIT(0, is_io_space);
@@ -112,7 +112,7 @@ struct MmioBaseAddressReg : public hwreg::RegisterBase<MmioBaseAddressReg, uint3
   static constexpr uint32_t kType64Bit = 0b10;
 
   DEF_UNSHIFTED_FIELD(31, 4, base_address);
-  DEF_BIT(3, is_prefetchable);
+  // Bit 3 is Undefined (PCIe Base Spec r7.0, Section 7.5.1.2.1).
   DEF_FIELD(2, 1, type);
   DEF_BIT(0, is_io_space);
 };
@@ -215,27 +215,24 @@ struct MemoryLimitReg : public hwreg::RegisterBase<MemoryLimitReg, uint16_t> {
 };
 inline const hwreg::RegisterAddr<MemoryLimitReg> MemoryLimit(0x22);
 
-struct PrefetchableMemoryBaseReg : public hwreg::RegisterBase<PrefetchableMemoryBaseReg, uint16_t> {
+// 64-bit Memory Base/Limit and Upper 32 Bits (PCIe Base Spec r7.0, Sections 7.5.1.3.9-7.5.1.3.10).
+struct Memory64BaseReg : public hwreg::RegisterBase<Memory64BaseReg, uint16_t> {
   DEF_FIELD(15, 4, address);
   DEF_FIELD(3, 0, address_type);
 };
-inline const hwreg::RegisterAddr<PrefetchableMemoryBaseReg> PrefetchableMemoryBase(0x24);
+inline const hwreg::RegisterAddr<Memory64BaseReg> Memory64Base(0x24);
 
-struct PrefetchableMemoryLimitReg
-    : public hwreg::RegisterBase<PrefetchableMemoryLimitReg, uint16_t> {
+struct Memory64LimitReg : public hwreg::RegisterBase<Memory64LimitReg, uint16_t> {
   DEF_FIELD(15, 4, address);
   DEF_FIELD(3, 0, address_type);
 };
-inline const hwreg::RegisterAddr<PrefetchableMemoryLimitReg> PrefetchableMemoryLimit(0x26);
+inline const hwreg::RegisterAddr<Memory64LimitReg> Memory64Limit(0x26);
 
-struct PrefetchableMemoryBaseUpperReg
-    : public hwreg::RegisterBase<PrefetchableMemoryBaseUpperReg, uint32_t> {};
-inline const hwreg::RegisterAddr<PrefetchableMemoryBaseUpperReg> PrefetchableMemoryBaseUpper(0x28);
+struct Memory64BaseUpperReg : public hwreg::RegisterBase<Memory64BaseUpperReg, uint32_t> {};
+inline const hwreg::RegisterAddr<Memory64BaseUpperReg> Memory64BaseUpper(0x28);
 
-struct PrefetchableMemoryLimitUpperReg
-    : public hwreg::RegisterBase<PrefetchableMemoryLimitUpperReg, uint32_t> {};
-inline const hwreg::RegisterAddr<PrefetchableMemoryLimitUpperReg> PrefetchableMemoryLimitUpper(
-    0x2C);
+struct Memory64LimitUpperReg : public hwreg::RegisterBase<Memory64LimitUpperReg, uint32_t> {};
+inline const hwreg::RegisterAddr<Memory64LimitUpperReg> Memory64LimitUpper(0x2C);
 
 struct IoBaseUpperReg : public hwreg::RegisterBase<IoBaseUpperReg, uint16_t> {};
 inline const hwreg::RegisterAddr<IoBaseUpperReg> IoBaseUpper(0x30);

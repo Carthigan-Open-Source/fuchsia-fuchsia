@@ -472,6 +472,7 @@
                 "fuchsia.hardware.bluetooth.Service",
                 "fuchsia.hardware.cpu.ctrl.Service",
                 "fuchsia.hardware.gnss.Service",
+                "fuchsia.hardware.google.odpm.Service",
                 "fuchsia.hardware.haptics.Service",
                 "fuchsia.hardware.hrtimer.Service",
                 "fuchsia.hardware.light.LightService",

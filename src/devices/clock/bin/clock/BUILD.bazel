@@ -30,9 +30,11 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/files",
+        "//src/zircon/lib/zircon",
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "clkctl",
     srcs = ["clkctl.cc"],
@@ -51,6 +53,7 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":clock_debug",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//src/lib/fxl/test:gtest_main",

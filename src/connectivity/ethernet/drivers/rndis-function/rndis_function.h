@@ -28,8 +28,8 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb/cdc.h>
+#include <usb/descriptors.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 #include "src/connectivity/ethernet/lib/rndis/rndis.h"
 
@@ -57,11 +57,10 @@ class RndisFunction : public fdf::DriverBase2,
   RndisFunction()
       : fdf::DriverBase2(kDriverName),
         vmo_store_({
-            .map =
-                vmo_store::MapOptions{
-                    .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
-                    .vmar = nullptr,
-                },
+            .map = vmo_store::MapOptions{
+                .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
+                .vmar = nullptr,
+            },
         }) {}
 
   using fdf::DriverBase2::Start;
@@ -207,16 +206,16 @@ class RndisFunction : public fdf::DriverBase2,
 
   struct {
     usb_interface_assoc_descriptor_t assoc;
-    usb_interface_descriptor_t communication_interface;
+    usb_interface_info_descriptor_t communication_interface;
     usb_cs_header_interface_descriptor_t cdc_header;
     usb_cs_call_mgmt_interface_descriptor_t call_mgmt;
     usb_cs_abstract_ctrl_mgmt_interface_descriptor_t acm;
     usb_cs_union_interface_descriptor_1_t cdc_union;
-    usb_endpoint_descriptor_t notification_ep;
+    usb_endpoint_info_descriptor_t notification_ep;
 
-    usb_interface_descriptor_t data_interface;
-    usb_endpoint_descriptor_t out_ep;
-    usb_endpoint_descriptor_t in_ep;
+    usb_interface_info_descriptor_t data_interface;
+    usb_endpoint_info_descriptor_t out_ep;
+    usb_endpoint_info_descriptor_t in_ep;
   } __PACKED descriptors_;
 
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> child_;

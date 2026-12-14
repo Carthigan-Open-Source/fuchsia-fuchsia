@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.hardware.adb/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <fuchsia/hardware/power/statecontrol/cpp/fidl.h>
 #include <fuchsia/hardware/power/statecontrol/cpp/fidl_test_base.h>
@@ -13,6 +14,7 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/vfs/cpp/pseudo_dir.h>
+#include <lib/vfs/cpp/remote_dir.h>
 #include <lib/vfs/cpp/service.h>
 
 #include <algorithm>
@@ -30,10 +32,21 @@
 
 namespace adb_reboot {
 
+enum class MiscBehavior {
+  kNormal,
+  kStall,
+  kClose,
+};
+
 class FakeBlockDeviceComponent : public component_testing::LocalComponentImpl {
  public:
-  explicit FakeBlockDeviceComponent(uint32_t block_size = 512)
-      : vmo_size_(std::max<size_t>(8192, static_cast<size_t>(block_size) * 2)) {
+  explicit FakeBlockDeviceComponent(uint32_t block_size = 512,
+                                    MiscBehavior behavior = MiscBehavior::kNormal)
+      : vmo_size_(std::max<size_t>(8192, static_cast<size_t>(block_size) * 2)),
+        behavior_(behavior) {
+    if (behavior_ != MiscBehavior::kNormal) {
+      return;
+    }
     zx::vmo vmo;
     zx_status_t status = zx::vmo::create(vmo_size_, 0, &vmo);
     ZX_ASSERT(status == ZX_OK);
@@ -49,10 +62,20 @@ class FakeBlockDeviceComponent : public component_testing::LocalComponentImpl {
   }
 
   void OnStart() override {
+    if (behavior_ == MiscBehavior::kStall) {
+      auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+      stalled_dir_ = std::move(server);
+      ZX_ASSERT(outgoing()->root_dir()->AddEntry(
+                    "misc", std::make_unique<vfs::RemoteDir>(std::move(client))) == ZX_OK);
+      return;
+    }
     outgoing()->GetOrCreateDirectory("misc")->AddEntry(
         fidl::DiscoverableProtocolName<fuchsia_storage_block::Block>,
         std::make_unique<vfs::Service>(
             [this](fidl::ServerEnd<fuchsia_storage_block::Block> request) {
+              if (behavior_ == MiscBehavior::kClose) {
+                return;
+              }
               server_->Serve(std::move(request));
             }));
   }
@@ -71,8 +94,10 @@ class FakeBlockDeviceComponent : public component_testing::LocalComponentImpl {
 
  private:
   size_t vmo_size_;
+  MiscBehavior behavior_;
   zx::vmo vmo_;
   std::unique_ptr<block_server::FakeServer> server_;
+  fidl::ServerEnd<fuchsia_io::Directory> stalled_dir_;
 };
 
 class LocalPowerStateControl
@@ -147,7 +172,8 @@ class AdbRebootTest : public gtest::RealLoopFixture {
           return std::move(local_power_state_control);
         });
 
-    auto fake_block_device = std::make_unique<FakeBlockDeviceComponent>(block_size());
+    auto fake_block_device =
+        std::make_unique<FakeBlockDeviceComponent>(block_size(), misc_behavior());
     fake_block_device_ptr_ = fake_block_device.get();
     builder.AddLocalChild("block_device",
                           [&, fake_block_device = std::move(fake_block_device)]() mutable {
@@ -183,6 +209,23 @@ class AdbRebootTest : public gtest::RealLoopFixture {
 
  protected:
   virtual uint32_t block_size() const { return 512; }
+  virtual MiscBehavior misc_behavior() const { return MiscBehavior::kNormal; }
+
+  void ExpectRebootFastbootError(zx_status_t expected_error) {
+    zx::socket server, client;
+    ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+    bool callback_complete = false;
+    reboot_->ConnectToService({std::move(client), "fastboot"}).ThenExactlyOnce([&](auto& result) {
+      callback_complete = true;
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.error_value().is_domain_error());
+      EXPECT_EQ(result.error_value().domain_error(), expected_error);
+    });
+    RunLoopUntil([&] { return callback_complete; });
+    RunLoopUntilIdle();
+    EXPECT_FALSE(local_power_state_control_ptr_->reboot_complete.load());
+  }
 
   std::optional<component_testing::RealmRoot> realm_;
   fidl::Client<fuchsia_hardware_adb::Provider> reboot_;
@@ -285,19 +328,25 @@ class AdbRebootUnsupportedBlockSizeTest : public AdbRebootTest {
 };
 
 TEST_F(AdbRebootUnsupportedBlockSizeTest, RebootFastbootSkipsShutdownOnError) {
-  zx::socket server, client;
-  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+  ExpectRebootFastbootError(ZX_ERR_NOT_SUPPORTED);
+}
 
-  bool callback_complete = false;
-  reboot_->ConnectToService({std::move(client), "fastboot"}).ThenExactlyOnce([&](auto& result) {
-    ASSERT_TRUE(result.is_error());
-    ASSERT_TRUE(result.error_value().is_domain_error());
-    EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
-    callback_complete = true;
-  });
-  RunLoopUntil([&]() { return callback_complete; });
-  RunLoopUntilIdle();
-  EXPECT_FALSE(local_power_state_control_ptr_->reboot_complete.load());
+class AdbRebootStagedMiscTimeoutTest : public AdbRebootTest {
+ protected:
+  MiscBehavior misc_behavior() const override { return MiscBehavior::kStall; }
+};
+
+TEST_F(AdbRebootStagedMiscTimeoutTest, RebootFastbootTimesOutAndSkipsShutdown) {
+  ExpectRebootFastbootError(ZX_ERR_TIMED_OUT);
+}
+
+class AdbRebootClosedMiscTest : public AdbRebootTest {
+ protected:
+  MiscBehavior misc_behavior() const override { return MiscBehavior::kClose; }
+};
+
+TEST_F(AdbRebootClosedMiscTest, RebootFastbootFailsWhenMiscClosesAndSkipsShutdown) {
+  ExpectRebootFastbootError(ZX_ERR_PEER_CLOSED);
 }
 
 }  // namespace adb_reboot

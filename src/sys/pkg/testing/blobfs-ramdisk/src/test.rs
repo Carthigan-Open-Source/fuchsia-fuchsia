@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use super::*;
-use assert_matches::assert_matches;
 use delivery_blob::CompressionMode;
+use std::assert_matches;
 use test_case::test_case;
 
 #[test_case(Implementation::CppBlobfs; "blobfs")]

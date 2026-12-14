@@ -10,15 +10,23 @@
 #include <lib/fake-bti/bti.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/sync/completion.h>
+#include <lib/zx/eventpair.h>
 #include <lib/zx/pager.h>
 #include <lib/zx/port.h>
+#include <lib/zx/time.h>
+#include <zircon/errors.h>
+#include <zircon/time.h>
+#include <zircon/types.h>
 
 #include <atomic>
 #include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <zxtest/zxtest.h>
@@ -374,6 +382,24 @@ class UsbEndpointServerTest : public zxtest::Test {
     auto done = std::make_shared<sync_completion_t>();
     ASSERT_OK(async::PostTask(target, [done] { sync_completion_signal(done.get()); }));
     ASSERT_OK(sync_completion_wait(done.get(), zx::sec(30).get()));
+  }
+
+  std::vector<std::shared_ptr<const void>> TakePinnedVmosOnDispatcher() {
+    struct TakeState {
+      sync_completion_t done;
+      std::vector<std::shared_ptr<const void>> out;
+    };
+    auto state = std::make_shared<TakeState>();
+    zx_status_t post_status = async::PostTask(ep_->dispatcher(), [ep = ep_.get(), state] {
+      state->out = ep->TakePinnedVmosForQuarantine();
+      sync_completion_signal(&state->done);
+    });
+    EXPECT_OK(post_status);
+    if (post_status != ZX_OK) {
+      return {};
+    }
+    EXPECT_OK(sync_completion_wait(&state->done, ZX_TIME_INFINITE));
+    return std::move(state->out);
   }
 
   void VerifyRegisteredVmos(size_t count) {
@@ -2353,6 +2379,253 @@ TEST_F(UsbEndpointServerTest, DisconnectAndDestroyUnpinsDeferredVmosTest) {
   VerifyRegisteredVmos(1);
 
   ep_.reset();
+  VerifyRegisteredVmos(0);
+}
+
+TEST_F(UsbEndpointServerTest, TakePinnedVmosForQuarantineTransfersAllContainersAndUnbindsTest) {
+  const size_t page_size = zx_system_get_page_size();
+  // Defer VMOs 8 and 10 across Disconnect() + TryConnect() on the server
+  // dispatcher.
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8, 10}));
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(
+      ep_->TriggerDisconnectAndTryConnect(std::move(endpoints2.server), ZX_ERR_CANCELED));
+  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, ZX_TIME_INFINITE));
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+
+  // Register active VMO 9 plus in-flight unregistered VMOs 12 (kept live) and
+  // 14 (expired before quarantine) so all three containers and weak-ptr
+  // pruning are exercised.
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {9, 12, 14}));
+  std::optional<usb::RequestVariant> req_live(
+      SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false, 12, 1024));
+  ASSERT_OK(ep_->get_iter(*req_live, page_size));
+  std::optional<usb::RequestVariant> req_expired(
+      SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false, 14, 1024));
+  ASSERT_OK(ep_->get_iter(*req_expired, page_size));
+  auto unreg_res = client2->UnregisterVmos({{12, 14}});
+  ASSERT_TRUE(unreg_res.is_ok());
+  ASSERT_TRUE(unreg_res->failed_vmo_ids().empty());
+  VerifyRegisteredVmos(5);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 5 * page_size);
+
+  // Drop req_expired after GetTotalPinnedBytes() so an expired weak_ptr remains
+  // in unregistered_in_flight_vmos_ when TakePinnedVmosForQuarantine() runs.
+  req_expired.reset();
+  VerifyRegisteredVmos(4);
+
+  // Buffer a deferred completion carrying a wake lease to verify queued
+  // completions are discarded on quarantine transfer.
+  zx::eventpair wake_local, wake_remote;
+  ASSERT_OK(zx::eventpair::create(0, &wake_local, &wake_remote));
+  ep_->RequestComplete(ZX_OK, 64, SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/true),
+                       std::move(wake_local));
+  zx_signals_t wake_signals = 0;
+  EXPECT_STATUS(
+      wake_remote.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &wake_signals),
+      ZX_ERR_TIMED_OUT);
+
+  auto quarantined = TakePinnedVmosOnDispatcher();
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
+
+  EXPECT_EQ(quarantined.size(), 4u);
+  for (const auto& token : quarantined) {
+    EXPECT_NE(token, nullptr);
+  }
+  EXPECT_FALSE(ep_->IsBound());
+  EXPECT_EQ(ep_->unbound_count(), 0u);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 0u);
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  EXPECT_OK(
+      wake_remote.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &wake_signals));
+  EXPECT_NE(wake_signals & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+
+  // Verify Unbind() closed client2's channel unsolicited before issuing an RPC,
+  // and that subsequent RegisterVmos() and UnpinDeferredVmos() behave safely.
+  zx_signals_t client2_signals = 0;
+  ASSERT_OK(client2.client_end().channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                                    &client2_signals));
+  EXPECT_NE(client2_signals & ZX_CHANNEL_PEER_CLOSED, 0u);
+
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> extra_vmos;
+  extra_vmos.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(13).size(page_size)));
+  auto post_reg = client2->RegisterVmos({std::move(extra_vmos)});
+  ASSERT_TRUE(post_reg.is_error());
+  EXPECT_STATUS(post_reg.error_value().status(), ZX_ERR_PEER_CLOSED);
+
+  EXPECT_TRUE(TakePinnedVmosOnDispatcher().empty());
+
+  ep_->UnpinDeferredVmos();
+  VerifyRegisteredVmos(4);
+
+  // Destroying both the in-flight request and EndpointServer must keep all
+  // transferred VMOs pinned until quarantine releases.
+  req_live.reset();
+  VerifyRegisteredVmos(4);
+  ep_.reset();
+  VerifyRegisteredVmos(4);
+
+  quarantined.clear();
+  VerifyRegisteredVmos(0);
+}
+
+TEST_F(UsbEndpointServerTest, TakePinnedVmosForQuarantineSingleContainerAndEmptyStatesTest) {
+  const size_t page_size = zx_system_get_page_size();
+  auto disconnect_on_dispatcher = [this]() {
+    auto done = std::make_shared<sync_completion_t>();
+    ASSERT_OK(async::PostTask(ep_->dispatcher(), [ep = ep_.get(), done] {
+      ep->Disconnect();
+      sync_completion_signal(done.get());
+    }));
+    ASSERT_OK(sync_completion_wait(done.get(), ZX_TIME_INFINITE));
+  };
+
+  // Fresh endpoint with no VMOs returns empty and closes the active binding.
+  EXPECT_TRUE(TakePinnedVmosOnDispatcher().empty());
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
+  EXPECT_FALSE(ep_->IsBound());
+  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, ZX_TIME_INFINITE));
+  EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_PEER_CLOSED);
+
+  // Registered-only state.
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(endpoints2.server)));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {20}));
+  auto q_registered = TakePinnedVmosOnDispatcher();
+  EXPECT_EQ(q_registered.size(), 1u);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 0u);
+  VerifyRegisteredVmos(1);
+  q_registered.clear();
+  VerifyRegisteredVmos(0);
+
+  // Deferred-only state (Disconnect() without reconnect).
+  auto endpoints3 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(endpoints3.server)));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client3(std::move(endpoints3.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client3, {21}));
+  ASSERT_NO_FATAL_FAILURE(disconnect_on_dispatcher());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  auto q_deferred = TakePinnedVmosOnDispatcher();
+  EXPECT_EQ(q_deferred.size(), 1u);
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 0u);
+  VerifyRegisteredVmos(1);
+  q_deferred.clear();
+  VerifyRegisteredVmos(0);
+
+  // Unregistered-in-flight-only state.
+  auto endpoints4 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(endpoints4.server)));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client4(std::move(endpoints4.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client4, {22}));
+  std::optional<usb::RequestVariant> req_in_flight(
+      SendAndPopRequest(client4, ep_.get(), /*defer_completion=*/false, 22, 1024));
+  ASSERT_OK(ep_->get_iter(*req_in_flight, page_size));
+  auto unreg4 = client4->UnregisterVmos({{22}});
+  ASSERT_TRUE(unreg4.is_ok());
+  ASSERT_TRUE(unreg4->failed_vmo_ids().empty());
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+  auto q_in_flight = TakePinnedVmosOnDispatcher();
+  EXPECT_EQ(q_in_flight.size(), 1u);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 0u);
+  req_in_flight.reset();
+  VerifyRegisteredVmos(1);
+  q_in_flight.clear();
+  VerifyRegisteredVmos(0);
+
+  // Post-dispatcher-shutdown transfer: Disconnect() retires the binding first so
+  // Shutdown() leaves deferred VMOs intact for TakePinnedVmosForQuarantine(),
+  // followed by an empty second call.
+  auto endpoints5 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(endpoints5.server)));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client5(std::move(endpoints5.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client5, {23}));
+  ASSERT_NO_FATAL_FAILURE(disconnect_on_dispatcher());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  ep_->Shutdown();
+  auto q_post_shutdown = ep_->TakePinnedVmosForQuarantine();
+  EXPECT_EQ(q_post_shutdown.size(), 1u);
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 0u);
+  EXPECT_TRUE(ep_->TakePinnedVmosForQuarantine().empty());
+
+  ep_.reset();
+  VerifyRegisteredVmos(1);
+  q_post_shutdown.clear();
+  VerifyRegisteredVmos(0);
+}
+
+TEST_F(UsbEndpointServerTest, TakePinnedVmosForQuarantineBlocksQueuedMessages) {
+  ep_.reset();
+  client_ = {};
+
+  sync_completion_t dispatcher_blocked;
+  sync_completion_t allow_quarantine;
+  sync_completion_t quarantine_done;
+  std::vector<std::shared_ptr<const void>> quarantined;
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto ep = std::make_unique<FakeEndpoint>(fake_bti_, 0, std::move(endpoints.server),
+                                           usb::ScatterGatherSupport::kSupported,
+                                           /*wrap_cancel_wait=*/true);
+  auto release_server = fit::defer([&] { sync_completion_signal(&allow_quarantine); });
+  auto eh = std::make_shared<EventHandler>();
+  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client(
+      std::move(endpoints.client), client_loop_.dispatcher(), eh.get(),
+      fidl::ShareUntilTeardown(eh));
+
+  // Block the server dispatcher while the client queues RegisterVmos, then run
+  // TakePinnedVmosForQuarantine() with async_cancel_wait denied so MessageHandler
+  // runs after BindingProxy was invalidated.
+  ASSERT_OK(async::PostTask(ep->dispatcher(), [&] {
+    sync_completion_signal(&dispatcher_blocked);
+    sync_completion_wait(&allow_quarantine, ZX_TIME_INFINITE);
+    ep->DenyCancelWaitForTesting(true);
+    quarantined = ep->TakePinnedVmosForQuarantine();
+    ep->DenyCancelWaitForTesting(false);
+    sync_completion_signal(&quarantine_done);
+  }));
+  ASSERT_OK(sync_completion_wait(&dispatcher_blocked, ZX_TIME_INFINITE));
+
+  struct CallOutcome {
+    sync_completion_t done;
+    std::atomic<bool> is_error{false};
+    std::atomic<zx_status_t> status{ZX_OK};
+  };
+  auto outcome = std::make_shared<CallOutcome>();
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
+  vmos.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(99).size(zx_system_get_page_size())));
+  client->RegisterVmos({std::move(vmos)}).Then([outcome](const auto& res) {
+    outcome->is_error.store(res.is_error(), std::memory_order_release);
+    if (res.is_error()) {
+      outcome->status.store(res.error_value().status(), std::memory_order_release);
+    }
+    sync_completion_signal(&outcome->done);
+  });
+
+  sync_completion_signal(&allow_quarantine);
+  ASSERT_OK(sync_completion_wait(&quarantine_done, ZX_TIME_INFINITE));
+  ASSERT_OK(sync_completion_wait(&eh->fidl_error_, ZX_TIME_INFINITE));
+  ASSERT_OK(sync_completion_wait(&outcome->done, ZX_TIME_INFINITE));
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(ep->dispatcher()));
+
+  EXPECT_TRUE(quarantined.empty());
+  EXPECT_TRUE(outcome->is_error.load(std::memory_order_acquire));
+  EXPECT_STATUS(outcome->status.load(std::memory_order_acquire), ZX_ERR_PEER_CLOSED);
+  EXPECT_STATUS(eh->fidl_error_status_.load(), ZX_ERR_PEER_CLOSED);
+  EXPECT_GE(ep->cancel_wait_denied_count(), 1u);
+  EXPECT_EQ(ep->unbound_count(), 0u);
+  EXPECT_TRUE(ep->GetRegisteredVmosInfo().empty());
+  EXPECT_EQ(ep->GetTotalPinnedBytes(), 0u);
   VerifyRegisteredVmos(0);
 }
 

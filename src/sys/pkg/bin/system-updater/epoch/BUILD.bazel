@@ -49,7 +49,6 @@ host_rustc_test(
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = _GENERATOR_DEPS + [
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:proptest",
     ],
 )

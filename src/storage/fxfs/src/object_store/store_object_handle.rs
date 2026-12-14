@@ -35,13 +35,12 @@ use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, FuturesUnordered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
 use fxfs_crypto::{
-    Cipher, CipherHolder, CipherSet, EncryptionKey, FXFS_KEY_SIZE, FindKeyResult, FxfsCipher,
-    KeyPurpose, MutPtrByteSlice, WrappedKey,
+    Cipher, CipherHolder, CipherSet, EncryptionKey, FindKeyResult, FxfsCipher, KeyPurpose,
+    MutPtrByteSlice, WrappedKey, XtsKey,
 };
 use fxfs_trace::{TraceFutureExt, trace, trace_future_args};
 use static_assertions::const_assert;
 use std::cmp::min;
-use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -106,38 +105,17 @@ impl MaybeChecksums {
 }
 
 /// Result of [`StoreObjectHandle::unwrap_fxfs_data_key`].
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum FxfsDataKey {
     /// The object is unencrypted (extents use `VOLUME_DATA_KEY_ID`).
     Unencrypted,
 
-    /// The object is encrypted with a software-unwrapped 32-byte `FxfsCipher` key.
-    Encrypted { key_id: u64, key: [u8; FXFS_KEY_SIZE] },
+    /// The object is encrypted with a software-unwrapped 64-byte two-key `FxfsCipher` key.
+    Encrypted { key_id: u64, key: XtsKey },
 
     /// The object uses an encryption scheme that cannot be represented as a raw `FxfsCipher`
     /// key (e.g. `FscryptInoLblk32File` or inline hardware key slots).
     Unsupported,
-}
-
-impl Drop for FxfsDataKey {
-    fn drop(&mut self) {
-        if let Self::Encrypted { key, .. } = self {
-            key.fill(0);
-            std::hint::black_box(key);
-        }
-    }
-}
-
-impl fmt::Debug for FxfsDataKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unencrypted => f.write_str("Unencrypted"),
-            Self::Encrypted { key_id, .. } => {
-                f.debug_struct("Encrypted").field("key_id", key_id).finish_non_exhaustive()
-            }
-            Self::Unsupported => f.write_str("Unsupported"),
-        }
-    }
 }
 
 /// The mode of operation when setting extended attributes. This is the same as the fidl definition
@@ -948,8 +926,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
-    /// Unwraps the raw 32-byte `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID` if
-    /// present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
+    /// Unwraps the raw 64-byte two-key `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID`
+    /// if present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
     /// `KeyManager`.
     pub async fn unwrap_fxfs_data_key(&self) -> Result<FxfsDataKey, Error> {
         if !self.is_encrypted {
@@ -982,8 +960,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         if unwrapped.slot().is_some() {
             return Ok(FxfsDataKey::Unsupported);
         }
-        let key: [u8; FXFS_KEY_SIZE] =
-            unwrapped.as_slice().try_into().map_err(|_| FxfsError::Inconsistent)?;
+        let key = XtsKey::try_from(&unwrapped).map_err(|_| FxfsError::Inconsistent)?;
         Ok(FxfsDataKey::Encrypted { key_id, key })
     }
 
@@ -1101,7 +1078,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
         // Proceed to create the key.  The transaction holds the required locks.
         let (key, unwrapped_key) = crypt.create_key(self.object_id, KeyPurpose::Data).await?;
-        let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&unwrapped_key));
+        let cipher: Arc<dyn Cipher> =
+            Arc::new(FxfsCipher::try_new(&unwrapped_key).map_err(|_| FxfsError::Inconsistent)?);
 
         // Add new cipher to cloned cipher set. This will replace existing one
         // if transaction is successful.
@@ -1401,6 +1379,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         self.store().logical_read_ops.fetch_add(1, Ordering::Relaxed);
 
         let mut reads = Vec::new();
+        let mut prev_read: Option<(
+            /* file_end */ u64,
+            /* device_end */ u64,
+            Option<u64>,
+        )> = None;
+        let mut mergeable_read_extents = 0u64;
         loop {
             let (mut extent_key, mut device_offset, key_id, mode) = match iter.get() {
                 Some(ItemRef {
@@ -1467,6 +1451,13 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 }
                 _ => None,
             };
+            let effective_key_id = matches!(encryption, ReadEncryption::Store).then_some(key_id);
+            if prev_read == Some((extent_key.start, device_offset, effective_key_id)) {
+                mergeable_read_extents += 1;
+            }
+            prev_read = device_offset
+                .checked_add(extent_key.end - extent_key.start)
+                .map(|device_end| (extent_key.end, device_end, effective_key_id));
             reads.push(async move {
                 match encryption {
                     ReadEncryption::Raw => {
@@ -1510,6 +1501,11 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             }
             offset = extent_key.end;
             iter.advance().await?;
+        }
+        if mergeable_read_extents > 0 {
+            self.store()
+                .mergeable_read_extents
+                .fetch_add(mergeable_read_extents, Ordering::Relaxed);
         }
         match reads.len() {
             0 => {}
@@ -2170,11 +2166,11 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
     /// Writes an attribute that should not already exist and therefore does not require trimming.
     ///
-    /// For encrypted objects whose `FSCRYPT_KEY_ID` is `EncryptionKey::Fxfs` (which domain-
-    /// separates tweaks by `attribute_id`), this encrypts using `FSCRYPT_KEY_ID` so the attribute
-    /// shares the file's data key. Otherwise (including `FscryptInoLblk32File` and
-    /// `FscryptInoLblk64File`, whose tweaks ignore `attribute_id`), this writes using
-    /// `VOLUME_DATA_KEY_ID`.
+    /// For encrypted objects whose `FSCRYPT_KEY_ID` is `EncryptionKey::Fxfs` or
+    /// `EncryptionKey::FxfsSingleKey` (which domain-separate tweaks by `attribute_id`), this
+    /// encrypts using `FSCRYPT_KEY_ID` so the attribute shares the file's data key. Otherwise
+    /// (including `FscryptInoLblk32File` and `FscryptInoLblk64File`, whose tweaks ignore
+    /// `attribute_id`), this writes using `VOLUME_DATA_KEY_ID`.
     ///
     /// If `data.len() <= WRITE_ATTR_BATCH_SIZE`, everything is added to `transaction` without
     /// committing and returned to the caller.
@@ -2217,7 +2213,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             let keys = self.store().get_keys(self.object_id).await?;
             if matches!(
                 keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID),
-                Some((_, EncryptionKey::Fxfs(_)))
+                Some((_, EncryptionKey::Fxfs(_) | EncryptionKey::FxfsSingleKey(_)))
             ) {
                 FSCRYPT_KEY_ID
             } else {
@@ -2834,6 +2830,7 @@ mod tests {
     use futures::{TryStreamExt, join};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use storage_units::BlockSize;
@@ -4359,6 +4356,108 @@ mod tests {
         fs.close().await.expect("close");
     }
 
+    #[fuchsia::test]
+    async fn test_mergeable_read_extents_counter() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let store = object.store();
+        let store_id = store.store_object_id();
+        let bs = fs.block_size().get();
+        // Straddle the 1 MiB `FuzzyHash` bucket boundary so `ObjectKey::coalesce` keeps the two
+        // physically contiguous extents separate, exercising the read-side mergeability counter.
+        let bucket = 1024 * 1024u64;
+        let mut hold = fs.allocator().preallocate(store_id, 2 * bs).await.expect("hold failed");
+        assert_eq!(hold.remaining(), 2 * bs);
+        for (idx, start) in [bucket - bs, bucket].into_iter().enumerate() {
+            let mut buf = object.allocate_buffer(bs as usize).await;
+            buf.fill((idx as u8) + 1);
+            let mut txn = object.new_transaction().await.expect("new_txn");
+            let range = start..(start + bs);
+            object
+                .multi_write_with_preallocation(
+                    &mut txn,
+                    AttributeId::DATA,
+                    Some(&mut hold),
+                    std::slice::from_ref(&range),
+                    buf.as_mut(),
+                )
+                .await
+                .expect("write");
+            object.txn_update_size(&mut txn, range.end).await.expect("update_size");
+            txn.commit().await.expect("commit");
+        }
+        assert!(hold.is_empty());
+        drop(hold);
+
+        // Also write two physically discontiguous adjacent blocks at `2*bucket` (separated by a
+        // blocker) and two physically contiguous blocks separated by a logical hole at `3*bucket`.
+        let mut h1 = fs.allocator().preallocate(store_id, bs).await.expect("h1");
+        let blocker = fs.allocator().preallocate(store_id, bs).await.expect("blocker");
+        let mut h2 = fs.allocator().preallocate(store_id, bs).await.expect("h2");
+        let mut h_hole = fs.allocator().preallocate(store_id, 2 * bs).await.expect("h_hole");
+        assert_eq!(h1.remaining(), bs);
+        assert_eq!(blocker.remaining(), bs);
+        assert_eq!(h2.remaining(), bs);
+        assert_eq!(h_hole.remaining(), 2 * bs);
+        for (starts, prealloc) in [
+            (&[2 * bucket][..], &mut h1),
+            (&[2 * bucket + bs][..], &mut h2),
+            (&[3 * bucket, 3 * bucket + 2 * bs][..], &mut h_hole),
+        ] {
+            for &start in starts {
+                let mut buf = object.allocate_buffer(bs as usize).await;
+                buf.fill(0xaa);
+                let mut txn = object.new_transaction().await.expect("new_txn");
+                let range = start..(start + bs);
+                object
+                    .multi_write_with_preallocation(
+                        &mut txn,
+                        AttributeId::DATA,
+                        Some(prealloc),
+                        std::slice::from_ref(&range),
+                        buf.as_mut(),
+                    )
+                    .await
+                    .expect("write");
+                object.txn_update_size(&mut txn, range.end).await.expect("update_size");
+                txn.commit().await.expect("commit");
+            }
+        }
+        assert!(h_hole.is_empty());
+        drop((h1, blocker, h2, h_hole));
+
+        // 1. Physically and logically contiguous across 1 MiB bucket boundary -> 1 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        let mut buf = object.allocate_buffer((2 * bs) as usize).await;
+        object.read_aligned(bucket - bs, buf.as_mut()).await.expect("read contiguous");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 1);
+
+        // 2. Logically adjacent but physically discontiguous -> 0 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        object.read_aligned(2 * bucket, buf.as_mut()).await.expect("read discontiguous");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 0);
+
+        // 3. Physically contiguous but separated by a logical hole -> 0 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        let mut hole_buf = object.allocate_buffer((3 * bs) as usize).await;
+        object.read_aligned(3 * bucket, hole_buf.as_mut()).await.expect("read across hole");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 0);
+
+        crate::fsck::fsck(fs.clone()).await.expect("fsck");
+        fs.close().await.expect("close");
+    }
+
     #[test_case(false; "barriers disabled")]
     #[test_case(true; "barriers enabled")]
     #[fuchsia::test]
@@ -4574,12 +4673,20 @@ mod tests {
     #[fuchsia::test]
     async fn test_unwrap_fxfs_data_key_and_write_new_attr_key_selection() {
         use super::FxfsDataKey;
-        use fxfs_crypto::{Crypt, EncryptionKey, FXFS_KEY_SIZE, KeyPurpose, WrappedKey};
+        use fxfs_crypto::{
+            Crypt, EncryptionKey, FXFS_KEY_SIZE, FXFS_XTS_KEY_SIZE, KeyPurpose, WrappedKey, XtsKey,
+        };
 
         // `FxfsDataKey`'s `Debug` impl must redact key material.
-        let dbg = format!("{:?}", FxfsDataKey::Encrypted { key_id: 1, key: [0xAB; FXFS_KEY_SIZE] });
+        let mut raw = [0xABu8; FXFS_XTS_KEY_SIZE];
+        raw[FXFS_KEY_SIZE..].fill(0xCD);
+        let dbg = format!(
+            "{:?}",
+            FxfsDataKey::Encrypted { key_id: 1, key: XtsKey::try_from(raw).unwrap() }
+        );
         assert!(!dbg.contains("171"), "raw key bytes leaked in Debug output: {dbg}");
         assert!(!dbg.contains("ab") && !dbg.contains("AB"), "raw key leaked: {dbg}");
+        assert!(!dbg.contains("205") && !dbg.contains("cd") && !dbg.contains("CD"), "{dbg}");
 
         let fs = test_filesystem().await;
         let crypt = Arc::new(new_insecure_crypt());
@@ -4639,7 +4746,7 @@ mod tests {
             vol_obj.unwrap_fxfs_data_key().await.unwrap(),
             FxfsDataKey::Encrypted {
                 key_id: VOLUME_DATA_KEY_ID,
-                key: expected_vol_key.as_slice().try_into().unwrap(),
+                key: XtsKey::try_from(&expected_vol_key).unwrap(),
             }
         );
         assert!(store.key_manager().get(vol_obj.object_id()).await.unwrap().is_none());
@@ -4674,7 +4781,7 @@ mod tests {
                 obj.unwrap_fxfs_data_key().await.unwrap(),
                 FxfsDataKey::Encrypted {
                     key_id: FSCRYPT_KEY_ID,
-                    key: expected_fscrypt_key.as_slice().try_into().unwrap(),
+                    key: XtsKey::try_from(&expected_fscrypt_key).unwrap(),
                 }
             );
             assert!(store.key_manager().get(obj.object_id()).await.unwrap().is_none());
@@ -4718,6 +4825,42 @@ mod tests {
             lblk32_obj.write_new_attr(txn, AttributeId::TEST_ID, b"lblk32 merkle").await.unwrap();
         txn.commit().await.unwrap();
         assert_eq!(attr_key_id(&lblk32_obj, AttributeId::TEST_ID).await, VOLUME_DATA_KEY_ID);
+
+        // 4. Legacy single-key file (`EncryptionKey::FxfsSingleKey`): `unwrap_fxfs_data_key`
+        //    returns `Unsupported` (falls back to Fxfs software pager), while `write_new_attr`
+        //    still uses `FSCRYPT_KEY_ID` since single-key `FxfsCipher` domain-separates tweaks by
+        //    `attribute_id`.
+        let legacy_single_key_obj = {
+            let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+            let obj = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+                .await
+                .unwrap();
+            let (wrapped_fxfs, _) =
+                crypt.create_key(obj.object_id(), KeyPurpose::Data).await.unwrap();
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::keys(obj.object_id()),
+                    ObjectValue::keys(
+                        vec![(FSCRYPT_KEY_ID, EncryptionKey::FxfsSingleKey(wrapped_fxfs))].into(),
+                    ),
+                ),
+            );
+            txn.commit().await.unwrap();
+            store.key_manager().clear();
+            obj
+        };
+        assert_eq!(
+            legacy_single_key_obj.unwrap_fxfs_data_key().await.unwrap(),
+            FxfsDataKey::Unsupported
+        );
+        let txn = legacy_single_key_obj.new_transaction().await.unwrap();
+        let txn = legacy_single_key_obj
+            .write_new_attr(txn, AttributeId::TEST_ID, b"legacy single key merkle")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(attr_key_id(&legacy_single_key_obj, AttributeId::TEST_ID).await, FSCRYPT_KEY_ID);
 
         fs.close().await.expect("close failed");
     }

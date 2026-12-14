@@ -74,6 +74,7 @@ impl std::fmt::Display for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn parse_err() {
@@ -108,7 +109,7 @@ mod tests {
             too_long_label.as_str(),
             too_long_host.as_str(),
         ] {
-            assert_eq!(
+            assert_matches!(
                 Host::parse(host.to_string()),
                 Err(ParseError::InvalidHost),
                 "the host string {:?}",
@@ -116,7 +117,7 @@ mod tests {
             );
         }
 
-        assert_eq!(Host::parse("".into()), Err(ParseError::EmptyHost));
+        assert_matches!(Host::parse("".into()), Err(ParseError::EmptyHost));
     }
 
     #[test]

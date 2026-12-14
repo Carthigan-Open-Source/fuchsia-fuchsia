@@ -167,63 +167,44 @@ impl<'de> serde::Deserialize<'de> for FuchsiaPkgPinnedAbsolutePackageUrl {
 mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
-    use assert_matches::assert_matches;
+    use crate::test::assert_parse_err;
     use std::convert::TryFrom as _;
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            (
-                "fuchsia-boot://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::InvalidScheme,
-            ),
-            (
-                "fuchsia-pkg://?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::MissingHost,
-            ),
-            (
-                "fuchsia-pkg://exaMple.org?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::InvalidHost,
-            ),
-            (
-                "fuchsia-pkg://example.org/?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::MissingName,
-            ),
-            (
-                "fuchsia-pkg://example.org//?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
-            ),
-            (
-                "fuchsia-pkg://example.org/name/variant/extra?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::ExtraPathSegments,
-            ),
-            (
-                "fuchsia-pkg://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000#resource",
-                ParseError::CannotContainResource,
-            ),
-        ] {
-            assert_matches!(
-                FuchsiaPkgPinnedAbsolutePackageUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                url.parse::<FuchsiaPkgPinnedAbsolutePackageUrl>(),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                FuchsiaPkgPinnedAbsolutePackageUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                serde_json::from_str::<FuchsiaPkgPinnedAbsolutePackageUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            FuchsiaPkgPinnedAbsolutePackageUrl,
+            [
+                (
+                    "fuchsia-boot://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::InvalidScheme,
+                ),
+                (
+                    "fuchsia-pkg://?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::MissingHost,
+                ),
+                (
+                    "fuchsia-pkg://exaMple.org?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::InvalidHost,
+                ),
+                (
+                    "fuchsia-pkg://example.org/?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::MissingName,
+                ),
+                (
+                    "fuchsia-pkg://example.org//?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                (
+                    "fuchsia-pkg://example.org/name/variant/extra?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::ExtraPathSegments,
+                ),
+                (
+                    "fuchsia-pkg://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000#resource",
+                    ParseError::CannotContainResource,
+                ),
+            ]
+        );
     }
 
     #[test]

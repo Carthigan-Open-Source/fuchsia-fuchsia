@@ -61,6 +61,49 @@ pub struct PosixAcl {
     entries: Box<[PosixAclEntry]>,
 }
 
+/// Decoded Linux v2 POSIX ACL wire payload that has passed framing, version, and tag decoding
+/// ([`PosixAcl::decode_xattr`]) but has not yet undergone semantic POSIX.1e validation
+/// ([`UnvalidatedPosixAcl::validate`]).
+///
+/// Separating wire decoding from semantic validation lets `setxattr(2)` match Linux's error
+/// precedence: wire errors (`EINVAL` for malformed framing, unknown tags, or `ACL_UNDEFINED_ID`
+/// on named entries; `ENOTSUP` for unsupported versions) precede filesystem support (`ENOTSUP`),
+/// non-directory default checks (`EACCES`), and ownership checks (`EPERM`), while semantic ACL
+/// validation (`EINVAL` for invalid permission bits, missing/duplicate/out-of-order tags, or
+/// missing `Mask`) runs after ownership checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnvalidatedPosixAcl<'a> {
+    raw_entries: &'a [u8],
+}
+
+fn decode_xattr_tag(raw: &posix_acl_xattr_entry) -> Result<PosixAclTag, Errno> {
+    let id = u32::from_le(raw.e_id);
+    match u32::from(u16::from_le(raw.e_tag)) {
+        ACL_USER_OBJ => Ok(PosixAclTag::UserObj),
+        ACL_USER if id != UNDEFINED_ID => Ok(PosixAclTag::User(id)),
+        ACL_GROUP_OBJ => Ok(PosixAclTag::GroupObj),
+        ACL_GROUP if id != UNDEFINED_ID => Ok(PosixAclTag::Group(id)),
+        ACL_MASK => Ok(PosixAclTag::Mask),
+        ACL_OTHER => Ok(PosixAclTag::Other),
+        _ => error!(EINVAL),
+    }
+}
+
+impl UnvalidatedPosixAcl<'_> {
+    /// Validates permission bits and canonical POSIX.1e tag grammar, returning a [`PosixAcl`].
+    pub(super) fn validate(self) -> Result<PosixAcl, Errno> {
+        let entry_size = std::mem::size_of::<posix_acl_xattr_entry>();
+        let mut entries = Vec::with_capacity(self.raw_entries.len() / entry_size);
+        for chunk in self.raw_entries.chunks_exact(entry_size) {
+            let raw = posix_acl_xattr_entry::read_from_bytes(chunk).map_err(|_| errno!(EINVAL))?;
+            let perm = Access::try_from(u32::from(u16::from_le(raw.e_perm)))?;
+            let tag = decode_xattr_tag(&raw)?;
+            entries.push(PosixAclEntry { tag, perm });
+        }
+        PosixAcl::new(entries)
+    }
+}
+
 /// Result of inheriting a parent directory's default ACL onto a newly created child node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InheritedAcl {
@@ -101,14 +144,18 @@ impl PosixAcl {
         }
     }
 
-    /// Parses and validates a Linux v2 POSIX ACL extended attribute payload.
+    /// Decodes a Linux v2 POSIX ACL extended attribute wire payload without performing semantic
+    /// validation (permission bit range, canonical tag ordering, duplicate tags, or required
+    /// `UserObj`/`GroupObj`/`Mask`/`Other` entries).
     ///
     /// - Returns `Ok(None)` for an empty payload (`bytes.is_empty()`) or a header-only v2 payload
     ///   (0 entries, representing an empty ACL).
     /// - Returns `ENOTSUP` for unsupported versions.
-    /// - Returns `EINVAL` for malformed buffer lengths, invalid tags/permissions/IDs, out-of-order
-    ///   tags, or missing required entries (`UserObj`, `GroupObj`, `Mask`, `Other`).
-    pub fn from_xattr(bytes: &[u8]) -> Result<Option<Self>, Errno> {
+    /// - Returns `EINVAL` for truncated headers, non-multiple-of-8 entry sections, unknown entry
+    ///   tags, or `ACL_UNDEFINED_ID` on named `ACL_USER`/`ACL_GROUP` entries.
+    pub(super) fn decode_xattr<'a>(
+        bytes: &'a [u8],
+    ) -> Result<Option<UnvalidatedPosixAcl<'a>>, Errno> {
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -125,24 +172,23 @@ impl PosixAcl {
             return error!(EINVAL);
         }
 
-        let mut entries = Vec::with_capacity(rest.len() / entry_size);
         for chunk in rest.chunks_exact(entry_size) {
             let raw = posix_acl_xattr_entry::read_from_bytes(chunk).map_err(|_| errno!(EINVAL))?;
-            let perm = Access::try_from(u32::from(u16::from_le(raw.e_perm)))?;
-            let id = u32::from_le(raw.e_id);
-            let tag = match u32::from(u16::from_le(raw.e_tag)) {
-                ACL_USER_OBJ => PosixAclTag::UserObj,
-                ACL_USER => PosixAclTag::User(id),
-                ACL_GROUP_OBJ => PosixAclTag::GroupObj,
-                ACL_GROUP => PosixAclTag::Group(id),
-                ACL_MASK => PosixAclTag::Mask,
-                ACL_OTHER => PosixAclTag::Other,
-                _ => return error!(EINVAL),
-            };
-            entries.push(PosixAclEntry { tag, perm });
+            let _ = decode_xattr_tag(&raw)?;
         }
 
-        Self::new(entries).map(Some)
+        Ok(Some(UnvalidatedPosixAcl { raw_entries: rest }))
+    }
+
+    /// Parses and validates a Linux v2 POSIX ACL extended attribute payload.
+    ///
+    /// - Returns `Ok(None)` for an empty payload (`bytes.is_empty()`) or a header-only v2 payload
+    ///   (0 entries, representing an empty ACL).
+    /// - Returns `ENOTSUP` for unsupported versions.
+    /// - Returns `EINVAL` for malformed buffer lengths, invalid tags/permissions/IDs, out-of-order
+    ///   tags, or missing required entries (`UserObj`, `GroupObj`, `Mask`, `Other`).
+    pub fn from_xattr(bytes: &[u8]) -> Result<Option<Self>, Errno> {
+        Self::decode_xattr(bytes)?.map(UnvalidatedPosixAcl::validate).transpose()
     }
 
     /// Returns the serialized byte length of this ACL in the Linux v2 binary xattr format.
@@ -496,16 +542,57 @@ mod tests {
 
     #[::fuchsia::test]
     fn xattr_and_entry_validation_boundaries() {
-        // Wire-level boundaries: truncated header, unsupported version, unaligned entries,
-        // high/out-of-range perm bits, unknown tag, and UNDEFINED_ID on named entries.
-        assert_eq!(PosixAcl::from_xattr(&[2, 0, 0]), error!(EINVAL));
-        assert_eq!(PosixAcl::from_xattr(&make_raw_xattr(1, &[])), error!(ENOTSUP));
-        assert_eq!(PosixAcl::from_xattr(&make_raw_xattr(3, &[])), error!(ENOTSUP));
+        // Wire-level boundaries fail directly in `decode_xattr`: truncated header, unsupported
+        // version, unaligned entries, unknown tags, and `ACL_UNDEFINED_ID` on named entries.
+        assert_eq!(PosixAcl::decode_xattr(&[]), Ok(None));
+        assert_eq!(PosixAcl::decode_xattr(&make_raw_xattr(POSIX_ACL_XATTR_VERSION, &[])), Ok(None));
+        assert_eq!(PosixAcl::decode_xattr(&[2, 0, 0]), error!(EINVAL));
+        assert_eq!(PosixAcl::decode_xattr(&make_raw_xattr(1, &[])), error!(ENOTSUP));
+        assert_eq!(PosixAcl::decode_xattr(&make_raw_xattr(3, &[])), error!(ENOTSUP));
 
         let mut unaligned = make_raw_xattr(POSIX_ACL_XATTR_VERSION, &[]);
         unaligned.extend_from_slice(&[0u8; 4]);
-        assert_eq!(PosixAcl::from_xattr(&unaligned), error!(EINVAL));
+        assert_eq!(PosixAcl::decode_xattr(&unaligned), error!(EINVAL));
 
+        let wire_invalid_cases = [
+            make_raw_xattr(
+                POSIX_ACL_XATTR_VERSION,
+                &[
+                    (ACL_USER_OBJ, 7, UNDEFINED_ID),
+                    (0x40, 4, UNDEFINED_ID),
+                    (ACL_GROUP_OBJ, 4, UNDEFINED_ID),
+                    (ACL_OTHER, 4, UNDEFINED_ID),
+                ],
+            ),
+            make_raw_xattr(
+                POSIX_ACL_XATTR_VERSION,
+                &[
+                    (ACL_USER_OBJ, 7, UNDEFINED_ID),
+                    (ACL_USER, 7, UNDEFINED_ID),
+                    (ACL_GROUP_OBJ, 4, UNDEFINED_ID),
+                    (ACL_MASK, 7, UNDEFINED_ID),
+                    (ACL_OTHER, 4, UNDEFINED_ID),
+                ],
+            ),
+            make_raw_xattr(
+                POSIX_ACL_XATTR_VERSION,
+                &[
+                    (ACL_USER_OBJ, 7, UNDEFINED_ID),
+                    (ACL_GROUP_OBJ, 4, UNDEFINED_ID),
+                    (ACL_GROUP, 4, UNDEFINED_ID),
+                    (ACL_MASK, 7, UNDEFINED_ID),
+                    (ACL_OTHER, 4, UNDEFINED_ID),
+                ],
+            ),
+        ];
+        for raw in wire_invalid_cases {
+            assert_eq!(PosixAcl::decode_xattr(&raw), error!(EINVAL));
+            assert_eq!(PosixAcl::from_xattr(&raw), error!(EINVAL));
+        }
+
+        // Semantic boundaries pass wire decoding (`decode_xattr` returns `Ok(Some(_))`) and fail
+        // with `EINVAL` in `UnvalidatedPosixAcl::validate` / `PosixAcl::from_xattr`:
+        // high/out-of-range perm bits, missing Mask, out-of-order entries.
         for bad_perm in [8u16, 0x0100] {
             let raw = make_raw_xattr(
                 POSIX_ACL_XATTR_VERSION,
@@ -515,33 +602,34 @@ mod tests {
                     (ACL_OTHER, 4, UNDEFINED_ID),
                 ],
             );
+            let decoded = PosixAcl::decode_xattr(&raw).expect("wire-valid").expect("non-empty");
+            assert_eq!(decoded.validate(), error!(EINVAL));
             assert_eq!(PosixAcl::from_xattr(&raw), error!(EINVAL));
         }
-        assert_eq!(
-            PosixAcl::from_xattr(&make_raw_xattr(
+        let semantic_wire_cases = [
+            make_raw_xattr(
                 POSIX_ACL_XATTR_VERSION,
                 &[
                     (ACL_USER_OBJ, 7, UNDEFINED_ID),
-                    (0x40, 4, UNDEFINED_ID),
-                    (ACL_GROUP_OBJ, 4, UNDEFINED_ID),
-                    (ACL_OTHER, 4, UNDEFINED_ID),
+                    (ACL_USER, 4, 2000),
+                    (ACL_GROUP_OBJ, 5, UNDEFINED_ID),
+                    (ACL_OTHER, 0, UNDEFINED_ID),
                 ],
-            )),
-            error!(EINVAL)
-        );
-        assert_eq!(
-            PosixAcl::from_xattr(&make_raw_xattr(
+            ),
+            make_raw_xattr(
                 POSIX_ACL_XATTR_VERSION,
                 &[
-                    (ACL_USER_OBJ, 7, UNDEFINED_ID),
-                    (ACL_USER, 7, UNDEFINED_ID),
                     (ACL_GROUP_OBJ, 4, UNDEFINED_ID),
-                    (ACL_MASK, 7, UNDEFINED_ID),
+                    (ACL_USER_OBJ, 7, UNDEFINED_ID),
                     (ACL_OTHER, 4, UNDEFINED_ID),
                 ],
-            )),
-            error!(EINVAL)
-        );
+            ),
+        ];
+        for raw in semantic_wire_cases {
+            let decoded = PosixAcl::decode_xattr(&raw).expect("wire-valid").expect("non-empty");
+            assert_eq!(decoded.validate(), error!(EINVAL));
+            assert_eq!(PosixAcl::from_xattr(&raw), error!(EINVAL));
+        }
 
         // Internal constructor and tag-order state machine boundaries.
         let invalid_cases = [

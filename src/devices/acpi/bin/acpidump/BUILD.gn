@@ -3,15 +3,9 @@
 # found in the LICENSE file.
 
 import("//build/assembly/bootfs_files_for_assembly.gni")
-import("//build/testing/bootfs_test.gni")
 
 bootfs_files_for_assembly("bootfs") {
   deps = [ ":acpidump" ]
-}
-
-bootfs_test("acpidump-test-bootfs-test") {
-  name = "acpidump-test"
-  deps = [ ":test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -42,10 +36,15 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("src") {
   sources = [ "acpidump.cc" ]
   public = [ "acpidump.h" ]
+  deps = [
+    "//sdk/lib/fidl/cpp/wire",
+    "//src/zircon/lib/zircon",
+  ]
   visibility = [ ":*" ]
   public_deps = [
     "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
     "//sdk/lib/device-watcher/cpp",
+    "//sdk/lib/stdcompat",
     "//src/lib/cmdline",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
@@ -58,24 +57,4 @@ executable("acpidump") {
   visibility = [ ":*" ]
   deps = [ ":src" ]
   output_dir = "$root_out_dir/zircon-migrated"
-}
-
-cc_test_executable("test") {
-  sources = [ "acpidump_test.cc" ]
-  output_name = "acpidump-test"
-  deps = [
-    ":src",
-    "//zircon/system/ulib/zxtest",
-  ]
-  testonly = true
-  emit_tool_path = false
-  metadata = {
-    distribution_entries = [
-      {
-        source = rebase_path("$root_out_dir/acpidump-test", root_build_dir)
-        destination = "test/acpidump-test"
-        label = get_label_info(":test", "label_with_toolchain")
-      },
-    ]
-  }
 }

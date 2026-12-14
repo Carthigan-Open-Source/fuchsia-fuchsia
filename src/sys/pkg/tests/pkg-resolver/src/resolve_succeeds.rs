@@ -6,7 +6,6 @@
 /// services fuchsia.pkg.PackageResolver.Resolve FIDL requests for
 /// different types of packages when blobfs is in various intermediate states.
 use {
-    assert_matches::assert_matches,
     diagnostics_assertions::{assert_data_tree, tree_assertion},
     fidl_fuchsia_io as fio, fidl_fuchsia_pkg_ext as pkg, fuchsia_async as fasync,
     fuchsia_pkg_testing::{
@@ -20,6 +19,7 @@ use {
     },
     rand::RngReader,
     rand::prelude::*,
+    std::assert_matches,
     std::{
         io::{self, Read},
         sync::Arc,

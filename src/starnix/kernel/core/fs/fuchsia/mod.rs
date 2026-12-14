@@ -10,6 +10,8 @@ use starnix_uapi::open_flags::OpenFlags;
 
 mod remote;
 mod remote_bundle;
+#[cfg(test)]
+mod remote_posix_acl_tests;
 mod remote_unix_domain_socket;
 mod remote_volume;
 mod syslog;

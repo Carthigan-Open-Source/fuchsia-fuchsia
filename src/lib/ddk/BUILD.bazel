@@ -138,7 +138,6 @@ fx_cc_library(
     ],
     public_configs = [":include"],
     visibility = [
-        "//sdk/lib/driver/devicetree/visitors:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/ui:__subpackages__",
         "//vendor/google:__subpackages__",
@@ -174,7 +173,6 @@ fx_cc_library_headers(
     # Please allowlist entire directories rather than individual targets as it
     # requires less allowlist churn over time.
     visibility = [
-        "//sdk/lib/driver/devicetree/visitors:__subpackages__",
         "//sdk/lib/driver_test_realm:__pkg__",
         "//src/camera/drivers/bus/aml_mipicsi:__pkg__",
         "//src/camera/drivers/sensors/imx227:__pkg__",

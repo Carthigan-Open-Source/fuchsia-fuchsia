@@ -153,9 +153,18 @@ class OpteeClientTest : public OpteeClientTestBase {
       case Message::Command::kOpenSession: {
         hdr->session_id = next_session_id_++;
         open_sessions_.insert(hdr->session_id);
+        if (corrupt_open_session_output_params_) {
+          hdr->num_params = 0;
+        }
+        break;
+      }
+      case Message::Command::kInvokeCommand: {
+        invoke_command_count_++;
+        hdr->return_code = TEEC_ERROR_NOT_IMPLEMENTED;
         break;
       }
       case Message::Command::kCloseSession: {
+        close_session_count_++;
         EXPECT_EQ(open_sessions_.erase(hdr->session_id), 1u);
         break;
       }
@@ -167,9 +176,17 @@ class OpteeClientTest : public OpteeClientTestBase {
   }
 
   const std::set<uint32_t> &open_sessions() const { return open_sessions_; }
+  uint32_t close_session_count() const { return close_session_count_; }
+  uint32_t invoke_command_count() const { return invoke_command_count_; }
+  void set_corrupt_open_session_output_params(bool corrupt) {
+    corrupt_open_session_output_params_ = corrupt;
+  }
 
  private:
   uint32_t next_session_id_ = 1;
+  uint32_t close_session_count_ = 0;
+  uint32_t invoke_command_count_ = 0;
+  bool corrupt_open_session_output_params_ = false;
   std::set<uint32_t> open_sessions_;
 };
 
@@ -202,6 +219,181 @@ TEST_F(OpteeClientTest, OpenSessionsClosedOnClientUnbind) {
   optee_client = nullptr;
 
   EXPECT_TRUE(open_sessions().empty());
+}
+
+TEST_F(OpteeClientTest, CloseSessionEnforcesClientOwnership) {
+  auto [client1_end, server1_end] = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  auto [client2_end, server2_end] = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  auto optee_client1 = std::make_unique<OpteeClient>(
+      this, fidl::ClientEnd<fuchsia_tee_manager::Provider>(), optee::Uuid{kOpteeOsUuid});
+  auto optee_client2 = std::make_unique<OpteeClient>(
+      this, fidl::ClientEnd<fuchsia_tee_manager::Provider>(), optee::Uuid{kOpteeOsUuid});
+
+  sync_completion_t unbound1 = {};
+  sync_completion_t unbound2 = {};
+
+  fidl::BindServer(
+      loop_.dispatcher(), std::move(server1_end), optee_client1.get(),
+      [&unbound1](OpteeClient *, fidl::UnbindInfo, fidl::ServerEnd<fuchsia_tee::Application>) {
+        sync_completion_signal(&unbound1);
+      });
+  fidl::BindServer(
+      loop_.dispatcher(), std::move(server2_end), optee_client2.get(),
+      [&unbound2](OpteeClient *, fidl::UnbindInfo, fidl::ServerEnd<fuchsia_tee::Application>) {
+        sync_completion_signal(&unbound2);
+      });
+
+  {
+    fidl::WireSyncClient<fuchsia_tee::Application> fidl_client1(std::move(client1_end));
+    fidl::WireSyncClient<fuchsia_tee::Application> fidl_client2(std::move(client2_end));
+
+    fidl::VectorView<fuchsia_tee::wire::Parameter> parameter_set1;
+    auto open_res1 = fidl_client1->OpenSession2(parameter_set1);
+    ASSERT_OK(open_res1.status());
+    ASSERT_EQ(open_res1.value().op_result.return_code(), TEEC_SUCCESS);
+    const uint32_t sid1 = open_res1.value().session_id;
+
+    fidl::VectorView<fuchsia_tee::wire::Parameter> parameter_set2;
+    auto open_res2 = fidl_client2->OpenSession2(parameter_set2);
+    ASSERT_OK(open_res2.status());
+    ASSERT_EQ(open_res2.value().op_result.return_code(), TEEC_SUCCESS);
+    const uint32_t sid2 = open_res2.value().session_id;
+    ASSERT_NE(sid1, sid2);
+    ASSERT_EQ(open_sessions().size(), 2u);
+
+    // Client 2 attempting to close Client 1's session must be ignored without an SMC call.
+    auto close_foreign_res = fidl_client2->CloseSession(sid1);
+    EXPECT_OK(close_foreign_res.status());
+    EXPECT_EQ(close_session_count(), 0u);
+    EXPECT_EQ(open_sessions().count(sid1), 1u);
+    EXPECT_EQ(open_sessions().count(sid2), 1u);
+
+    // Client 2 attempting to close an invalid/non-existent session ID must also be ignored.
+    constexpr uint32_t kInvalidSessionId = 9999;
+    auto close_invalid_res = fidl_client2->CloseSession(kInvalidSessionId);
+    EXPECT_OK(close_invalid_res.status());
+    auto close_zero_res = fidl_client2->CloseSession(0);
+    EXPECT_OK(close_zero_res.status());
+    EXPECT_EQ(close_session_count(), 0u);
+    EXPECT_EQ(open_sessions().size(), 2u);
+
+    // Client 1 attempting to close Client 2's session must also be ignored.
+    auto close_other_res = fidl_client1->CloseSession(sid2);
+    EXPECT_OK(close_other_res.status());
+    EXPECT_EQ(close_session_count(), 0u);
+    EXPECT_EQ(open_sessions().size(), 2u);
+
+    // Client 1 can still invoke commands on its session and close it cleanly.
+    fidl::VectorView<fuchsia_tee::wire::Parameter> invoke_params1;
+    auto invoke_res1 = fidl_client1->InvokeCommand(sid1, 1, invoke_params1);
+    EXPECT_OK(invoke_res1.status());
+    EXPECT_EQ(invoke_res1.value().op_result.return_code(), TEEC_ERROR_NOT_IMPLEMENTED);
+    EXPECT_EQ(invoke_res1.value().op_result.return_origin(),
+              fuchsia_tee::wire::ReturnOrigin::kTrustedOs);
+    EXPECT_EQ(invoke_command_count(), 1u);
+
+    auto close_own_res1 = fidl_client1->CloseSession(sid1);
+    EXPECT_OK(close_own_res1.status());
+    EXPECT_EQ(close_session_count(), 1u);
+    EXPECT_EQ(open_sessions().count(sid1), 0u);
+    EXPECT_EQ(open_sessions().count(sid2), 1u);
+
+    // Client 2 can still invoke commands on its session and close it cleanly.
+    fidl::VectorView<fuchsia_tee::wire::Parameter> invoke_params2;
+    auto invoke_res2 = fidl_client2->InvokeCommand(sid2, 1, invoke_params2);
+    EXPECT_OK(invoke_res2.status());
+    EXPECT_EQ(invoke_res2.value().op_result.return_code(), TEEC_ERROR_NOT_IMPLEMENTED);
+    EXPECT_EQ(invoke_command_count(), 2u);
+
+    auto close_own_res2 = fidl_client2->CloseSession(sid2);
+    EXPECT_OK(close_own_res2.status());
+    EXPECT_EQ(close_session_count(), 2u);
+    EXPECT_TRUE(open_sessions().empty());
+  }
+
+  sync_completion_wait(&unbound1, ZX_TIME_INFINITE);
+  sync_completion_wait(&unbound2, ZX_TIME_INFINITE);
+  optee_client1 = nullptr;
+  optee_client2 = nullptr;
+
+  EXPECT_EQ(close_session_count(), 2u);
+  EXPECT_TRUE(open_sessions().empty());
+}
+
+TEST_F(OpteeClientTest, DoubleCloseSessionIssuesSingleSmc) {
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  auto optee_client = std::make_unique<OpteeClient>(
+      this, fidl::ClientEnd<fuchsia_tee_manager::Provider>(), optee::Uuid{kOpteeOsUuid});
+
+  sync_completion_t unbound = {};
+  fidl::BindServer(
+      loop_.dispatcher(), std::move(server_end), optee_client.get(),
+      [&unbound](OpteeClient *, fidl::UnbindInfo, fidl::ServerEnd<fuchsia_tee::Application>) {
+        sync_completion_signal(&unbound);
+      });
+
+  {
+    fidl::WireSyncClient<fuchsia_tee::Application> fidl_client(std::move(client_end));
+    fidl::VectorView<fuchsia_tee::wire::Parameter> parameter_set;
+    auto open_res = fidl_client->OpenSession2(parameter_set);
+    ASSERT_OK(open_res.status());
+    const uint32_t session_id = open_res.value().session_id;
+    ASSERT_EQ(open_sessions().count(session_id), 1u);
+
+    auto first_close = fidl_client->CloseSession(session_id);
+    EXPECT_OK(first_close.status());
+    EXPECT_EQ(close_session_count(), 1u);
+    EXPECT_TRUE(open_sessions().empty());
+
+    // A second CloseSession for the already-closed session must not issue another SMC.
+    auto second_close = fidl_client->CloseSession(session_id);
+    EXPECT_OK(second_close.status());
+    EXPECT_EQ(close_session_count(), 1u);
+    EXPECT_TRUE(open_sessions().empty());
+  }
+
+  sync_completion_wait(&unbound, ZX_TIME_INFINITE);
+  optee_client = nullptr;
+  EXPECT_EQ(close_session_count(), 1u);
+}
+
+TEST_F(OpteeClientTest, OpenSessionOutputParamFailureStillClosesSession) {
+  set_corrupt_open_session_output_params(true);
+
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  auto optee_client = std::make_unique<OpteeClient>(
+      this, fidl::ClientEnd<fuchsia_tee_manager::Provider>(), optee::Uuid{kOpteeOsUuid});
+
+  sync_completion_t unbound = {};
+  fidl::BindServer(
+      loop_.dispatcher(), std::move(server_end), optee_client.get(),
+      [&unbound](OpteeClient *, fidl::UnbindInfo, fidl::ServerEnd<fuchsia_tee::Application>) {
+        sync_completion_signal(&unbound);
+      });
+
+  {
+    fidl::WireSyncClient<fuchsia_tee::Application> fidl_client(std::move(client_end));
+    fidl::VectorView<fuchsia_tee::wire::Parameter> parameter_set;
+    auto open_res = fidl_client->OpenSession2(parameter_set);
+    ASSERT_OK(open_res.status());
+    EXPECT_EQ(open_res.value().session_id, 0u);
+    EXPECT_EQ(open_res.value().op_result.return_code(), TEEC_ERROR_COMMUNICATION);
+    EXPECT_EQ(open_res.value().op_result.return_origin(),
+              fuchsia_tee::wire::ReturnOrigin::kCommunication);
+
+    // Internal OpenSession2 cleanup must have closed the un-inserted session in the TEE.
+    EXPECT_EQ(close_session_count(), 1u);
+    EXPECT_TRUE(open_sessions().empty());
+
+    // Subsequent FIDL CloseSession for that session ID must not issue another SMC.
+    auto close_res = fidl_client->CloseSession(1);
+    EXPECT_OK(close_res.status());
+    EXPECT_EQ(close_session_count(), 1u);
+  }
+
+  sync_completion_wait(&unbound, ZX_TIME_INFINITE);
+  optee_client = nullptr;
+  EXPECT_EQ(close_session_count(), 1u);
 }
 
 TEST_F(OpteeClientTest, ProvisioningTaCommandFiltering) {

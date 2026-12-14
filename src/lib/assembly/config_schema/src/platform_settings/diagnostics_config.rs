@@ -55,7 +55,7 @@ pub struct DiagnosticsConfig {
     pub component_log_initial_interests: Vec<ComponentInitialInterest>,
 
     /// Disable the console.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub no_console: bool,
 
     /// Whether the debug storage stall watchdog may be armed on non-user builds. Gates the
@@ -63,7 +63,7 @@ pub struct DiagnosticsConfig {
     /// the board provides the `fuchsia::storage_stall_watchdog` feature and the build type is not
     /// `user`. Products can set this to false to disable the watchdog.
     /// Defaults to 'true'.
-    #[serde(skip_serializing_if = "bool::clone")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub storage_stall_watchdog_enabled: bool,
 }
 
@@ -594,9 +594,39 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&disabled_config).unwrap(),
             serde_json::json!({
-                "no_console": false,
                 "storage_stall_watchdog_enabled": false,
             })
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_diagnostics_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DiagnosticsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_persistence_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PersistenceConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_sampler_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SamplerConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_fire_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<FireConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_memory_monitor_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<MemoryMonitorConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_periodic_capture_enabled_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PeriodicCaptureEnabledConfig>(
         );
     }
 

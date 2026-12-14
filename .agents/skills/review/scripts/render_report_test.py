@@ -1002,6 +1002,95 @@ Reviewed library changes.
             with self.assertRaises(render_report.ReportError):
                 render_report.validate(payload)
 
+    def test_nested_repo_commit_msg_pseudo_path_renders_without_file_link(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, ".git"))
+            os.makedirs(os.path.join(tmp, "third_party", "nested", ".git"))
+            os.makedirs(os.path.join(tmp, "third_party", "jj_nested", ".jj"))
+            with_file = os.path.join(tmp, "third_party", "with_file")
+            os.makedirs(os.path.join(with_file, ".git"))
+            with open(
+                os.path.join(with_file, "COMMIT_MSG"), "w", encoding="utf-8"
+            ) as f:
+                f.write("real file\n")
+            os.makedirs(os.path.join(tmp, "not_a_repo"))
+
+            payload = {
+                "decision": "approved_with_suggestions",
+                "reviewed_files": [
+                    {"file_path": "third_party/nested/COMMIT_MSG"},
+                    {"file_path": "third_party/jj_nested/COMMIT_MSG"},
+                    {"file_path": "third_party/with_file/COMMIT_MSG"},
+                    {"file_path": "not_a_repo/COMMIT_MSG"},
+                    {"file_path": "./COMMIT_MSG"},
+                    {"file_path": "third_party/./nested/COMMIT_MSG"},
+                ],
+                "findings": [
+                    {
+                        "severity": "suggestion",
+                        "headline": "Nested git commit issue",
+                        "why": "Needs tracking context.",
+                        "file_path": "third_party/nested/COMMIT_MSG",
+                        "line_start": 2,
+                        "revision": "1234567890abcdef",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "comment": "Nested jj commit issue.",
+                        "file_path": "third_party/jj_nested/COMMIT_MSG",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "comment": "Real COMMIT_MSG file in repo.",
+                        "file_path": "third_party/with_file/COMMIT_MSG",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "comment": "Regular directory COMMIT_MSG file.",
+                        "file_path": "not_a_repo/COMMIT_MSG",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "comment": "Dot-segment root path is not canonical.",
+                        "file_path": "./COMMIT_MSG",
+                    },
+                    {
+                        "severity": "suggestion",
+                        "comment": "Dot-segment nested path is not canonical.",
+                        "file_path": "third_party/./nested/COMMIT_MSG",
+                    },
+                ],
+            }
+            rendered = render_report.render(payload, tmp)
+            self.assertIn(
+                "(`third_party/nested/COMMIT_MSG:2` @ `1234567890ab`)",
+                rendered,
+            )
+            self.assertIn("`third_party/jj_nested/COMMIT_MSG`", rendered)
+            self.assertNotIn(
+                f"file://{tmp}/third_party/nested/COMMIT_MSG", rendered
+            )
+            self.assertNotIn(
+                f"file://{tmp}/third_party/jj_nested/COMMIT_MSG", rendered
+            )
+            self.assertIn(
+                f"[with_file/COMMIT_MSG](file://{tmp}/third_party/with_file/COMMIT_MSG)",
+                rendered,
+            )
+            self.assertIn(
+                f"[not_a_repo/COMMIT_MSG](file://{tmp}/not_a_repo/COMMIT_MSG)",
+                rendered,
+            )
+            self.assertIn(
+                f"[./COMMIT_MSG](file://{tmp}/./COMMIT_MSG)", rendered
+            )
+            self.assertIn(
+                f"[nested/COMMIT_MSG](file://{tmp}/third_party/./nested/COMMIT_MSG)",
+                rendered,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

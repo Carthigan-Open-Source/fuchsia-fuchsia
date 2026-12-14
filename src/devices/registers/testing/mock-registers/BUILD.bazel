@@ -19,7 +19,10 @@ fx_cc_library(
     hdrs = ["mock-registers.h"],
     # The header uses Fuchsia-only FIDL wire bindings and async dispatchers.
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//src/devices/spi/drivers/aml-spi:__pkg__"],
+    visibility = [
+        "//src/devices/spi/drivers/aml-spi:__pkg__",
+        "//src/graphics/drivers/aml-gpu:__pkg__",
+    ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
     ],

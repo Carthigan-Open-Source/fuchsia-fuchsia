@@ -9,7 +9,7 @@ use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps, SimpleFileNode};
 use starnix_core::vfs::{
     CacheMode, FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
-    FsNodeOps, FsStr, OutputBuffer,
+    FsNodeOps, FsStr, OutputBuffer, TimestampPolicy,
 };
 use starnix_core::{fileops_impl_nonseekable, fileops_impl_noop_sync};
 use starnix_logging::{CATEGORY_TRACE_META, track_stub};
@@ -70,8 +70,8 @@ impl FileSystemOps for TraceFs {
         "tracefs".into()
     }
 
-    fn manages_timestamps(&self) -> bool {
-        true
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::FilesystemManaged
     }
 }
 
@@ -437,7 +437,7 @@ mod tests {
             let event_queue_collection = TraceEventQueueList::from(kernel);
             let fs = TraceFs::new_fs(current_task, FileSystemOptions::default())
                 .expect("create tracefs");
-            assert!(fs.manages_timestamps());
+            assert_eq!(fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let info = FsNodeInfo::new(mode!(IFREG, 0o222), FsCred::root());
             let node = fs.create_node_and_allocate_node_id(
                 TraceMarkerFile::new_node(event_queue_collection.clone()),

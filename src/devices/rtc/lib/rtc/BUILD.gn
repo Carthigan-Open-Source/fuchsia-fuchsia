@@ -48,7 +48,6 @@ zx_library("rtc") {
 zx_library("rtc_wire") {
   sources = [ "librtc_wire.cc" ]
   public = [ "include/librtc_wire.h" ]
-  deps = [ "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp" ]
   includes = [ "include" ]
   visibility = [
     ":*",
@@ -56,6 +55,7 @@ zx_library("rtc_wire") {
     "//src/devices/rtc/drivers/pl031-rtc:*",
     "//src/devices/rtc/lib/rtc/tests:*",
   ]
+  public_deps = [ "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp" ]
   sdk = "source"
 }
 

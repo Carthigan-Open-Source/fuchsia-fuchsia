@@ -574,7 +574,7 @@ mod tests {
     use fxfs_crypto::{
         Cipher, CipherHolder, Crypt, FXFS_KEY_SIZE, FXFS_WRAPPED_KEY_SIZE, FxfsCipher, FxfsKey,
         KeyPurpose, MutPtrByteSlice, ObjectType, UnwrappedKey, WrappedKey, WrappedKeyBytes,
-        WrappingKeyId,
+        WrappingKeyId, derive_xts_key,
     };
     use std::future::pending;
     use std::sync::Arc;
@@ -584,7 +584,10 @@ mod tests {
     const ERROR_COUNTER: u8 = 0xff;
 
     fn unwrapped_key(counter: u8) -> UnwrappedKey {
-        UnwrappedKey::new_with_slot([counter; FXFS_KEY_SIZE].to_vec(), Some(counter))
+        UnwrappedKey::new_with_slot(
+            derive_xts_key(&[counter; FXFS_KEY_SIZE]).unwrap().to_vec(),
+            Some(counter),
+        )
     }
     fn cipher(counter: u8) -> Arc<dyn Cipher> {
         Arc::new(FxfsCipher::new(&unwrapped_key(counter)))
@@ -968,7 +971,7 @@ mod tests {
     async fn test_evict_does_not_cancel_in_flight_unwrap() {
         let manager = Arc::new(KeyManager::new());
         let crypt = TestCrypt::with_unwrap_delay(0, std::time::Duration::ZERO);
-        let c = Arc::new(FxfsCipher::new(&UnwrappedKey::new(vec![0; FXFS_KEY_SIZE])));
+        let c = Arc::new(FxfsCipher::new(&unwrapped_key(0)));
 
         // `evict` removes an already-cached key immediately.
         manager.insert(1, Arc::new(vec![(0, CipherHolder::Cipher(c))].into()));

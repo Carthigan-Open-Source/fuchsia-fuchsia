@@ -35,6 +35,24 @@ use crate::{
 /// The Linux sysfs folder where usb devices are stored
 static SYSFS_DEVICES_DIR: &str = "/sys/bus/usb/devices";
 
+/// Opaque identity of the underlying USB device node on the host filesystem.
+///
+/// On Linux, this tracks `(st_dev, st_ino)` for the `/dev/bus/usb/BBB/DDD`
+/// character device node so callers can distinguish an in-place deconfiguration
+/// (for example toggling sysfs `authorized`) from a physical disconnect or
+/// devnode replacement.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceNodeId {
+    dev: u64,
+    ino: u64,
+}
+
+impl DeviceNodeId {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self { dev: metadata.dev(), ino: metadata.ino() }
+    }
+}
+
 #[derive(Debug)]
 pub struct DeviceHandleInner {
     pub(crate) hdl: String,
@@ -163,6 +181,11 @@ impl DeviceHandleInner {
 
     pub fn debug_name(&self) -> String {
         self.hdl.clone()
+    }
+
+    pub fn device_node_id(&self) -> Option<DeviceNodeId> {
+        let metadata = std::fs::metadata(&self.hdl).ok()?;
+        Some(DeviceNodeId::from_metadata(&metadata))
     }
 
     pub fn scan_interfaces(
@@ -842,6 +865,13 @@ impl Interface {
         Ok(Interface { inner, descriptor })
     }
 
+    /// Returns the opaque device node identity for this open interface's underlying file
+    /// descriptor (`fstat`).
+    pub fn device_node_id(&self) -> Option<DeviceNodeId> {
+        let metadata = self.inner.file.metadata().ok()?;
+        Some(DeviceNodeId::from_metadata(&metadata))
+    }
+
     /// Iterate all the endpoints available for this device.
     pub fn endpoints(&self) -> impl std::iter::Iterator<Item = Endpoint> + '_ {
         self.descriptor.endpoints.iter().cloned().map(|descriptor| match descriptor.ty {
@@ -1228,8 +1258,7 @@ mod test {
     }
 
     impl FakeUSBEnv {
-        fn new_fake_dev_file(&self, descriptor: InterfaceDescriptor) -> File {
-            let ret = tempfile::tempfile().unwrap();
+        fn register_fake_dev_file(&self, file: File, descriptor: InterfaceDescriptor) -> File {
             let (reap_sender, reap_receiver) = channel();
             let fake_dev = FakeDev {
                 descriptor,
@@ -1247,8 +1276,12 @@ mod test {
                 stalled_out_urbs: Mutex::new(Vec::new()),
                 discarded_out_urbs: AtomicUsize::new(0),
             };
-            self.fake_devs.lock().insert(ret.as_raw_fd(), Arc::new(fake_dev));
-            ret
+            self.fake_devs.lock().insert(file.as_raw_fd(), Arc::new(fake_dev));
+            file
+        }
+
+        fn new_fake_dev_file(&self, descriptor: InterfaceDescriptor) -> File {
+            self.register_fake_dev_file(tempfile::tempfile().unwrap(), descriptor)
         }
 
         fn new_fake_dev_with_pool_size(
@@ -1839,5 +1872,49 @@ mod test {
         assert_eq!(dev.serial().as_deref(), Some("test-serial-789"));
         assert_eq!(dev.sysfs_path(), Some(dev_dir));
         assert_eq!(dev.speed(), Some(crate::UsbSpeed::Super));
+    }
+
+    #[fuchsia::test]
+    async fn device_handle_device_node_id_tracks_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_path = dir.path().join("020");
+        std::fs::write(&node_path, b"first").unwrap();
+
+        let handle = crate::DeviceHandle::from_path(&node_path);
+        let initial_id = handle.device_node_id().expect("existing device node should have an id");
+
+        // An opened Interface reports the same id via fstat on its fd.
+        let env = FakeUSBEnv::new();
+        let descriptor = InterfaceDescriptor {
+            id: 0,
+            class: 0xff,
+            subclass: 0x42,
+            protocol: 1,
+            alternate: 0,
+            endpoints: vec![],
+        };
+        let file = env.register_fake_dev_file(File::open(&node_path).unwrap(), descriptor.clone());
+        let iface =
+            Interface::new(file, descriptor, Some(Arc::clone(&env) as Arc<dyn IoctlStub>), 1)
+                .unwrap();
+        assert_eq!(iface.device_node_id(), Some(initial_id));
+
+        // In-place update preserves the underlying inode.
+        std::fs::write(&node_path, b"updated").unwrap();
+        assert_eq!(handle.device_node_id(), Some(initial_id));
+
+        // Replacing the path with a distinct file changes the path's inode while the open
+        // interface's fd remains bound to the original inode.
+        let replacement_path = dir.path().join("020.replacement");
+        std::fs::write(&replacement_path, b"second").unwrap();
+        std::fs::rename(&replacement_path, &node_path).unwrap();
+        let replaced_id = handle.device_node_id().expect("replaced device node should have an id");
+        assert_ne!(replaced_id, initial_id);
+        assert_eq!(iface.device_node_id(), Some(initial_id));
+
+        // Removing the node yields None for path lookup, while fstat on the open fd still works.
+        std::fs::remove_file(&node_path).unwrap();
+        assert_eq!(handle.device_node_id(), None);
+        assert_eq!(iface.device_node_id(), Some(initial_id));
     }
 }

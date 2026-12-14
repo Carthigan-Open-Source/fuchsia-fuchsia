@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::info_iterator::{CompositeInfoIterator, DeviceInfoIterator, DriverHostInfoIterator};
+use crate::info_iterator::{
+    CompositeInfoIterator, CompositeNodeSpecIterator, DeviceInfoIterator, DriverHostInfoIterator,
+};
 use driver_manager_core::DriverRunner;
 use driver_manager_node::Node;
 use driver_manager_shutdown::RemovalSet;
@@ -188,24 +190,18 @@ impl DriverDevelopmentService {
         name_filter: Option<String>,
         iterator: ServerEnd<fdd::CompositeNodeSpecIteratorMarker>,
     ) {
-        let driver_index_client = match connect_to_protocol::<fdi::DevelopmentManagerMarker>() {
-            Ok(proxy) => proxy,
-            Err(e) => {
-                error!(
-                    "Failed to connect to service '{}': {}",
-                    fdi::DevelopmentManagerMarker::PROTOCOL_NAME,
-                    e
-                );
-                iterator.close_with_epitaph(zx::Status::UNAVAILABLE).ok();
-                return;
-            }
-        };
-
-        if let Err(e) =
-            driver_index_client.get_composite_node_specs(name_filter.as_deref(), iterator)
-        {
-            error!("Failed to call DriverIndex::GetCompositeNodeSpecs: {}", e);
+        let specs = self.driver_runner.get_composite_specs_info(name_filter.as_deref());
+        if specs.is_empty() {
+            let _ = iterator.close_with_epitaph(zx::Status::NOT_FOUND);
+            return;
         }
+        let iterator_stream = iterator.into_stream();
+        let composite_spec_iterator = CompositeNodeSpecIterator::new(specs);
+        self.scope.spawn_local(async move {
+            if let Err(e) = composite_spec_iterator.serve(iterator_stream).await {
+                warn!("CompositeNodeSpecIterator server failed: {}", e);
+            }
+        });
     }
 
     async fn add_test_node(
@@ -257,12 +253,12 @@ impl DriverDevelopmentService {
     }
 
     async fn bind_all_unbound_nodes(&self, responder: fdd::ManagerBindAllUnboundNodesResponder) {
-        let result = self.driver_runner.bind_manager.try_bind_all_available().await;
+        let result = self.driver_runner.try_bind_all_available().await;
         let _ = responder.send(Ok(&result));
     }
 
     async fn bind_all_unbound_nodes2(&self, responder: fdd::ManagerBindAllUnboundNodes2Responder) {
-        let result = self.driver_runner.bind_manager.try_bind_all_available().await;
+        let result = self.driver_runner.try_bind_all_available().await;
         let _ = responder.send(Ok(&result));
     }
 
@@ -511,44 +507,8 @@ impl DriverDevelopmentService {
         driver_url: String,
         responder: fdd::ManagerRebindCompositesWithDriverResponder,
     ) {
-        let driver_index_client = match connect_to_protocol::<fdi::DevelopmentManagerMarker>() {
-            Ok(proxy) => proxy,
-            Err(e) => {
-                error!(
-                    "Failed to connect to service '{}': {}",
-                    fdi::DevelopmentManagerMarker::PROTOCOL_NAME,
-                    e
-                );
-                responder.control_handle().shutdown_with_epitaph(zx::Status::UNAVAILABLE);
-                return;
-            }
-        };
-
-        match driver_index_client.rebind_composites_with_driver(&driver_url).await {
-            Ok(Ok(())) => {
-                // success from driver_index, now rebind in driver_runner
-                let count = self.driver_runner.rebind_composites_with_driver(&driver_url).await;
-                let _ = responder.send(Ok(count));
-            }
-            Ok(Err(status)) => {
-                error!(
-                    "DriverIndex::RebindCompositesWithDriver failed: {}",
-                    zx::Status::err_from_raw(status)
-                );
-                let _ = responder.send(Err(status));
-            }
-            Err(e) => {
-                error!("Failed to call DriverIndex::RebindCompositesWithDriver: {}", e);
-                let status = match e {
-                    fidl::Error::ClientChannelClosed { epitaph, .. } => match epitaph.into() {
-                        Err(s) => s,
-                        Ok(()) => zx::Status::PEER_CLOSED,
-                    },
-                    _ => zx::Status::INTERNAL,
-                };
-                let _ = responder.send(Err(status.into_raw()));
-            }
-        }
+        let count = self.driver_runner.rebind_composites_with_driver(&driver_url).await;
+        let _ = responder.send(Ok(count));
     }
 
     async fn restart_with_dictionary(
@@ -615,4 +575,124 @@ async fn create_device_info(node: &Rc<Node>) -> Result<fdd::NodeInfo, zx::Status
         bus_topology: Some(node.get_bus_topology()),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use driver_manager_core::{OfferInjector, PowerOffersConfig};
+    use driver_manager_devfs::Devfs;
+    use driver_manager_utils::DictionaryUtil;
+    use fidl_fuchsia_component as fcomponent;
+    use fidl_fuchsia_component_runtime as fruntime;
+    use futures::channel::mpsc;
+
+    #[fuchsia::test]
+    async fn test_get_composite_node_specs() {
+        let (realm, _) = fidl::endpoints::create_proxy::<fcomponent::RealmMarker>();
+        let (introspector, _) = fidl::endpoints::create_proxy::<fcomponent::IntrospectorMarker>();
+        let (driver_index, mut index_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let (capabilities, _) = fidl::endpoints::create_proxy::<fruntime::CapabilitiesMarker>();
+        let (loader_service_factory, _) = mpsc::unbounded();
+
+        let _index_task = fasync::Task::local(async move {
+            while let Some(Ok(req)) = index_stream.next().await {
+                if let fdi::DriverIndexRequest::MatchCompositeNodeSpec { responder, .. } = req {
+                    let _ = responder.send(Ok(&fdi::MatchCompositeNodeSpecResult::default()));
+                }
+            }
+        });
+
+        let driver_runner = DriverRunner::new(
+            realm,
+            introspector,
+            DictionaryUtil::new(capabilities),
+            driver_index,
+            loader_service_factory,
+            false,
+            OfferInjector::new(PowerOffersConfig {
+                power_inject_offer: false,
+                power_suspend_enabled: false,
+            }),
+            Devfs::new(mpsc::unbounded().0),
+        );
+        let service = Rc::new(DriverDevelopmentService::new(driver_runner.clone()));
+        let (dev_proxy, dev_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fdd::ManagerMarker>();
+        let _dev_task = fasync::Task::local(async move {
+            service.serve(dev_stream).await.unwrap();
+        });
+
+        // Empty spec list closes iterator with NOT_FOUND.
+        let (iter_proxy, iter_server) =
+            fidl::endpoints::create_proxy::<fdd::CompositeNodeSpecIteratorMarker>();
+        dev_proxy.get_composite_node_specs(None, iter_server).unwrap();
+        assert!(matches!(
+            iter_proxy.get_next().await,
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+                ..
+            })
+        ));
+
+        // Add > 7 specs and verify both name_filter and full paginated listing.
+        const NUM_SPECS: usize = 10;
+        for i in 0..NUM_SPECS {
+            assert_eq!(
+                driver_runner
+                    .add_spec(fdf::CompositeNodeSpec {
+                        name: Some(format!("dev-spec-{}", i)),
+                        parents2: Some(vec![fdf::ParentSpec2 {
+                            bind_rules: vec![fdf::BindRule2 {
+                                key: "k".to_string(),
+                                condition: fdf::Condition::Accept,
+                                values: vec![fdf::NodePropertyValue::IntValue(i as u32)],
+                            }],
+                            properties: vec![],
+                        }]),
+                        ..Default::default()
+                    })
+                    .await,
+                Ok(())
+            );
+        }
+
+        let (filtered_iter, filtered_server) =
+            fidl::endpoints::create_proxy::<fdd::CompositeNodeSpecIteratorMarker>();
+        dev_proxy.get_composite_node_specs(Some("dev-spec-3"), filtered_server).unwrap();
+        let filtered_batch = filtered_iter.get_next().await.unwrap();
+        assert_eq!(filtered_batch.len(), 1);
+        assert_eq!(filtered_batch[0].spec.as_ref().unwrap().name.as_deref(), Some("dev-spec-3"));
+        assert!(filtered_iter.get_next().await.unwrap().is_empty());
+
+        let (missing_iter, missing_server) =
+            fidl::endpoints::create_proxy::<fdd::CompositeNodeSpecIteratorMarker>();
+        dev_proxy.get_composite_node_specs(Some("does-not-exist"), missing_server).unwrap();
+        assert!(matches!(
+            missing_iter.get_next().await,
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+                ..
+            })
+        ));
+
+        let (all_iter, all_server) =
+            fidl::endpoints::create_proxy::<fdd::CompositeNodeSpecIteratorMarker>();
+        dev_proxy.get_composite_node_specs(None, all_server).unwrap();
+        let mut all_names = HashSet::new();
+        let mut batch_sizes = Vec::new();
+        loop {
+            let batch = all_iter.get_next().await.unwrap();
+            batch_sizes.push(batch.len());
+            if batch.is_empty() {
+                break;
+            }
+            for item in batch {
+                all_names.insert(item.spec.unwrap().name.unwrap());
+            }
+        }
+        assert_eq!(batch_sizes, vec![7, 3, 0]);
+        assert_eq!(all_names.len(), NUM_SPECS);
+    }
 }

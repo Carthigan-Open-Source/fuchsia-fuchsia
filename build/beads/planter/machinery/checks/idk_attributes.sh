@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 
-python3 - "$WORKDIR" "$TARGET_DIR" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIR" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
@@ -17,7 +17,13 @@ import re
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-target_dirs = re.split(r"[\s,]+", sys.argv[2].strip().strip("/"))
+sys.path.insert(0, os.path.abspath(sys.argv[3]))
+import planter_check_lib as pcl
+
+target_dirs = pcl.parse_target_dirs(sys.argv[2], workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
 findings = []
 
 def _emit(category, severity, file, line, message, remediation):
@@ -81,8 +87,6 @@ for tdir in target_dirs:
 # Check GN runtime_deps parity: every label in an origin/main GN target's
 # `runtime_deps` must still be in the generated GN target's `runtime_deps`,
 # and should not silently become a link/compile dep instead.
-import subprocess
-
 _GN_BLOCK_RE = re.compile(r'^\s*(\w+)\(\s*"([^"]+)"\s*\)\s*\{', re.M)
 
 
@@ -108,12 +112,9 @@ def _gn_list(body, attr):
 
 
 def _origin_gn(rel):
-    try:
-        return subprocess.run(
-            ["git", "-C", workdir, "show", f"origin/main:{rel}"],
-            capture_output=True, text=True, check=True).stdout
-    except Exception:
-        return ""
+    return pcl.git_show(
+        git_root, "origin/main", rel, repo_prefix=repo_prefix, default=""
+    )
 
 
 RUNTIME_DEPS_REMEDIATION = """\

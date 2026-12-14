@@ -282,7 +282,6 @@ rustc_library("lib") {
     "//src/sys/pkg/testing/blobfs-ramdisk",
     "//src/sys/pkg/testing/mock-metrics",
     "//third_party/cobalt/src/lib/client/rust:cobalt-client",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:http",
     "//third_party/rust_crates:log",
@@ -340,7 +339,6 @@ rustc_test("pkg_resolve_inspect") {
     "//src/sys/lib/fidl-fuchsia-pkg-rewrite-ext",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
   ]
 }
@@ -377,7 +375,6 @@ rustc_test("resolve_propagates_blobfs_failure") {
     "//src/sys/pkg/lib/fuchsia-merkle",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//src/sys/pkg/testing/blobfs-ramdisk",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
   ]
 }
@@ -392,7 +389,6 @@ rustc_test("resolve_recovers_from_http_errors") {
     "//src/lib/fuchsia",
     "//src/sys/pkg/lib/fuchsia-merkle",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
-    "//third_party/rust_crates:assert_matches",
   ]
 }
 
@@ -449,7 +445,6 @@ rustc_test("resolve_succeeds") {
     "//src/sys/lib/fidl-fuchsia-pkg-ext",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//src/sys/pkg/testing/blobfs-ramdisk",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:rand",
     "//third_party/rust_crates:test-case",
@@ -466,7 +461,6 @@ rustc_test("resolve_with_context") {
     "//src/lib/fuchsia",
     "//src/sys/lib/fidl-fuchsia-pkg-ext",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
   ]
 }
@@ -480,7 +474,6 @@ rustc_test("get_hash") {
     "//sdk/rust/zx",
     "//src/lib/fuchsia",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
-    "//third_party/rust_crates:assert_matches",
   ]
 }
 
@@ -499,7 +492,6 @@ rustc_test("system_cache_fallback") {
     "//src/sys/pkg/lib/fuchsia-hash",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//src/sys/pkg/testing/blobfs-ramdisk",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:rand",
   ]
 }
@@ -514,7 +506,6 @@ rustc_test("base_pinning") {
     "//sdk/rust/zx",
     "//src/lib/fuchsia",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
   ]
 }
@@ -532,7 +523,6 @@ rustc_test("metrics") {
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//src/sys/pkg/lib/metrics:cobalt_sw_delivery_registry_rustlib",
     "//third_party/cobalt/src/lib/client/rust:cobalt-client",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:serde_json",
   ]
   if (current_cpu == "riscv64") {
@@ -555,7 +545,6 @@ rustc_test("eager_updates") {
     "//src/sys/lib/fidl-fuchsia-pkg-ext",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
     "//src/sys/pkg/lib/metrics:cobalt_sw_delivery_registry_rustlib",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:omaha_client",
     "//third_party/rust_crates:serde_json",
   ]
@@ -570,7 +559,6 @@ rustc_test("ota_downloader") {
     "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
     "//src/lib/fuchsia",
     "//src/sys/pkg/lib/fuchsia-pkg-testing",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
   ]
 }

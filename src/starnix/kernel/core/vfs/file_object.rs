@@ -426,12 +426,14 @@ type AsyncWriteCallback = Box<dyn FnOnce(Result<usize, Errno>) + Send + Sync + '
 /// Implementers must not hold internal `FileOps` or `LockDepMutex` locks across [`Self::complete`],
 /// [`Self::disarm`], or [`Drop`]: completion callbacks synchronously acquire VFS/inotify and
 /// caller locks, [`Self::disarm`] drops the caller's callback immediately (which may run caller
-/// destructors or drop a captured `FileHandle`), and an undisarmed [`Drop`] may acquire
-/// `Terminal(AsyncCompleterLock)` even before submission returns. Callers may also retain a strong
-/// `FileHandle` inside the callback across implicit context teardown, so accepted completers must
-/// always complete or drop independently of [`FileOps::close`] to avoid `FileObject` <->
-/// `AsyncWriteCompleter` reference cycles, and all completion, disarm, or drop paths must run on a
-/// thread that flushes `DelayedReleaser`.
+/// destructors), and an undisarmed [`Drop`] may acquire `Terminal(AsyncCompleterLock)` even before
+/// submission returns. Callers release their `FileHandle` on teardown (explicit teardown cancels
+/// via [`AsyncIoCanceler::cancel`], while implicit teardown detaches by dropping
+/// [`AsyncIoCanceler`] uninvoked), so [`FileOps::close`] may run while an accepted write is still
+/// in flight. Implementations must settle pending completers from [`FileOps::close`] or
+/// transport lifecycle in bounded time, keep their own internal references for any state that
+/// must survive close, and invoke completion, disarm, or drop on a thread that flushes
+/// `DelayedReleaser`.
 pub struct AsyncWriteCompleter {
     inner: Option<CompleterInner<AsyncWriteCallback>>,
 }
@@ -604,14 +606,15 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     ///   the caller's callback immediately (which may drop a captured `FileHandle` or run caller
     ///   destructors), and an undisarmed `Drop` acquires `Terminal(AsyncCompleterLock)` even
     ///   before `async_write` returns.
-    /// - Ensure accepted completers always complete or drop independently of [`Self::close`]:
-    ///   callers may retain a strong `FileHandle` inside `AsyncWriteCompleter` across implicit
-    ///   context teardown, so waiting for [`Self::close`] to drop a completer would create a
-    ///   reference cycle.
+    /// - Release or settle accepted completers from [`Self::close`] or transport lifecycle in
+    ///   bounded time: callers release their `FileHandle` on teardown (explicit teardown cancels
+    ///   via [`AsyncIoCanceler::cancel`], while implicit teardown detaches by dropping
+    ///   [`AsyncIoCanceler`] uninvoked), so [`Self::close`] may run while an accepted write is
+    ///   still draining. Backends that allow accepted writes to outlive [`Self::close`] must
+    ///   retain their own internal references rather than relying on the caller's `FileHandle`.
     /// - Invoke, disarm, or drop completers on a thread that flushes the thread-local
     ///   `DelayedReleaser` (such as a Starnix task thread or a future spawned via
-    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`), as completion or disarm may drop
-    ///   the final `FileHandle` for the operation.
+    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`).
     /// - Call [`AsyncWriteCompleter::disarm`] before dropping `completer` when returning
     ///   `Ok(None)` or `Err(_)` so direct callers do not observe a spurious `ECANCELED`.
     fn async_write(
@@ -3016,7 +3019,7 @@ impl FileObject {
     }
 
     fn notify_write_completed(&self, bytes_written: usize) {
-        self.node().update_ctime_mtime();
+        self.node().update_ctime_mtime_for_write();
         if bytes_written > 0 {
             self.notify(InotifyMask::MODIFY);
         }
@@ -3081,7 +3084,7 @@ impl FileObject {
             write(data, offset)
         };
         let finish_write = |data: Data, bytes_written: usize| -> Result<usize, Errno> {
-            self.node().update_ctime_mtime();
+            self.node().update_ctime_mtime_for_write();
             if bytes_written > 0 {
                 after_write(data, bytes_written);
                 if sync {
@@ -3218,7 +3221,30 @@ impl FileObject {
         current_task: &CurrentTask,
         offset: Option<usize>,
         max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_read_inner(current_task, offset, max_len, completer, true)
+    }
+
+    /// Dispatches an asynchronous read after the caller has already verified
+    /// `security::file_permission(..., READ)`.
+    pub(super) fn async_read_checked(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_read_inner(current_task, offset, max_len, completer, false)
+    }
+
+    fn async_read_inner(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
         mut completer: AsyncReadCompleter,
+        check_security: bool,
     ) -> Result<Option<AsyncIoCanceler>, Errno> {
         if !self.supports_async_io() {
             completer.disarm();
@@ -3228,7 +3254,11 @@ impl FileObject {
             if offset.is_some() && !self.ops().is_seekable() {
                 return error!(ESPIPE);
             }
-            self.check_read_permissions(current_task)?;
+            if check_security {
+                self.check_read_permissions(current_task)?;
+            } else if !self.can_read() {
+                return error!(EBADF);
+            }
             self.validate_async_offset(offset, max_len)
         })();
         let effective_offset = match check_res {
@@ -3277,7 +3307,30 @@ impl FileObject {
         current_task: &CurrentTask,
         offset: Option<usize>,
         data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_write_inner(current_task, offset, data, completer, true)
+    }
+
+    /// Dispatches an asynchronous write after the caller has already verified
+    /// `security::file_permission(..., WRITE)`.
+    pub(super) fn async_write_checked(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_write_inner(current_task, offset, data, completer, false)
+    }
+
+    fn async_write_inner(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
         mut completer: AsyncWriteCompleter,
+        check_security: bool,
     ) -> Result<Option<AsyncIoCanceler>, Errno> {
         if !self.supports_async_io() {
             completer.disarm();
@@ -3287,7 +3340,11 @@ impl FileObject {
             if offset.is_some() && !self.ops().is_seekable() {
                 return error!(ESPIPE);
             }
-            self.check_write_permissions(current_task)?;
+            if check_security {
+                self.check_write_permissions(current_task)?;
+            } else if !self.can_write() {
+                return error!(EBADF);
+            }
             let effective_offset = self.validate_async_offset(offset, data.available())?;
             if data.available() > 0 {
                 self.node().clear_privilege_bits(current_task)?;
@@ -3894,14 +3951,16 @@ mod tests {
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
     use crate::vfs::{
         Anon, CacheMode, DirEntry, EpollFileObject, FdFlags, FdNumber, FileHandle, FileMapping,
-        FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeInfo, FsStr, Mount,
-        MountInfo, NamespaceNode, WdNumber, WeakFileHandle, WhatToMount, XattrOp, new_memfd,
+        FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeHandle, FsNodeInfo,
+        FsStr, Mount, MountInfo, NamespaceNode, OpenAccessCheck, TimestampPolicy, WdNumber,
+        WeakFileHandle, WhatToMount, XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
         DeviceRequest as InlineEncryptionDeviceRequest,
         DeviceSynchronousProxy as InlineEncryptionDeviceSynchronousProxy,
     };
+    use fuchsia_runtime::UtcInstant;
     use futures::StreamExt;
     use linux_uapi::{
         __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_REMOVE_ENCRYPTION_KEY,
@@ -9036,6 +9095,102 @@ mod tests {
                 Err(errno!(ENODATA)),
             );
             assert!(file.node().has_no_privileges());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_write_timestamp_policy() {
+        struct PolicyFs {
+            timestamp_policy: TimestampPolicy,
+        }
+
+        impl FileSystemOps for PolicyFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<statfs, Errno> {
+                Ok(Default::default())
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "async_write_policy_fs".into()
+            }
+
+            fn timestamp_policy(&self) -> TimestampPolicy {
+                self.timestamp_policy
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let sentinel_ctime = UtcInstant::from_nanos(1);
+            let sentinel_mtime = UtcInstant::from_nanos(2);
+            let reset_timestamps = |node: &FsNodeHandle| {
+                node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                    info.time_modify = sentinel_mtime;
+                });
+            };
+
+            for timestamp_policy in [
+                TimestampPolicy::VfsManaged,
+                TimestampPolicy::SkipWriteUpdates,
+                TimestampPolicy::FilesystemManaged,
+            ] {
+                let expect_update = timestamp_policy == TimestampPolicy::VfsManaged;
+                let fs = FileSystem::new(
+                    current_task.kernel(),
+                    CacheMode::Uncached,
+                    PolicyFs { timestamp_policy },
+                    FileSystemOptions::default(),
+                )
+                .expect("create policy fs");
+                let ops = TestSeeklessAsyncIoFile::new();
+                let ops_for_node = Arc::clone(&ops);
+                let node = fs.create_node_and_allocate_node_id(
+                    SimpleFileNode::new(move |_| Ok(Arc::clone(&ops_for_node))),
+                    FsNodeInfo::new(mode!(IFREG, 0o666), current_task.current_fscred()),
+                );
+                let file = NamespaceNode::new_anonymous_unrooted(current_task, node.clone())
+                    .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                    .expect("open async node");
+
+                // Failed async_write never updates timestamps regardless of policy.
+                reset_timestamps(&node);
+                let (we, we_res) = submit_async_write(&file, current_task, None, b"err");
+                let _ce = we.expect("submit err").expect("supported");
+                ops.write_completer.lock().take().unwrap().complete(error!(EIO));
+                assert_eq!(*we_res.lock(), Some(error!(EIO)));
+                {
+                    let info = node.info();
+                    assert_eq!(info.time_status_change, sentinel_ctime);
+                    assert_eq!(info.time_modify, sentinel_mtime);
+                }
+
+                // Completed async_write updates ctime/mtime only under `VfsManaged`.
+                reset_timestamps(&node);
+                let (w, w_res) = submit_async_write(&file, current_task, None, TEST_PAYLOAD);
+                let _c = w.expect("submit ok").expect("supported");
+                ops.write_completer.lock().take().unwrap().complete(Ok(TEST_PAYLOAD.len()));
+                assert_eq!(*w_res.lock(), Some(Ok(TEST_PAYLOAD.len())));
+                {
+                    let info = node.info();
+                    assert_eq!(
+                        info.time_status_change != sentinel_ctime,
+                        expect_update,
+                        "async_write ctime for {timestamp_policy:?}"
+                    );
+                    assert_eq!(
+                        info.time_modify != sentinel_mtime,
+                        expect_update,
+                        "async_write mtime for {timestamp_policy:?}"
+                    );
+                    if expect_update {
+                        assert_eq!(info.time_status_change, info.time_modify);
+                    }
+                }
+            }
         })
         .await;
     }

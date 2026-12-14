@@ -232,7 +232,10 @@ fx_package(
     name = "package",
     package_name = "dns-resolver",
     components = [":component"],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/lib/http-sse:__pkg__",
+    ],
 )
 
 fx_packaged_binary(

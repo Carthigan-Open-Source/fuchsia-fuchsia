@@ -54,12 +54,12 @@ pub struct PlatformUiConfig {
 
     /// Scenic shifts focus from view to view as the user interacts with the UI.
     /// Set to false for Smart displays, as they use a different programmatic focus change scheme.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub pointer_auto_focus: bool,
 
     /// Only use a dedicated input loop/dispatcher/thread if configured to do so.
     /// Otherwise, use the same dispatcher for rendering and input.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub use_separate_input_thread: bool,
 
     /// Scenic attempts to delegate composition of client images to the display controller, with
@@ -124,6 +124,7 @@ pub struct PlatformUiConfig {
     pub visual_debugging_level: VisualDebuggingLevel,
 
     /// Attaches a11y view in SceneManager
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub attach_a11y_view: bool,
 
     /// Enables merging move only touch events in the input pipeline.
@@ -197,12 +198,15 @@ impl AsRef<str> for ViewingDistance {
 #[serde(default, deny_unknown_fields)]
 pub struct DisplayModeConfig {
     /// The constraints on the display mode horizontal resolution, in pixels.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub horizontal_resolution_px_range: UnsignedIntegerRangeInclusive,
 
     /// The constraints on the display mode vertical resolution, in pixels.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub vertical_resolution_px_range: UnsignedIntegerRangeInclusive,
 
     /// The constraints on the display mode refresh rate, in millihertz (10^-3 Hz).
+    #[serde(skip_serializing_if = "crate::common::is_default")]
     pub refresh_rate_millihertz_range: UnsignedIntegerRangeInclusive,
 }
 
@@ -224,11 +228,14 @@ pub enum RendererType {
 // LINT.ThenChange(/src/ui/scenic/bin/app.h)
 
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct UnsignedIntegerRangeInclusive {
     /// The inclusive lower bound of the range. If None, the range is unbounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<u32>,
 
     /// The inclusive upper bound of the range. If None, the range is unbounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
 }
 
@@ -355,11 +362,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<PlatformUiConfig>();
-        // `PlatformUiConfig` skips `image_import` when it is at its default, so round-trip
-        // `ImageImportConfig` directly as well.
-        crate::common::tests::default_serialization_helper::<ImageImportConfig>();
+    fn test_default_serialization_platform_ui_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformUiConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_image_import_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ImageImportConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_display_mode_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<DisplayModeConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_unsigned_integer_range_inclusive() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<
+            UnsignedIntegerRangeInclusive,
+        >();
     }
 
     #[test]
@@ -369,7 +390,7 @@ mod tests {
         // `crate::common::is_default` instead of `is_default_image_import_workers` in
         // `skip_serializing_if`, then 0 would be omitted when serializing and would silently
         // become 1 when deserialized.
-        crate::common::tests::value_serialization_helper(PlatformUiConfig {
+        crate::common::tests::assert_serialization_round_trips(PlatformUiConfig {
             image_import: ImageImportConfig { workers: 0, ..Default::default() },
             ..Default::default()
         });
@@ -404,7 +425,7 @@ mod tests {
                 "reply_thread": false,
             }),
         );
-        crate::common::tests::value_serialization_helper(PlatformUiConfig {
+        crate::common::tests::assert_serialization_round_trips(PlatformUiConfig {
             image_import,
             ..Default::default()
         });

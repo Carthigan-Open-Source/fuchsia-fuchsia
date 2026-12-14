@@ -293,7 +293,7 @@ void AllDriversElement::OnNodeBound(std::shared_ptr<const Node> node) {
   std::optional<zx::eventpair> startup_lease =
       std::const_pointer_cast<Node>(node)->TakeStartupLease();
 
-  if (node->IsHermeticPowerTest()) {
+  if (node->IsHermeticPowerTest() || node->IsStoppingOrStopped()) {
     return;
   }
 
@@ -348,6 +348,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
   }
 
   dependencies_[node.get()]++;
+  const uint64_t start_generation = node->start_generation();
 
   std::vector<fuchsia_power_broker::PowerLevel> requires_levels;
   requires_levels.push_back(1);
@@ -360,7 +361,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
 
   element_control_->AddDependency(std::move(dep))
       .Then([weak_self = weak_from_this(), weak_node = std::weak_ptr<const Node>(node),
-             name = node->name(), startup_lease = std::move(startup_lease),
+             start_generation, name = node->name(), startup_lease = std::move(startup_lease),
              bootup_lease = std::move(bootup_lease), cb = std::move(cb)](
                 fidl::Result<fuchsia_power_broker::ElementControl::AddDependency>& result) mutable {
         auto self = weak_self.lock();
@@ -369,6 +370,9 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
           return;
         }
         auto node = weak_node.lock();
+        const bool incarnation_active = node && node->start_generation() == start_generation &&
+                                        node->HasActivePowerElement() &&
+                                        !node->IsStoppingOrStopped();
         zx::result<> status = zx::ok();
         if (result.is_error()) {
           // A node can be added twice. Node::is_bound() becomes true as soon as we ask the driver
@@ -384,7 +388,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
           } else {
             fdf_log::error("Failed to add dependency on node '{}': {}", name, result.error_value());
             status = zx::error(ModifyDependencyErrorToZxStatus(result.error_value()));
-            if (node) {
+            if (incarnation_active) {
               auto it = self->dependencies_.find(node.get());
               if (it != self->dependencies_.end()) {
                 if (--it->second == 0) {
@@ -394,7 +398,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
             }
           }
         }
-        if (status.is_ok() && node) {
+        if (incarnation_active && status.is_ok()) {
           self->RemoveAncestorDependencies(node);
         }
         if (cb) {
@@ -417,7 +421,7 @@ void AllDriversElement::ProcessStartupNode(const std::shared_ptr<const Node>& no
   std::optional<zx::eventpair> startup_lease =
       std::const_pointer_cast<Node>(node)->TakeStartupLease();
 
-  if (node->IsHermeticPowerTest()) {
+  if (node->IsHermeticPowerTest() || node->IsStoppingOrStopped()) {
     return;
   }
 

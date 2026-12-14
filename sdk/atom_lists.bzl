@@ -147,6 +147,7 @@ DATA_ATOMS = [
 BUILD_HOST_TOOLS_ATOMS = [
     # buildifier: keep sorted
     "//src/starnix/tools/gen_android_starnix_container:gen_android_starnix_container_bin_idk",
+    "//src/storage/minfs/tools:minfs_idk",
     "//tools/cmc:cmc_idk",
     "//tools/fidl/fidlc:fidl-format_idk",
     "//tools/fidl/fidlc:fidlc_idk",
@@ -189,6 +190,7 @@ NON_BUILD_FFX_TOOLS_ATOMS = _NON_BUILD_FFX_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK + [
     # buildifier: keep sorted
     "//src/developer/ffx/plugins/component:ffx_component_tool_idk",
     "//src/developer/ffx/plugins/coverage:ffx_coverage_tool_idk",
+    "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_idk",
     "//src/developer/ffx/plugins/fuzz:ffx_fuzz_tool_idk",
     "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_idk",
     "//src/developer/ffx/plugins/log:ffx_log_tool_idk",

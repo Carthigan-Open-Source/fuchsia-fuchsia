@@ -421,12 +421,14 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
                                                            uber_struct_system_);
   }
 
-  std::shared_ptr<FlatlandDisplay> CreateFlatlandDisplay(uint32_t width_in_px,
-                                                         uint32_t height_in_px) {
+  std::shared_ptr<FlatlandDisplay> CreateFlatlandDisplay(
+      uint32_t width_in_px, uint32_t height_in_px,
+      glm::vec2 device_pixel_ratio = kDefaultDisplayPixelRatio) {
     static constexpr uint32_t kMaxDisplayLayersCount = 2;
     auto session_id = scheduling::GetNextSessionId();
     auto display = std::make_shared<display::Display>(
         display::WireDisplayId{.value = 1}, width_in_px, height_in_px, kMaxDisplayLayersCount);
+    display->set_device_pixel_ratio(device_pixel_ratio);
     auto [client_end, server_end] =
         fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
     flatland_displays_.emplace_back(std::move(client_end), dispatcher());

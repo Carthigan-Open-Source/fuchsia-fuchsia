@@ -2,9 +2,46 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+# This source set contains various fakes used in realmfuzzer unit tests.
+# Note: Fuchsia-only target matching platform-only deps and Zircon/FIDL headers.
+fx_cc_library(
+    name = "testing",
+    testonly = True,
+    srcs = [
+        "adapter.cc",
+        "coverage.cc",
+        "module.cc",
+        "target.cc",
+        "target-main.h",
+    ],
+    hdrs = [
+        "adapter.h",
+        "coverage.h",
+        "module.h",
+        "target.h",
+    ],
+    implementation_deps = ["//sdk/lib/fdio"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    deps = [
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/realmfuzzer/engine:engine-lib",
+        "//src/sys/fuzzing/realmfuzzer/target:no_hooks",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
 
 # This executable is used for unit tests that manipulate processes.
 # Note: Fuchsia-only target matching platform-only deps and Zircon headers.
@@ -22,4 +59,12 @@ fx_cc_test_binary(
         "//src/sys/fuzzing/common",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "test-target_packaged_bin",
+    testonly = True,
+    binary = ":test-target",
+    binary_name = "realmfuzzer_test_target",
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__pkg__"],
 )

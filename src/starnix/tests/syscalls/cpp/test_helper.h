@@ -4,6 +4,7 @@
 #ifndef SRC_STARNIX_TESTS_SYSCALLS_CPP_TEST_HELPER_H_
 #define SRC_STARNIX_TESTS_SYSCALLS_CPP_TEST_HELPER_H_
 
+#include <errno.h>
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <signal.h>
@@ -24,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -870,6 +872,57 @@ struct ScopedUinputDevice {
 // negative `timeout` performs a single check without sleeping.
 testing::AssertionResult WaitForCtimeTick(
     const struct timespec &prev, std::chrono::milliseconds timeout = std::chrono::seconds(1));
+
+// Reads a variable-length xattr payload or xattr-name list via a two-call Linux xattr syscall
+// (`getxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`).
+template <typename T, typename Syscall>
+fit::result<int, std::vector<T>> ReadXattrBuffer(Syscall &&syscall_fn) {
+  static_assert(sizeof(T) == 1);
+  ssize_t size = syscall_fn(nullptr, 0);
+  if (size < 0) {
+    return fit::error(errno);
+  }
+  if (size == 0) {
+    return fit::ok(std::vector<T>{});
+  }
+  std::vector<T> buf(static_cast<size_t>(size));
+  ssize_t read_size = syscall_fn(buf.data(), buf.size());
+  if (read_size < 0) {
+    return fit::error(errno);
+  }
+  if (static_cast<size_t>(read_size) > buf.size()) {
+    return fit::error(ERANGE);
+  }
+  buf.resize(static_cast<size_t>(read_size));
+  return fit::ok(std::move(buf));
+}
+
+// Parses a NUL-delimited `listxattr(2)` buffer, rejecting unterminated or empty entries with
+// `EINVAL`.
+fit::result<int, std::vector<std::string>> ParseXattrList(std::string_view buf);
+
+// Convenience wrappers around `listxattr(2)`, `llistxattr(2)`, and `flistxattr(2)`.
+fit::result<int, std::vector<std::string>> ListXattrs(const std::string &path);
+fit::result<int, std::vector<std::string>> LListXattrs(const std::string &path);
+fit::result<int, std::vector<std::string>> FListXattrs(int fd);
+
+// RAII guard that sets the process file creation mask via `umask(2)` and restores the previous
+// mask on destruction.
+class [[nodiscard]] ScopedUmask {
+ public:
+  explicit ScopedUmask(mode_t mask);
+  ~ScopedUmask();
+
+  ScopedUmask(const ScopedUmask &) = delete;
+  ScopedUmask &operator=(const ScopedUmask &) = delete;
+  ScopedUmask(ScopedUmask &&) = delete;
+  ScopedUmask &operator=(ScopedUmask &&) = delete;
+
+  mode_t prev() const { return prev_; }
+
+ private:
+  mode_t prev_;
+};
 
 }  // namespace test_helper
 

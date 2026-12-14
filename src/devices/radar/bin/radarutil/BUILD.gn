@@ -45,10 +45,13 @@ executable("radarutil-bin") {
   output_name = "radarutil"
   deps = [
     "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//zircon/system/ulib/fbl",
   ]
+  public = []
 }
 
 fuchsia_component_manifest("radarutil-component-manifest") {
@@ -70,13 +73,16 @@ cc_test_executable("radarutil-test-bin") {
   configs += [ "//build/config:all_source" ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zxtest",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("radarutil-test") {
