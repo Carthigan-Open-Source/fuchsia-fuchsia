@@ -764,17 +764,17 @@ mod tests {
         }
     }
 
-    impl ebpf_api::SocketRef for &'_ TestSkBuff {
+    impl ebpf_api::HasSocketCookie for &'_ TestSkBuff {
         fn get_socket_cookie(&self) -> Option<u64> {
-            None
-        }
-
-        fn get_socket_uid(&self) -> Option<ebpf_api::uid_t> {
             None
         }
     }
 
-    impl ebpf_api::PacketWithLoadBytes for &'_ TestSkBuff {
+    impl ebpf_api::SkBuff for &'_ TestSkBuff {
+        fn get_socket_uid(&self) -> Option<ebpf_api::uid_t> {
+            None
+        }
+
         fn load_bytes_relative(
             &self,
             _base: ebpf_api::LoadBytesBase,

@@ -161,7 +161,7 @@ impl DeviceSocketBindingsContext<DeviceId<Self>> for BindingsCtx {
                     frame.protocol(),
                     packet_size,
                     device.bindings_id().id.get().try_into().unwrap_or(0),
-                    0,
+                    /*marks=*/ None,
                     raw,
                     frame.body_offset(),
                     default_offset,

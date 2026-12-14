@@ -11,9 +11,9 @@ use ebpf::{
 };
 use ebpf_api::{
     __sk_buff, BPF_TCP_CLOSE, BPF_TCP_ESTABLISHED, BPF_TCP_LISTEN, BpfSockContext,
-    CGROUP_SKB_SK_BUF_TYPE, Map, MapError, MapValueRef, PacketWithLoadBytes, PinnedMap, SKF_AD_OFF,
+    CGROUP_SKB_SK_BUF_TYPE, HasSocketCookie, Map, MapError, MapValueRef, PinnedMap, SKF_AD_OFF,
     SKF_AD_PKTTYPE, SKF_AD_PROTOCOL, SKF_LL_OFF, SKF_NET_OFF, SOCKET_FILTER_CBPF_CONFIG,
-    SOCKET_FILTER_SK_BUF_TYPE, SocketLookupProto, SocketLookupTuple, SocketRef, bpf_sock, uaddr,
+    SOCKET_FILTER_SK_BUF_TYPE, SkBuff, SocketLookupProto, SocketLookupTuple, bpf_sock, uaddr,
     uid_t,
 };
 use fidl_fuchsia_ebpf as febpf;
@@ -64,6 +64,11 @@ fn get_linux_packet_mark(marks: &Marks) -> u32 {
     mark.unwrap_or(0)
 }
 
+fn get_socket_uid(marks: &Marks) -> Option<uid_t> {
+    let Mark(socket_uid) = marks.get(fnet::MARK_DOMAIN_SOCKET_UID.into_core());
+    *socket_uid
+}
+
 // Transmutes `Vec<u64>` to `Vec<EbpfInstruction>`.
 fn code_from_vec(code: Vec<u64>) -> Vec<EbpfInstruction> {
     // SAFETY:  This is safe because `EbpfInstruction` is 64 bits.
@@ -80,7 +85,6 @@ pub struct BpfSock {
     value: bpf_sock,
 
     socket_cookie: u64,
-    socket_uid: Option<uid_t>,
 }
 
 fn ipv6_to_u32_words(addr: Ipv6Addr) -> [u32; 4] {
@@ -88,7 +92,7 @@ fn ipv6_to_u32_words(addr: Ipv6Addr) -> [u32; 4] {
 }
 
 impl BpfSock {
-    pub fn new(socket_info: SocketInfo, marks: &Marks) -> Option<Self> {
+    pub fn new(socket_info: SocketInfo) -> Self {
         let type_ = match socket_info.proto {
             EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Udp))
             | EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)) => libc::SOCK_DGRAM,
@@ -104,8 +108,7 @@ impl BpfSock {
             IpVersion::V6 => libc::AF_INET6,
         };
         let socket_cookie = socket_info.cookie.export_value();
-        let Mark(socket_uid) = marks.get(fnet::MARK_DOMAIN_SOCKET_UID.into_core()).clone();
-        Some(Self {
+        Self {
             value: bpf_sock {
                 family: family as u32,
                 type_: type_ as u32,
@@ -113,8 +116,7 @@ impl BpfSock {
                 ..Default::default()
             },
             socket_cookie,
-            socket_uid,
-        })
+        }
     }
 
     fn from_lookup_info<D: DeviceIfIndex>(info: SocketLookupInfo<D>) -> Self {
@@ -180,8 +182,6 @@ impl BpfSock {
                 ..Default::default()
             },
             socket_cookie: socket_info.cookie.export_value(),
-            // `bpf_get_socket_uid` operates on `__sk_buff`, not `bpf_sock`.
-            socket_uid: None,
         }
     }
 }
@@ -194,13 +194,9 @@ impl FromBpfValue<EbpfRunContext<'_>> for &'_ BpfSock {
     }
 }
 
-impl SocketRef for &'_ BpfSock {
+impl HasSocketCookie for &'_ BpfSock {
     fn get_socket_cookie(&self) -> Option<u64> {
         Some(self.socket_cookie)
-    }
-
-    fn get_socket_uid(&self) -> Option<uid_t> {
-        self.socket_uid
     }
 }
 
@@ -210,7 +206,7 @@ impl SocketRef for &'_ BpfSock {
 /// needed because different `__sk_buff` fields are available depending on the
 /// program type.
 #[repr(C)]
-pub struct SkBuff<'a, C> {
+pub struct SkBuffImpl<'a, C> {
     sk_buff: __sk_buff,
 
     data_ptr: *const u8,
@@ -226,7 +222,9 @@ pub struct SkBuff<'a, C> {
 
     bpf_sock: Option<&'a BpfSock>,
 
-    // Marker is `fn(C) -> C` to ensure that `SkBuff` is invariant over `C` and that
+    socket_uid: Option<uid_t>,
+
+    // Marker is `fn(C) -> C` to ensure that `SkBuffImpl` is invariant over `C` and that
     // `Send` and `Sync` do not depend on `C`.
     _marker: std::marker::PhantomData<fn(C) -> C>,
 }
@@ -249,12 +247,12 @@ impl<'a, const N: usize> LayoutBufferAlloc<Buf<&'a mut [u8]>> for SmallVecAlloc<
     }
 }
 
-impl<'a, C> SkBuff<'a, C> {
+impl<'a, C> SkBuffImpl<'a, C> {
     pub fn new(
         ethertype: Option<u16>,
         packet_len: usize,
         ifindex: u32,
-        mark: u32,
+        marks: Option<&Marks>,
         data: &'a [u8],
         ip_offset: usize,
         default_offset: usize,
@@ -267,6 +265,9 @@ impl<'a, C> SkBuff<'a, C> {
         assert!(ip_offset <= data.len());
         assert!(default_offset <= data.len());
 
+        let mark = marks.map(get_linux_packet_mark).unwrap_or(0);
+        let socket_uid = marks.and_then(get_socket_uid);
+
         // For Linux compatibility, `gso_size` and `gso_segs` are left at 0 for
         // frames that were not coalesced by GRO: Linux only sets
         // `skb_shinfo(skb)->gso_size` for GSO/GRO frames and `gso_segs` is only
@@ -278,7 +279,7 @@ impl<'a, C> SkBuff<'a, C> {
             None => (0, 0),
         };
 
-        let mut result = SkBuff {
+        let mut result = SkBuffImpl {
             sk_buff: __sk_buff {
                 len: packet_len.try_into().unwrap_or(0),
                 pkt_type: packet_type_to_raw(pkt_type),
@@ -298,6 +299,7 @@ impl<'a, C> SkBuff<'a, C> {
             ip_offset,
             default_offset,
             bpf_sock,
+            socket_uid,
             _marker: std::marker::PhantomData,
         };
 
@@ -333,7 +335,7 @@ impl<'a, C> SkBuff<'a, C> {
             Some(I::ETHER_TYPE.into()),
             packet_len,
             ifindex,
-            get_linux_packet_mark(marks),
+            Some(marks),
             packet_data,
             /*ip_offset=*/ 0,
             /*default_offset=*/ 0,
@@ -344,7 +346,11 @@ impl<'a, C> SkBuff<'a, C> {
     }
 }
 
-impl<'a, C> PacketWithLoadBytes for &'a SkBuff<'a, C> {
+impl<'a, C> SkBuff for &'a SkBuffImpl<'a, C> {
+    fn get_socket_uid(&self) -> Option<uid_t> {
+        self.socket_uid
+    }
+
     fn load_bytes_relative(
         &self,
         base: ebpf_api::LoadBytesBase,
@@ -379,7 +385,7 @@ impl<'a, C> PacketWithLoadBytes for &'a SkBuff<'a, C> {
     }
 }
 
-impl<C> Packet for &'_ SkBuff<'_, C> {
+impl<C> Packet for &'_ SkBuffImpl<'_, C> {
     fn load<'a>(&self, offset: i32, width: DataWidth) -> Option<BpfValue> {
         // cBPF Socket Filters use non-negative offset to access packet content.
         // Negative offsets are handled as follows:
@@ -440,13 +446,9 @@ impl<C> Packet for &'_ SkBuff<'_, C> {
     }
 }
 
-impl<'a, C> SocketRef for &'a SkBuff<'a, C> {
+impl<'a, C> HasSocketCookie for &'a SkBuffImpl<'a, C> {
     fn get_socket_cookie(&self) -> Option<u64> {
         self.bpf_sock.and_then(|sock| sock.get_socket_cookie())
-    }
-
-    fn get_socket_uid(&self) -> Option<uid_t> {
-        self.bpf_sock.and_then(|sock| sock.get_socket_uid())
     }
 }
 
@@ -454,7 +456,7 @@ trait SkBuffContext {
     fn get_sk_buff_type() -> &'static Type;
 }
 
-impl<C: SkBuffContext> ProgramArgument for &'_ SkBuff<'_, C> {
+impl<C: SkBuffContext> ProgramArgument for &'_ SkBuffImpl<'_, C> {
     fn get_type() -> &'static Type {
         C::get_sk_buff_type()
     }
@@ -464,11 +466,11 @@ impl<C: SkBuffContext> ProgramArgument for &'_ SkBuff<'_, C> {
         static FIELD_MAPPINGS: [FieldMapping; 2] = [
             FieldMapping {
                 source_offset: offset_of!(__sk_buff, data),
-                target_offset: offset_of!(SkBuff<'_, ()>, data_ptr),
+                target_offset: offset_of!(SkBuffImpl<'_, ()>, data_ptr),
             },
             FieldMapping {
                 source_offset: offset_of!(__sk_buff, data_end),
-                target_offset: offset_of!(SkBuff<'_, ()>, data_end_ptr),
+                target_offset: offset_of!(SkBuffImpl<'_, ()>, data_end_ptr),
             },
         ];
         &FIELD_MAPPINGS
@@ -685,7 +687,7 @@ impl BpfProgramContext for SocketFilterProgram {
 
 ebpf_api::ebpf_program_context_type!(SocketFilterProgram, ebpf_api::SocketFilterProgramContext);
 
-pub type SocketFilterSkBuff<'a> = SkBuff<'a, SocketFilterProgram>;
+pub type SocketFilterSkBuff<'a> = SkBuffImpl<'a, SocketFilterProgram>;
 
 impl SkBuffContext for SocketFilterProgram {
     fn get_sk_buff_type() -> &'static Type {
@@ -752,7 +754,7 @@ where
         let marks = packet_metadata.marks();
         let socket_info = packet_metadata.socket_info();
         let pkt_type = packet_metadata.packet_type();
-        let bpf_sock = socket_info.and_then(|info| BpfSock::new(info, &marks));
+        let bpf_sock = socket_info.map(BpfSock::new);
         let gso_info = packet_metadata.gso_info();
 
         // `ifindex` field is set to either ingress or ingress interface index
@@ -763,7 +765,7 @@ where
             interfaces.ingress.or(interfaces.egress).map(|d| d.get_ifindex()).unwrap_or(0);
 
         let mut data_buffer = SmallVec::new();
-        let sk_buff = SkBuff::<'_, SocketFilterProgram>::from_ip_packet(
+        let sk_buff = SkBuffImpl::<'_, SocketFilterProgram>::from_ip_packet(
             packet,
             pkt_type,
             ifindex,
@@ -787,7 +789,7 @@ pub(crate) struct CgroupSkbProgram {
     program: EbpfProgram<CgroupSkbProgram>,
 }
 
-type CgroupSkBuff<'a> = SkBuff<'a, CgroupSkbProgram>;
+type CgroupSkBuff<'a> = SkBuffImpl<'a, CgroupSkbProgram>;
 
 impl SkBuffContext for CgroupSkbProgram {
     fn get_sk_buff_type() -> &'static Type {
@@ -1169,15 +1171,15 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
 
         trace_duration!("ebpf::egress");
 
-        let bpf_sock = BpfSock::new(socket_info, marks);
+        let bpf_sock = BpfSock::new(socket_info);
         let mut data_buffer = SmallVec::new();
-        let sk_buff = SkBuff::from_ip_packet(
+        let sk_buff = SkBuffImpl::from_ip_packet(
             packet,
             PacketType::Outgoing,
             device.get_ifindex(),
             marks,
             &mut data_buffer,
-            bpf_sock.as_ref(),
+            Some(&bpf_sock),
             gso_info,
         );
 
@@ -1217,9 +1219,8 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
 
         trace_duration!("ebpf::ingress");
 
-        let bpf_sock = BpfSock::new(socket_info, marks);
+        let bpf_sock = BpfSock::new(socket_info);
         let ethertype = EtherType::from_ip_version(ip_version);
-        let mark = get_linux_packet_mark(marks);
 
         // TODO(https://fxbug.dev/424212358): Implement lazy packet serialization.
         let mut data = SmallVec::<[u8; PACKET_BUF_STACK_SIZE]>::with_capacity(header_len);
@@ -1233,16 +1234,16 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
             }
         }
 
-        let skb = SkBuff::new(
+        let skb = SkBuffImpl::new(
             Some(ethertype.into()),
             packet.len(),
             device.get_ifindex(),
-            mark,
+            Some(marks),
             &data[..],
             /*ip_offset=*/ 0,
             /*default_offset=*/ 0,
             packet_type,
-            bpf_sock.as_ref(),
+            Some(&bpf_sock),
             gso_info,
         );
 
@@ -1304,11 +1305,11 @@ mod tests {
                 fppacket::Kind::Network => Self::BODY_POSITION,
             };
 
-            SkBuff::new(
+            SkBuffImpl::new(
                 Some(Self::PROTO),
                 Self::BUFFER.len(),
                 /*ifindex=*/ 2,
-                /*mark=*/ 0,
+                /*marks=*/ None,
                 Self::BUFFER,
                 Self::BODY_POSITION,
                 default_offset,
@@ -1820,7 +1821,6 @@ mod tests {
         assert_eq!(actual.value.state, expected.value.state);
         assert_eq!(actual.value.rx_queue_mapping, expected.value.rx_queue_mapping);
         assert_eq!(actual.socket_cookie, expected.socket_cookie);
-        assert_eq!(actual.socket_uid, expected.socket_uid);
     }
 
     #[test]
@@ -1855,7 +1855,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
 
@@ -1887,7 +1886,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
 
@@ -1919,7 +1917,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
 
@@ -1955,7 +1952,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
 
@@ -1984,7 +1980,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
 
@@ -2018,7 +2013,6 @@ mod tests {
                     ..Default::default()
                 },
                 socket_cookie: cookie_val,
-                socket_uid: None,
             },
         );
     }

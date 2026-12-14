@@ -10,8 +10,8 @@ use ebpf::{
     MapReference, ProgramArgument, StaticTypeChecker, VerifiedEbpfProgram,
 };
 use ebpf_api::{
-    __sk_buff, AttachType, CGROUP_SKB_SK_BUF_TYPE, LoadBytesBase, Map, MapValueRef,
-    PacketWithLoadBytes, PinnedMap, ProgramType, SocketFilterProgramContext, SocketRef, uid_t,
+    __sk_buff, AttachType, CGROUP_SKB_SK_BUF_TYPE, HasSocketCookie, LoadBytesBase, Map,
+    MapValueRef, PinnedMap, ProgramType, SkBuff, SocketFilterProgramContext, uid_t,
 };
 use fidl_fuchsia_kernel as fkernel;
 use fuchsia_criterion::FuchsiaCriterion;
@@ -35,7 +35,7 @@ impl EbpfProgramContext for TestEbpfContext {
     type Packet<'a> = ();
     type Map = PinnedMap;
 
-    type Arg1<'a> = &'a SkBuff<'a>;
+    type Arg1<'a> = &'a SkBuffImpl<'a>;
     type Arg2<'a> = ();
     type Arg3<'a> = ();
     type Arg4<'a> = ();
@@ -45,7 +45,7 @@ impl EbpfProgramContext for TestEbpfContext {
 ebpf_api::ebpf_program_context_type!(TestEbpfContext, SocketFilterProgramContext);
 
 #[repr(C)]
-struct SkBuff<'a> {
+struct SkBuffImpl<'a> {
     sk_buff: __sk_buff,
 
     data_ptr: *const u8,
@@ -56,7 +56,7 @@ struct SkBuff<'a> {
     data: &'a [u8],
 }
 
-impl ProgramArgument for &'_ SkBuff<'_> {
+impl ProgramArgument for &'_ SkBuffImpl<'_> {
     fn get_type() -> &'static ebpf::Type {
         &*CGROUP_SKB_SK_BUF_TYPE
     }
@@ -65,22 +65,19 @@ impl ProgramArgument for &'_ SkBuff<'_> {
         static FIELD_MAPPINGS: [FieldMapping; 2] = [
             FieldMapping {
                 source_offset: std::mem::offset_of!(__sk_buff, data),
-                target_offset: std::mem::offset_of!(SkBuff<'_>, data_ptr),
+                target_offset: std::mem::offset_of!(SkBuffImpl<'_>, data_ptr),
             },
             FieldMapping {
                 source_offset: std::mem::offset_of!(__sk_buff, data_end),
-                target_offset: std::mem::offset_of!(SkBuff<'_>, data_end_ptr),
+                target_offset: std::mem::offset_of!(SkBuffImpl<'_>, data_end_ptr),
             },
         ];
         &FIELD_MAPPINGS
     }
 }
 
-impl<'a> SocketRef for &'a SkBuff<'a> {
+impl<'a> HasSocketCookie for &'a SkBuffImpl<'a> {
     fn get_socket_cookie(&self) -> Option<u64> {
-        None
-    }
-    fn get_socket_uid(&self) -> Option<uid_t> {
         None
     }
 }
@@ -103,7 +100,11 @@ impl<'a> ebpf_api::MapsContext<'a> for TestEbpfRunContext<'a> {
     }
 }
 
-impl<'a> PacketWithLoadBytes for &'a SkBuff<'a> {
+impl<'a> SkBuff for &'a SkBuffImpl<'a> {
+    fn get_socket_uid(&self) -> Option<uid_t> {
+        None
+    }
+
     fn load_bytes_relative(
         &self,
         base: LoadBytesBase,
@@ -246,7 +247,7 @@ fn bench_program(
     prog: EbpfProgram<TestEbpfContext>,
 ) {
     let _ = group.bench_function(id, move |b| {
-        let skb = SkBuff {
+        let skb = SkBuffImpl {
             sk_buff: __sk_buff {
                 len: TEST_PACKET.len() as u32,
                 protocol: 0xDD86, // hton(ETH_P_IPV6)
