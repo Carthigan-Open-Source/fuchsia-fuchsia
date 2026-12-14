@@ -2,30 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 {
-    include: [ "syslog/client.shard.cml" ],
-    program: {
-        runner: "elf",
-        binary: "bin/sensors",
-    },
+    include: [ "//src/sensors/meta/sensors_common.shard.cml" ],
     children: [
         {
             name: "sensors_playback",
             url: "sensors_playback#meta/sensors_playback.cm",
         },
     ],
-    capabilities: [
-        { protocol: "fuchsia.sensors.Manager" },
-    ],
     use: [
         {
             service: "fuchsia.hardware.sensors.Service",
             from: "#sensors_playback",
             path: "/svc/fuchsia.hardware.sensors.Service.Playback",
-        },
-        {
-            service: "fuchsia.hardware.sensors.Service",
-            from: "parent",
-            availability: "optional",
         },
         {
             protocol: "fuchsia.hardware.sensors.Playback",
@@ -38,10 +26,12 @@
             from: "framework",
         },
     ],
-    expose: [
+    offer: [
         {
-            protocol: "fuchsia.sensors.Manager",
-            from: "self",
+            directory: "data",
+            from: "void",
+            to: "#sensors_playback",
+            availability: "optional",
         },
     ],
 }

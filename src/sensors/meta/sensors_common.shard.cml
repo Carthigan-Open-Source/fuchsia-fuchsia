@@ -1,0 +1,26 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/sensors",
+    },
+    capabilities: [
+        { protocol: "fuchsia.sensors.Manager" },
+    ],
+    use: [
+        {
+            service: "fuchsia.hardware.sensors.Service",
+            from: "parent",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.sensors.Manager",
+            from: "self",
+        },
+    ],
+}

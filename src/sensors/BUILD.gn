@@ -73,8 +73,14 @@ fuchsia_component("component") {
   deps = [ ":bin" ]
 }
 
+fuchsia_component("component_user") {
+  component_name = "sensors"
+  manifest = "meta/sensors_user.cml"
+  deps = [ ":bin" ]
+}
+
 fuchsia_package("sensors") {
-  deps = [ ":component" ]
+  deps = [ ":component_user" ]
 }
 
 fuchsia_package("sensors_eng") {
