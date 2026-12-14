@@ -551,18 +551,24 @@ impl FsNode {
     /// or [`PosixAclCachePolicy::Uncached`]), synchronizing `info.mode`, `F_SEAL_EXEC`, `ctime`,
     /// backing xattrs, and the VFS ACL cache with rollback on failure.
     ///
-    /// `persist_attrs(&mut new_info, mode_changed)` must persist only raw node attributes without
-    /// re-entering [`FsNode::xattr_sync_posix_acl_on_chmod`] (for instance, by bypassing an
-    /// [`crate::vfs::FsNodeOps::update_attributes`] implementation that calls
+    /// `persist_attrs(&mut new_info, mode_changed, info_write_proof)` must persist only raw node
+    /// attributes without re-entering [`FsNode::xattr_sync_posix_acl_on_chmod`] (for instance, by
+    /// bypassing an [`crate::vfs::FsNodeOps::update_attributes`] implementation that calls
     /// [`FsNode::xattr_sync_posix_acl_on_chmod`]). It is never invoked on
     /// [`PosixAclSetOp::OnCreate`]. On [`PosixAclSetOp::FromXattr`], it is invoked whenever mode
     /// bits change (`mode_changed == true`) or `self.fs_manages_timestamps()` is `true`
-    /// (`mode_changed == false`), allowing backing filesystems to persist raw attributes and
+    /// (`mode_changed == false`), allowing backing filesystems to persist raw attributes, update
+    /// [`starnix_sync::LockGuarded`] state keyed by `FsNodeInfo` via `info_write_proof`, and
     /// refresh `new_info.time_status_change` atomically while `self.info.write()` is held (without
     /// re-acquiring `self.info`). `FsNodeOps::{validate_update_attributes, get_posix_acl,
     /// get_xattr, set_xattr, remove_xattr}` are also invoked while `self.info.write()` is held, so
-    /// those hooks must not re-acquire `self.info`. `info.time_status_change` is guaranteed to
-    /// advance strictly past its pre-mutation value before committing.
+    /// those hooks must not re-acquire `self.info`. When `persist_posix_acl_xattr(..., None)`
+    /// fails with `mode_changed == true`, `persist_attrs` is invoked a second time with the
+    /// pre-mutation `FsNodeInfo` to roll back the mode change; it is not re-invoked for rollback
+    /// when `mode_changed == false`. Any [`starnix_sync::LockGuarded`] updates performed via
+    /// `info_write_proof` take effect immediately and are not automatically rolled back.
+    /// `info.time_status_change` is guaranteed to advance strictly past its pre-mutation value
+    /// before committing.
     pub fn xattr_set_posix_acl<F>(
         &self,
         current_task: &CurrentTask,
@@ -571,7 +577,7 @@ impl FsNode {
         mut persist_attrs: F,
     ) -> Result<(), Errno>
     where
-        F: FnMut(&mut FsNodeInfo, bool) -> Result<(), Errno>,
+        F: FnMut(&mut FsNodeInfo, bool, WriteProofToken<'_, FsNodeInfo>) -> Result<(), Errno>,
     {
         let is_on_create = matches!(op, PosixAclSetOp::OnCreate { .. });
         let mut info = self.info.write();
@@ -624,7 +630,9 @@ impl FsNode {
                 // Persist the ACL xattr before updating on-disk attributes so widening the group
                 // bits to match `ACL_MASK` never leaves the node fail-open on crash or `ENOSPC`.
                 self.persist_posix_acl_xattr(current_task, kind, Some(acl))?;
-                if let Err(err) = persist_attrs(&mut new_info, mode_changed) {
+                if let Err(err) =
+                    persist_attrs(&mut new_info, mode_changed, WriteProofToken::from(&info))
+                {
                     if previous_acl.is_none_or(|prev| {
                         self.persist_posix_acl_xattr(current_task, kind, prev.as_deref()).is_err()
                     }) {
@@ -639,11 +647,13 @@ impl FsNode {
                 // Persist attributes before removing the xattr so mode minimization fails closed
                 // on crash/error and `fs_manages_timestamps()` attribute failures abort before
                 // removing the backing xattr.
-                persist_attrs(&mut new_info, mode_changed)?;
+                persist_attrs(&mut new_info, mode_changed, WriteProofToken::from(&info))?;
                 if let Err(err) = self.persist_posix_acl_xattr(current_task, kind, None) {
                     if mode_changed {
                         let mut rollback_info = info.clone();
-                        if persist_attrs(&mut rollback_info, true).is_err() {
+                        if persist_attrs(&mut rollback_info, true, WriteProofToken::from(&info))
+                            .is_err()
+                        {
                             self.commit_xattr_acl_info(&mut info, new_info, prev_ctime, true);
                             mutation.invalidate();
                         }

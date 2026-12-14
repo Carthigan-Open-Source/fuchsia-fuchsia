@@ -14,7 +14,7 @@ use crate::vfs::{
     FsString, MemoryXattrStorage, Mount, MountInfo, Namespace, PosixAclEntry, PosixAclTag,
     TimestampPolicy, WhatToMount, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
-use starnix_sync::Mutex;
+use starnix_sync::{LockGuarded, Mutex};
 use starnix_uapi::auth::{
     CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, Capabilities, Credentials, FsCred,
 };
@@ -1153,6 +1153,7 @@ struct MockXattrState {
     xattrs: Mutex<HashMap<FsString, Vec<u8>>>,
     persisted_modes: Mutex<Vec<(FileMode, UtcInstant)>>,
     persisted_mode_changed: Mutex<Vec<bool>>,
+    persist_attrs_proof_calls: LockGuarded<AtomicUsize, FsNodeInfo>,
     next_persist_ctime: Mutex<VecDeque<UtcInstant>>,
     get_xattr_calls: AtomicUsize,
     set_xattr_calls: AtomicUsize,
@@ -1174,6 +1175,7 @@ impl MockXattrState {
             xattrs: Mutex::new(HashMap::new()),
             persisted_modes: Mutex::new(Vec::new()),
             persisted_mode_changed: Mutex::new(Vec::new()),
+            persist_attrs_proof_calls: LockGuarded::new(AtomicUsize::new(0)),
             next_persist_ctime: Mutex::new(VecDeque::new()),
             get_xattr_calls: AtomicUsize::new(0),
             set_xattr_calls: AtomicUsize::new(0),
@@ -1313,7 +1315,7 @@ impl FsNodeOps for MockXattrNodeOps {
             entered.wait();
             proceed.wait();
         }
-        node.xattr_set_posix_acl(current_task, kind, op, |info, mode_changed| {
+        node.xattr_set_posix_acl(current_task, kind, op, |info, mode_changed, info_write_proof| {
             let barrier = self.state.on_persist_mode_barrier.lock().take();
             if let Some((entered, proceed)) = barrier {
                 entered.wait();
@@ -1323,6 +1325,10 @@ impl FsNodeOps for MockXattrNodeOps {
             if let Some(res) = scripted {
                 res?;
             }
+            self.state
+                .persist_attrs_proof_calls
+                .write(&info_write_proof)
+                .fetch_add(1, Ordering::SeqCst);
             self.state.persisted_modes.lock().push((info.mode, info.time_status_change));
             self.state.persisted_mode_changed.lock().push(mode_changed);
             if let Some(next_ctime) = self.state.next_persist_ctime.lock().pop_front() {
@@ -1439,6 +1445,7 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
             assert_ne!(persisted[0].1, sentinel_ctime);
         }
         assert_eq!(state.set_xattr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dir.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl.clone())));
         // Warm cache hit: no extra get_xattr call.
         assert_eq!(state.get_xattr_calls.load(Ordering::SeqCst), 1);
@@ -1453,17 +1460,20 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         .expect("xattr set minimal access");
         assert_eq!(dir.info().mode, mode!(IFDIR, 0o750));
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 2);
         assert!(!state.xattrs.lock().contains_key(PosixAclKind::Access.xattr_name()));
         assert!(dir.has_no_access_acl());
 
-        // Removing an already-absent xattr ignores ENODATA and advances ctime strictly past
-        // a future timestamp even when `!fs_manages_timestamps()`.
+        // Removing an already-absent xattr ignores ENODATA, does not invoke `persist_attrs`
+        // when `mode_changed == false` and `!fs_manages_timestamps()`, and advances ctime strictly
+        // past a future timestamp.
         let future_ctime =
             UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
         dir.update_info(|info| info.time_status_change = future_ctime);
         dir.apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
             .expect("remove absent xattr");
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 2);
         assert!(dir.has_no_access_acl());
         assert_eq!(
             dir.info().time_status_change,
@@ -1594,6 +1604,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             )
             .expect("managed timestamps on-create");
         assert!(managed_state.persisted_modes.lock().is_empty());
+        assert_eq!(managed_state.persist_attrs_proof_calls.load(Ordering::SeqCst), 0);
         assert_eq!(managed_file.info().time_status_change, sentinel_ctime);
 
         // Mode-changing `FromXattr`: callback sees `sentinel_ctime` (not `utc::utc_now()`) with
@@ -1613,6 +1624,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             &[(mode!(IFREG, 0o770), sentinel_ctime)]
         );
         assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true]);
+        assert_eq!(managed_state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
 
         // Mode-preserving `FromXattr`: callback is invoked with `mode_changed == false` and its
         // refreshed `time_status_change` is committed atomically with the ACL cache.
@@ -1632,6 +1644,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             Ok(Some(same_mode_acl))
         );
         assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true, false]);
+        assert_eq!(managed_state.persist_attrs_proof_calls.load(Ordering::SeqCst), 2);
 
         // Mode-preserving removal (`acl: None`): callback runs with `mode_changed == false` and
         // advances `ctime` monotonically when the callback returns a non-advancing timestamp.
@@ -1642,6 +1655,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
         assert_eq!(managed_file.info().time_status_change, UtcInstant::from_nanos(501));
         assert!(managed_file.has_no_access_acl());
         assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true, false, false]);
+        assert_eq!(managed_state.persist_attrs_proof_calls.load(Ordering::SeqCst), 3);
 
         // Under `SkipWriteUpdates`, `fs_manages_timestamps()` is false, so mode-preserving
         // `FromXattr` updates advance `ctime` in VFS without invoking `persist_attrs`.
@@ -1689,9 +1703,10 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
         )
         .expect("seed acl_v1");
         let ctime_after_seed = node.info().time_status_change;
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
 
         // 1. Mode-preserving `Some(acl)` failure in `persist_attrs(..., false)` rolls back xattr
-        // and leaves cached ACL and `time_status_change` unchanged.
+        // and leaves cached ACL, `time_status_change`, and `LockGuarded` counter unchanged.
         state.fail_next_persist_mode.lock().push_back(error!(ENOSPC));
         assert_eq!(
             node.apply_posix_acl_op(
@@ -1702,6 +1717,7 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
             error!(ENOSPC)
         );
         assert_eq!(node.info().time_status_change, ctime_after_seed);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             state.xattrs.lock().get(PosixAclKind::Access.xattr_name()).cloned(),
             Some(acl_v1.to_xattr())
@@ -1712,7 +1728,8 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
         );
 
         // 2. Mode-preserving `None` (`removexattr`) failure in `persist_attrs(..., false)` aborts
-        // before calling `remove_xattr`, keeping xattr, cache, and `time_status_change` intact.
+        // before calling `remove_xattr`, keeping xattr, cache, `time_status_change`, and counter
+        // intact.
         let removes_before = state.remove_xattr_calls.load(Ordering::SeqCst);
         state.fail_next_persist_mode.lock().push_back(error!(ENOSPC));
         assert_eq!(
@@ -1724,6 +1741,30 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
             error!(ENOSPC)
         );
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), removes_before);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(node.info().time_status_change, ctime_after_seed);
+        assert_eq!(
+            state.xattrs.lock().get(PosixAclKind::Access.xattr_name()).cloned(),
+            Some(acl_v1.to_xattr())
+        );
+        assert_eq!(
+            node.get_posix_acl(&current_task, PosixAclKind::Access),
+            Ok(Some(acl_v1.clone()))
+        );
+
+        // 3. Mode-preserving `None` (`removexattr`) where `persist_attrs(..., false)` succeeds
+        // and `remove_xattr` fails does NOT re-invoke `persist_attrs` for rollback
+        // (`mode_changed == false`), so the `LockGuarded` update remains applied once.
+        *state.fail_next_remove_xattr.lock() = Some(errno!(EIO));
+        assert_eq!(
+            node.apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                from_xattr_op(None, false),
+            ),
+            error!(EIO)
+        );
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 2);
         assert_eq!(node.info().time_status_change, ctime_after_seed);
         assert_eq!(
             state.xattrs.lock().get(PosixAclKind::Access.xattr_name()).cloned(),
@@ -1918,6 +1959,7 @@ async fn xattr_helpers_persist_mode_failure_rolls_back_new_xattr() {
         );
         assert_eq!(node.info().mode, mode!(IFREG, 0o600));
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), removes_before + 1);
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 0);
         assert!(!state.xattrs.lock().contains_key(PosixAclKind::Access.xattr_name()));
         assert!(node.has_no_access_acl());
     })
@@ -2002,9 +2044,11 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
         )
         .unwrap();
         assert_eq!(node.info().mode, mode!(IFREG, 0o770));
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 1);
 
         // Minimization runs persist_mode FIRST (fail-closed), then remove_xattr.
-        // Successful mode rollback on remove_xattr EIO restores mode and keeps cache intact.
+        // Successful mode rollback on remove_xattr EIO invokes `persist_attrs` a second time,
+        // restores mode, and keeps cache intact.
         let minimal_640 = Arc::new(PosixAcl::from_mode(mode!(IFREG, 0o640)));
         state.persisted_modes.lock().clear();
         *state.fail_next_remove_xattr.lock() = Some(errno!(EIO));
@@ -2017,6 +2061,7 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
             error!(EIO)
         );
         assert_eq!(node.info().mode, mode!(IFREG, 0o770));
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 3);
         {
             let persisted = state.persisted_modes.lock();
             assert_eq!(persisted.len(), 2);
@@ -2046,6 +2091,7 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
             node.info().time_status_change,
             UtcInstant::from_nanos(prev_ctime.into_nanos() + 1)
         );
+        assert_eq!(state.persist_attrs_proof_calls.load(Ordering::SeqCst), 4);
         assert!(!node.has_no_access_acl());
         let reads_before = state.get_xattr_calls.load(Ordering::SeqCst);
         assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl)));
@@ -4958,9 +5004,12 @@ impl FsNodeOps for CreationChildOps {
             PosixAclCachePolicy::InMemory => {
                 panic!("VFS must never call set_posix_acl on InMemory nodes")
             }
-            PosixAclCachePolicy::Cached => {
-                node.xattr_set_posix_acl(current_task, kind, op, |_info, _mode_changed| Ok(()))
-            }
+            PosixAclCachePolicy::Cached => node.xattr_set_posix_acl(
+                current_task,
+                kind,
+                op,
+                |_info, _mode_changed, _info_write_proof| Ok(()),
+            ),
             PosixAclCachePolicy::Uncached => {
                 let stored = match op {
                     PosixAclSetOp::FromXattr { acl, .. } => match kind {
