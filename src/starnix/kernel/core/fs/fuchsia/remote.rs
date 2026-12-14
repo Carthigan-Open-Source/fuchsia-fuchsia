@@ -179,6 +179,11 @@ pub struct RemoteFs<I> {
     /// Whether this mount is exclusive or immutable, allowing negative dentry caching.
     cache_negative_dentries: bool,
 
+    /// TODO(https://fxbug.dev/594238623): Temporarily preserve raw `system.posix_acl_*` xattr
+    /// passthrough on Fxfs mounts until full Fxfs POSIX ACL enforcement lands so callers setting
+    /// default ACLs on Fxfs directories continue to succeed.
+    allow_raw_posix_acl_xattr_passthrough: bool,
+
     name: &'static str,
 
     _ns_lease: Option<NsMountLease>,
@@ -270,6 +275,10 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 
     fn can_cache_negative_dentries(&self) -> bool {
         self.cache_negative_dentries
+    }
+
+    fn allow_raw_posix_acl_xattr_passthrough(&self) -> bool {
+        self.allow_raw_posix_acl_xattr_passthrough
     }
 
     fn rename(
@@ -542,11 +551,12 @@ impl<I: SyncIo> RemoteFs<I> {
             .query_filesystem()
             .ok()
             .and_then(|i| fidl_fuchsia_fs::VfsType::from_primitive(i.fs_type));
-        let (use_remote_ids, supports_casefold) = match vfs_type {
-            Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true),
-            Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false),
-            _ => (false, false),
-        };
+        let (use_remote_ids, supports_casefold, allow_raw_posix_acl_xattr_passthrough) =
+            match vfs_type {
+                Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true, true),
+                Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false, false),
+                _ => (false, false, false),
+            };
         if casefold && !supports_casefold {
             return error!(EINVAL);
         }
@@ -587,6 +597,7 @@ impl<I: SyncIo> RemoteFs<I> {
                 root_rights,
                 casefold,
                 cache_negative_dentries: false,
+                allow_raw_posix_acl_xattr_passthrough,
                 name,
                 _ns_lease: None,
             },
@@ -2891,8 +2902,9 @@ mod test {
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
     use crate::vfs::{
-        DirectoryMode, EpollFileObject, FdFlags, LookupContext, Namespace, SymlinkMode,
-        TimeUpdateType, UnlinkKind, WhatToMount,
+        DirectoryMode, EpollFileObject, FdFlags, LookupContext, MountInfo, Namespace, PosixAcl,
+        PosixAclEntry, PosixAclTag, SymlinkMode, TimeUpdateType, UnlinkKind, ValueOrSize,
+        WhatToMount,
     };
     use assert_matches::assert_matches;
     use fidl::endpoints::{ServerEnd, create_request_stream};
@@ -2905,13 +2917,14 @@ mod test {
     use starnix_sync::{FsNodeInfoLevel, Mutex};
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, Credentials};
     use starnix_uapi::errors::EINVAL;
-    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::file_mode::{Access, mode};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
     use starnix_uapi::{
         FS_IOC_ENABLE_VERITY, FS_VERITY_HASH_ALG_SHA256, VFS_CAP_FLAGS_EFFECTIVE,
-        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fsverity_enable_arg, ino_t,
+        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, XATTR_NAME_POSIX_ACL_ACCESS,
+        XATTR_NAME_POSIX_ACL_DEFAULT, fsverity_enable_arg, ino_t,
     };
     use std::collections::BTreeMap;
     use std::sync::Barrier;
@@ -6591,6 +6604,119 @@ mod test {
         fixture.close().await;
     }
 
+    // TODO(https://fxbug.dev/594238623): Remove once Fxfs enables full POSIX ACL support.
+    #[::fuchsia::test]
+    async fn test_remote_fs_temp_posix_acl_xattr_passthrough() {
+        let valid_acl = PosixAcl::new(vec![
+            PosixAclEntry {
+                tag: PosixAclTag::UserObj,
+                perm: Access::READ | Access::WRITE | Access::EXEC,
+            },
+            PosixAclEntry { tag: PosixAclTag::User(1000), perm: Access::READ | Access::EXEC },
+            PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::EXIST },
+            PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ | Access::EXEC },
+            PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+        ])
+        .expect("valid ACL")
+        .to_xattr();
+
+        // 1. Fxfs-backed RemoteFs temporarily passes raw POSIX ACL xattrs through.
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                rights,
+            )
+            .expect("new_fs failed");
+            assert!(!fs.supports_posix_acl());
+            assert!(fs.allow_raw_posix_acl_xattr_passthrough());
+
+            let ns = Namespace::new(fs);
+            let dir = ns
+                .root()
+                .create_node(&current_task, "acl_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let mount = MountInfo::detached();
+            for name in [XATTR_NAME_POSIX_ACL_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS] {
+                let xattr_name = FsStr::new(name.to_bytes());
+                dir.entry
+                    .node
+                    .set_xattr(&current_task, &mount, xattr_name, &valid_acl, XattrOp::Set)
+                    .expect("set raw ACL xattr on Fxfs");
+                assert_eq!(
+                    dir.entry.node.get_xattr(&current_task, &mount, xattr_name, 1024),
+                    Ok(ValueOrSize::Value(valid_acl.clone().into_boxed_slice()))
+                );
+            }
+            let listed = dir
+                .entry
+                .node
+                .list_xattrs(&current_task, 1024)
+                .expect("list_xattrs on Fxfs")
+                .unwrap();
+            assert!(listed.iter().any(|n| n.as_slice() == XATTR_NAME_POSIX_ACL_DEFAULT.to_bytes()));
+            assert!(listed.iter().any(|n| n.as_slice() == XATTR_NAME_POSIX_ACL_ACCESS.to_bytes()));
+
+            for name in [XATTR_NAME_POSIX_ACL_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS] {
+                let xattr_name = FsStr::new(name.to_bytes());
+                dir.entry
+                    .node
+                    .remove_xattr(&current_task, &mount, xattr_name)
+                    .expect("remove raw ACL xattr on Fxfs");
+                assert_eq!(
+                    dir.entry.node.get_xattr(&current_task, &mount, xattr_name, 1024),
+                    error!(ENODATA)
+                );
+            }
+        })
+        .await;
+        fixture.close().await;
+
+        // 2. Erofs and non-Fxfs RemoteFs mounts do not opt into raw POSIX ACL xattr passthrough.
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+
+            let (erofs_ops, root_node, info, node_id) = RemoteFs::new_with_io(
+                MockSyncIo { id: 1002, fs_type: Some(fidl_fuchsia_fs::VfsType::Erofs) },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                &FileSystemOptions::default(),
+                "mock_erofs",
+            )
+            .expect("erofs new_with_io");
+            let erofs_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                erofs_ops,
+                FileSystemOptions::default(),
+            )
+            .expect("erofs FileSystem::new");
+            erofs_fs.create_root_with_info(node_id, root_node, info);
+            assert!(!erofs_fs.supports_posix_acl());
+            assert!(!erofs_fs.allow_raw_posix_acl_xattr_passthrough());
+
+            let rights = fio::PERM_READABLE | fio::PERM_EXECUTABLE;
+            let (server, client) = zx::Channel::create();
+            fdio::open("/pkg", rights, server).expect("open /pkg");
+            let pkg_fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/pkg"), ..Default::default() },
+                rights,
+            )
+            .expect("pkg new_fs");
+            assert!(!pkg_fs.supports_posix_acl());
+            assert!(!pkg_fs.allow_raw_posix_acl_xattr_passthrough());
+        })
+        .await;
+    }
+
     #[::fuchsia::test]
     async fn test_close_does_not_flush_written_file_until_syncfs() {
         let commits = Arc::new(AtomicUsize::new(0));
@@ -6745,6 +6871,7 @@ mod test {
     #[derive(Clone, Default)]
     struct MockSyncIo {
         id: u64,
+        fs_type: Option<fidl_fuchsia_fs::VfsType>,
     }
 
     impl SyncIo for MockSyncIo {
@@ -6782,7 +6909,7 @@ mod test {
                 fs_id: 42,
                 block_size: 4096,
                 max_filename_size: 255,
-                fs_type: fidl_fuchsia_fs::VfsType::Fxfs.into_primitive(),
+                fs_type: self.fs_type.unwrap_or(fidl_fuchsia_fs::VfsType::Fxfs).into_primitive(),
                 padding: 0,
                 name: [0; 32],
             })
@@ -6797,7 +6924,7 @@ mod test {
             factory: F,
         ) -> Result<F::Result, zx::Status> {
             Ok(factory.create_directory(
-                MockSyncIo { id: self.id },
+                MockSyncIo { id: self.id, fs_type: self.fs_type },
                 fio::DirectoryInfo {
                     attributes: Some(fio::NodeAttributes2 {
                         mutable_attributes: fio::MutableNodeAttributes {
@@ -6932,7 +7059,7 @@ mod test {
     async fn test_remote_fs_new_with_mock_sync_io() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
-            let mock_io = MockSyncIo { id: 1001 };
+            let mock_io = MockSyncIo { id: 1001, ..Default::default() };
             let (remotefs, root_node, info, node_id) = RemoteFs::new_with_io(
                 mock_io,
                 fio::PERM_READABLE | fio::PERM_WRITABLE,

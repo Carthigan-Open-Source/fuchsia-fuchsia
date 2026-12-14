@@ -400,6 +400,12 @@ impl FileSystem {
         self.ops.supports_posix_acl()
     }
 
+    /// TODO(https://fxbug.dev/594238623): Temporarily allows raw `system.posix_acl_*` xattr
+    /// passthrough on Fxfs mounts until full Fxfs POSIX ACL enforcement lands.
+    pub fn allow_raw_posix_acl_xattr_passthrough(&self) -> bool {
+        self.ops.allow_raw_posix_acl_xattr_passthrough()
+    }
+
     /// Returns whether any node in this filesystem currently has an active inotify watch.
     #[inline]
     pub fn has_inotify_watches(&self) -> bool {
@@ -934,6 +940,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Returns whether this filesystem supports POSIX.1e ACLs (`system.posix_acl_access` and
     /// `system.posix_acl_default`).
     fn supports_posix_acl(&self) -> bool {
+        false
+    }
+
+    /// TODO(https://fxbug.dev/594238623): Temporarily allows raw `system.posix_acl_*` xattr
+    /// passthrough on Fxfs mounts until full Fxfs POSIX ACL enforcement lands.
+    fn allow_raw_posix_acl_xattr_passthrough(&self) -> bool {
         false
     }
 

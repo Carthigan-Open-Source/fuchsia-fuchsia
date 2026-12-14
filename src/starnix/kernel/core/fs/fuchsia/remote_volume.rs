@@ -185,6 +185,12 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         true
     }
 
+    // TODO(https://fxbug.dev/594238623): Temporarily preserve raw `system.posix_acl_*` xattr
+    // passthrough on Fxfs-backed remote volumes until full Fxfs POSIX ACL enforcement lands.
+    fn allow_raw_posix_acl_xattr_passthrough(&self) -> bool {
+        self.remotefs.allow_raw_posix_acl_xattr_passthrough()
+    }
+
     fn rename(
         &self,
         fs: &FileSystem,
@@ -640,7 +646,10 @@ mod test {
         spawn_kernel_with_namespace_and_run,
     };
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::{LookupContext, Namespace};
+    use crate::vfs::{
+        LookupContext, MountInfo, Namespace, PosixAcl, PosixAclEntry, PosixAclTag, ValueOrSize,
+        XattrOp,
+    };
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
@@ -648,8 +657,9 @@ mod test {
     use fidl_fuchsia_hardware_inlineencryption::DeviceRequestStream as InlineEncryptionDeviceRequestStream;
     use futures::TryStreamExt;
     use fxfs_testing::TestFixture;
+    use starnix_uapi::XATTR_NAME_POSIX_ACL_DEFAULT;
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::file_mode::{FileMode, mode};
+    use starnix_uapi::file_mode::{Access, FileMode, mode};
     use starnix_uapi::open_flags::OpenFlags;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
@@ -772,6 +782,67 @@ mod test {
             };
             assert_eq!(ctime_after_write_refresh, mtime_after_write_refresh);
             assert!(ctime_after_write_refresh > ctime_before_write);
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    // TODO(https://fxbug.dev/594238623): Remove once Fxfs enables full POSIX ACL support.
+    #[::fuchsia::test(threads = 2)]
+    async fn test_remote_volume_temp_posix_acl_xattr_passthrough() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = new_test_remote_volume(&current_task, client);
+            assert!(!fs.supports_posix_acl());
+            assert!(fs.allow_raw_posix_acl_xattr_passthrough());
+
+            let ns = Namespace::new(fs);
+            let dir = ns
+                .root()
+                .create_node(&current_task, "media".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let mount = MountInfo::detached();
+            let raw_acl = PosixAcl::new(vec![
+                PosixAclEntry {
+                    tag: PosixAclTag::UserObj,
+                    perm: Access::READ | Access::WRITE | Access::EXEC,
+                },
+                PosixAclEntry { tag: PosixAclTag::User(1023), perm: Access::READ | Access::EXEC },
+                PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::EXIST },
+                PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ | Access::EXEC },
+                PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+            ])
+            .expect("valid ACL")
+            .to_xattr();
+
+            let xattr_name = FsStr::new(XATTR_NAME_POSIX_ACL_DEFAULT.to_bytes());
+            dir.entry
+                .node
+                .set_xattr(&current_task, &mount, xattr_name, &raw_acl, XattrOp::Set)
+                .expect("set raw default ACL xattr on Fxfs RemoteVolume");
+            assert_eq!(
+                dir.entry.node.get_xattr(&current_task, &mount, xattr_name, 1024),
+                Ok(ValueOrSize::Value(raw_acl.into_boxed_slice()))
+            );
+            let listed = dir
+                .entry
+                .node
+                .list_xattrs(&current_task, 1024)
+                .expect("list_xattrs on Fxfs RemoteVolume")
+                .unwrap();
+            assert!(listed.iter().any(|n| n.as_slice() == XATTR_NAME_POSIX_ACL_DEFAULT.to_bytes()));
+
+            dir.entry
+                .node
+                .remove_xattr(&current_task, &mount, xattr_name)
+                .expect("remove raw default ACL xattr on Fxfs RemoteVolume");
+            assert_eq!(
+                dir.entry.node.get_xattr(&current_task, &mount, xattr_name, 1024),
+                error!(ENODATA)
+            );
         })
         .await;
         fixture.close().await;
