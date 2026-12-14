@@ -152,14 +152,14 @@ alias(
 )
 
 alias(
-    name = "arrayvec-0.7.8",
-    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.8:arrayvec",
+    name = "arrayvec-0.7.9",
+    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.9:arrayvec",
     tags = ["manual"],
 )
 
 alias(
     name = "arrayvec",
-    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.8:arrayvec",
+    actual = "//third_party/rust_crates/vendor/arrayvec-0.7.9:arrayvec",
     tags = ["manual"],
 )
 

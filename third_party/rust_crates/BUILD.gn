@@ -94,11 +94,11 @@ group("arrayref-0.3.9") {
 }
 
 group("arrayvec") {
-  public_deps = [ ":arrayvec-v0_7_8" ]
+  public_deps = [ ":arrayvec-v0_7_9" ]
 }
 
-group("arrayvec-0.7.8") {
-  public_deps = [ ":arrayvec-v0_7_8" ]
+group("arrayvec-0.7.9") {
+  public_deps = [ ":arrayvec-v0_7_9" ]
 }
 
 group("ash") {
@@ -3701,18 +3701,18 @@ rustc_library("arrayvec-v0_5_2") {
   applicable_licenses = [ ":arrayvec-v0_5_2.license" ]
 }
 
-license("arrayvec-v0_7_8.license") {
+license("arrayvec-v0_7_9.license") {
   public_package_name = "arrayvec"
   license_files = [
-    "//third_party/rust_crates/vendor/arrayvec-0.7.8/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/arrayvec-0.7.8/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/arrayvec-0.7.9/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/arrayvec-0.7.9/LICENSE-MIT",
   ]
 }
 
-rustc_library("arrayvec-v0_7_8") {
+rustc_library("arrayvec-v0_7_9") {
   crate_name = "arrayvec"
-  source_root = "//third_party/rust_crates/vendor/arrayvec-0.7.8/src/lib.rs"
-  output_name = "arrayvec-dfd67b50c6db4dfb"
+  source_root = "//third_party/rust_crates/vendor/arrayvec-0.7.9/src/lib.rs"
+  output_name = "arrayvec-e40c81f9d58483c3"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3724,15 +3724,15 @@ rustc_library("arrayvec-v0_7_8") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=dfd67b50c6db4dfb",
-    "-Cextra-filename=-dfd67b50c6db4dfb",
+    "-Cmetadata=e40c81f9d58483c3",
+    "-Cextra-filename=-e40c81f9d58483c3",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":arrayvec-v0_7_8.license" ]
+  applicable_licenses = [ ":arrayvec-v0_7_9.license" ]
 }
 
 license("ash-v0_38_0+1_3_281.license") {
@@ -25311,7 +25311,7 @@ rustc_library("vte-v0_15_0") {
 
   deps = []
   deps += [ ":memchr-v2_8_3" ]
-  deps += [ ":arrayvec-v0_7_8" ]
+  deps += [ ":arrayvec-v0_7_9" ]
 
   rustenv = []
 
