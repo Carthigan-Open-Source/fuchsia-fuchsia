@@ -11,6 +11,9 @@ rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
     binary_name = "launcher",
+    # Preserves `--crate-name=launcher` from GN `output_name = "launcher"`;
+    # skip in bazel2gn so it does not emit a duplicate `output_name`.
+    crate_name = "launcher",  # @bazel2gn:skip
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = [
@@ -35,7 +38,11 @@ fx_packaged_binary(
     name = "bin_packaged",
     binary = ":bin",
     binary_name = "launcher",
-    visibility = ["//src/diagnostics/sampler:__pkg__"],
+    visibility = [
+        "//src/diagnostics/detect:__pkg__",
+        "//src/diagnostics/persistence:__pkg__",
+        "//src/diagnostics/sampler:__pkg__",
+    ],
 )
 
 # The Detect integration test needs a "with fake time" version of Launcher.

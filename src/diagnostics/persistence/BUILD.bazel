@@ -4,6 +4,7 @@
 
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
     "fx_test_component",
 )
@@ -27,10 +28,6 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# Kept in GN above the sentinel because diagnostics-persistence-component
-# (blocked on //src/diagnostics/launcher:bin) uses get_target_outputs() on
-# :persistence-manifest, which GN requires to be defined earlier in BUILD.gn.
-# @bazel2gn:skip
 fx_component_manifest(
     name = "persistence-manifest",
     component_name = "diagnostics-persistence",
@@ -39,6 +36,15 @@ fx_component_manifest(
         "//sdk/lib/syslog:client.shard",
     ],
     manifest = "meta/diagnostics-persistence.cml",
+)
+
+fx_component(
+    name = "diagnostics-persistence-component",
+    compiled_manifest = ":persistence-manifest",
+    visibility = ["//src/diagnostics/persistence/tests:__pkg__"],
+    deps = [
+        "//src/diagnostics/launcher:bin_packaged",  # @bazel2gn:path_overwrite://src/diagnostics/launcher:bin
+    ],
 )
 
 fuchsia_structured_config_rust_lib(

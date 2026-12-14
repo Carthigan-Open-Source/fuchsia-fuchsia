@@ -4,21 +4,8 @@
 
 import("//build/components.gni")
 
-# Kept above the sentinel because `:component` remains above the sentinel until
-# //src/diagnostics/launcher:bin migrates, and GN's `get_target_outputs()`
-# requires `:triage-detect-manifest` to precede `:component`.
-fuchsia_component_manifest("triage-detect-manifest") {
-  manifest = "meta/triage_detect.cml"
-  component_name = "triage-detect"
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/diagnostics/launcher:bin migrate
-fuchsia_component("component") {
-  cm_label = ":triage-detect-manifest"
-  deps = [ "//src/diagnostics/launcher:bin" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/diagnostics/launcher:bin migrate
+# Kept in GN because cutting this package over to Bazel exceeded the
+# binary size creep budget on smart_display_userdebug.astro-release-build_only.
 fuchsia_package("triage-detect") {
   deps = [ ":component" ]
 }
@@ -143,8 +130,18 @@ if (is_fuchsia) {
   }
 }
 
+fuchsia_component_manifest("triage-detect-manifest") {
+  component_name = "triage-detect"
+  manifest = "meta/triage_detect.cml"
+}
+
 fuchsia_structured_config_rust_lib("triage-detect-config") {
   cm_label = ":triage-detect-manifest"
+}
+
+fuchsia_component("component") {
+  cm_label = ":triage-detect-manifest"
+  deps = [ "//src/diagnostics/launcher:bin" ]
 }
 
 fuchsia_unittest_package("triage-detect-tests") {
