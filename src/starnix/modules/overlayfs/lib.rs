@@ -2474,7 +2474,7 @@ mod test {
     use storage_device::fake_device::FakeDevice;
 
     /// Returns an Fxfs fixture, a channel to its root and a count of its transaction commits.
-    async fn new_fxfs() -> (TestFixture, zx::Channel, Arc<AtomicUsize>, Hooks<'static>) {
+    pub(super) async fn new_fxfs() -> (TestFixture, zx::Channel, Arc<AtomicUsize>, Hooks<'static>) {
         let commits = Arc::new(AtomicUsize::new(0));
         let commits_clone = commits.clone();
         let (mut hooks, fs_hooks) = Hooks::new();
@@ -2493,7 +2493,7 @@ mod test {
     }
 
     /// Mounts `remote` at /remote and returns an overlay whose upper layer is on it.
-    fn new_overlay(current_task: &CurrentTask, remote: zx::Channel) -> FileSystemHandle {
+    pub(super) fn new_overlay(current_task: &CurrentTask, remote: zx::Channel) -> FileSystemHandle {
         let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
         let remote = RemoteFs::new_fs(current_task.kernel(), remote, Default::default(), rights)
             .expect("new_fs failed");

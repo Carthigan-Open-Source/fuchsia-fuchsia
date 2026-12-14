@@ -52,6 +52,7 @@ rustc_library("core") {
     "//src/starnix/kernel/core/fs/fuchsia/mod.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs",
+    "//src/starnix/kernel/core/fs/fuchsia/remote_posix_acl_tests.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_unix_domain_socket.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_volume.rs",
     "//src/starnix/kernel/core/fs/fuchsia/sync_file.rs",

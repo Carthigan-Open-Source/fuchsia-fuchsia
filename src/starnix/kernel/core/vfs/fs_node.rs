@@ -3252,19 +3252,6 @@ impl FsNode {
         error!(ENOTSUP)
     }
 
-    /// Returns the POSIX ACL kind if `name` should be diverted through VFS POSIX ACL handling
-    /// rather than raw backing xattr operations.
-    fn posix_acl_xattr_kind(&self, name: &FsStr) -> Option<PosixAclKind> {
-        let kind = PosixAclKind::from_xattr_name(name)?;
-        // TODO(https://fxbug.dev/594238623): Remove `allow_raw_posix_acl_xattr_passthrough`
-        // once Fxfs enables full POSIX ACL support.
-        if self.fs().supports_posix_acl() || !self.fs().allow_raw_posix_acl_xattr_passthrough() {
-            Some(kind)
-        } else {
-            None
-        }
-    }
-
     pub fn get_xattr(
         &self,
         current_task: &CurrentTask,
@@ -3272,7 +3259,7 @@ impl FsNode {
         name: &FsStr,
         max_size: usize,
     ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
-        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+        if let Some(kind) = PosixAclKind::from_xattr_name(name) {
             return self.get_posix_acl_xattr(current_task, kind, max_size);
         }
 
@@ -3304,7 +3291,7 @@ impl FsNode {
     ) -> Result<(), Errno> {
         let _mount_write_guard = mount.try_add_writer()?;
 
-        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+        if let Some(kind) = PosixAclKind::from_xattr_name(name) {
             return self.set_posix_acl_xattr(current_task, kind, value, op);
         }
 
@@ -3336,7 +3323,7 @@ impl FsNode {
     ) -> Result<(), Errno> {
         let _mount_write_guard = mount.try_add_writer()?;
 
-        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+        if let Some(kind) = PosixAclKind::from_xattr_name(name) {
             return self.remove_posix_acl_xattr(current_task, kind);
         }
 
@@ -3362,10 +3349,6 @@ impl FsNode {
     ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
         security::check_fs_node_listxattr_access(current_task, self)?;
         let supports_posix_acl = self.check_posix_acl_supported().is_ok();
-        // TODO(https://fxbug.dev/594238623): Remove `allow_raw_posix_acl_xattr_passthrough`
-        // once Fxfs enables full POSIX ACL support.
-        let passthrough_posix_acl =
-            !supports_posix_acl && self.fs().allow_raw_posix_acl_xattr_passthrough();
         let is_in_memory_posix_acl = supports_posix_acl
             && self.ops().posix_acl_cache_policy() == PosixAclCachePolicy::InMemory;
         let listed = match self.ops().list_xattrs(self, current_task, max_size) {
@@ -3391,12 +3374,12 @@ impl FsNode {
                 if !security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN) {
                     v.retain(|name| !name.starts_with(XATTR_TRUSTED_PREFIX.to_bytes()));
                 }
-                if (!supports_posix_acl && !passthrough_posix_acl) || is_in_memory_posix_acl {
+                if !supports_posix_acl || is_in_memory_posix_acl {
                     v.retain(|name| PosixAclKind::from_xattr_name(name.as_ref()).is_none());
                     if is_in_memory_posix_acl {
                         self.list_in_memory_posix_acl_xattrs(&mut v);
                     }
-                } else if supports_posix_acl && !self.is_dir() {
+                } else if !self.is_dir() {
                     v.retain(|name| {
                         PosixAclKind::from_xattr_name(name.as_ref()) != Some(PosixAclKind::Default)
                     });

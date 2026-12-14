@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::test::{new_custom_overlay, new_tmpfs_overlay};
+use crate::test::{new_custom_overlay, new_fxfs, new_overlay, new_tmpfs_overlay};
 use crate::{ActiveEntry, OverlayNode, OverlayStack};
 use fs_args::MountParams;
 use starnix_core::fs::tmpfs::TmpFs;
@@ -10,13 +10,14 @@ use starnix_core::security::PermissionFlags;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::testing::spawn_kernel_and_run;
+use starnix_core::time::utc;
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
 use starnix_core::vfs::{
     CacheMode, CheckAccessReason, DirEntry, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeInfo, FsNodeOps, FsStr,
     LookupContext, MemoryRegularNode, MountInfo, Namespace, NamespaceNode, PosixAcl, PosixAclEntry,
     PosixAclKind, PosixAclSetOp, PosixAclTag, RenameContext, StatxFlags, SymlinkMode,
-    SymlinkTarget, ValueOrSize, XattrOp, fs_node_impl_not_dir,
+    SymlinkTarget, TimeUpdateType, TimestampPolicy, ValueOrSize, XattrOp, fs_node_impl_not_dir,
 };
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, Mutex, WriteProofToken};
 use starnix_uapi::auth::{CAP_FOWNER, CAP_FSETID, Credentials, FsCred};
@@ -1940,4 +1941,174 @@ async fn test_overlayfs_remove_absent_acl_on_lower_only_returns_enodata_without_
         assert!(!has_upper(&mixed_plain));
     })
     .await;
+}
+
+#[::fuchsia::test]
+async fn test_posix_acl_overlay_over_fxfs_remote_upper_ctime_monotonic() {
+    let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+    spawn_kernel_and_run(async move |current_task| {
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        let overlay = new_overlay(current_task, remote);
+        assert_eq!(overlay.timestamp_policy(), TimestampPolicy::FilesystemManaged);
+        assert!(overlay.supports_posix_acl());
+
+        let root = current_task.fs().root();
+        let lower_dir = root
+            .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+            .expect("lookup lower");
+        let remote_dir = root
+            .lookup_child(current_task, &mut LookupContext::default(), "remote".into())
+            .expect("lookup remote");
+        let upper_dir = remote_dir
+            .lookup_child(current_task, &mut LookupContext::default(), "upper".into())
+            .expect("lookup upper");
+        let overlay_root = Namespace::new(overlay.clone()).root();
+
+        let acl_v1 =
+            make_named_user_acl(ACCESS_RW, 2001, ACCESS_RW, ACCESS_NONE, ACCESS_RW, ACCESS_NONE);
+        let acl_v2 =
+            make_named_user_acl(ACCESS_RW, 2002, ACCESS_RW, ACCESS_NONE, ACCESS_RW, ACCESS_NONE);
+
+        // 1. Lower `tmpfs` nodes whose `ctime` is 60s ahead of Fxfs's real UTC clock (modeling a
+        // backstop/lagging Fxfs upper): copy-up via `set_acl` followed by `utimensat` and direct
+        // copy-up via `utimensat` must raise `RemoteFs`'s monotonic `ctime` floor so subsequent
+        // `fetch_and_refresh_info` calls cannot regress `ctime`, while keeping ACLs enforced.
+        let assert_read_access = |node: &NamespaceNode, uid: u32, expected: Result<(), Errno>| {
+            let prev_creds = Credentials::clone(&current_task.current_creds());
+            current_task.set_creds(Credentials::with_ids(uid, uid));
+            let res = node.entry.node.check_access(
+                current_task,
+                &node.mount,
+                PermissionFlags::READ,
+                CheckAccessReason::Access,
+                node.entry.as_ref(),
+            );
+            current_task.set_creds(prev_creds);
+            assert_eq!(res, expected);
+        };
+        let touch_now = |node: &NamespaceNode, msg: &str| {
+            node.entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &node.mount,
+                    TimeUpdateType::Now,
+                    TimeUpdateType::Now,
+                )
+                .expect(msg);
+        };
+
+        let future_ctime =
+            zx::Instant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
+        let lower_acl = lower_dir
+            .create_node(current_task, "file_acl".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+            .expect("create lower file_acl");
+        lower_acl.entry.node.update_info(|info| info.time_status_change = future_ctime);
+        let lower_utimens = lower_dir
+            .create_node(current_task, "file_utimens".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+            .expect("create lower file_utimens");
+        lower_utimens.entry.node.update_info(|info| info.time_status_change = future_ctime);
+
+        let ovl_acl = overlay_root
+            .lookup_child(current_task, &mut LookupContext::default(), "file_acl".into())
+            .expect("lookup ovl file_acl");
+        assert_eq!(ovl_acl.entry.node.info().time_status_change, future_ctime);
+
+        set_acl(current_task, &ovl_acl, PosixAclKind::Access, &acl_v1)
+            .expect("set acl_v1 copies up to Fxfs upper");
+        let upper_acl = upper_dir
+            .lookup_child(current_task, &mut LookupContext::default(), "file_acl".into())
+            .expect("lookup upper file_acl");
+        let after_acl_v1 = zx::Instant::from_nanos(future_ctime.into_nanos() + 1);
+        assert_eq!(ovl_acl.entry.node.info().time_status_change, after_acl_v1);
+        assert_eq!(upper_acl.entry.node.info().time_status_change, after_acl_v1);
+        assert_eq!(
+            ovl_acl
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh after set_acl")
+                .time_status_change,
+            after_acl_v1
+        );
+
+        touch_now(&ovl_acl, "utimensat after set_acl");
+        let after_utimens = zx::Instant::from_nanos(future_ctime.into_nanos() + 2);
+        assert_eq!(ovl_acl.entry.node.info().time_status_change, after_utimens);
+        assert_eq!(upper_acl.entry.node.info().time_status_change, after_utimens);
+        assert_eq!(
+            ovl_acl
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh after utimensat must not regress ctime")
+                .time_status_change,
+            after_utimens
+        );
+
+        assert_read_access(&ovl_acl, 2001, Ok(()));
+        assert_read_access(&ovl_acl, 2002, error!(EACCES));
+
+        // Immediate mode-preserving ACL swap still advances monotonically and flips enforcement.
+        set_acl(current_task, &ovl_acl, PosixAclKind::Access, &acl_v2)
+            .expect("mode-preserving set acl_v2");
+        let after_acl_v2 = zx::Instant::from_nanos(future_ctime.into_nanos() + 3);
+        assert_eq!(ovl_acl.entry.node.info().time_status_change, after_acl_v2);
+        assert_eq!(
+            ovl_acl
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh after acl_v2")
+                .time_status_change,
+            after_acl_v2
+        );
+        assert_read_access(&ovl_acl, 2001, error!(EACCES));
+        assert_read_access(&ovl_acl, 2002, Ok(()));
+
+        // Direct `utimensat` copy-up without a prior `set_acl` also prevents ctime regression on
+        // subsequent `fetch_and_refresh_info`.
+        let ovl_utimens = overlay_root
+            .lookup_child(current_task, &mut LookupContext::default(), "file_utimens".into())
+            .expect("lookup ovl file_utimens");
+        touch_now(&ovl_utimens, "direct utimensat copy-up");
+        let cached_after_copy_up = ovl_utimens.entry.node.info().time_status_change;
+        assert_eq!(cached_after_copy_up, zx::Instant::from_nanos(future_ctime.into_nanos() + 1));
+        let refreshed_after_copy_up = ovl_utimens
+            .entry
+            .node
+            .fetch_and_refresh_info(current_task)
+            .expect("refresh after direct utimensat copy-up")
+            .time_status_change;
+        assert_eq!(refreshed_after_copy_up, cached_after_copy_up);
+
+        // 2. Upper-only Fxfs node anchored behind `utc::utc_now()` (backstop clock domain):
+        // `utimensat` must bump both overlay and upper by `+1ns` rather than jumping `overlay` to
+        // `utc::utc_now()`, and a later `fetch_and_refresh_info` observes Fxfs's real `change_time`.
+        let ovl_anchored = overlay_root
+            .create_node(current_task, "anchored".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+            .expect("create upper-only anchored file");
+        let upper_anchored = upper_dir
+            .lookup_child(current_task, &mut LookupContext::default(), "anchored".into())
+            .expect("lookup upper anchored");
+        let backstop_ctime = zx::Instant::from_nanos(1_000_000_000);
+        upper_anchored.entry.node.update_info(|info| info.time_status_change = backstop_ctime);
+        ovl_anchored.entry.node.update_info(|info| info.time_status_change = backstop_ctime);
+        touch_now(&ovl_anchored, "utimensat on backstop-anchored overlay file");
+        let anchored_next = zx::Instant::from_nanos(backstop_ctime.into_nanos() + 1);
+        assert_eq!(ovl_anchored.entry.node.info().time_status_change, anchored_next);
+        assert_eq!(upper_anchored.entry.node.info().time_status_change, anchored_next);
+        let refreshed_anchored = ovl_anchored
+            .entry
+            .node
+            .fetch_and_refresh_info(current_task)
+            .expect("refresh anchored overlay file")
+            .time_status_change;
+        assert!(
+            refreshed_anchored > anchored_next,
+            "expected real Fxfs change_time > {anchored_next:?}, got {refreshed_anchored:?}"
+        );
+    })
+    .await;
+    fixture.close().await;
 }

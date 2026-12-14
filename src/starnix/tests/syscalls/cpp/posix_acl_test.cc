@@ -9,6 +9,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -33,6 +34,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/lib/files/directory.h"
+#include "src/lib/files/path.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/posix_acl_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -191,17 +194,92 @@ class PosixAclTest : public ::testing::TestWithParam<std::string_view> {
       GTEST_SKIP() << "Requires CAP_SYS_ADMIN to mount test filesystem.";
     }
 
+    if (GetParam() == "fxfs" && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "Fxfs is only available on Starnix.";
+    }
+
     ASSERT_FALSE(temp_dir_.path().empty());
     ASSERT_THAT(chmod(temp_dir_.path().c_str(), 0755), SyscallSucceeds());
 
     std::string mount_dir = temp_dir_.path() + "/mount";
-    std::string fs_type(GetParam());
-    auto mount_result =
-        test_helper::ScopedMount::CreateDirAndMount("none", mount_dir, fs_type, 0, nullptr);
-    ASSERT_THAT(mount_result, SyscallResultIsOk()) << "Failed to mount " << fs_type;
+    auto mount_result = MountTestFs(mount_dir, "main");
+    ASSERT_THAT(mount_result, SyscallResultIsOk()) << "Failed to mount " << GetParam();
     scoped_mount_ = std::move(mount_result.value());
     ASSERT_THAT(chmod(mount_dir.c_str(), 0755), SyscallSucceeds());
     base_dir_ = std::move(mount_dir);
+  }
+
+  // RAII mount wrapper that removes created files and subdirectories through `mount_dir_` before
+  // unmounting (needed on `fxfs`/`remotefs`, whose Fuchsia component storage root is separate from
+  // Linux `/data`).
+  class ScopedTestMount {
+   public:
+    ScopedTestMount() = default;
+    ScopedTestMount(test_helper::ScopedMount mount, std::string mount_dir)
+        : mount_(std::move(mount)), mount_dir_(std::move(mount_dir)) {}
+    ScopedTestMount(const ScopedTestMount&) = delete;
+    ScopedTestMount& operator=(const ScopedTestMount&) = delete;
+    ScopedTestMount(ScopedTestMount&& other) noexcept
+        : mount_(std::move(other.mount_)), mount_dir_(std::move(other.mount_dir_)) {
+      other.mount_dir_.clear();
+    }
+    ScopedTestMount& operator=(ScopedTestMount&& other) noexcept {
+      if (this != &other) {
+        Unmount();
+        mount_ = std::move(other.mount_);
+        mount_dir_ = std::move(other.mount_dir_);
+        other.mount_dir_.clear();
+      }
+      return *this;
+    }
+    ~ScopedTestMount() { Unmount(); }
+
+    void Unmount() {
+      if (!mount_dir_.empty()) {
+        std::vector<std::string> entries;
+        if (files::ReadDirContents(mount_dir_, &entries)) {
+          for (const std::string& entry : entries) {
+            if (entry == "." || entry == "..") {
+              continue;
+            }
+            const std::string child = mount_dir_ + "/" + entry;
+            EXPECT_TRUE(files::DeletePath(child, /*recursive=*/true))
+                << "Failed to clean up " << child << ": " << strerror(errno);
+          }
+        } else {
+          ADD_FAILURE() << "Failed to read mount directory " << mount_dir_ << ": "
+                        << strerror(errno);
+        }
+        mount_dir_.clear();
+      }
+      mount_.Unmount();
+    }
+
+   private:
+    test_helper::ScopedMount mount_;
+    std::string mount_dir_;
+  };
+
+  void TearDown() override { scoped_mount_.Unmount(); }
+
+  fit::result<int, ScopedTestMount> MountTestFs(const std::string& mount_dir,
+                                                std::string_view suffix) {
+    std::string fs_type(GetParam());
+    std::string source = "none";
+    std::string mount_fs_type = fs_type;
+    if (fs_type == "fxfs") {
+      // Mount a per-test subdirectory under `/data` rather than bare `/data` so each test stays
+      // isolated from bare storage roots and concurrent test batches.
+      source =
+          "/data/posix_acl_" + files::GetBaseName(temp_dir_.path()) + "_" + std::string(suffix);
+      mount_fs_type = "remotefs";
+    }
+    auto result =
+        test_helper::ScopedMount::CreateDirAndMount(source, mount_dir, mount_fs_type, 0, nullptr);
+    if (result.is_error()) {
+      return result.take_error();
+    }
+    return fit::ok(ScopedTestMount(std::move(result.value()), mount_dir));
   }
 
   const std::string& temp_dir() const { return temp_dir_.path(); }
@@ -247,7 +325,7 @@ class PosixAclTest : public ::testing::TestWithParam<std::string_view> {
 
  private:
   test_helper::ScopedTempDir temp_dir_;
-  test_helper::ScopedMount scoped_mount_;
+  ScopedTestMount scoped_mount_;
   std::string base_dir_;
 };
 
@@ -1614,8 +1692,7 @@ TEST_P(PosixAclTest, EnotsupBeforeEpermOnNonAclFsAndSymlinks) {
 
 TEST_P(PosixAclTest, ReadOnlyMountReturnsErofs) {
   std::string rw_dir = temp_dir() + "/ro_backing";
-  auto rw_mount = test_helper::ScopedMount::CreateDirAndMount("none", rw_dir,
-                                                              std::string(GetParam()), 0, nullptr);
+  auto rw_mount = MountTestFs(rw_dir, "ro");
   ASSERT_THAT(rw_mount, SyscallResultIsOk());
   ASSERT_THAT(chmod(rw_dir.c_str(), 0755), SyscallSucceeds());
 
@@ -1724,6 +1801,10 @@ TEST_P(PosixAclTest, ReadOnlyMountReturnsErofs) {
   bind_mount.value().Unmount();
   ASSERT_THAT(mount(nullptr, rw_dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
               SyscallSucceeds());
+  // Remount read-write before `rw_mount` cleans up files through `rw_dir` on scope exit.
+  auto remount_rw = fit::defer([&] {
+    EXPECT_THAT(mount(nullptr, rw_dir.c_str(), nullptr, MS_REMOUNT, nullptr), SyscallSucceeds());
+  });
   ASSERT_NO_FATAL_FAILURE(verify_ro_mount(rw_dir));
 }
 
@@ -1932,7 +2013,185 @@ TEST_P(PosixAclTest, SpecialFileAcls) {
   EXPECT_THAT(GetAcl(sock_path, kAccessXattr), SyscallResultIsErrno(ENODATA));
 }
 
-INSTANTIATE_TEST_SUITE_P(PosixAcl, PosixAclTest, ::testing::Values("tmpfs"),
+TEST_P(PosixAclTest, OverlayFsOverUpperBackendAcls) {
+  if (!CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Requires multi-UID switching.";
+  }
+
+  const std::string lower_dir = temp_dir() + "/ovl_lower";
+  auto lower_mount = MountTestFs(lower_dir, "ovl_lower");
+  ASSERT_THAT(lower_mount, SyscallResultIsOk());
+  ASSERT_THAT(chmod(lower_dir.c_str(), 0755), SyscallSucceeds());
+
+  const std::string upper_dir = Path("ovl_upper");
+  const std::string work_dir = Path("ovl_work");
+  ASSERT_NO_FATAL_FAILURE(CreateDir(upper_dir, 0755));
+  ASSERT_NO_FATAL_FAILURE(CreateDir(work_dir, 0755));
+
+  constexpr uid_t kUidA = 2001;
+  constexpr uid_t kUidB = 2002;
+  const std::vector<AclEntry> lower_acl = {
+      UserObj(kPermRW), User(kUidA, kPermRW), GroupObj(kPermNone), Mask(kPermRW), Other(kPermNone),
+  };
+  const std::vector<AclEntry> mode_preserving_acl = {
+      UserObj(kPermRW), User(kUidB, kPermRW), GroupObj(kPermNone), Mask(kPermRW), Other(kPermNone),
+  };
+  const std::vector<AclEntry> dir_default_acl = {
+      UserObj(kPermRWX), User(kUidA, kPermRW), GroupObj(kPermRX), Mask(kPermRWX), Other(kPermNone),
+  };
+
+  const std::string lower_file = lower_dir + "/file";
+  {
+    fbl::unique_fd fd = CreateFile(lower_file, 0600);
+    ASSERT_TRUE(fd.is_valid());
+  }
+  ASSERT_THAT(SetAcl(lower_file, kAccessXattr, lower_acl), SyscallSucceeds());
+
+  const std::string lower_sub = lower_dir + "/dir";
+  ASSERT_NO_FATAL_FAILURE(CreateDir(lower_sub, 0755));
+  ASSERT_THAT(SetAcl(lower_sub, kDefaultXattr, dir_default_acl), SyscallSucceeds());
+
+  const std::string merged_dir = temp_dir() + "/ovl_merged";
+  const std::string opts =
+      "lowerdir=" + lower_dir + ",upperdir=" + upper_dir + ",workdir=" + work_dir;
+  auto ovl_mount = test_helper::ScopedMount::CreateDirAndMount("overlay", merged_dir, "overlay", 0,
+                                                               opts.c_str());
+  if (ovl_mount.is_error()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "OverlayFS mount over " << GetParam()
+        << " upper failed: " << strerror(ovl_mount.error_value());
+    GTEST_SKIP() << "OverlayFS mount unavailable on host: " << strerror(ovl_mount.error_value());
+  }
+  ASSERT_THAT(chmod(merged_dir.c_str(), 0777), SyscallSucceeds());
+
+  const std::string ovl_file = merged_dir + "/file";
+  const std::string upper_file = upper_dir + "/file";
+
+  auto expect_open_as = [](uid_t uid, const std::string& path, int flags, int expected_errno) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(uid, uid));
+      int fd = open(path.c_str(), flags);
+      if (expected_errno == 0) {
+        ASSERT_THAT(fd, SyscallSucceeds());
+        close(fd);
+      } else {
+        EXPECT_THAT(fd, SyscallFailsWithErrno(expected_errno));
+      }
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  };
+
+  // Lower ACL enforcement before copy-up, then write copy-up to upper backend preserves ACL.
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDWR, 0));
+  EXPECT_THAT(GetAcl(ovl_file, kAccessXattr), SyscallResultIsOk(lower_acl));
+  EXPECT_THAT(GetAcl(upper_file, kAccessXattr), SyscallResultIsOk(lower_acl));
+
+  // Mode-preserving ACL update (0660 -> 0660) swaps granted user and advances ctime on both
+  // overlay and upper backend (closing stale ctime / ABA windows).
+  struct stat ovl_before{};
+  struct stat upper_before{};
+  ASSERT_THAT(stat(ovl_file.c_str(), &ovl_before), SyscallSucceeds());
+  ASSERT_THAT(stat(upper_file.c_str(), &upper_before), SyscallSucceeds());
+  ASSERT_TRUE(WaitForCtimeTick(ovl_before.st_ctim));
+  ASSERT_TRUE(WaitForCtimeTick(upper_before.st_ctim));
+
+  ASSERT_THAT(SetAcl(ovl_file, kAccessXattr, mode_preserving_acl), SyscallSucceeds());
+  EXPECT_EQ(GetFileMode(ovl_file), 0660u);
+  EXPECT_EQ(GetFileMode(upper_file), 0660u);
+  EXPECT_THAT(GetAcl(ovl_file, kAccessXattr), SyscallResultIsOk(mode_preserving_acl));
+  EXPECT_THAT(GetAcl(upper_file, kAccessXattr), SyscallResultIsOk(mode_preserving_acl));
+
+  struct stat ovl_after{};
+  struct stat upper_after{};
+  ASSERT_THAT(stat(ovl_file.c_str(), &ovl_after), SyscallSucceeds());
+  ASSERT_THAT(stat(upper_file.c_str(), &upper_after), SyscallSucceeds());
+  EXPECT_TRUE(TimespecStrictlyAfter(ovl_after.st_ctim, ovl_before.st_ctim));
+  EXPECT_TRUE(TimespecStrictlyAfter(upper_after.st_ctim, upper_before.st_ctim));
+
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDWR, 0));
+
+  // Back-to-back mode-preserving SetAcl and removexattr without WaitForCtimeTick in between
+  // must immediately update OverlayFS enforcement on rapid sub-tick ACL updates.
+  ASSERT_THAT(SetAcl(ovl_file, kAccessXattr, lower_acl), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDWR, 0));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDONLY, EACCES));
+
+  ASSERT_THAT(removexattr(ovl_file.c_str(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(ovl_file, kAccessXattr), SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(GetAcl(upper_file, kAccessXattr), SyscallResultIsErrno(ENODATA));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDONLY, EACCES));
+
+  ASSERT_THAT(SetAcl(ovl_file, kAccessXattr, mode_preserving_acl), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDWR, 0));
+
+  // `chmod(0600)` masks out `kUidB`, `chmod(0660)` restores access, and an immediate sub-tick
+  // mode-preserving `SetAcl` right after `chmod(0660)` updates enforcement cleanly.
+  ASSERT_THAT(chmod(ovl_file.c_str(), 0600), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDONLY, EACCES));
+  ASSERT_THAT(chmod(ovl_file.c_str(), 0660), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDWR, 0));
+  ASSERT_THAT(SetAcl(ovl_file, kAccessXattr, lower_acl), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDWR, 0));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDONLY, EACCES));
+
+  // An immediate sub-tick mode-preserving `SetAcl` followed by `utimensat` must not regress
+  // cached (`AT_STATX_DONT_SYNC`) or refreshed `ctime`, and must preserve ACL enforcement.
+  auto statx_ctime_to_timespec = [](const struct statx_timestamp& ts) {
+    return timespec{
+        .tv_sec = static_cast<time_t>(ts.tv_sec),
+        .tv_nsec = static_cast<decltype(timespec::tv_nsec)>(ts.tv_nsec),
+    };
+  };
+  ASSERT_THAT(SetAcl(ovl_file, kAccessXattr, mode_preserving_acl), SyscallSucceeds());
+  struct statx ovl_stx_before_utimens = {};
+  ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, ovl_file.c_str(), AT_STATX_DONT_SYNC, STATX_CTIME,
+                      &ovl_stx_before_utimens),
+              SyscallSucceeds());
+  const struct timespec ovl_ctime_before_utimens =
+      statx_ctime_to_timespec(ovl_stx_before_utimens.stx_ctime);
+  const struct timespec utimens_times[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, ovl_file.c_str(), utimens_times, 0), SyscallSucceeds());
+  struct statx ovl_stx_after_utimens = {};
+  ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, ovl_file.c_str(), AT_STATX_DONT_SYNC, STATX_CTIME,
+                      &ovl_stx_after_utimens),
+              SyscallSucceeds());
+  const struct timespec ovl_ctime_after_utimens_cached =
+      statx_ctime_to_timespec(ovl_stx_after_utimens.stx_ctime);
+  EXPECT_FALSE(TimespecStrictlyAfter(ovl_ctime_before_utimens, ovl_ctime_after_utimens_cached));
+  struct stat ovl_stat_after_utimens{};
+  ASSERT_THAT(stat(ovl_file.c_str(), &ovl_stat_after_utimens), SyscallSucceeds());
+  EXPECT_FALSE(
+      TimespecStrictlyAfter(ovl_ctime_after_utimens_cached, ovl_stat_after_utimens.st_ctim));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidA, ovl_file, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open_as(kUidB, ovl_file, O_RDWR, 0));
+
+  // Default ACL inheritance through overlay onto upper backend.
+  const std::string ovl_child = merged_dir + "/dir/child";
+  {
+    ScopedUmask guard(0077);
+    fbl::unique_fd fd(open(ovl_child.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  }
+  const std::vector<AclEntry> expected_child_acl = {
+      UserObj(kPermRW), User(kUidA, kPermRW), GroupObj(kPermRX), Mask(kPermRW), Other(kPermNone),
+  };
+  EXPECT_EQ(GetFileMode(ovl_child), 0660u);
+  EXPECT_THAT(GetAcl(ovl_child, kAccessXattr), SyscallResultIsOk(expected_child_acl));
+  EXPECT_THAT(GetAcl(upper_dir + "/dir/child", kAccessXattr),
+              SyscallResultIsOk(expected_child_acl));
+}
+
+INSTANTIATE_TEST_SUITE_P(PosixAcl, PosixAclTest, ::testing::Values("tmpfs", "fxfs"),
                          [](const testing::TestParamInfo<std::string_view>& info) {
                            return std::string(info.param);
                          });
