@@ -40,7 +40,6 @@
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
-#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
@@ -189,10 +188,8 @@ class UsbXhci : public fdf::DriverBase2,
   fpromise::promise<void, zx_status_t> UsbHciDisableEndpoint(
       uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
       const usb_ss_ep_comp_descriptor_t* ss_com_desc);
-  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(
-      uint32_t device_id, uint8_t ep_address,
-      const fbl::RefPtr<DeviceState>& expected_state = nullptr);
-  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
+  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(uint32_t device_id,
+                                                                uint8_t ep_address);
 
   bool Running() const;
 
@@ -327,14 +324,6 @@ class UsbXhci : public fdf::DriverBase2,
       return nullptr;
     }
     return std::move(device_state_[device_id]);
-  }
-
-  bool IsDeviceStateInstalled(uint32_t device_id, const DeviceState* expected) const {
-    if (!expected) {
-      return false;
-    }
-    fbl::AutoLock _(&device_state_lock_);
-    return device_id < device_state_.size() && device_state_[device_id].get() == expected;
   }
 
   void ClearDeviceStateIfMatches(uint32_t device_id, const DeviceState* expected) {
@@ -719,6 +708,7 @@ class UsbXhci : public fdf::DriverBase2,
   // UsbHci Helper Functions
   // Queues a control request
   void UsbHciControlRequestQueue(Request request);
+  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
   fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
                                                                  usb_speed_t speed);
 
