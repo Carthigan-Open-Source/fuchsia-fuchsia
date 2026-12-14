@@ -302,7 +302,7 @@ void VirtioPciDevice::VirtioControlqBufferUsedByDevice(uint32_t used_descriptor_
     return;
   }
 
-  if (virtio_control_queue_.FreeDescChain(used_descriptor_index_u16).freed_head) {
+  if (virtio_control_queue_.FreeDescChain(used_descriptor_index_u16)) {
     // TODO(costan): Ideally, the variable would be signaled when
     // `virtio_control_queue_mutex_` is not locked. This would avoid having the
     // ExchangeControlqRequestResponse() thread wake up, only to have to wait on the
@@ -335,7 +335,7 @@ void VirtioPciDevice::VirtioCursorqBufferUsedByDevice(uint32_t used_descriptor_i
     return;
   }
 
-  if (virtio_cursor_queue_.FreeDescChain(used_descriptor_index_u16).freed_head) {
+  if (virtio_cursor_queue_.FreeDescChain(used_descriptor_index_u16)) {
     virtio_cursor_queue_request_index_.reset();
 
     // TODO(costan): Ideally, the variable would be signaled when
@@ -399,8 +399,8 @@ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
   ZX_ASSERT(request_descriptor->len == request_size);
   request_descriptor->flags = VRING_DESC_F_NEXT;
 
-  vring_desc* const response_descriptor =
-      virtio_control_queue_.DescFromIndex(request_descriptor->next);
+  uint16_t descriptor_index = request_descriptor_index;
+  vring_desc* const response_descriptor = virtio_control_queue_.NextDesc(&descriptor_index);
   ZX_ASSERT(response_descriptor);
 
   std::span<uint8_t> response_span =
@@ -421,11 +421,16 @@ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
   virtio_control_queue_buffer_used_signal_.Wait(&virtio_control_queue_mutex_);
 
   ZX_ASSERT(virtio_control_queue_request_response_.has_value());
-  auto written_length = virtio_control_queue_request_response_->written_length;
+  size_t written_length = virtio_control_queue_request_response_->written_length;
 
   virtio_control_queue_request_response_.reset();
 
   fdf::trace("Got written_length {}", written_length);
+  if (written_length > max_response_size) {
+    fdf::error("GPU controlq reported written_length {} exceeding max_response_size {}",
+               written_length, max_response_size);
+    written_length = max_response_size;
+  }
 
   callback(virtio_control_queue_buffer_pool_.subspan(request_size, written_length));
 }

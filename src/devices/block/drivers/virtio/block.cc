@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include <fbl/algorithm.h>
@@ -380,14 +381,11 @@ void BlockDevice::Release() {
 }
 
 bool BlockDevice::FreeDescChainLocked(uint16_t index) {
-  return vring_
-      .FreeDescChain(index,
-                     [](const vring_desc& desc) {
-                       if (fdf::Logger::GlobalInstance()->GetSeverity() <= FUCHSIA_LOG_TRACE) {
-                         virtio_dump_desc(&desc);
-                       }
-                     })
-      .chain_valid;
+  return vring_.FreeDescChain(index, [](const vring_desc& desc) {
+    if (fdf::Logger::GlobalInstance()->GetSeverity() <= FUCHSIA_LOG_TRACE) {
+      virtio_dump_desc(&desc);
+    }
+  });
 }
 
 void BlockDevice::IrqRingUpdate() {
@@ -405,25 +403,23 @@ void BlockDevice::IrqRingUpdate() {
       // Search our pending txn list to see if this completes it.
       list_for_every_entry (&pending_txn_list_, txn, block_txn_t, node) {
         if (txn->desc == head_desc) {
-          const bool chain_valid = FreeDescChainLocked(head_index);
+          if (!FreeDescChainLocked(head_index)) {
+            break;
+          }
           fdf::trace("completes txn {}", static_cast<const void*>(txn));
-          if (!chain_valid) {
-            zx_status = ZX_ERR_IO;
-          } else {
-            // NB: We can't free the transaction's resources until we complete it, because the
-            // req_index is used to allocate requests out of the pool.
-            switch (blk_res_[txn->req_index]) {
-              case VIRTIO_BLK_S_OK:
-                zx_status = ZX_OK;
-                break;
-              case VIRTIO_BLK_S_UNSUPP:
-                zx_status = ZX_ERR_NOT_SUPPORTED;
-                break;
-              case VIRTIO_BLK_S_IOERR:
-              default:
-                zx_status = ZX_ERR_IO;
-                break;
-            }
+          // NB: We can't free the transaction's resources until we complete it, because the
+          // req_index is used to allocate requests out of the pool.
+          switch (blk_res_[txn->req_index]) {
+            case VIRTIO_BLK_S_OK:
+              zx_status = ZX_OK;
+              break;
+            case VIRTIO_BLK_S_UNSUPP:
+              zx_status = ZX_ERR_NOT_SUPPORTED;
+              break;
+            case VIRTIO_BLK_S_IOERR:
+            default:
+              zx_status = ZX_ERR_IO;
+              break;
           }
           break;
         }
@@ -479,6 +475,7 @@ zx::result<> BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
   fdf::trace("page count {}", context.num_pages());
 
   // Set up the head descriptor.
+  uint16_t desc_index = context.desc_index();
   struct vring_desc* desc = context.desc();
   desc->addr = blk_req_buf_->phys() + txn->req_index * sizeof(virtio_blk_req_t);
   desc->len = sizeof(virtio_blk_req_t);
@@ -491,7 +488,7 @@ zx::result<> BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
                      ? txn->operation.read.block_count * config_.blk_size
                      : 0;
   for (size_t n = 0; n < context.num_pages(); n++) {
-    desc = vring_.DescFromIndex(desc->next);
+    desc = vring_.NextDesc(&desc_index);
     ZX_ASSERT(desc != nullptr);
     desc->addr = context.pages()[n];  // |pages| are all page-aligned addresses.
     desc->len = static_cast<uint32_t>((bytes > kPageSize) ? kPageSize : bytes);
@@ -521,7 +518,7 @@ zx::result<> BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
   assert(bytes == 0);
 
   if (type == VIRTIO_BLK_T_DISCARD) {
-    desc = vring_.DescFromIndex(desc->next);
+    desc = vring_.NextDesc(&desc_index);
     ZX_ASSERT(desc != nullptr);
     desc->addr = blk_req_buf_->phys() + *context.discard_req_index() * sizeof(virtio_blk_req_t);
     desc->len = sizeof(virtio_blk_discard_write_zeroes_t);
@@ -532,7 +529,7 @@ zx::result<> BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
   }
 
   // Set up the descriptor pointing to the response.
-  desc = vring_.DescFromIndex(desc->next);
+  desc = vring_.NextDesc(&desc_index);
   ZX_ASSERT(desc != nullptr);
   desc->addr = blk_res_pa_ + context.req_index();
   desc->len = 1;

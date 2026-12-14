@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include <fbl/auto_lock.h>
@@ -222,7 +223,8 @@ const ResponseType& VirtioPciDevice::ExchangeControlqRequestResponse(const Reque
 
   auto callback = [&response_ptr](std::span<uint8_t> response_bytes) {
     static constexpr size_t response_size = sizeof(ResponseType);
-    ZX_ASSERT(response_bytes.size() == response_size);
+    // Allow clamped oversized device-reported lengths without crashing.
+    ZX_ASSERT(response_bytes.size() >= response_size);
     response_ptr = reinterpret_cast<ResponseType*>(response_bytes.data());
   };
 
@@ -282,8 +284,8 @@ const ResponseType& VirtioPciDevice::ExchangeCursorqRequestResponse(const Reques
   request_descriptor->len = static_cast<uint32_t>(request_size);
   request_descriptor->flags = VRING_DESC_F_NEXT;
 
-  vring_desc* const response_descriptor =
-      virtio_cursor_queue_.DescFromIndex(request_descriptor->next);
+  uint16_t descriptor_index = request_descriptor_index;
+  vring_desc* const response_descriptor = virtio_cursor_queue_.NextDesc(&descriptor_index);
   ZX_ASSERT(response_descriptor);
 
   std::span<uint8_t> response_span =

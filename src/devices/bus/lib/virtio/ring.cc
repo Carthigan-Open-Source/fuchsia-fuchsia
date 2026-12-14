@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <algorithm>
+#include <vector>
 
 #include <fbl/algorithm.h>
 
@@ -41,7 +41,9 @@ Ring& Ring::operator=(Ring&& other) noexcept {
     device_ = other.device_;
     other.device_ = nullptr;
     ring_buffer_ = std::move(other.ring_buffer_);
-    free_desc_next_ = std::move(other.free_desc_next_);
+    desc_meta_ = std::move(other.desc_meta_);
+    avail_idx_ = other.avail_idx_;
+    other.avail_idx_ = 0;
     ring_ = other.ring_;
     other.ring_ = vring{};
   }
@@ -93,16 +95,16 @@ zx_status_t Ring::Init(uint16_t index, uint16_t count) {
 
   /* initialize the ring */
   vring_init(&ring_, count, ring_buffer_->virt(), zx_system_get_page_size());
-  ring_.free_list = kDescFreeListEnd;
+  ring_.free_list = kDescListEnd;
   ring_.free_count = 0;
+  avail_idx_ = 0;
 
-  static_assert(kMaxRingSize < kDescAllocated);
-  free_desc_next_ = std::make_unique<uint16_t[]>(count);
-  std::fill_n(free_desc_next_.get(), count, kDescAllocated);
+  static_assert(kMaxRingSize < kDescListEnd);
+  desc_meta_.resize(count);
 
   /* add all the descriptors to the free list */
   for (uint16_t i = 0; i < count; i++) {
-    FreeDesc(i);
+    ReleaseDesc(i);
   }
 
   /* register the ring with the device */
@@ -113,12 +115,20 @@ zx_status_t Ring::Init(uint16_t index, uint16_t count) {
   if (status != ZX_OK) {
     zxlogf(ERROR, "failed to configure ring %u: %s", index_, zx_status_get_string(status));
     ring_ = {};
-    free_desc_next_.reset();
+    desc_meta_.clear();
+    avail_idx_ = 0;
     ring_buffer_.reset();
     return status;
   }
 
   return ZX_OK;
+}
+
+void Ring::ReleaseDesc(uint16_t desc_index) {
+  desc_meta_[desc_index] = {.next = ring_.free_list, .state = DescState::kFree};
+  ring_.desc[desc_index].next = ring_.free_list;
+  ring_.free_list = desc_index;
+  ring_.free_count++;
 }
 
 bool Ring::FreeDesc(uint16_t desc_index) {
@@ -127,14 +137,12 @@ bool Ring::FreeDesc(uint16_t desc_index) {
     zxlogf(ERROR, "%s: index %u out of bounds (ring size %u)", __func__, desc_index, ring_.num);
     return false;
   }
-  if (free_desc_next_[desc_index] != kDescAllocated) {
-    zxlogf(ERROR, "%s: descriptor %u is already free", __func__, desc_index);
+  if (desc_meta_[desc_index].state != DescState::kAllocatedHead ||
+      desc_meta_[desc_index].next != kDescListEnd) {
+    zxlogf(ERROR, "%s: descriptor %u is not a single-descriptor allocation", __func__, desc_index);
     return false;
   }
-  free_desc_next_[desc_index] = ring_.free_list;
-  ring_.desc[desc_index].next = ring_.free_list;
-  ring_.free_list = desc_index;
-  ring_.free_count++;
+  ReleaseDesc(desc_index);
   return true;
 }
 
@@ -145,21 +153,28 @@ struct vring_desc* Ring::AllocDescChain(uint16_t count, uint16_t* start_index) {
 
   const uint16_t head_index = ring_.free_list;
   uint16_t curr_index = head_index;
-  // Mark all but the last descriptor as part of the sequence.
+  // VIRTIO 1.4 Section 2.7.5.1 / 2.7.13: record chain links in host desc_meta_ alongside DMA.
   for (uint16_t i = 0; i < count - 1; i++) {
     assert(IsValidDescIndex(curr_index));
-    const uint16_t next_index = free_desc_next_[curr_index];
-    assert(next_index != kDescAllocated);
-    free_desc_next_[curr_index] = kDescAllocated;
+    assert(desc_meta_[curr_index].state == DescState::kFree);
+    const uint16_t next_index = desc_meta_[curr_index].next;
+    assert(IsValidDescIndex(next_index));
+    desc_meta_[curr_index] = {
+        .next = next_index,
+        .state = (i == 0) ? DescState::kAllocatedHead : DescState::kAllocatedChild,
+    };
     ring_.desc[curr_index].flags |= VRING_DESC_F_NEXT;
     ring_.desc[curr_index].next = next_index;
     curr_index = next_index;
   }
 
   assert(IsValidDescIndex(curr_index));
-  const uint16_t new_free_head = free_desc_next_[curr_index];
-  assert(new_free_head != kDescAllocated);
-  free_desc_next_[curr_index] = kDescAllocated;
+  assert(desc_meta_[curr_index].state == DescState::kFree);
+  const uint16_t new_free_head = desc_meta_[curr_index].next;
+  desc_meta_[curr_index] = {
+      .next = kDescListEnd,
+      .state = (count == 1) ? DescState::kAllocatedHead : DescState::kAllocatedChild,
+  };
   ring_.free_list = new_free_head;
   // Clear the flag to signal the end of the sequence.
   ring_.desc[curr_index].flags &= static_cast<uint16_t>(~VRING_DESC_F_NEXT);
@@ -173,7 +188,7 @@ struct vring_desc* Ring::AllocDescChain(uint16_t count, uint16_t* start_index) {
   return &ring_.desc[head_index];
 }
 
-Ring::FreeChainResult Ring::FreeDescChain(uint16_t head_index) {
+bool Ring::FreeDescChain(uint16_t head_index) {
   return FreeDescChain(head_index, [](const vring_desc&) {});
 }
 
@@ -181,8 +196,13 @@ void Ring::LogInvalidUsedElemId(uint32_t id) const {
   zxlogf(ERROR, "IrqRingUpdate: used element id %u out of bounds (ring size %u)", id, ring_.num);
 }
 
-void Ring::LogInvalidChainedDescIndex(uint16_t index) const {
-  zxlogf(ERROR, "FreeDescChain: descriptor index %u out of bounds (ring size %u)", index,
+void Ring::LogInvalidUsedIdxDelta(uint16_t cur_idx, uint16_t last_used) const {
+  zxlogf(ERROR, "IrqRingUpdate: used idx delta %u exceeds ring size %u (cur %u, last %u)",
+         static_cast<uint16_t>(cur_idx - last_used), ring_.num, cur_idx, last_used);
+}
+
+void Ring::LogInvalidChainHead(uint16_t index) const {
+  zxlogf(ERROR, "FreeDescChain: index %u is not an allocated chain head (ring size %u)", index,
          ring_.num);
 }
 
@@ -193,14 +213,15 @@ void Ring::SubmitChain(uint16_t desc_index) {
     return;
   }
 
-  /* add the chain to the available list */
+  // VIRTIO 1.4 Section 2.7.6.1 / 2.7.13: use host avail_idx_ so DMA tamper cannot shift slots.
   struct vring_avail* avail = ring_.avail;
 
-  avail->ring[avail->idx & ring_.num_mask] = desc_index;
+  avail->ring[avail_idx_ & ring_.num_mask] = desc_index;
   // Write memory barrier before updating avail->idx; updates to the descriptor ring must be
   // visible before an updated avail->idx.
   WriteDataMemoryBarrier();
-  avail->idx++;
+  ++avail_idx_;
+  *static_cast<volatile uint16_t*>(&avail->idx) = avail_idx_;
 }
 
 void Ring::Kick() {

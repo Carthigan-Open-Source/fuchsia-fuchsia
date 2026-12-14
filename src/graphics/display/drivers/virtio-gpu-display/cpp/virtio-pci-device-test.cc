@@ -9,6 +9,7 @@
 #include <lib/zx/bti.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
+#include <zircon/syscalls.h>
 #include <zircon/types.h>
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -151,9 +154,11 @@ class FakeGpuRingBackend : public virtio::FakeBackend {
           queue.has_deferred_request = true;
         } else {
           WriteEmptyResponseLocked(queue);
+          const uint32_t used_len = std::exchange(queue.next_used_len, std::nullopt)
+                                        .value_or(sizeof(virtio_abi::EmptyResponse));
           used.elements[used.head.idx++ & (kRingSize - 1)] = {
               .id = head_id,
-              .len = sizeof(virtio_abi::EmptyResponse),
+              .len = used_len,
           };
           if (std::exchange(queue.append_duplicate_zero_len_used, false)) {
             used.elements[used.head.idx++ & (kRingSize - 1)] = {
@@ -187,6 +192,11 @@ class FakeGpuRingBackend : public virtio::FakeBackend {
   void AppendDuplicateZeroLengthUsedOnNextRequest(uint16_t queue_index) {
     std::scoped_lock lock(mutex_);
     queues_[queue_index].append_duplicate_zero_len_used = true;
+  }
+
+  void SetNextUsedLength(uint16_t queue_index, uint32_t len) {
+    std::scoped_lock lock(mutex_);
+    queues_[queue_index].next_used_len = len;
   }
 
   SubmittedChain WaitForKickCount(uint16_t queue_index, uint32_t expected_kick_count) {
@@ -252,6 +262,7 @@ class FakeGpuRingBackend : public virtio::FakeBackend {
     bool defer_next_completion = false;
     bool self_loop_next_chain = false;
     bool append_duplicate_zero_len_used = false;
+    std::optional<uint32_t> next_used_len;
     bool has_deferred_request = false;
     uint16_t last_head_id = 0;
     uint16_t last_response_id = 0;
@@ -351,6 +362,46 @@ TEST_F(VirtioPciDeviceTest, ControlqIgnoresSpuriousUsedEntriesAndHandlesMalforme
 TEST_F(VirtioPciDeviceTest, CursorqIgnoresSpuriousUsedEntriesAndHandlesMalformedChains) {
   VerifySpuriousAndMalformedChainHandling(kCursorQueueIndex,
                                           virtio_abi::ControlType::kMoveCursorCommand);
+}
+
+TEST_F(VirtioPciDeviceTest, ControlqClampsUsedLength) {
+  const virtio_abi::EmptyCommand command = {
+      .header = {.type = virtio_abi::ControlType::kGetDisplayInfoCommand},
+  };
+  const size_t expected_max_response_size = zx_system_get_page_size() - sizeof(command);
+  constexpr uint32_t kOversizedUsedLen = 0x100000;
+
+  backend_->SetNextUsedLength(kControlQueueIndex, kOversizedUsedLen);
+  size_t observed_size = 0;
+  virtio_abi::ControlType observed_type = virtio_abi::ControlType::kUnspecifiedError;
+  std::thread var_thread([&] {
+    device_->ExchangeControlqVariableLengthRequestResponse(
+        std::span(reinterpret_cast<const uint8_t*>(&command), sizeof(command)),
+        [&](std::span<uint8_t> response) {
+          observed_size = response.size();
+          ASSERT_GE(response.size(), sizeof(virtio_abi::EmptyResponse));
+          observed_type =
+              reinterpret_cast<const virtio_abi::EmptyResponse*>(response.data())->header.type;
+        });
+  });
+
+  backend_->WaitForKickCount(kControlQueueIndex, /*expected_kick_count=*/1);
+  device_->IrqRingUpdate();
+  var_thread.join();
+  EXPECT_EQ(observed_size, expected_max_response_size);
+  EXPECT_EQ(observed_type, virtio_abi::ControlType::kEmptyResponse);
+
+  backend_->SetNextUsedLength(kControlQueueIndex, kOversizedUsedLen);
+  virtio_abi::ControlType fixed_type = virtio_abi::ControlType::kUnspecifiedError;
+  std::thread fixed_thread([&] {
+    fixed_type =
+        device_->ExchangeControlqRequestResponse<virtio_abi::EmptyResponse>(command).header.type;
+  });
+
+  backend_->WaitForKickCount(kControlQueueIndex, /*expected_kick_count=*/2);
+  device_->IrqRingUpdate();
+  fixed_thread.join();
+  EXPECT_EQ(fixed_type, virtio_abi::ControlType::kEmptyResponse);
 }
 
 }  // namespace
