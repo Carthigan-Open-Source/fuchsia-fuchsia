@@ -35,6 +35,12 @@ bazel_test_suite("bazel_tests") {
   # //third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation OOMs under
   # HWASan.
   if (is_hwasan) {
-    exclude_tests += [ "//src/graphics/tests/libvulkan/..." ]
+    exclude_tests += [
+      "//src/graphics/tests/libvulkan/...",
+
+      # TODO(https://fxbug.dev/570694755): VkLayer_khronos_validation fails
+      # remote CppCompile on core.arm64-hwasan.
+      "//src/graphics/tests/vkpriority/...",
+    ]
   }
 }
