@@ -10,6 +10,8 @@
 #include <sys/xattr.h>
 
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -19,6 +21,7 @@
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/posix_acl_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -74,6 +77,15 @@ class OverlayFsTest : public IsolatedMountNamespaceTest {
   void CreateLabeledLowerFile(std::string_view content, std::string_view label) {
     ASSERT_TRUE(files::WriteFile(lower_ + "/file", content));
     ASSERT_THAT(SetLabel(lower_ + "/file", label), SyscallResultIsOk());
+  }
+
+  static void CreateLabeledFileWithAcl(const std::string& path, std::string_view content,
+                                       const std::vector<posix_acl_helper::AclEntry>& acl,
+                                       std::string_view label) {
+    ASSERT_TRUE(files::WriteFile(path, content));
+    ASSERT_THAT(posix_acl_helper::SetAcl(path, posix_acl_helper::kAccessXattr, acl),
+                SyscallSucceeds());
+    ASSERT_THAT(SetLabel(path, label), SyscallResultIsOk());
   }
 
   test_helper::ScopedTempDir temp_dir_;
@@ -731,6 +743,164 @@ TEST_F(OverlayFsTest, UtimensatNowChecksMounterWriteNotSetattr) {
     EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/no_write").c_str(), nullptr, 0),
                 SyscallFailsWithErrno(EACCES));
   }));
+}
+
+// Verify that under enforcing SELinux, when both caller and mounter have full file permissions,
+// `getxattr(2)`/`fgetxattr(2)`/`setxattr(2)`/`fsetxattr(2)`/`removexattr(2)`/`fremovexattr(2)`
+// succeed on lower and upper files and copy-up preserves the lower ACL.
+TEST_F(OverlayFsTest, PosixAclAllowedWithMounterPermissions) {
+  namespace acl = posix_acl_helper;
+  const std::vector<acl::AclEntry> initial_acl = {
+      acl::UserObj(acl::kPermRW), acl::User(2000, acl::kPermRead), acl::GroupObj(acl::kPermNone),
+      acl::Mask(acl::kPermRead),  acl::Other(acl::kPermNone),
+  };
+  const std::vector<acl::AclEntry> updated_acl = {
+      acl::UserObj(acl::kPermRW), acl::User(2000, acl::kPermRW), acl::GroupObj(acl::kPermNone),
+      acl::Mask(acl::kPermRW),    acl::Other(acl::kPermNone),
+  };
+  constexpr std::string_view kAllowedLabel = "test_u:object_r:test_overlayfs_file_t:s0";
+
+  ASSERT_NO_FATAL_FAILURE(CreateLabeledFileWithAcl(lower_ + "/copy_up_file", "copy_up_data",
+                                                   initial_acl, kAllowedLabel));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(lower_ + "/lower_file", "lower_data", initial_acl, kAllowedLabel));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(upper_ + "/upper_file", "upper_data", initial_acl, kAllowedLabel));
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    // Opening a lower-only file read-write copies it up and preserves its lower POSIX ACL.
+    {
+      const std::string copy_up_path = overlay_ + "/copy_up_file";
+      fbl::unique_fd copy_up_fd(open(copy_up_path.c_str(), O_RDWR));
+      ASSERT_THAT(copy_up_fd.get(), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(copy_up_path, acl::kAccessXattr), SyscallResultIsOk(initial_acl));
+      EXPECT_THAT(acl::FGetAcl(copy_up_fd.get(), acl::kAccessXattr),
+                  SyscallResultIsOk(initial_acl));
+    }
+
+    // Path and FD ACL read, set, and remove operations succeed on both lower-only and upper nodes.
+    for (const std::string& path : {overlay_ + "/lower_file", overlay_ + "/upper_file"}) {
+      SCOPED_TRACE(path);
+      fbl::unique_fd caller_fd(open(path.c_str(), O_RDONLY));
+      ASSERT_THAT(caller_fd.get(), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(path, acl::kAccessXattr), SyscallResultIsOk(initial_acl));
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kAccessXattr), SyscallResultIsOk(initial_acl));
+
+      EXPECT_THAT(acl::SetAcl(path, acl::kAccessXattr, updated_acl), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(path, acl::kAccessXattr), SyscallResultIsOk(updated_acl));
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kAccessXattr), SyscallResultIsOk(updated_acl));
+
+      EXPECT_THAT(removexattr(path.c_str(), acl::kAccessXattr), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(path, acl::kAccessXattr), SyscallResultIsErrno(ENODATA));
+
+      EXPECT_THAT(acl::FSetAcl(caller_fd.get(), acl::kAccessXattr, updated_acl), SyscallSucceeds());
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kAccessXattr), SyscallResultIsOk(updated_acl));
+
+      EXPECT_THAT(fremovexattr(caller_fd.get(), acl::kAccessXattr), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(path, acl::kAccessXattr), SyscallResultIsErrno(ENODATA));
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kAccessXattr), SyscallResultIsErrno(ENODATA));
+    }
+  }));
+
+  EXPECT_TRUE(files::IsFile(upper_ + "/copy_up_file"));
+  EXPECT_THAT(acl::GetAcl(upper_ + "/copy_up_file", acl::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
+  EXPECT_TRUE(files::IsFile(upper_ + "/lower_file"));
+  EXPECT_THAT(acl::GetAcl(lower_ + "/lower_file", acl::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
+  EXPECT_THAT(acl::GetAcl(upper_ + "/lower_file", acl::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(acl::GetAcl(upper_ + "/upper_file", acl::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+}
+
+// Verify that `getxattr(2)` and `fgetxattr(2)` on `system.posix_acl_{access,default}` through
+// OverlayFS enforce the mounter's `file { getattr }` permission on both lower-only and upper
+// backing nodes.
+TEST_F(OverlayFsTest, PosixAclGetxattrDeniedIfMounterLacksGetattr) {
+  namespace acl = posix_acl_helper;
+  const std::vector<acl::AclEntry> file_acl = {
+      acl::UserObj(acl::kPermRW), acl::User(2000, acl::kPermRead), acl::GroupObj(acl::kPermNone),
+      acl::Mask(acl::kPermRead),  acl::Other(acl::kPermNone),
+  };
+  constexpr std::string_view kNoGetattrLabel =
+      "test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0";
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(lower_ + "/lower_file", "lower_data", file_acl, kNoGetattrLabel));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(upper_ + "/upper_file", "upper_data", file_acl, kNoGetattrLabel));
+
+  // Mount and instantiate/pin both overlay nodes while still permissive so enforcing `getxattr(2)`
+  // reaches POSIX ACL lookup instead of failing while resolving `security.selinux` during lookup.
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  fbl::unique_fd pinned_lower_fd(open((overlay_ + "/lower_file").c_str(), O_RDONLY));
+  ASSERT_THAT(pinned_lower_fd.get(), SyscallSucceeds());
+  fbl::unique_fd pinned_upper_fd(open((overlay_ + "/upper_file").c_str(), O_RDONLY));
+  ASSERT_THAT(pinned_upper_fd.get(), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    for (const std::string& path : {overlay_ + "/lower_file", overlay_ + "/upper_file"}) {
+      SCOPED_TRACE(path);
+      fbl::unique_fd caller_fd(open(path.c_str(), O_RDONLY));
+      ASSERT_THAT(caller_fd.get(), SyscallSucceeds());
+      EXPECT_THAT(acl::GetAcl(path, acl::kAccessXattr), SyscallResultIsErrno(EACCES));
+      EXPECT_THAT(acl::GetAcl(path, acl::kDefaultXattr), SyscallResultIsErrno(EACCES));
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kAccessXattr), SyscallResultIsErrno(EACCES));
+      EXPECT_THAT(acl::FGetAcl(caller_fd.get(), acl::kDefaultXattr), SyscallResultIsErrno(EACCES));
+    }
+  }));
+  pinned_lower_fd.reset();
+  pinned_upper_fd.reset();
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_file"));
+}
+
+// Verify that `setxattr(2)`, `fsetxattr(2)`, `removexattr(2)`, and `fremovexattr(2)` on
+// `system.posix_acl_access` enforce the mounter's `file { setattr }` permission on lower-only
+// nodes (without promoting them to the upper layer) and on upper nodes.
+TEST_F(OverlayFsTest, PosixAclSetAndRemoveDeniedIfMounterLacksSetattr) {
+  namespace acl = posix_acl_helper;
+  const std::vector<acl::AclEntry> initial_acl = {
+      acl::UserObj(acl::kPermRW), acl::User(2000, acl::kPermRead), acl::GroupObj(acl::kPermNone),
+      acl::Mask(acl::kPermRead),  acl::Other(acl::kPermNone),
+  };
+  const std::vector<acl::AclEntry> updated_acl = {
+      acl::UserObj(acl::kPermRW), acl::User(2000, acl::kPermRW), acl::GroupObj(acl::kPermNone),
+      acl::Mask(acl::kPermRW),    acl::Other(acl::kPermNone),
+  };
+  constexpr std::string_view kNoSetattrLabel =
+      "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0";
+
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(lower_ + "/lower_file", "lower_data", initial_acl, kNoSetattrLabel));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledFileWithAcl(upper_ + "/upper_file", "upper_data", initial_acl, kNoSetattrLabel));
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    for (const std::string& path : {overlay_ + "/lower_file", overlay_ + "/upper_file"}) {
+      SCOPED_TRACE(path);
+      fbl::unique_fd caller_fd(open(path.c_str(), O_RDONLY));
+      ASSERT_THAT(caller_fd.get(), SyscallSucceeds());
+      EXPECT_THAT(acl::SetAcl(path, acl::kAccessXattr, updated_acl), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(acl::FSetAcl(caller_fd.get(), acl::kAccessXattr, updated_acl),
+                  SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(removexattr(path.c_str(), acl::kAccessXattr), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(fremovexattr(caller_fd.get(), acl::kAccessXattr), SyscallFailsWithErrno(EACCES));
+    }
+  }));
+
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_file"));
+  EXPECT_THAT(acl::GetAcl(lower_ + "/lower_file", acl::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
+  EXPECT_THAT(acl::GetAcl(upper_ + "/upper_file", acl::kAccessXattr),
+              SyscallResultIsOk(initial_acl));
 }
 
 }  // namespace
