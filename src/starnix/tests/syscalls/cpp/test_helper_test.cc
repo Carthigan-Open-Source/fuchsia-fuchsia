@@ -673,6 +673,122 @@ TEST(TestHelperTest, GetStatusFieldInKb) {
   EXPECT_GT(*self_vmsize, 0u);
 }
 
+TEST(TestHelperTest, ParseFieldsInKb) {
+  auto fields = test_helper::ParseFieldsInKb(
+      "00000000-ffffffffffffffff ---p 00000000 00:00 0 [rollup]\n"
+      "Rss:                  64 kB\n"
+      "Pss:                  40 kB\n"
+      "Bad:             not_kb\n");
+  EXPECT_THAT(fields, ::testing::UnorderedElementsAre(::testing::Pair("Rss", 64u),
+                                                      ::testing::Pair("Pss", 40u)));
+}
+
+constexpr std::string_view kSampleSmaps =
+    "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+    "Size:                 64 kB\n"
+    "Rss:                  52 kB\n"
+    "Pss:                  48 kB\n"
+    "Pss_Dirty:            44 kB\n"
+    "Shared_Clean:         40 kB\n"
+    "Shared_Dirty:         36 kB\n"
+    "Private_Clean:        32 kB\n"
+    "Private_Dirty:        28 kB\n"
+    "Referenced:           24 kB\n"
+    "Anonymous:            20 kB\n"
+    "Swap:                 16 kB\n"
+    "SwapPss:              12 kB\n"
+    "Locked:                8 kB\n"
+    "VmFlags: rd wr mr mw me ac lo\n"
+    "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n"
+    "Size:                  4 kB\n"
+    "Rss:                   0 kB\n"
+    "VmFlags:\n";
+
+TEST(TestHelperTest, FindMemoryMappingExtParsesSmapsFields) {
+  auto ext = test_helper::find_memory_mapping_ext(0x70001000u, kSampleSmaps);
+  ASSERT_TRUE(ext.has_value());
+  EXPECT_EQ(ext->pathname, "[anon:test]");
+  EXPECT_EQ(ext->size, 64u);
+  EXPECT_EQ(ext->rss, 52u);
+  EXPECT_EQ(ext->pss, 48u);
+  EXPECT_EQ(ext->pss_dirty, 44u);
+  EXPECT_EQ(ext->shared_clean, 40u);
+  EXPECT_EQ(ext->shared_dirty, 36u);
+  EXPECT_EQ(ext->private_clean, 32u);
+  EXPECT_EQ(ext->private_dirty, 28u);
+  EXPECT_EQ(ext->referenced, 24u);
+  EXPECT_EQ(ext->anonymous, 20u);
+  EXPECT_EQ(ext->swap, 16u);
+  EXPECT_EQ(ext->swap_pss, 12u);
+  EXPECT_EQ(ext->locked, 8u);
+  EXPECT_TRUE(ext->ContainsFlag("lo"));
+
+  std::ostringstream oss;
+  oss << *ext;
+  const std::string formatted = oss.str();
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\toffset:\t0x0\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tsize:\t64\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tpss_dirty:\t44\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tshared_clean:\t40\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tshared_dirty:\t36\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tprivate_clean:\t32\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tprivate_dirty:\t28\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\treferenced:\t24\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tanonymous:\t20\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tswap:\t16\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tswap_pss:\t12\n"));
+  EXPECT_THAT(formatted, ::testing::HasSubstr("\tlocked:\t8\n"));
+
+  EXPECT_EQ(test_helper::find_memory_mapping_ext(0x70001000u, "Size: 16 kB\n"), std::nullopt);
+}
+
+TEST(TestHelperTest, ParseMemoryMappingsExt) {
+  auto all = test_helper::parse_memory_mappings_ext(kSampleSmaps);
+  ASSERT_TRUE(all.has_value());
+  ASSERT_EQ(all->size(), 2u);
+  EXPECT_EQ((*all)[0].pathname, "[anon:test]");
+  EXPECT_EQ((*all)[1].pathname, "[vsyscall]");
+  EXPECT_TRUE((*all)[1].vm_flags.empty());
+
+  EXPECT_EQ(test_helper::parse_memory_mappings_ext("Size: 16 kB\n"), std::nullopt);
+  // A malformed subsequent mapping header contains a `:` in its device column (e.g. `00:00`) and
+  // must fail closed rather than being ignored as an unknown `Key: Value` line.
+  EXPECT_EQ(
+      test_helper::parse_memory_mappings_ext(
+          "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+          "Size:                 16 kB\n"
+          "zzzz-70008000 rw-p 00000000 00:00 0 /bad_header\n"
+          "Size:                  4 kB\n"),
+      std::nullopt);
+  // A malformed value for a recognized `kB` field must also fail closed.
+  EXPECT_EQ(
+      test_helper::parse_memory_mappings_ext(
+          "70000000-70004000 rw-p 00000000 00:00 0                                  [anon:test]\n"
+          "Size:                 bad\n"),
+      std::nullopt);
+}
+
+TEST(TestHelperTest, FindMemoryMappingPathnameColumns) {
+  auto short_header = test_helper::find_memory_mapping(
+      0x1000u, "00001000-00002000 ---p 00000000 00:00 0 [rollup]\n");
+  ASSERT_TRUE(short_header.has_value());
+  EXPECT_EQ(short_header->pathname, "[rollup]");
+
+  auto wide_header = test_helper::find_memory_mapping(
+      0xffffffffff600000ULL,
+      "ffffffffff600000-ffffffffff601000 r--p 0000000000000000 fe:01 18446744073709551615 /wide\n");
+  ASSERT_TRUE(wide_header.has_value());
+  EXPECT_EQ(wide_header->pathname, "/wide");
+
+  // Padded header: 39 chars before padding + 34 spaces reaches column 73, so two additional spaces
+  // are preserved as leading spaces in the filename.
+  auto padded_leading_spaces = test_helper::find_memory_mapping(
+      0x70000000u,
+      "70000000-70004000 rw-p 00000000 00:00 0                                    /leading spaces\n");
+  ASSERT_TRUE(padded_leading_spaces.has_value());
+  EXPECT_EQ(padded_leading_spaces->pathname, "  /leading spaces");
+}
+
 TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
   test_helper::ScopedSysctl empty;
   EXPECT_FALSE(empty.is_valid());

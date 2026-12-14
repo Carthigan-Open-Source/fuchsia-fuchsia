@@ -18,6 +18,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -353,8 +354,19 @@ struct MemoryMapping {
 };
 
 struct MemoryMappingExt : public MemoryMapping {
+  // All sizes and accounting counters below are in KiB.
+  size_t size = 0;
   size_t rss = 0;
   size_t pss = 0;
+  size_t pss_dirty = 0;
+  size_t shared_clean = 0;
+  size_t shared_dirty = 0;
+  size_t private_clean = 0;
+  size_t private_dirty = 0;
+  size_t referenced = 0;
+  size_t anonymous = 0;
+  size_t swap = 0;
+  size_t swap_pss = 0;
   size_t locked = 0;
   std::vector<std::string> vm_flags;
 
@@ -603,6 +615,11 @@ class ScopedMount {
   bool is_mounted_ = false;
 };
 
+// Parses `<Key>: <N> kB` lines from a procfs snapshot (e.g. `status`, `smaps_rollup`, `meminfo`).
+// Lines that are not `<Key>: <N> kB` (such as a `smaps_rollup` header line) are intentionally
+// skipped; callers should check `contains()` rather than relying on `operator[]` defaulting to 0.
+std::map<std::string, size_t> ParseFieldsInKb(std::string_view contents);
+
 // Reads `status_path` (e.g., `/proc/self/status`) and returns the value in KiB for `field_name`
 // (without trailing `:`).
 std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
@@ -641,7 +658,11 @@ std::optional<MemoryMapping> find_memory_mapping(fit::function<bool(const Memory
 
 std::optional<MemoryMapping> find_memory_mapping(uintptr_t addr, std::string_view maps);
 
-// Same as above, but with info from smaps
+// Parses all entries in a `/proc/[pid]/smaps` snapshot, returning `std::nullopt` on malformed
+// input.
+std::optional<std::vector<MemoryMappingExt>> parse_memory_mappings_ext(std::string_view maps);
+
+// Same as `find_memory_mapping`, but with info from smaps.
 std::optional<MemoryMappingExt> find_memory_mapping_ext(
     fit::function<bool(const MemoryMappingExt &)> match, std::string_view maps);
 
