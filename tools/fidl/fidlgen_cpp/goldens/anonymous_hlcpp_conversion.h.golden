@@ -125,6 +125,16 @@ struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocol_SomeMethod_Response>
   static inline ::test_anonymous::SomeProtocolSomeMethodResponse Convert(::test::anonymous::SomeProtocol_SomeMethod_Response&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_anonymous::StructWithOptionalInlineUnion> {
+  using HLCPPType = ::test::anonymous::StructWithOptionalInlineUnion;
+  static inline ::test::anonymous::StructWithOptionalInlineUnion Convert(::test_anonymous::StructWithOptionalInlineUnion&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::StructWithOptionalInlineUnion> {
+  using NaturalType = ::test_anonymous::StructWithOptionalInlineUnion;
+  static inline ::test_anonymous::StructWithOptionalInlineUnion Convert(::test::anonymous::StructWithOptionalInlineUnion&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_anonymous::FunctionApplication> {
   using HLCPPType = ::test::anonymous::FunctionApplication;
   static inline ::test::anonymous::FunctionApplication Convert(::test_anonymous::FunctionApplication&&);
@@ -143,6 +153,26 @@ template <>
 struct HLCPPToNaturalTraits<::test::anonymous::TableMember> {
   using NaturalType = ::test_anonymous::TableMember;
   static inline ::test_anonymous::TableMember Convert(::test::anonymous::TableMember&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_anonymous::LeafTable> {
+  using HLCPPType = ::test::anonymous::LeafTable;
+  static inline ::test::anonymous::LeafTable Convert(::test_anonymous::LeafTable&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::LeafTable> {
+  using NaturalType = ::test_anonymous::LeafTable;
+  static inline ::test_anonymous::LeafTable Convert(::test::anonymous::LeafTable&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest> {
+  using HLCPPType = ::test::anonymous::SomeProtocolDeeplyNestedRequest;
+  static inline ::test::anonymous::SomeProtocolDeeplyNestedRequest Convert(::test_anonymous::SomeProtocolDeeplyNestedRequest&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocolDeeplyNestedRequest> {
+  using NaturalType = ::test_anonymous::SomeProtocolDeeplyNestedRequest;
+  static inline ::test_anonymous::SomeProtocolDeeplyNestedRequest Convert(::test::anonymous::SomeProtocolDeeplyNestedRequest&&);
 };
 template <>
 struct NaturalToHLCPPTraits<::test_anonymous::Expression> {
@@ -173,6 +203,36 @@ template <>
 struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocol_SomeMethod_Result> {
   using NaturalType = ::test_anonymous::SomeProtocolSomeMethodResult;
   static inline ::test_anonymous::SomeProtocolSomeMethodResult Convert(::test::anonymous::SomeProtocol_SomeMethod_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_anonymous::InnerChoice> {
+  using HLCPPType = ::test::anonymous::InnerChoice;
+  static inline ::test::anonymous::InnerChoice Convert(::test_anonymous::InnerChoice&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::InnerChoice> {
+  using NaturalType = ::test_anonymous::InnerChoice;
+  static inline ::test_anonymous::InnerChoice Convert(::test::anonymous::InnerChoice&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_anonymous::OuterChoice> {
+  using HLCPPType = ::test::anonymous::OuterChoice;
+  static inline ::test::anonymous::OuterChoice Convert(::test_anonymous::OuterChoice&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::OuterChoice> {
+  using NaturalType = ::test_anonymous::OuterChoice;
+  static inline ::test_anonymous::OuterChoice Convert(::test::anonymous::OuterChoice&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_anonymous::OptUnion> {
+  using HLCPPType = ::test::anonymous::OptUnion;
+  static inline ::test::anonymous::OptUnion Convert(::test_anonymous::OptUnion&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::anonymous::OptUnion> {
+  using NaturalType = ::test_anonymous::OptUnion;
+  static inline ::test_anonymous::OptUnion Convert(::test::anonymous::OptUnion&&);
 };
 
 ::test::anonymous::OverrideTest NaturalToHLCPPTraits<::test_anonymous::OverrideTest>::Convert(::test_anonymous::OverrideTest&& value) {
@@ -225,6 +285,17 @@ struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocol_SomeMethod_Result> {
       .bits_member = ::fidl::HLCPPToNatural(std::move(value.bits_member)),
   }};
 }
+::test::anonymous::StructWithOptionalInlineUnion NaturalToHLCPPTraits<::test_anonymous::StructWithOptionalInlineUnion>::Convert(::test_anonymous::StructWithOptionalInlineUnion&& value) {
+  ::test::anonymous::StructWithOptionalInlineUnion hlcpp;
+  hlcpp.opt_union = ::fidl::NaturalToHLCPP(std::move(value.opt_union()));
+  return hlcpp;
+}
+
+::test_anonymous::StructWithOptionalInlineUnion HLCPPToNaturalTraits<::test::anonymous::StructWithOptionalInlineUnion>::Convert(::test::anonymous::StructWithOptionalInlineUnion&& value) {
+  return ::test_anonymous::StructWithOptionalInlineUnion{{
+      .opt_union = ::fidl::HLCPPToNatural(std::move(value.opt_union)),
+  }};
+}
 ::test::anonymous::FunctionApplication NaturalToHLCPPTraits<::test_anonymous::FunctionApplication>::Convert(::test_anonymous::FunctionApplication&& value) {
   ::test::anonymous::FunctionApplication hlcpp;
   if (value.func().has_value()) {
@@ -264,6 +335,36 @@ struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocol_SomeMethod_Result> {
   ::test_anonymous::TableMember natural;
   if (value.has_table_data()) {
     natural.table_data() = ::fidl::HLCPPToNatural(std::move(*value.mutable_table_data()));
+  }
+  return natural;
+}
+::test::anonymous::LeafTable NaturalToHLCPPTraits<::test_anonymous::LeafTable>::Convert(::test_anonymous::LeafTable&& value) {
+  ::test::anonymous::LeafTable hlcpp;
+  if (value.val().has_value()) {
+    hlcpp.set_val(::fidl::NaturalToHLCPP(std::move(value.val().value())));
+  }
+  return hlcpp;
+}
+
+::test_anonymous::LeafTable HLCPPToNaturalTraits<::test::anonymous::LeafTable>::Convert(::test::anonymous::LeafTable&& value) {
+  ::test_anonymous::LeafTable natural;
+  if (value.has_val()) {
+    natural.val() = ::fidl::HLCPPToNatural(std::move(*value.mutable_val()));
+  }
+  return natural;
+}
+::test::anonymous::SomeProtocolDeeplyNestedRequest NaturalToHLCPPTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest>::Convert(::test_anonymous::SomeProtocolDeeplyNestedRequest&& value) {
+  ::test::anonymous::SomeProtocolDeeplyNestedRequest hlcpp;
+  if (value.outer().has_value()) {
+    hlcpp.set_outer(::fidl::NaturalToHLCPP(std::move(value.outer().value())));
+  }
+  return hlcpp;
+}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest HLCPPToNaturalTraits<::test::anonymous::SomeProtocolDeeplyNestedRequest>::Convert(::test::anonymous::SomeProtocolDeeplyNestedRequest&& value) {
+  ::test_anonymous::SomeProtocolDeeplyNestedRequest natural;
+  if (value.has_outer()) {
+    natural.outer() = ::fidl::HLCPPToNatural(std::move(*value.mutable_outer()));
   }
   return natural;
 }
@@ -350,6 +451,78 @@ struct HLCPPToNaturalTraits<::test::anonymous::SomeProtocol_SomeMethod_Result> {
           ::fidl::HLCPPToNatural(std::move(value.err())));
     default:
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::anonymous::SomeProtocol_SomeMethod_Result");
+  }
+}
+::test::anonymous::InnerChoice NaturalToHLCPPTraits<::test_anonymous::InnerChoice>::Convert(::test_anonymous::InnerChoice&& value) {
+  ::test::anonymous::InnerChoice hlcpp;
+  switch (value.Which()) {
+    case ::test_anonymous::InnerChoice::Tag::kLeaf:
+      hlcpp.set_leaf(::fidl::NaturalToHLCPP(std::move(value.leaf().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_anonymous::InnerChoice HLCPPToNaturalTraits<::test::anonymous::InnerChoice>::Convert(::test::anonymous::InnerChoice&& value) {
+  using _NaturalUnion = ::test_anonymous::InnerChoice;
+  switch (value.Which()) {
+    case ::test::anonymous::InnerChoice::Tag::kLeaf:
+      return _NaturalUnion::WithLeaf(
+          ::fidl::HLCPPToNatural(std::move(value.leaf())));
+    default:
+      return _NaturalUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test::anonymous::OuterChoice NaturalToHLCPPTraits<::test_anonymous::OuterChoice>::Convert(::test_anonymous::OuterChoice&& value) {
+  ::test::anonymous::OuterChoice hlcpp;
+  switch (value.Which()) {
+    case ::test_anonymous::OuterChoice::Tag::kInner:
+      hlcpp.set_inner(::fidl::NaturalToHLCPP(std::move(value.inner().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_anonymous::OuterChoice HLCPPToNaturalTraits<::test::anonymous::OuterChoice>::Convert(::test::anonymous::OuterChoice&& value) {
+  using _NaturalUnion = ::test_anonymous::OuterChoice;
+  switch (value.Which()) {
+    case ::test::anonymous::OuterChoice::Tag::kInner:
+      return _NaturalUnion::WithInner(
+          ::fidl::HLCPPToNatural(std::move(value.inner())));
+    default:
+      return _NaturalUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test::anonymous::OptUnion NaturalToHLCPPTraits<::test_anonymous::OptUnion>::Convert(::test_anonymous::OptUnion&& value) {
+  ::test::anonymous::OptUnion hlcpp;
+  switch (value.Which()) {
+    case ::test_anonymous::OptUnion::Tag::kA:
+      hlcpp.set_a(::fidl::NaturalToHLCPP(std::move(value.a().value())));
+      break;
+    case ::test_anonymous::OptUnion::Tag::kB:
+      hlcpp.set_b(::fidl::NaturalToHLCPP(std::move(value.b().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_anonymous::OptUnion HLCPPToNaturalTraits<::test::anonymous::OptUnion>::Convert(::test::anonymous::OptUnion&& value) {
+  using _NaturalUnion = ::test_anonymous::OptUnion;
+  switch (value.Which()) {
+    case ::test::anonymous::OptUnion::Tag::kA:
+      return _NaturalUnion::WithA(
+          ::fidl::HLCPPToNatural(std::move(value.a())));
+    case ::test::anonymous::OptUnion::Tag::kB:
+      return _NaturalUnion::WithB(
+          ::fidl::HLCPPToNatural(std::move(value.b())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::anonymous::OptUnion");
   }
 }
 

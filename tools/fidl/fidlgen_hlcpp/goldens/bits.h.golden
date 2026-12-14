@@ -313,6 +313,212 @@ inline zx_status_t Clone(::test::bits::EmptyBits value,
   return ZX_OK;
 }
 
+enum class StrictUint8Bits : uint8_t {
+
+  FIRST = 1u,
+
+  LAST = 128u,
+};
+
+const static StrictUint8Bits StrictUint8BitsMask = static_cast<StrictUint8Bits>(129u);
+
+constexpr inline ::test::bits::StrictUint8Bits operator|(::test::bits::StrictUint8Bits _lhs, ::test::bits::StrictUint8Bits _rhs) {
+  return static_cast<::test::bits::StrictUint8Bits>(
+      static_cast<uint8_t>(_lhs) | static_cast<uint8_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint8Bits& operator|=(::test::bits::StrictUint8Bits& _lhs,
+                                                           ::test::bits::StrictUint8Bits _rhs) {
+  _lhs = _lhs | _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint8Bits operator&(::test::bits::StrictUint8Bits _lhs,
+                                                         ::test::bits::StrictUint8Bits _rhs) {
+  return static_cast<::test::bits::StrictUint8Bits>(
+      static_cast<uint8_t>(_lhs) & static_cast<uint8_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint8Bits& operator&=(::test::bits::StrictUint8Bits& _lhs,
+                                                           ::test::bits::StrictUint8Bits _rhs) {
+  _lhs = _lhs & _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint8Bits operator^(::test::bits::StrictUint8Bits _lhs,
+                                                         ::test::bits::StrictUint8Bits _rhs) {
+  return static_cast<::test::bits::StrictUint8Bits>(
+      static_cast<uint8_t>(_lhs) ^ static_cast<uint8_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint8Bits& operator^=(::test::bits::StrictUint8Bits& _lhs,
+                                                           ::test::bits::StrictUint8Bits _rhs) {
+  _lhs = _lhs ^ _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint8Bits operator~(::test::bits::StrictUint8Bits _value) {
+  return static_cast<::test::bits::StrictUint8Bits>(
+      ~static_cast<uint8_t>(_value) & static_cast<uint8_t>(::test::bits::StrictUint8BitsMask));
+}
+
+inline zx_status_t Clone(::test::bits::StrictUint8Bits value,
+                         ::test::bits::StrictUint8Bits* result) {
+  *result = value;
+  return ZX_OK;
+}
+
+// |FlexibleUint8Bits| is flexible, hence may contain unknown members not
+// defined in the FIDL schema.
+class FlexibleUint8Bits final {
+ public:
+  constexpr FlexibleUint8Bits() = default;
+
+  // Constructs an instance of |FlexibleUint8Bits| from an underlying primitive value
+  // if the primitive does not contain any unknown members not defined in the
+  // FIDL schema. Otherwise, returns |std::nullopt|.
+  constexpr inline static std::optional<FlexibleUint8Bits> TryFrom(uint8_t value) {
+    if (value & ~kMask.value_) {
+      return std::nullopt;
+    }
+    return FlexibleUint8Bits(value & FlexibleUint8Bits::kMask.value_);
+  }
+
+  // Constructs an instance of |FlexibleUint8Bits| from an underlying primitive value,
+  // clearing any bit member not defined in the FIDL schema.
+  constexpr inline static FlexibleUint8Bits TruncatingUnknown(uint8_t value) {
+    return FlexibleUint8Bits(value & FlexibleUint8Bits::kMask.value_);
+  }
+
+  // Constructs an instance of |FlexibleUint8Bits| from an underlying primitive value,
+  // preserving any bit member not defined in the FIDL schema.
+  constexpr explicit FlexibleUint8Bits(uint8_t value) : value_(value) {}
+  const static FlexibleUint8Bits FIRST;
+  const static FlexibleUint8Bits LAST;
+  const static FlexibleUint8Bits kMask;
+
+  explicit constexpr inline operator uint8_t() const { return value_; }
+  explicit constexpr inline operator bool() const { return static_cast<bool>(value_); }
+  constexpr inline bool operator==(const FlexibleUint8Bits& other) const { return value_ == other.value_; }
+  constexpr inline bool operator!=(const FlexibleUint8Bits& other) const { return value_ != other.value_; }
+  constexpr inline FlexibleUint8Bits operator~() const;
+  constexpr inline FlexibleUint8Bits operator|(const FlexibleUint8Bits& other) const;
+  constexpr inline FlexibleUint8Bits operator&(const FlexibleUint8Bits& other) const;
+  constexpr inline FlexibleUint8Bits operator^(const FlexibleUint8Bits& other) const;
+  constexpr inline void operator|=(const FlexibleUint8Bits& other);
+  constexpr inline void operator&=(const FlexibleUint8Bits& other);
+  constexpr inline void operator^=(const FlexibleUint8Bits& other);
+  constexpr inline FlexibleUint8Bits unknown_bits() const {
+    return *this & FlexibleUint8Bits(static_cast<uint8_t>(~kMask.value_));
+  }
+  constexpr inline bool has_unknown_bits() const { return static_cast<bool>(unknown_bits()); }
+
+ private:
+  uint8_t value_ = 0;
+};
+
+#if !(__cplusplus < 201703)
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::FIRST = ::test::bits::FlexibleUint8Bits(1u);
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::LAST = ::test::bits::FlexibleUint8Bits(128u);
+constexpr const ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::kMask = ::test::bits::FlexibleUint8Bits(129u);
+
+#endif  // !(__cplusplus < 201703)
+
+constexpr inline ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::operator~() const {
+  return ::test::bits::FlexibleUint8Bits(static_cast<uint8_t>(~this->value_ & kMask.value_));
+}
+
+constexpr inline ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::operator|(
+    const ::test::bits::FlexibleUint8Bits& other) const {
+  return ::test::bits::FlexibleUint8Bits(static_cast<uint8_t>(this->value_ | other.value_));
+}
+
+constexpr inline ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::operator&(
+    const ::test::bits::FlexibleUint8Bits& other) const {
+  return ::test::bits::FlexibleUint8Bits(static_cast<uint8_t>(this->value_ & other.value_));
+}
+
+constexpr inline ::test::bits::FlexibleUint8Bits FlexibleUint8Bits::operator^(
+    const ::test::bits::FlexibleUint8Bits& other) const {
+  return ::test::bits::FlexibleUint8Bits(static_cast<uint8_t>(this->value_ ^ other.value_));
+}
+
+constexpr inline void FlexibleUint8Bits::operator|=(
+    const ::test::bits::FlexibleUint8Bits& other) {
+  this->value_ |= other.value_;
+}
+
+constexpr inline void FlexibleUint8Bits::operator&=(
+    const ::test::bits::FlexibleUint8Bits& other) {
+  this->value_ &= other.value_;
+}
+
+constexpr inline void FlexibleUint8Bits::operator^=(
+    const ::test::bits::FlexibleUint8Bits& other) {
+  this->value_ ^= other.value_;
+}
+
+inline zx_status_t Clone(::test::bits::FlexibleUint8Bits value,
+                         ::test::bits::FlexibleUint8Bits* result) {
+  *result = value;
+  return ZX_OK;
+}
+
+enum class StrictUint16Bits : uint16_t {
+
+  FIRST = 1u,
+
+  LAST = 32768u,
+};
+
+const static StrictUint16Bits StrictUint16BitsMask = static_cast<StrictUint16Bits>(32769u);
+
+constexpr inline ::test::bits::StrictUint16Bits operator|(::test::bits::StrictUint16Bits _lhs, ::test::bits::StrictUint16Bits _rhs) {
+  return static_cast<::test::bits::StrictUint16Bits>(
+      static_cast<uint16_t>(_lhs) | static_cast<uint16_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint16Bits& operator|=(::test::bits::StrictUint16Bits& _lhs,
+                                                            ::test::bits::StrictUint16Bits _rhs) {
+  _lhs = _lhs | _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint16Bits operator&(::test::bits::StrictUint16Bits _lhs,
+                                                          ::test::bits::StrictUint16Bits _rhs) {
+  return static_cast<::test::bits::StrictUint16Bits>(
+      static_cast<uint16_t>(_lhs) & static_cast<uint16_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint16Bits& operator&=(::test::bits::StrictUint16Bits& _lhs,
+                                                            ::test::bits::StrictUint16Bits _rhs) {
+  _lhs = _lhs & _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint16Bits operator^(::test::bits::StrictUint16Bits _lhs,
+                                                          ::test::bits::StrictUint16Bits _rhs) {
+  return static_cast<::test::bits::StrictUint16Bits>(
+      static_cast<uint16_t>(_lhs) ^ static_cast<uint16_t>(_rhs));
+}
+
+constexpr inline ::test::bits::StrictUint16Bits& operator^=(::test::bits::StrictUint16Bits& _lhs,
+                                                            ::test::bits::StrictUint16Bits _rhs) {
+  _lhs = _lhs ^ _rhs;
+  return _lhs;
+}
+
+constexpr inline ::test::bits::StrictUint16Bits operator~(::test::bits::StrictUint16Bits _value) {
+  return static_cast<::test::bits::StrictUint16Bits>(
+      ~static_cast<uint16_t>(_value) & static_cast<uint16_t>(::test::bits::StrictUint16BitsMask));
+}
+
+inline zx_status_t Clone(::test::bits::StrictUint16Bits value,
+                         ::test::bits::StrictUint16Bits* result) {
+  *result = value;
+  return ZX_OK;
+}
+
 }  // namespace bits
 }  // namespace test
 namespace fidl {
@@ -430,6 +636,93 @@ struct Equality<::test::bits::EmptyBits> {
   bool operator()(const ::test::bits::EmptyBits& _lhs, const ::test::bits::EmptyBits& _rhs) const {
     uint32_t _lhs_underlying = static_cast<uint32_t>(_lhs);
     uint32_t _rhs_underlying = static_cast<uint32_t>(_rhs);
+    return ::fidl::Equals(_lhs_underlying, _rhs_underlying);
+  }
+};
+template <>
+struct CodingTraits<::test::bits::StrictUint8Bits> {
+  static constexpr size_t kInlineSize = sizeof(::test::bits::StrictUint8Bits);
+  static void Encode(Encoder* encoder, ::test::bits::StrictUint8Bits* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info) {
+    ZX_DEBUG_ASSERT(!maybe_handle_info);
+    uint8_t underlying = static_cast<uint8_t>(*value);
+    ::fidl::Encode(encoder, &underlying, offset);
+  }
+  static void Decode(Decoder* decoder, ::test::bits::StrictUint8Bits* value, size_t offset) {
+    uint8_t underlying = {};
+    ::fidl::Decode(decoder, &underlying, offset);
+    *value = static_cast<::test::bits::StrictUint8Bits>(underlying);
+  }
+};
+
+inline zx_status_t Clone(::test::bits::StrictUint8Bits value,
+                         ::test::bits::StrictUint8Bits* result) {
+  return ::test::bits::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::bits::StrictUint8Bits> {
+  bool operator()(const ::test::bits::StrictUint8Bits& _lhs, const ::test::bits::StrictUint8Bits& _rhs) const {
+    uint8_t _lhs_underlying = static_cast<uint8_t>(_lhs);
+    uint8_t _rhs_underlying = static_cast<uint8_t>(_rhs);
+    return ::fidl::Equals(_lhs_underlying, _rhs_underlying);
+  }
+};
+template <>
+struct CodingTraits<::test::bits::FlexibleUint8Bits> {
+  static constexpr size_t kInlineSize = sizeof(::test::bits::FlexibleUint8Bits);
+  static void Encode(Encoder* encoder, ::test::bits::FlexibleUint8Bits* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info) {
+    ZX_DEBUG_ASSERT(!maybe_handle_info);
+    uint8_t underlying = static_cast<uint8_t>(*value);
+    ::fidl::Encode(encoder, &underlying, offset);
+  }
+  static void Decode(Decoder* decoder, ::test::bits::FlexibleUint8Bits* value, size_t offset) {
+    uint8_t underlying = {};
+    ::fidl::Decode(decoder, &underlying, offset);
+    *value = static_cast<::test::bits::FlexibleUint8Bits>(underlying);
+  }
+};
+
+inline zx_status_t Clone(::test::bits::FlexibleUint8Bits value,
+                         ::test::bits::FlexibleUint8Bits* result) {
+  return ::test::bits::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::bits::FlexibleUint8Bits> {
+  bool operator()(const ::test::bits::FlexibleUint8Bits& _lhs, const ::test::bits::FlexibleUint8Bits& _rhs) const {
+    uint8_t _lhs_underlying = static_cast<uint8_t>(_lhs);
+    uint8_t _rhs_underlying = static_cast<uint8_t>(_rhs);
+    return ::fidl::Equals(_lhs_underlying, _rhs_underlying);
+  }
+};
+template <>
+struct CodingTraits<::test::bits::StrictUint16Bits> {
+  static constexpr size_t kInlineSize = sizeof(::test::bits::StrictUint16Bits);
+  static void Encode(Encoder* encoder, ::test::bits::StrictUint16Bits* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info) {
+    ZX_DEBUG_ASSERT(!maybe_handle_info);
+    uint16_t underlying = static_cast<uint16_t>(*value);
+    ::fidl::Encode(encoder, &underlying, offset);
+  }
+  static void Decode(Decoder* decoder, ::test::bits::StrictUint16Bits* value, size_t offset) {
+    uint16_t underlying = {};
+    ::fidl::Decode(decoder, &underlying, offset);
+    *value = static_cast<::test::bits::StrictUint16Bits>(underlying);
+  }
+};
+
+inline zx_status_t Clone(::test::bits::StrictUint16Bits value,
+                         ::test::bits::StrictUint16Bits* result) {
+  return ::test::bits::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::bits::StrictUint16Bits> {
+  bool operator()(const ::test::bits::StrictUint16Bits& _lhs, const ::test::bits::StrictUint16Bits& _rhs) const {
+    uint16_t _lhs_underlying = static_cast<uint16_t>(_lhs);
+    uint16_t _rhs_underlying = static_cast<uint16_t>(_rhs);
     return ::fidl::Equals(_lhs_underlying, _rhs_underlying);
   }
 };

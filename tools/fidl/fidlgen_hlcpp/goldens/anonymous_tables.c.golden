@@ -9,13 +9,18 @@ const struct FidlCodedUnion test_anonymous_ExpressionNullableRefTable;
 const struct FidlCodedUnion test_anonymous_UnionMemberTable;
 const struct FidlCodedTable test_anonymous_TableMemberTable;
 const struct FidlCodedBits test_anonymous_BitsMemberTable;
+const struct FidlCodedUnion test_anonymous_OptUnionNullableRefTable;
 static const struct FidlCodedString String100notnullableTable;
 static const struct FidlCodedVector Vector5notnullable_36test_anonymous_ExpressionNullableRefTable;
 const struct FidlCodedBits test_anonymous_FlagsTable;
+const struct FidlCodedUnion test_anonymous_OuterChoiceTable;
 static const struct FidlCodedVector Vector10notnullable_24test_anonymous_TableDataTable;
 const struct FidlCodedStruct test_anonymous_TableDataTable;
 const struct FidlCodedStruct test_anonymous_OverrideTestTable;
 const struct FidlCodedTable test_anonymous_FunctionApplicationTable;
+const struct FidlCodedTable test_anonymous_LeafTableTable;
+static const struct FidlCodedString StringunboundednotnullableTable;
+const struct FidlCodedUnion test_anonymous_InnerChoiceTable;
 const struct FidlCodedStruct test_anonymous_SomeProtocol_SomeMethod_ResponseTable;
 const struct FidlCodedEnum test_anonymous_SomeProtocol_SomeMethod_ErrorTable;
 
@@ -154,6 +159,27 @@ const struct FidlCodedStruct test_anonymous_SomeProtocol_SomeMethod_ResponseTabl
     .element_count = 1,
 };
 
+static const struct FidlStructElement Fields44test_anonymous_StructWithOptionalInlineUnion[] = {
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 0,
+            .field_type = (const fidl_type_t*)&test_anonymous_OptUnionNullableRefTable,
+        },
+    },
+};
+const struct FidlCodedStruct test_anonymous_StructWithOptionalInlineUnionTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.anonymous/StructWithOptionalInlineUnion",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 16,
+    .elements = Fields44test_anonymous_StructWithOptionalInlineUnion,
+    .element_count = 1,
+};
+
 const struct FidlCodedStruct test_anonymous_TableDataTable = {
     .tag = kFidlTypeStruct,
     .name = "test.anonymous/TableData",
@@ -174,6 +200,28 @@ const struct FidlCodedTable test_anonymous_FunctionApplicationTable = {
     .is_resource = kFidlIsResource_NotResource,
     .fields = Fields34test_anonymous_FunctionApplication,
     .field_count = 3,
+};
+
+static const struct FidlTableField Fields24test_anonymous_LeafTable[] = {
+    {.ordinal = 1, .type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+};
+const struct FidlCodedTable test_anonymous_LeafTableTable = {
+    .tag = kFidlTypeTable,
+    .name = "test.anonymous/LeafTable",
+    .is_resource = kFidlIsResource_NotResource,
+    .fields = Fields24test_anonymous_LeafTable,
+    .field_count = 1,
+};
+
+static const struct FidlTableField Fields46test_anonymous_SomeProtocolDeeplyNestedRequest[] = {
+    {.ordinal = 1, .type = (const fidl_type_t*)&test_anonymous_OuterChoiceTable},
+};
+const struct FidlCodedTable test_anonymous_SomeProtocolDeeplyNestedRequestTable = {
+    .tag = kFidlTypeTable,
+    .name = "test.anonymous/SomeProtocolDeeplyNestedRequest",
+    .is_resource = kFidlIsResource_NotResource,
+    .fields = Fields46test_anonymous_SomeProtocolDeeplyNestedRequest,
+    .field_count = 1,
 };
 
 static const struct FidlTableField Fields26test_anonymous_TableMember[] = {
@@ -209,6 +257,73 @@ const struct FidlCodedUnion test_anonymous_ExpressionNullableRefTable = {
     .nullable = kFidlNullability_Nullable,
     .fields = Fields25test_anonymous_Expression,
     .field_count = 3,
+};
+
+static const struct FidlUnionField Fields26test_anonymous_InnerChoice[] = {
+    {.type = (const fidl_type_t*)&test_anonymous_LeafTableTable},
+};
+const struct FidlCodedUnion test_anonymous_InnerChoiceTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/InnerChoice",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields26test_anonymous_InnerChoice,
+    .field_count = 1,
+};
+const struct FidlCodedUnion test_anonymous_InnerChoiceNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/InnerChoice",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields26test_anonymous_InnerChoice,
+    .field_count = 1,
+};
+
+static const struct FidlUnionField Fields23test_anonymous_OptUnion[] = {
+    {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+    {.type = (const fidl_type_t*)&StringunboundednotnullableTable},
+};
+const struct FidlCodedUnion test_anonymous_OptUnionTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/OptUnion",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields23test_anonymous_OptUnion,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_anonymous_OptUnionNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/OptUnion",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields23test_anonymous_OptUnion,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields26test_anonymous_OuterChoice[] = {
+    {.type = (const fidl_type_t*)&test_anonymous_InnerChoiceTable},
+};
+const struct FidlCodedUnion test_anonymous_OuterChoiceTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/OuterChoice",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields26test_anonymous_OuterChoice,
+    .field_count = 1,
+};
+const struct FidlCodedUnion test_anonymous_OuterChoiceNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.anonymous/OuterChoice",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields26test_anonymous_OuterChoice,
+    .field_count = 1,
 };
 
 static const struct FidlUnionField Fields45test_anonymous_SomeProtocol_SomeMethod_Result[] = {
@@ -276,5 +391,11 @@ static const struct FidlCodedVector Vector10notnullable_24test_anonymous_TableDa
 static const struct FidlCodedString String100notnullableTable = {
     .tag = kFidlTypeString,
     .max_size = 100,
+    .nullable = kFidlNullability_Nonnullable,
+};
+
+static const struct FidlCodedString StringunboundednotnullableTable = {
+    .tag = kFidlTypeString,
+    .max_size = 4294967295,
     .nullable = kFidlNullability_Nonnullable,
 };

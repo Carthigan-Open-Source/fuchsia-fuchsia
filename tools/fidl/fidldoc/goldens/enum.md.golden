@@ -61,6 +61,49 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### MyFlexibleInt16Enum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyFlexibleInt16Enum data-text="MyFlexibleInt16Enum"}
+Type: <code>int16</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=42)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyFlexibleInt16Enum.NEG">
+<td><h3 id="MyFlexibleInt16Enum.NEG" class="add-link hide-from-toc">NEG</h3></td>
+            <td><code>-100</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyFlexibleInt16Enum.ZERO">
+<td><h3 id="MyFlexibleInt16Enum.ZERO" class="add-link hide-from-toc">ZERO</h3></td>
+            <td><code>0</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyFlexibleInt16Enum.POS">
+<td><h3 id="MyFlexibleInt16Enum.POS" class="add-link hide-from-toc">POS</h3></td>
+            <td><code>100</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### MyFlexibleUint16Enum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyFlexibleUint16Enum data-text="MyFlexibleUint16Enum"}
+Type: <code>uint16</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=27)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyFlexibleUint16Enum.LOW">
+<td><h3 id="MyFlexibleUint16Enum.LOW" class="add-link hide-from-toc">LOW</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyFlexibleUint16Enum.HIGH">
+<td><h3 id="MyFlexibleUint16Enum.HIGH" class="add-link hide-from-toc">HIGH</h3></td>
+            <td><code>4096</code></td>
+            <td></td>
+        </tr>
+</table>
+
 ### MyStrictEnum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyStrictEnum data-text="MyStrictEnum"}
 Type: <code>uint32</code>
 
@@ -76,6 +119,82 @@ Type: <code>uint32</code>
         <tr id="MyStrictEnum.BAR">
 <td><h3 id="MyStrictEnum.BAR" class="add-link hide-from-toc">BAR</h3></td>
             <td><code>2</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### MyStrictInt64Enum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyStrictInt64Enum data-text="MyStrictInt64Enum"}
+Type: <code>int64</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=48)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyStrictInt64Enum.MIN_VAL">
+<td><h3 id="MyStrictInt64Enum.MIN_VAL" class="add-link hide-from-toc">MIN_VAL</h3></td>
+            <td><code>-1000000000000</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyStrictInt64Enum.MAX_VAL">
+<td><h3 id="MyStrictInt64Enum.MAX_VAL" class="add-link hide-from-toc">MAX_VAL</h3></td>
+            <td><code>1000000000000</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### MyStrictInt8Enum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyStrictInt8Enum data-text="MyStrictInt8Enum"}
+Type: <code>int8</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=37)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyStrictInt8Enum.NEG">
+<td><h3 id="MyStrictInt8Enum.NEG" class="add-link hide-from-toc">NEG</h3></td>
+            <td><code>-1</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyStrictInt8Enum.POS">
+<td><h3 id="MyStrictInt8Enum.POS" class="add-link hide-from-toc">POS</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### MyStrictUint64Enum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyStrictUint64Enum data-text="MyStrictUint64Enum"}
+Type: <code>uint64</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=32)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyStrictUint64Enum.SMALL">
+<td><h3 id="MyStrictUint64Enum.SMALL" class="add-link hide-from-toc">SMALL</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyStrictUint64Enum.LARGE">
+<td><h3 id="MyStrictUint64Enum.LARGE" class="add-link hide-from-toc">LARGE</h3></td>
+            <td><code>9223372036854775808</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### MyStrictUint8Enum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#MyStrictUint8Enum data-text="MyStrictUint8Enum"}
+Type: <code>uint8</code>
+
+*Defined in [test.enum/enum.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/enum.test.fidl;l=22)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="MyStrictUint8Enum.ZERO">
+<td><h3 id="MyStrictUint8Enum.ZERO" class="add-link hide-from-toc">ZERO</h3></td>
+            <td><code>0</code></td>
+            <td></td>
+        </tr>
+        <tr id="MyStrictUint8Enum.MAX_VAL">
+<td><h3 id="MyStrictUint8Enum.MAX_VAL" class="add-link hide-from-toc">MAX_VAL</h3></td>
+            <td><code>255</code></td>
             <td></td>
         </tr>
 </table>

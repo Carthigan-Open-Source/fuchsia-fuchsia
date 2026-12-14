@@ -17,6 +17,10 @@ struct fidl::ostream::Formatter<::test_arrays::StructSmallArray> {
   static std::ostream& Format(std::ostream& os, const ::test_arrays::StructSmallArray& value);
 };
 template <>
+struct fidl::ostream::Formatter<::test_arrays::StructConstSizedArray> {
+  static std::ostream& Format(std::ostream& os, const ::test_arrays::StructConstSizedArray& value);
+};
+template <>
 struct fidl::ostream::Formatter<::test_arrays::StructLargeArray> {
   static std::ostream& Format(std::ostream& os, const ::test_arrays::StructLargeArray& value);
 };
@@ -40,6 +44,8 @@ struct fidl::ostream::Formatter<::test_arrays::UnionLargeArray> {
 namespace test_arrays {
 
 std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructSmallArray& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructConstSizedArray& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructLargeArray& value);
 

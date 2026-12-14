@@ -110,6 +110,45 @@ namespace internal {
   };
 }
 
+::test_nullable::StructWithNullableBoundedString WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedString, ::test_nullable::StructWithNullableBoundedString>::ToNatural(::test_nullable::wire::StructWithNullableBoundedString src) {
+  return ::test_nullable::StructWithNullableBoundedString{{
+      .bounded = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToNatural(std::move(src.bounded)),
+      .max_bounded = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToNatural(std::move(src.max_bounded)),
+  }};
+}
+::test_nullable::wire::StructWithNullableBoundedString WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedString, ::test_nullable::StructWithNullableBoundedString>::ToWire(fidl::AnyArena& arena, ::test_nullable::StructWithNullableBoundedString src) {
+  return ::test_nullable::wire::StructWithNullableBoundedString{
+      .bounded = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToWire(arena, std::move(src.bounded())),
+      .max_bounded = WireNaturalConversionTraits<::fidl::StringView, ::std::optional<::std::string>>::ToWire(arena, std::move(src.max_bounded())),
+  };
+}
+
+::test_nullable::StructWithNullableBoundedVector WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedVector, ::test_nullable::StructWithNullableBoundedVector>::ToNatural(::test_nullable::wire::StructWithNullableBoundedVector src) {
+  return ::test_nullable::StructWithNullableBoundedVector{{
+      .bounded = WireNaturalConversionTraits<::fidl::VectorView<int32_t>, ::std::optional<::std::vector<int32_t>>>::ToNatural(std::move(src.bounded)),
+      .max_bounded = WireNaturalConversionTraits<::fidl::VectorView<int32_t>, ::std::optional<::std::vector<int32_t>>>::ToNatural(std::move(src.max_bounded)),
+  }};
+}
+::test_nullable::wire::StructWithNullableBoundedVector WireNaturalConversionTraits<::test_nullable::wire::StructWithNullableBoundedVector, ::test_nullable::StructWithNullableBoundedVector>::ToWire(fidl::AnyArena& arena, ::test_nullable::StructWithNullableBoundedVector src) {
+  return ::test_nullable::wire::StructWithNullableBoundedVector{
+      .bounded = WireNaturalConversionTraits<::fidl::VectorView<int32_t>, ::std::optional<::std::vector<int32_t>>>::ToWire(arena, std::move(src.bounded())),
+      .max_bounded = WireNaturalConversionTraits<::fidl::VectorView<int32_t>, ::std::optional<::std::vector<int32_t>>>::ToWire(arena, std::move(src.max_bounded())),
+  };
+}
+
+::test_nullable::RecursiveNode WireNaturalConversionTraits<::test_nullable::wire::RecursiveNode, ::test_nullable::RecursiveNode>::ToNatural(::test_nullable::wire::RecursiveNode src) {
+  return ::test_nullable::RecursiveNode{{
+      .value = WireNaturalConversionTraits<int32_t, int32_t>::ToNatural(std::move(src.value)),
+      .next = WireNaturalConversionTraits<::fidl::ObjectView<::test_nullable::wire::RecursiveNode>, ::fidl::Box<::test_nullable::RecursiveNode>>::ToNatural(std::move(src.next)),
+  }};
+}
+::test_nullable::wire::RecursiveNode WireNaturalConversionTraits<::test_nullable::wire::RecursiveNode, ::test_nullable::RecursiveNode>::ToWire(fidl::AnyArena& arena, ::test_nullable::RecursiveNode src) {
+  return ::test_nullable::wire::RecursiveNode{
+      .value = WireNaturalConversionTraits<int32_t, int32_t>::ToWire(arena, std::move(src.value())),
+      .next = WireNaturalConversionTraits<::fidl::ObjectView<::test_nullable::wire::RecursiveNode>, ::fidl::Box<::test_nullable::RecursiveNode>>::ToWire(arena, std::move(src.next())),
+  };
+}
+
 ::test_nullable::SimpleUnion WireNaturalConversionTraits<::test_nullable::wire::SimpleUnion, ::test_nullable::SimpleUnion>::ToNatural(::test_nullable::wire::SimpleUnion src) {
   switch (src.Which()) {
     case ::test_nullable::wire::SimpleUnion::Tag::kA:
@@ -130,6 +169,31 @@ namespace internal {
     case ::test_nullable::SimpleUnion::Tag::kB:
       return ::test_nullable::wire::SimpleUnion::WithB(
           WireNaturalConversionTraits<float, float>::ToWire(arena, std::move(src.b().value())));
+  }
+}
+
+::test_nullable::RecursiveUnion WireNaturalConversionTraits<::test_nullable::wire::RecursiveUnion, ::test_nullable::RecursiveUnion>::ToNatural(::test_nullable::wire::RecursiveUnion src) {
+  switch (src.Which()) {
+    case ::test_nullable::wire::RecursiveUnion::Tag::kValue:
+      return ::test_nullable::RecursiveUnion::WithValue(
+          WireNaturalConversionTraits<int32_t, int32_t>::ToNatural(std::move(src.value())));
+    case ::test_nullable::wire::RecursiveUnion::Tag::kChildren:
+      return ::test_nullable::RecursiveUnion::WithChildren(
+          WireNaturalConversionTraits<::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>, ::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>>>::ToNatural(std::move(src.children())));
+    default:
+      return ::test_nullable::RecursiveUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test_nullable::wire::RecursiveUnion WireNaturalConversionTraits<::test_nullable::wire::RecursiveUnion, ::test_nullable::RecursiveUnion>::ToWire(fidl::AnyArena& arena, ::test_nullable::RecursiveUnion src) {
+  switch (src.Which()) {
+    case ::test_nullable::RecursiveUnion::Tag::kValue:
+      return ::test_nullable::wire::RecursiveUnion::WithValue(
+          WireNaturalConversionTraits<int32_t, int32_t>::ToWire(arena, std::move(src.value().value())));
+    case ::test_nullable::RecursiveUnion::Tag::kChildren:
+      return ::test_nullable::wire::RecursiveUnion::WithChildren(arena,
+                                                                 WireNaturalConversionTraits<::fidl::VectorView<::fidl::WireOptional<::test_nullable::wire::RecursiveUnion>>, ::std::vector<::fidl::Box<::test_nullable::RecursiveUnion>>>::ToWire(arena, std::move(src.children().value())));
+    default:
+      return ::test_nullable::wire::RecursiveUnion();
   }
 }
 

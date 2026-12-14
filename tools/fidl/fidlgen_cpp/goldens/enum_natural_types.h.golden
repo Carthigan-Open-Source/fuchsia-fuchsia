@@ -49,6 +49,54 @@ struct internal::NaturalCodingTraits<::test_enum::MyEmptyFlexibleEnum, ::fidl::i
   static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyEmptyFlexibleEnum* value, size_t offset, size_t recursion_depth);
   static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyEmptyFlexibleEnum* value, size_t offset, size_t recursion_depth);
 };
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyStrictUint8Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint8_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyStrictUint8Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyStrictUint8Enum* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyFlexibleUint16Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint16_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyFlexibleUint16Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyFlexibleUint16Enum* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyStrictUint64Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(uint64_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyStrictUint64Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyStrictUint64Enum* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyStrictInt8Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(int8_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyStrictInt8Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyStrictInt8Enum* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyFlexibleInt16Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(int16_t);
+  static constexpr bool kIsMemcpyCompatible = true;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyFlexibleInt16Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyFlexibleInt16Enum* value, size_t offset, size_t recursion_depth);
+};
+template <>
+struct internal::NaturalCodingTraits<::test_enum::MyStrictInt64Enum, ::fidl::internal::NaturalCodingConstraintEmpty> {
+  static constexpr size_t kInlineSize = sizeof(int64_t);
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::NaturalEncoder* encoder, ::test_enum::MyStrictInt64Enum* value, size_t offset, size_t recursion_depth);
+  static void Decode(internal::NaturalDecoder* decoder, ::test_enum::MyStrictInt64Enum* value, size_t offset, size_t recursion_depth);
+};
 
 #pragma clang diagnostic pop
 

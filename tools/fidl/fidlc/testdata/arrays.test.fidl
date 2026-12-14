@@ -1,7 +1,13 @@
 library test.arrays;
 
+const ARRAY_LEN uint32 = 4;
+
 type StructSmallArray = struct {
     a array<uint32, 2>;
+};
+
+type StructConstSizedArray = struct {
+    a array<uint32, ARRAY_LEN>;
 };
 
 type StructLargeArray = struct {

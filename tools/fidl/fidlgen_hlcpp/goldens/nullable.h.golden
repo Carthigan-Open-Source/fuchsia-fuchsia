@@ -42,6 +42,14 @@ class SimpleUnion;
 
 class StructWithNullableUnion;
 
+class StructWithNullableBoundedString;
+
+class StructWithNullableBoundedVector;
+
+class RecursiveNode;
+
+class RecursiveUnion;
+
 class StructWithNullableString final {
  public:
   static const fidl_type_t* FidlType;
@@ -380,6 +388,178 @@ inline zx_status_t Clone(const ::test::nullable::StructWithNullableUnion& _value
 
 using StructWithNullableUnionPtr = ::std::unique_ptr<StructWithNullableUnion>;
 
+class StructWithNullableBoundedString final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::fidl::StringPtr bounded;
+
+  ::fidl::StringPtr max_bounded;
+
+  static ::std::unique_ptr<StructWithNullableBoundedString> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, StructWithNullableBoundedString* value, size_t _offset);
+  zx_status_t Clone(StructWithNullableBoundedString* result) const;
+};
+
+inline zx_status_t Clone(const ::test::nullable::StructWithNullableBoundedString& _value,
+                         ::test::nullable::StructWithNullableBoundedString* _result) {
+  return _value.Clone(_result);
+}
+
+using StructWithNullableBoundedStringPtr = ::std::unique_ptr<StructWithNullableBoundedString>;
+
+class StructWithNullableBoundedVector final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::fidl::VectorPtr<int32_t> bounded;
+
+  ::fidl::VectorPtr<int32_t> max_bounded;
+
+  static ::std::unique_ptr<StructWithNullableBoundedVector> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, StructWithNullableBoundedVector* value, size_t _offset);
+  zx_status_t Clone(StructWithNullableBoundedVector* result) const;
+};
+
+inline zx_status_t Clone(const ::test::nullable::StructWithNullableBoundedVector& _value,
+                         ::test::nullable::StructWithNullableBoundedVector* _result) {
+  return _value.Clone(_result);
+}
+
+using StructWithNullableBoundedVectorPtr = ::std::unique_ptr<StructWithNullableBoundedVector>;
+
+class RecursiveNode final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  int32_t value{};
+
+  ::std::unique_ptr<::test::nullable::RecursiveNode> next;
+
+  static ::std::unique_ptr<RecursiveNode> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, RecursiveNode* value, size_t _offset);
+  zx_status_t Clone(RecursiveNode* result) const;
+};
+
+inline zx_status_t Clone(const ::test::nullable::RecursiveNode& _value,
+                         ::test::nullable::RecursiveNode* _result) {
+  return _value.Clone(_result);
+}
+
+using RecursiveNodePtr = ::std::unique_ptr<RecursiveNode>;
+
+class RecursiveUnion final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  RecursiveUnion();
+  ~RecursiveUnion();
+
+  RecursiveUnion(RecursiveUnion&&);
+  RecursiveUnion& operator=(RecursiveUnion&&);
+
+  static RecursiveUnion WithValue(int32_t&&);
+  static RecursiveUnion WithChildren(::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>&&);
+
+  enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
+    kUnknown = 0,
+
+    kValue = 1,     // 0x1
+    kChildren = 2,  // 0x2
+    Invalid = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  static ::std::unique_ptr<RecursiveUnion> New();
+
+  void Encode(::fidl::Encoder* encoder, size_t offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, RecursiveUnion* value, size_t offset);
+  zx_status_t Clone(RecursiveUnion* result) const;
+
+  bool has_invalid_tag() const {
+    return tag_ == Invalid;
+  }
+
+  bool is_value() const { return tag_ == ::test::nullable::RecursiveUnion::Tag::kValue; }
+
+  int32_t& value() {
+    EnsureStorageInitialized(::test::nullable::RecursiveUnion::Tag::kValue);
+    return value_;
+  }
+
+  const int32_t& value() const {
+    ZX_ASSERT(is_value());
+    return value_;
+  }
+  RecursiveUnion& set_value(int32_t value);
+
+  bool is_children() const { return tag_ == ::test::nullable::RecursiveUnion::Tag::kChildren; }
+
+  ::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>& children() {
+    EnsureStorageInitialized(::test::nullable::RecursiveUnion::Tag::kChildren);
+    return children_;
+  }
+
+  const ::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>>& children() const {
+    ZX_ASSERT(is_children());
+    return children_;
+  }
+  RecursiveUnion& set_children(::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>> value);
+  RecursiveUnion& SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes);
+
+  ::test::nullable::RecursiveUnion::Tag Which() const {
+    switch (tag_) {
+      case ::test::nullable::RecursiveUnion::Tag::Invalid:
+      case ::test::nullable::RecursiveUnion::Tag::kValue:
+      case ::test::nullable::RecursiveUnion::Tag::kChildren:
+        return ::test::nullable::RecursiveUnion::Tag(tag_);
+      default:
+        return ::test::nullable::RecursiveUnion::Tag::kUnknown;
+    }
+  }
+
+  // You probably want to use Which() method instead of Ordinal(). Use Ordinal() only when you need
+  // access to the raw integral ordinal value.
+  fidl_union_tag_t Ordinal() const {
+    return tag_;
+  }
+  const std::vector<uint8_t>* UnknownBytes() const {
+    if (Which() != ::test::nullable::RecursiveUnion::Tag::kUnknown) {
+      return nullptr;
+    }
+    return &unknown_data_;
+  }
+
+  friend ::fidl::Equality<::test::nullable::RecursiveUnion>;
+
+ private:
+  void Destroy();
+  void EnsureStorageInitialized(::fidl_union_tag_t tag);
+
+  ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid);
+  union {
+    int32_t value_;
+    ::std::vector<::std::unique_ptr<::test::nullable::RecursiveUnion>> children_;
+    std::vector<uint8_t> unknown_data_;
+  };
+};
+
+inline zx_status_t Clone(const ::test::nullable::RecursiveUnion& value,
+                         ::test::nullable::RecursiveUnion* result) {
+  return value.Clone(result);
+}
+
+using RecursiveUnionPtr = ::std::unique_ptr<RecursiveUnion>;
+
 }  // namespace nullable
 }  // namespace test
 namespace fidl {
@@ -682,6 +862,146 @@ struct Equality<::test::nullable::StructWithNullableUnion> {
       return false;
     }
     return true;
+  }
+};
+template <>
+struct CodingTraits<::test::nullable::StructWithNullableBoundedString>
+    : public EncodableCodingTraits<::test::nullable::StructWithNullableBoundedString, 32> {};
+
+template <>
+struct HasPadding<::test::nullable::StructWithNullableBoundedString> : public std::true_type {};
+
+template <>
+struct IsMemcpyCompatible<::test::nullable::StructWithNullableBoundedString> : public internal::BoolConstant<
+                                                                                   !HasPadding<::test::nullable::StructWithNullableBoundedString>::value && IsMemcpyCompatible<::fidl::StringPtr>::value> {};
+
+inline zx_status_t Clone(const ::test::nullable::StructWithNullableBoundedString& value,
+                         ::test::nullable::StructWithNullableBoundedString* result) {
+  return ::test::nullable::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::nullable::StructWithNullableBoundedString> {
+  bool operator()(const ::test::nullable::StructWithNullableBoundedString& _lhs, const ::test::nullable::StructWithNullableBoundedString& _rhs) const {
+    if (!::fidl::Equals(_lhs.bounded, _rhs.bounded)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.max_bounded, _rhs.max_bounded)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct CodingTraits<::test::nullable::StructWithNullableBoundedVector>
+    : public EncodableCodingTraits<::test::nullable::StructWithNullableBoundedVector, 32> {};
+
+template <>
+struct HasPadding<::test::nullable::StructWithNullableBoundedVector> : public std::true_type {};
+
+template <>
+struct IsMemcpyCompatible<::test::nullable::StructWithNullableBoundedVector> : public internal::BoolConstant<
+                                                                                   !HasPadding<::test::nullable::StructWithNullableBoundedVector>::value && IsMemcpyCompatible<::fidl::VectorPtr<int32_t>>::value> {};
+
+inline zx_status_t Clone(const ::test::nullable::StructWithNullableBoundedVector& value,
+                         ::test::nullable::StructWithNullableBoundedVector* result) {
+  return ::test::nullable::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::nullable::StructWithNullableBoundedVector> {
+  bool operator()(const ::test::nullable::StructWithNullableBoundedVector& _lhs, const ::test::nullable::StructWithNullableBoundedVector& _rhs) const {
+    if (!::fidl::Equals(_lhs.bounded, _rhs.bounded)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.max_bounded, _rhs.max_bounded)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct CodingTraits<::test::nullable::RecursiveNode>
+    : public EncodableCodingTraits<::test::nullable::RecursiveNode, 16> {};
+
+template <>
+struct HasPadding<::test::nullable::RecursiveNode> : public std::true_type {};
+
+template <>
+struct IsMemcpyCompatible<::test::nullable::RecursiveNode> : public internal::BoolConstant<
+                                                                 !HasPadding<::test::nullable::RecursiveNode>::value && IsMemcpyCompatible<int32_t>::value && IsMemcpyCompatible<::std::unique_ptr<::test::nullable::RecursiveNode>>::value> {};
+
+inline zx_status_t Clone(const ::test::nullable::RecursiveNode& value,
+                         ::test::nullable::RecursiveNode* result) {
+  return ::test::nullable::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::nullable::RecursiveNode> {
+  bool operator()(const ::test::nullable::RecursiveNode& _lhs, const ::test::nullable::RecursiveNode& _rhs) const {
+    if (!::fidl::Equals(_lhs.value, _rhs.value)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.next, _rhs.next)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct IsFidlUnion<::test::nullable::RecursiveUnion> : public std::true_type {};
+
+template <>
+struct CodingTraits<::test::nullable::RecursiveUnion>
+    : public EncodableCodingTraits<::test::nullable::RecursiveUnion, 16> {};
+
+template <>
+struct CodingTraits<std::unique_ptr<::test::nullable::RecursiveUnion>> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(Encoder* encoder, std::unique_ptr<::test::nullable::RecursiveUnion>* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt) {
+    auto&& p_union = *value;
+    if (p_union) {
+      p_union->Encode(encoder, offset);
+    }
+  }
+
+  static void Decode(Decoder* _decoder, std::unique_ptr<::test::nullable::RecursiveUnion>* value, size_t offset) {
+    fidl_union_t* encoded = _decoder->GetPtr<fidl_union_t>(offset);
+    if (encoded->tag == 0) {
+      value->reset(nullptr);
+      return;
+    }
+
+    value->reset(new ::test::nullable::RecursiveUnion);
+
+    ::test::nullable::RecursiveUnion::Decode(_decoder, value->get(), offset);
+  }
+};
+
+inline zx_status_t Clone(const ::test::nullable::RecursiveUnion& value,
+                         ::test::nullable::RecursiveUnion* result) {
+  return ::test::nullable::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::nullable::RecursiveUnion> {
+  bool operator()(const ::test::nullable::RecursiveUnion& _lhs, const ::test::nullable::RecursiveUnion& _rhs) const {
+    if (_lhs.Ordinal() != _rhs.Ordinal()) {
+      return false;
+    }
+
+    switch (_lhs.Ordinal()) {
+      case static_cast<fidl_union_tag_t>(::test::nullable::RecursiveUnion::Tag::Invalid):
+        return true;
+      case ::test::nullable::RecursiveUnion::Tag::kValue:
+        return ::fidl::Equals(_lhs.value_, _rhs.value_);
+      case ::test::nullable::RecursiveUnion::Tag::kChildren:
+        return ::fidl::Equals(_lhs.children_, _rhs.children_);
+      default:
+        return ::fidl::Equals(_lhs.unknown_data_, _rhs.unknown_data_);
+    }
   }
 };
 

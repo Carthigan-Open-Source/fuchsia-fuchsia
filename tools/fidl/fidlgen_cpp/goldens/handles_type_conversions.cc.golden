@@ -44,6 +44,8 @@ namespace internal {
       .vmar_handle = WireNaturalConversionTraits<::zx::vmar, ::zx::vmar>::ToNatural(std::move(src.vmar_handle)),
       .vmo_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToNatural(std::move(src.vmo_handle)),
       .rights_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToNatural(std::move(src.rights_handle)),
+      .rights_basic_handle = WireNaturalConversionTraits<::zx::socket, ::zx::socket>::ToNatural(std::move(src.rights_basic_handle)),
+      .optional_rights_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToNatural(std::move(src.optional_rights_handle)),
       .aliased_plain_handle_field = WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToNatural(std::move(src.aliased_plain_handle_field)),
       .aliased_subtype_handle_field = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToNatural(std::move(src.aliased_subtype_handle_field)),
       .aliased_rights_handle_field = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToNatural(std::move(src.aliased_rights_handle_field)),
@@ -83,11 +85,22 @@ namespace internal {
       .vmar_handle = WireNaturalConversionTraits<::zx::vmar, ::zx::vmar>::ToWire(arena, std::move(src.vmar_handle())),
       .vmo_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToWire(arena, std::move(src.vmo_handle())),
       .rights_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToWire(arena, std::move(src.rights_handle())),
+      .rights_basic_handle = WireNaturalConversionTraits<::zx::socket, ::zx::socket>::ToWire(arena, std::move(src.rights_basic_handle())),
+      .optional_rights_handle = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToWire(arena, std::move(src.optional_rights_handle())),
       .aliased_plain_handle_field = WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToWire(arena, std::move(src.aliased_plain_handle_field())),
       .aliased_subtype_handle_field = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToWire(arena, std::move(src.aliased_subtype_handle_field())),
       .aliased_rights_handle_field = WireNaturalConversionTraits<::zx::vmo, ::zx::vmo>::ToWire(arena, std::move(src.aliased_rights_handle_field())),
       .some_protocol = WireNaturalConversionTraits<::fidl::ClientEnd<::test_handles::SomeProtocol>, ::fidl::ClientEnd<::test_handles::SomeProtocol>>::ToWire(arena, std::move(src.some_protocol())),
       .request_some_protocol = WireNaturalConversionTraits<::fidl::ServerEnd<::test_handles::SomeProtocol>, ::fidl::ServerEnd<::test_handles::SomeProtocol>>::ToWire(arena, std::move(src.request_some_protocol())),
+  };
+}
+
+::test_handles::CounterHandle WireNaturalConversionTraits<::test_handles::wire::CounterHandle, ::test_handles::CounterHandle>::ToNatural(::test_handles::wire::CounterHandle src) {
+  return ::test_handles::CounterHandle(WireNaturalConversionTraits<::zx::counter, ::zx::counter>::ToNatural(std::move(src.counter_handle)));
+}
+::test_handles::wire::CounterHandle WireNaturalConversionTraits<::test_handles::wire::CounterHandle, ::test_handles::CounterHandle>::ToWire(fidl::AnyArena& arena, ::test_handles::CounterHandle src) {
+  return ::test_handles::wire::CounterHandle{
+      .counter_handle = WireNaturalConversionTraits<::zx::counter, ::zx::counter>::ToWire(arena, std::move(src.counter_handle())),
   };
 }
 

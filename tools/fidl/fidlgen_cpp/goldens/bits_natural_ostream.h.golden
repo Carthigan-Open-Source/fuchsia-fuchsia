@@ -28,6 +28,18 @@ template <>
 struct fidl::ostream::Formatter<::test_bits::EmptyBits> {
   static std::ostream& Format(std::ostream& os, const ::test_bits::EmptyBits& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_bits::StrictUint8Bits> {
+  static std::ostream& Format(std::ostream& os, const ::test_bits::StrictUint8Bits& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_bits::FlexibleUint8Bits> {
+  static std::ostream& Format(std::ostream& os, const ::test_bits::FlexibleUint8Bits& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_bits::StrictUint16Bits> {
+  static std::ostream& Format(std::ostream& os, const ::test_bits::StrictUint16Bits& value);
+};
 
 namespace test_bits {
 
@@ -38,6 +50,12 @@ std::ostream& operator<<(std::ostream& os, const ::test_bits::StrictBits& value)
 std::ostream& operator<<(std::ostream& os, const ::test_bits::FlexibleBits& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_bits::EmptyBits& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::StrictUint8Bits& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::FlexibleUint8Bits& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_bits::StrictUint16Bits& value);
 
 }  // namespace test_bits
 

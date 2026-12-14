@@ -30,6 +30,17 @@ static_assert(sizeof(::fidl::WireResponse<::test_anonymous::SomeProtocol::SomeMe
 static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>) == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>>::kPrimarySize);
 static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>, header) == 0);
 static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>, body) == sizeof(fidl_message_header_t));
+
+[[maybe_unused]]
+constexpr uint64_t kSomeProtocol_DeeplyNested_Ordinal = 1141005668117224769lu;
+
+[[maybe_unused]]
+constexpr ::fidl::MessageDynamicFlags kSomeProtocol_DeeplyNested_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+static_assert(sizeof(::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>) == ::fidl::TypeTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>>::kPrimarySize);
+static_assert(offsetof(::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, header) == 0);
+static_assert(offsetof(::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, body) == sizeof(fidl_message_header_t));
+
+static_assert(sizeof(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest) == ::fidl::TypeTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>::kPrimarySize);
 }  // namespace test_anonymous
 
 ::fidl::WireResult<::test_anonymous::SomeProtocol::SomeMethod>::WireResult(
@@ -96,6 +107,54 @@ static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_anonymous:
 
 ::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::SomeMethod>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::SomeMethod>(result) {}
 
+::fidl::WireResult<::test_anonymous::SomeProtocol::DeeplyNested>::WireResult(
+    ::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol> client,
+    ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* request) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+  outgoing.Write(client.handle());
+  SetStatus(outgoing);
+}
+
+::fidl::WireResult<::test_anonymous::SomeProtocol::DeeplyNested>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::DeeplyNested>(result) {}
+
+::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::DeeplyNested>::WireUnownedResult(::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* request) {
+  constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_anonymous::SomeProtocol::DeeplyNested>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+  if (!allocation.is_ok()) {
+    SetStatus(allocation.error_value());
+    return;
+  }
+  uint8_t* buffer = allocation->data;
+  uint32_t request_byte_capacity = buffer_size;
+  uint8_t* request_bytes = buffer;
+
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>> request_message(
+      request_bytes, request_byte_capacity, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+  outgoing.Write(client_end.handle());
+  SetStatus(outgoing);
+}
+::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::DeeplyNested>::WireUnownedResult(
+    ::fit::result<::fidl::Error>&& decoded,
+    ::fidl::internal::MessageStorageViewBase* storage_view) : ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::DeeplyNested>(::fidl::internal::StatusFromResult(decoded)) {}
+
+::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::DeeplyNested>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_anonymous::SomeProtocol::DeeplyNested>(result) {}
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayClientImpl<::test_anonymous::SomeProtocol>::DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  __UNINITIALIZED
+  ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested> _request_object{SomeProtocolDeeplyNestedRequest};
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::ChannelTransport> _request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, &_request_object);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
+
 // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod
 
 ::fidl::internal::WireThenable<::test_anonymous::SomeProtocol::SomeMethod> fidl::internal::WireWeakAsyncClientImpl<::test_anonymous::SomeProtocol>::SomeMethod(::test_anonymous::wire::UnionMember union_member, ::test_anonymous::wire::TableMember table_member) {
@@ -105,6 +164,24 @@ static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_anonymous:
 }
 
 // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayBufferClientImpl<::test_anonymous::SomeProtocol>::DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_anonymous::SomeProtocol::DeeplyNested>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    return ::fidl::OneWayStatus{_allocation.error_value()};
+  }
+
+  ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested> _request{SomeProtocolDeeplyNestedRequest};
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>> _request_message(
+      _allocation->data, _buffer_size, &_request);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 
 // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod
 
@@ -157,10 +234,26 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
           return ::fidl::Status::Ok();
         },
     },
+    {
+        ::test_anonymous::kSomeProtocol_DeeplyNested_Ordinal,
+        [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+           internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+          ::fit::result decoded = ::fidl::StandaloneInplaceDecode<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest>(
+              std::move(msg), metadata);
+          if (unlikely(!decoded.is_ok())) {
+            return decoded.error_value();
+          }
+          ::fidl::internal::WireCompleter<::test_anonymous::SomeProtocol::DeeplyNested>::Sync completer(txn);
+          reinterpret_cast<::fidl::WireServer<::test_anonymous::SomeProtocol>*>(interface)->DeeplyNested(
+              decoded.value().pointer(),
+              completer);
+          return ::fidl::Status::Ok();
+        },
+    },
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_anonymous::SomeProtocol>::entries_end_ =
-    &entries_[1];
+    &entries_[2];
 
 ::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_anonymous::SomeProtocol>::TryDispatch(
     ::fidl::WireServer<::test_anonymous::SomeProtocol>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -331,6 +424,33 @@ void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<
 template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>, ::fidl::internal::WireCodingConstraintEmpty, true>;
 template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_anonymous::SomeProtocol::SomeMethod>, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>::TransactionalRequest() {
+  ::fidl::InitTxnHeader(&header, 0, ::test_anonymous::kSomeProtocol_DeeplyNested_Ordinal, ::test_anonymous::kSomeProtocol_DeeplyNested_DynamicFlags);
+}
+
+::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>::TransactionalRequest(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest)
+    : body(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest{SomeProtocolDeeplyNestedRequest}) {
+  ::fidl::InitTxnHeader(&this->header, 0, ::test_anonymous::kSomeProtocol_DeeplyNested_Ordinal, ::test_anonymous::kSomeProtocol_DeeplyNested_DynamicFlags);
+}
+
+template <bool IsRecursive>
+void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+                                                                                                                                                                                                ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<fidl_message_header_t>() = value->header;
+  WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+}
+
+template <bool IsRecursive>
+void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  WireCodingTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+}
+
+template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
 // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod
 
 ::fidl::WireResult<::test_anonymous::SomeProtocol::SomeMethod>
@@ -352,6 +472,28 @@ fidl::internal::WireSyncBufferClientImpl<::test_anonymous::SomeProtocol>::SomeMe
 }
 
 // api-coverage-fidl-name:test.anonymous/SomeProtocol.SomeMethod:end
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+::fidl::OneWayStatus
+fidl::internal::WireSyncClientImpl<::test_anonymous::SomeProtocol>::DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested> _request{SomeProtocolDeeplyNestedRequest};
+  return ::fidl::WireResult<::test_anonymous::SomeProtocol::DeeplyNested>(
+      ::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+}
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested
+
+::fidl::OneWayStatus
+fidl::internal::WireSyncBufferClientImpl<::test_anonymous::SomeProtocol>::DeeplyNested(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest SomeProtocolDeeplyNestedRequest) {
+  ::fidl::internal::TransactionalRequest<::test_anonymous::SomeProtocol::DeeplyNested> _request{SomeProtocolDeeplyNestedRequest};
+  return ::fidl::WireUnownedResult<::test_anonymous::SomeProtocol::DeeplyNested>(
+      ::fidl::UnownedClientEnd<::test_anonymous::SomeProtocol>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+}
+
+// api-coverage-fidl-name:test.anonymous/SomeProtocol.DeeplyNested:end
 
 #pragma clang diagnostic pop
 

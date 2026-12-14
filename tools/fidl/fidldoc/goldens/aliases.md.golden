@@ -9,7 +9,7 @@
 ## **STRUCTS**
 
 ### ExampleOfUseOfAliases [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#ExampleOfUseOfAliases data-text="ExampleOfUseOfAliases"}
-*Defined in [test.aliases/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=26)*
+*Defined in [test.aliases/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=27)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -77,6 +77,30 @@
             <td></td>
             <td>No default</td>
         </tr>
+        <tr id="ExampleOfUseOfAliases.field_of_nullable_string">
+            <td><code>field_of_nullable_string</code></td>
+            <td>
+                <code><a class='link' href='#my_string'>my_string</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="ExampleOfUseOfAliases.field_of_nullable_vec">
+            <td><code>field_of_nullable_vec</code></td>
+            <td>
+                <code><a class='link' href='#vec_of_strings'>vec_of_strings</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="ExampleOfUseOfAliases.field_of_nullable_bounded_vec">
+            <td><code>field_of_nullable_bounded_vec</code></td>
+            <td>
+                <code><a class='link' href='#vec_of_strings'>vec_of_strings</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
 </table>
 
 
@@ -111,21 +135,27 @@ Type: <code>uint32</code>
 <table>
     <tr><th>Name</th><th>Value</th><th>Description</th></tr>
         <tr id="ReferenceMe">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=24">ReferenceMe</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=25">ReferenceMe</a></td>
             <td>
                 <code>test.someotherlibrary/ReferenceMe</code></td>
             <td></td>
         </tr>
         <tr id="alias_of_channel">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=23">alias_of_channel</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=24">alias_of_channel</a></td>
             <td>
                 <code>test.aliases/handle</code></td>
             <td></td>
         </tr>
         <tr id="channel">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=22">channel</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=23">channel</a></td>
             <td>
                 <code>test.aliases/handle</code></td>
+            <td></td>
+        </tr>
+        <tr id="my_string">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=20">my_string</a></td>
+            <td>
+                <code>string</code></td>
             <td></td>
         </tr>
         <tr id="u32">
@@ -135,13 +165,13 @@ Type: <code>uint32</code>
             <td></td>
         </tr>
         <tr id="vec_of_strings">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=20">vec_of_strings</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=21">vec_of_strings</a></td>
             <td>
                 <code>vector</code></td>
             <td></td>
         </tr>
         <tr id="vec_of_strings_at_most_5">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=21">vec_of_strings_at_most_5</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/aliases/example.test.fidl;l=22">vec_of_strings_at_most_5</a></td>
             <td>
                 <code>vector</code>[<code>5</code>]</td>
             <td></td>

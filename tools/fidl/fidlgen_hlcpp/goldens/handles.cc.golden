@@ -174,27 +174,37 @@ void Handles::Encode(::fidl::Encoder* _encoder, size_t _offset,
                                                                 .rights = 0x5,
                                                             });
 
-    ::fidl::Encode(_encoder, &aliased_plain_handle_field, _offset + 120, ::fidl::HandleInformation{
+    ::fidl::Encode(_encoder, &rights_basic_handle, _offset + 120, ::fidl::HandleInformation{
+                                                                      .object_type = ZX_OBJ_TYPE_SOCKET,
+                                                                      .rights = 0xc00f,
+                                                                  });
+
+    ::fidl::Encode(_encoder, &optional_rights_handle, _offset + 124, ::fidl::HandleInformation{
+                                                                         .object_type = ZX_OBJ_TYPE_VMO,
+                                                                         .rights = 0x20,
+                                                                     });
+
+    ::fidl::Encode(_encoder, &aliased_plain_handle_field, _offset + 128, ::fidl::HandleInformation{
                                                                              .object_type = ZX_OBJ_TYPE_NONE,
                                                                              .rights = 0x80000000,
                                                                          });
 
-    ::fidl::Encode(_encoder, &aliased_subtype_handle_field, _offset + 124, ::fidl::HandleInformation{
+    ::fidl::Encode(_encoder, &aliased_subtype_handle_field, _offset + 132, ::fidl::HandleInformation{
                                                                                .object_type = ZX_OBJ_TYPE_VMO,
                                                                                .rights = 0x80000000,
                                                                            });
 
-    ::fidl::Encode(_encoder, &aliased_rights_handle_field, _offset + 128, ::fidl::HandleInformation{
+    ::fidl::Encode(_encoder, &aliased_rights_handle_field, _offset + 136, ::fidl::HandleInformation{
                                                                               .object_type = ZX_OBJ_TYPE_VMO,
                                                                               .rights = 0x1,
                                                                           });
 
-    ::fidl::Encode(_encoder, &some_protocol, _offset + 132, ::fidl::HandleInformation{
+    ::fidl::Encode(_encoder, &some_protocol, _offset + 140, ::fidl::HandleInformation{
                                                                 .object_type = ZX_OBJ_TYPE_CHANNEL,
                                                                 .rights = ZX_DEFAULT_CHANNEL_RIGHTS,
                                                             });
 
-    ::fidl::Encode(_encoder, &request_some_protocol, _offset + 136, ::fidl::HandleInformation{
+    ::fidl::Encode(_encoder, &request_some_protocol, _offset + 144, ::fidl::HandleInformation{
                                                                         .object_type = ZX_OBJ_TYPE_CHANNEL,
                                                                         .rights = ZX_DEFAULT_CHANNEL_RIGHTS,
                                                                     });
@@ -235,11 +245,13 @@ void Handles::Decode(::fidl::Decoder* _decoder, Handles* _value, size_t _offset)
     ::fidl::Decode(_decoder, &_value->vmar_handle, _offset + 108);
     ::fidl::Decode(_decoder, &_value->vmo_handle, _offset + 112);
     ::fidl::Decode(_decoder, &_value->rights_handle, _offset + 116);
-    ::fidl::Decode(_decoder, &_value->aliased_plain_handle_field, _offset + 120);
-    ::fidl::Decode(_decoder, &_value->aliased_subtype_handle_field, _offset + 124);
-    ::fidl::Decode(_decoder, &_value->aliased_rights_handle_field, _offset + 128);
-    ::fidl::Decode(_decoder, &_value->some_protocol, _offset + 132);
-    ::fidl::Decode(_decoder, &_value->request_some_protocol, _offset + 136);
+    ::fidl::Decode(_decoder, &_value->rights_basic_handle, _offset + 120);
+    ::fidl::Decode(_decoder, &_value->optional_rights_handle, _offset + 124);
+    ::fidl::Decode(_decoder, &_value->aliased_plain_handle_field, _offset + 128);
+    ::fidl::Decode(_decoder, &_value->aliased_subtype_handle_field, _offset + 132);
+    ::fidl::Decode(_decoder, &_value->aliased_rights_handle_field, _offset + 136);
+    ::fidl::Decode(_decoder, &_value->some_protocol, _offset + 140);
+    ::fidl::Decode(_decoder, &_value->request_some_protocol, _offset + 144);
   }
 }
 
@@ -334,6 +346,12 @@ zx_status_t Handles::Clone(Handles* _result) const {
   _status = ::fidl::Clone(rights_handle, &_result->rights_handle);
   if (_status != ZX_OK)
     return _status;
+  _status = ::fidl::Clone(rights_basic_handle, &_result->rights_basic_handle);
+  if (_status != ZX_OK)
+    return _status;
+  _status = ::fidl::Clone(optional_rights_handle, &_result->optional_rights_handle);
+  if (_status != ZX_OK)
+    return _status;
   _status = ::fidl::Clone(aliased_plain_handle_field, &_result->aliased_plain_handle_field);
   if (_status != ZX_OK)
     return _status;
@@ -347,6 +365,38 @@ zx_status_t Handles::Clone(Handles* _result) const {
   if (_status != ZX_OK)
     return _status;
   _status = ::fidl::Clone(request_some_protocol, &_result->request_some_protocol);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_handles_CounterHandleTable;
+const fidl_type_t* CounterHandle::FidlType = &test_handles_CounterHandleTable;
+
+::std::unique_ptr<CounterHandle> CounterHandle::New() { return ::std::make_unique<CounterHandle>(); }
+
+void CounterHandle::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                           std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<CounterHandle>::value) {
+    memcpy(_encoder->template GetPtr<CounterHandle>(_offset), this, sizeof(CounterHandle));
+  } else {
+    ::fidl::Encode(_encoder, &counter_handle, _offset + 0, ::fidl::HandleInformation{
+                                                               .object_type = ZX_OBJ_TYPE_COUNTER,
+                                                               .rights = 0x80000000,
+                                                           });
+  }
+}
+
+void CounterHandle::Decode(::fidl::Decoder* _decoder, CounterHandle* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<CounterHandle>::value) {
+    memcpy(_value, _decoder->template GetPtr<CounterHandle>(_offset), sizeof(CounterHandle));
+  } else {
+    ::fidl::Decode(_decoder, &_value->counter_handle, _offset + 0);
+  }
+}
+
+zx_status_t CounterHandle::Clone(CounterHandle* _result) const {
+  zx_status_t _status = ::fidl::Clone(counter_handle, &_result->counter_handle);
   if (_status != ZX_OK)
     return _status;
   return ZX_OK;

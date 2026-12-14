@@ -884,6 +884,734 @@ pub mod natural {
         }
     }
 
+    #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct LeafTable {
+        pub val: ::core::option::Option<u32>,
+    }
+
+    impl LeafTable {
+        fn __max_ordinal(&self) -> usize {
+            if self.val.is_some() {
+                return 1;
+            }
+
+            0
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::LeafTable<'static>, ___E> for LeafTable
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+    {
+        #[inline]
+        fn encode(
+            mut self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::LeafTable<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::LeafTable { table } = out);
+
+            let max_ord = self.__max_ordinal();
+
+            let mut out = ::core::mem::MaybeUninit::<::fidl_next::wire::Envelope>::uninit();
+            ::fidl_next::Wire::zero_padding(&mut out);
+
+            let mut preallocated = ::fidl_next::EncoderExt::preallocate::<
+                ::fidl_next::wire::Envelope,
+            >(encoder, max_ord);
+
+            for i in 1..=max_ord {
+                match i {
+                    1 => {
+                        if let Some(value) = self.val.take() {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                ::fidl_next::wire::Uint32,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
+                    _ => ::fidl_next::wire::Envelope::encode_zero(&mut out),
+                }
+                unsafe {
+                    preallocated.write_next(out.assume_init_ref());
+                }
+            }
+
+            ::fidl_next::wire::Table::encode_len(table, max_ord);
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::LeafTable<'static>, ___E> for &'a LeafTable
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::LeafTable<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::LeafTable { table } = out);
+
+            let max_ord = self.__max_ordinal();
+
+            let mut out = ::core::mem::MaybeUninit::<::fidl_next::wire::Envelope>::uninit();
+            ::fidl_next::Wire::zero_padding(&mut out);
+
+            let mut preallocated = ::fidl_next::EncoderExt::preallocate::<
+                ::fidl_next::wire::Envelope,
+            >(encoder, max_ord);
+
+            for i in 1..=max_ord {
+                match i {
+                    1 => {
+                        if let Some(value) = &self.val {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                ::fidl_next::wire::Uint32,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
+                    _ => ::fidl_next::wire::Envelope::encode_zero(&mut out),
+                }
+                unsafe {
+                    preallocated.write_next(out.assume_init_ref());
+                }
+            }
+
+            ::fidl_next::wire::Table::encode_len(table, max_ord);
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::LeafTable<'de>> for LeafTable {
+        #[inline]
+        fn from_wire(wire_: crate::wire::LeafTable<'de>) -> Self {
+            let wire_ = ::core::mem::ManuallyDrop::new(wire_);
+
+            let val = wire_.table.get(1);
+
+            Self {
+                val: val.map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.read_unchecked::<::fidl_next::wire::Uint32>()
+                    })
+                }),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::LeafTable<'de>> for LeafTable {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::LeafTable<'de>) -> Self {
+            Self {
+                val: wire.table.get(1).map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.deref_unchecked::<::fidl_next::wire::Uint32>()
+                    })
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum InnerChoice {
+        Leaf(crate::natural::LeafTable),
+
+        UnknownOrdinal_(u64),
+    }
+
+    impl InnerChoice {
+        pub fn is_unknown(&self) -> bool {
+            #[allow(unreachable_patterns)]
+            match self {
+                Self::UnknownOrdinal_(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::InnerChoice<'static>, ___E> for InnerChoice
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::InnerChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::InnerChoice { raw, _phantom: _ } = out);
+
+            match self {
+                Self::Leaf(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    crate::wire::LeafTable<'static>,
+                >(value, 1, encoder, raw, ())?,
+
+                Self::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::InnerChoice<'static>, ___E>
+        for &'a InnerChoice
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::InnerChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::InnerChoice { raw, _phantom: _ } = out);
+
+            match self {
+                InnerChoice::Leaf(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    crate::wire::LeafTable<'static>,
+                >(value, 1, encoder, raw, ())?,
+
+                InnerChoice::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(*ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::EncodeOption<crate::wire_optional::InnerChoice<'static>, ___E>
+        for InnerChoice
+    where
+        ___E: ?Sized,
+        InnerChoice: ::fidl_next::Encode<crate::wire::InnerChoice<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::InnerChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::InnerChoice { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<crate::wire_optional::InnerChoice<'static>, ___E>
+        for &'a InnerChoice
+    where
+        ___E: ?Sized,
+        &'a InnerChoice: ::fidl_next::Encode<crate::wire::InnerChoice<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::InnerChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::InnerChoice { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::InnerChoice<'de>> for InnerChoice {
+        #[inline]
+        fn from_wire(wire: crate::wire::InnerChoice<'de>) -> Self {
+            let wire = ::core::mem::ManuallyDrop::new(wire);
+            match wire.raw.ordinal() {
+                1 => Self::Leaf(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<crate::wire::LeafTable<'de>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::InnerChoice<'de>> for InnerChoice {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::InnerChoice<'de>) -> Self {
+            match wire.raw.ordinal() {
+                1 => Self::Leaf(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<crate::wire::LeafTable<'de>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::InnerChoice<'de>> for InnerChoice {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::InnerChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.into_option() {
+                Some(::fidl_next::FromWire::from_wire(inner))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::InnerChoice<'de>> for Box<InnerChoice> {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::InnerChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            <
+            InnerChoice as ::fidl_next::FromWireOption<crate::wire_optional::InnerChoice<'de>>
+        >::from_wire_option(wire).map(Box::new)
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWireOption<&'a crate::wire_optional::InnerChoice<'de>>
+        for Box<InnerChoice>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: &'a crate::wire_optional::InnerChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.as_ref() {
+                Some(Box::new(::fidl_next::FromWire::from_wire(inner)))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum OptUnion {
+        A(u32),
+
+        B(::std::string::String),
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::OptUnion<'static>, ___E> for OptUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::OptUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::OptUnion { raw, _phantom: _ } = out);
+
+            match self {
+                Self::A(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::Uint32,
+                >(value, 1, encoder, raw, ())?,
+
+                Self::B(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::String<'static>,
+                >(value, 2, encoder, raw, 4294967295)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::OptUnion<'static>, ___E> for &'a OptUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::OptUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::OptUnion { raw, _phantom: _ } = out);
+
+            match self {
+                OptUnion::A(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::Uint32,
+                >(value, 1, encoder, raw, ())?,
+
+                OptUnion::B(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::String<'static>,
+                >(value, 2, encoder, raw, 4294967295)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::EncodeOption<crate::wire_optional::OptUnion<'static>, ___E>
+        for OptUnion
+    where
+        ___E: ?Sized,
+        OptUnion: ::fidl_next::Encode<crate::wire::OptUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::OptUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::OptUnion { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::EncodeOption<crate::wire_optional::OptUnion<'static>, ___E>
+        for &'a OptUnion
+    where
+        ___E: ?Sized,
+        &'a OptUnion: ::fidl_next::Encode<crate::wire::OptUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::OptUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::OptUnion { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::OptUnion<'de>> for OptUnion {
+        #[inline]
+        fn from_wire(wire: crate::wire::OptUnion<'de>) -> Self {
+            let wire = ::core::mem::ManuallyDrop::new(wire);
+            match wire.raw.ordinal() {
+                1 => Self::A(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
+                })),
+
+                2 => Self::B(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
+                })),
+
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::OptUnion<'de>> for OptUnion {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::OptUnion<'de>) -> Self {
+            match wire.raw.ordinal() {
+                1 => Self::A(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>()
+                })),
+
+                2 => Self::B(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<::fidl_next::wire::String<'de>>()
+                })),
+
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::OptUnion<'de>> for OptUnion {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::OptUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.into_option() {
+                Some(::fidl_next::FromWire::from_wire(inner))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::OptUnion<'de>> for Box<OptUnion> {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::OptUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            <
+            OptUnion as ::fidl_next::FromWireOption<crate::wire_optional::OptUnion<'de>>
+        >::from_wire_option(wire).map(Box::new)
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWireOption<&'a crate::wire_optional::OptUnion<'de>>
+        for Box<OptUnion>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: &'a crate::wire_optional::OptUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.as_ref() {
+                Some(Box::new(::fidl_next::FromWire::from_wire(inner)))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum OuterChoice {
+        Inner(crate::natural::InnerChoice),
+
+        UnknownOrdinal_(u64),
+    }
+
+    impl OuterChoice {
+        pub fn is_unknown(&self) -> bool {
+            #[allow(unreachable_patterns)]
+            match self {
+                Self::UnknownOrdinal_(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::OuterChoice<'static>, ___E> for OuterChoice
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::OuterChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::OuterChoice { raw, _phantom: _ } = out);
+
+            match self {
+                Self::Inner(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    crate::wire::InnerChoice<'static>,
+                >(value, 1, encoder, raw, ())?,
+
+                Self::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::OuterChoice<'static>, ___E>
+        for &'a OuterChoice
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::OuterChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::OuterChoice { raw, _phantom: _ } = out);
+
+            match self {
+                OuterChoice::Inner(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    crate::wire::InnerChoice<'static>,
+                >(value, 1, encoder, raw, ())?,
+
+                OuterChoice::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(*ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::EncodeOption<crate::wire_optional::OuterChoice<'static>, ___E>
+        for OuterChoice
+    where
+        ___E: ?Sized,
+        OuterChoice: ::fidl_next::Encode<crate::wire::OuterChoice<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::OuterChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::OuterChoice { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<crate::wire_optional::OuterChoice<'static>, ___E>
+        for &'a OuterChoice
+    where
+        ___E: ?Sized,
+        &'a OuterChoice: ::fidl_next::Encode<crate::wire::OuterChoice<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::OuterChoice<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::OuterChoice { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::OuterChoice<'de>> for OuterChoice {
+        #[inline]
+        fn from_wire(wire: crate::wire::OuterChoice<'de>) -> Self {
+            let wire = ::core::mem::ManuallyDrop::new(wire);
+            match wire.raw.ordinal() {
+                1 => Self::Inner(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<crate::wire::InnerChoice<'de>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::OuterChoice<'de>> for OuterChoice {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::OuterChoice<'de>) -> Self {
+            match wire.raw.ordinal() {
+                1 => Self::Inner(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<crate::wire::InnerChoice<'de>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::OuterChoice<'de>> for OuterChoice {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::OuterChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.into_option() {
+                Some(::fidl_next::FromWire::from_wire(inner))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::OuterChoice<'de>> for Box<OuterChoice> {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::OuterChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            <
+            OuterChoice as ::fidl_next::FromWireOption<crate::wire_optional::OuterChoice<'de>>
+        >::from_wire_option(wire).map(Box::new)
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWireOption<&'a crate::wire_optional::OuterChoice<'de>>
+        for Box<OuterChoice>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: &'a crate::wire_optional::OuterChoice<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.as_ref() {
+                Some(Box::new(::fidl_next::FromWire::from_wire(inner)))
+            } else {
+                None
+            }
+        }
+    }
+
     #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum UnionMember {
         UnionData(u8),
@@ -1798,6 +2526,313 @@ pub mod natural {
             Self::from(*wire)
         }
     }
+
+    #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SomeProtocolDeeplyNestedRequest {
+        pub outer: ::core::option::Option<crate::natural::OuterChoice>,
+    }
+
+    impl SomeProtocolDeeplyNestedRequest {
+        fn __max_ordinal(&self) -> usize {
+            if self.outer.is_some() {
+                return 1;
+            }
+
+            0
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<crate::wire::SomeProtocolDeeplyNestedRequest<'static>, ___E>
+        for SomeProtocolDeeplyNestedRequest
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+    {
+        #[inline]
+        fn encode(
+            mut self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::SomeProtocolDeeplyNestedRequest<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::SomeProtocolDeeplyNestedRequest { table } = out);
+
+            let max_ord = self.__max_ordinal();
+
+            let mut out = ::core::mem::MaybeUninit::<::fidl_next::wire::Envelope>::uninit();
+            ::fidl_next::Wire::zero_padding(&mut out);
+
+            let mut preallocated = ::fidl_next::EncoderExt::preallocate::<
+                ::fidl_next::wire::Envelope,
+            >(encoder, max_ord);
+
+            for i in 1..=max_ord {
+                match i {
+                    1 => {
+                        if let Some(value) = self.outer.take() {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                crate::wire::OuterChoice<'static>,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
+                    _ => ::fidl_next::wire::Envelope::encode_zero(&mut out),
+                }
+                unsafe {
+                    preallocated.write_next(out.assume_init_ref());
+                }
+            }
+
+            ::fidl_next::wire::Table::encode_len(table, max_ord);
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::Encode<crate::wire::SomeProtocolDeeplyNestedRequest<'static>, ___E>
+        for &'a SomeProtocolDeeplyNestedRequest
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::SomeProtocolDeeplyNestedRequest<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::SomeProtocolDeeplyNestedRequest { table } = out);
+
+            let max_ord = self.__max_ordinal();
+
+            let mut out = ::core::mem::MaybeUninit::<::fidl_next::wire::Envelope>::uninit();
+            ::fidl_next::Wire::zero_padding(&mut out);
+
+            let mut preallocated = ::fidl_next::EncoderExt::preallocate::<
+                ::fidl_next::wire::Envelope,
+            >(encoder, max_ord);
+
+            for i in 1..=max_ord {
+                match i {
+                    1 => {
+                        if let Some(value) = &self.outer {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                crate::wire::OuterChoice<'static>,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
+                    _ => ::fidl_next::wire::Envelope::encode_zero(&mut out),
+                }
+                unsafe {
+                    preallocated.write_next(out.assume_init_ref());
+                }
+            }
+
+            ::fidl_next::wire::Table::encode_len(table, max_ord);
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::SomeProtocolDeeplyNestedRequest<'de>>
+        for SomeProtocolDeeplyNestedRequest
+    {
+        #[inline]
+        fn from_wire(wire_: crate::wire::SomeProtocolDeeplyNestedRequest<'de>) -> Self {
+            let wire_ = ::core::mem::ManuallyDrop::new(wire_);
+
+            let outer = wire_.table.get(1);
+
+            Self {
+                outer: outer.map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.read_unchecked::<crate::wire::OuterChoice<'de>>()
+                    })
+                }),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::SomeProtocolDeeplyNestedRequest<'de>>
+        for SomeProtocolDeeplyNestedRequest
+    {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::SomeProtocolDeeplyNestedRequest<'de>) -> Self {
+            Self {
+                outer: wire.table.get(1).map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.deref_unchecked::<crate::wire::OuterChoice<'de>>()
+                    })
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StructWithOptionalInlineUnion {
+        pub opt_union: ::core::option::Option<::std::boxed::Box<crate::natural::OptUnion>>,
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>
+        for StructWithOptionalInlineUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithOptionalInlineUnion<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithOptionalInlineUnion {
+                    opt_union,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.opt_union, encoder_, opt_union, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(opt_union.as_mut_ptr()) };
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>
+        for &'a StructWithOptionalInlineUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithOptionalInlineUnion<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithOptionalInlineUnion {
+                    opt_union,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.opt_union, encoder_, opt_union, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(opt_union.as_mut_ptr()) };
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithOptionalInlineUnion<'static>>,
+            ___E,
+        > for StructWithOptionalInlineUnion
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        StructWithOptionalInlineUnion:
+            ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithOptionalInlineUnion<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithOptionalInlineUnion<'static>>,
+            ___E,
+        > for &'a StructWithOptionalInlineUnion
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        &'a StructWithOptionalInlineUnion:
+            ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithOptionalInlineUnion<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::StructWithOptionalInlineUnion<'de>>
+        for StructWithOptionalInlineUnion
+    {
+        #[inline]
+        fn from_wire(wire: crate::wire::StructWithOptionalInlineUnion<'de>) -> Self {
+            Self { opt_union: ::fidl_next::FromWire::from_wire(wire.opt_union) }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::StructWithOptionalInlineUnion<'de>>
+        for StructWithOptionalInlineUnion
+    {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::StructWithOptionalInlineUnion<'de>) -> Self {
+            Self { opt_union: ::fidl_next::FromWire::from_wire(&wire.opt_union) }
+        }
+    }
 }
 
 pub mod wire {
@@ -2332,6 +3367,416 @@ pub mod wire {
         type Natural = crate::natural::Expression;
     }
 
+    /// The wire type corresponding to [`LeafTable`].
+    #[repr(C)]
+    pub struct LeafTable<'de> {
+        pub(crate) table: ::fidl_next::wire::Table<'de>,
+    }
+
+    impl ::fidl_next::Constrained for LeafTable<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for LeafTable<'static> {
+        type Narrowed<'de> = LeafTable<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { table } = out);
+            ::fidl_next::wire::Table::zero_padding(table);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for LeafTable<'de>
+    where
+        ___D: ::fidl_next::Decoder<'de> + ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { table } = slot);
+
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
+                match ordinal {
+                    0 => unsafe { ::core::hint::unreachable_unchecked() },
+
+                    1 => ::fidl_next::wire::Envelope::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                        slot,
+                        decoder,
+                        (),
+                    ),
+
+                    _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
+                }
+            })
+        }
+    }
+
+    impl<'de> LeafTable<'de> {
+        pub fn val(&self) -> ::core::option::Option<&::fidl_next::wire::Uint32> {
+            unsafe { Some(self.table.get(1)?.deref_unchecked()) }
+        }
+
+        pub fn take_val(&mut self) -> ::core::option::Option<::fidl_next::wire::Uint32> {
+            unsafe { Some(self.table.get_mut(1)?.take_unchecked()) }
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for LeafTable<'de> {
+        fn fmt(
+            &self,
+            f: &mut ::core::fmt::Formatter<'_>,
+        ) -> ::core::result::Result<(), ::core::fmt::Error> {
+            f.debug_struct("LeafTable").field("val", &self.val()).finish()
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for LeafTable<'de> {
+        type Natural = crate::natural::LeafTable;
+    }
+
+    /// The wire type corresponding to [`InnerChoice`].
+    #[repr(transparent)]
+    pub struct InnerChoice<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for InnerChoice<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for InnerChoice<'static> {
+        type Narrowed<'de> = InnerChoice<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    pub mod inner_choice {
+        pub enum Ref<'de> {
+            Leaf(&'de crate::wire::LeafTable<'de>),
+
+            UnknownOrdinal_(u64),
+        }
+
+        pub enum Value<'de> {
+            Leaf(crate::wire::LeafTable<'de>),
+
+            UnknownOrdinal_(u64),
+        }
+    }
+
+    impl<'de> InnerChoice<'de> {
+        pub fn as_ref(&self) -> crate::wire::inner_choice::Ref<'_> {
+            match self.raw.ordinal() {
+                1 => crate::wire::inner_choice::Ref::Leaf(unsafe {
+                    self.raw.get().deref_unchecked::<crate::wire::LeafTable<'_>>()
+                }),
+
+                unknown => crate::wire::inner_choice::Ref::UnknownOrdinal_(unknown),
+            }
+        }
+
+        pub fn into_inner(self) -> crate::wire::inner_choice::Value<'de> {
+            let this = ::core::mem::ManuallyDrop::new(self);
+
+            match this.raw.ordinal() {
+                1 => crate::wire::inner_choice::Value::Leaf(unsafe {
+                    this.raw.get().read_unchecked::<crate::wire::LeafTable<'de>>()
+                }),
+
+                unknown => crate::wire::inner_choice::Value::UnknownOrdinal_(unknown),
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for InnerChoice<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, crate::wire::LeafTable<'de>>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for InnerChoice<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self.raw.ordinal() {
+                1 => unsafe {
+                    self.raw.get().deref_unchecked::<crate::wire::LeafTable<'_>>().fmt(f)
+                },
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for InnerChoice<'de> {
+        type Natural = crate::natural::InnerChoice;
+    }
+
+    /// The wire type corresponding to [`OptUnion`].
+    #[repr(transparent)]
+    pub struct OptUnion<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for OptUnion<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for OptUnion<'static> {
+        type Narrowed<'de> = OptUnion<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    pub mod opt_union {
+        pub enum Ref<'de> {
+            A(&'de ::fidl_next::wire::Uint32),
+
+            B(&'de ::fidl_next::wire::String<'de>),
+        }
+
+        pub enum Value<'de> {
+            A(::fidl_next::wire::Uint32),
+
+            B(::fidl_next::wire::String<'de>),
+        }
+    }
+
+    impl<'de> OptUnion<'de> {
+        pub fn as_ref(&self) -> crate::wire::opt_union::Ref<'_> {
+            match self.raw.ordinal() {
+                1 => crate::wire::opt_union::Ref::A(unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>()
+                }),
+
+                2 => crate::wire::opt_union::Ref::B(unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::String<'_>>()
+                }),
+
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+
+        pub fn into_inner(self) -> crate::wire::opt_union::Value<'de> {
+            let this = ::core::mem::ManuallyDrop::new(self);
+
+            match this.raw.ordinal() {
+                1 => crate::wire::opt_union::Value::A(unsafe {
+                    this.raw.get().read_unchecked::<::fidl_next::wire::Uint32>()
+                }),
+
+                2 => crate::wire::opt_union::Value::B(unsafe {
+                    this.raw.get().read_unchecked::<::fidl_next::wire::String<'de>>()
+                }),
+
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for OptUnion<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                2 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::String<'de>>(
+                    raw, decoder, 4294967295,
+                )?,
+
+                ord => return Err(::fidl_next::DecodeError::InvalidUnionOrdinal(ord as usize)),
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for OptUnion<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self.raw.ordinal() {
+                1 => unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Uint32>().fmt(f)
+                },
+                2 => unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::String<'_>>().fmt(f)
+                },
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for OptUnion<'de> {
+        type Natural = crate::natural::OptUnion;
+    }
+
+    /// The wire type corresponding to [`OuterChoice`].
+    #[repr(transparent)]
+    pub struct OuterChoice<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for OuterChoice<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for OuterChoice<'static> {
+        type Narrowed<'de> = OuterChoice<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    pub mod outer_choice {
+        pub enum Ref<'de> {
+            Inner(&'de crate::wire::InnerChoice<'de>),
+
+            UnknownOrdinal_(u64),
+        }
+
+        pub enum Value<'de> {
+            Inner(crate::wire::InnerChoice<'de>),
+
+            UnknownOrdinal_(u64),
+        }
+    }
+
+    impl<'de> OuterChoice<'de> {
+        pub fn as_ref(&self) -> crate::wire::outer_choice::Ref<'_> {
+            match self.raw.ordinal() {
+                1 => crate::wire::outer_choice::Ref::Inner(unsafe {
+                    self.raw.get().deref_unchecked::<crate::wire::InnerChoice<'_>>()
+                }),
+
+                unknown => crate::wire::outer_choice::Ref::UnknownOrdinal_(unknown),
+            }
+        }
+
+        pub fn into_inner(self) -> crate::wire::outer_choice::Value<'de> {
+            let this = ::core::mem::ManuallyDrop::new(self);
+
+            match this.raw.ordinal() {
+                1 => crate::wire::outer_choice::Value::Inner(unsafe {
+                    this.raw.get().read_unchecked::<crate::wire::InnerChoice<'de>>()
+                }),
+
+                unknown => crate::wire::outer_choice::Value::UnknownOrdinal_(unknown),
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for OuterChoice<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, crate::wire::InnerChoice<'de>>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for OuterChoice<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self.raw.ordinal() {
+                1 => unsafe {
+                    self.raw.get().deref_unchecked::<crate::wire::InnerChoice<'_>>().fmt(f)
+                },
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for OuterChoice<'de> {
+        type Natural = crate::natural::OuterChoice;
+    }
+
     /// The wire type corresponding to [`UnionMember`].
     #[repr(transparent)]
     pub struct UnionMember<'de> {
@@ -2814,6 +4259,159 @@ pub mod wire {
     impl ::fidl_next::IntoNatural for SomeProtocolSomeMethodError {
         type Natural = crate::natural::SomeProtocolSomeMethodError;
     }
+
+    /// The wire type corresponding to [`SomeProtocolDeeplyNestedRequest`].
+    #[repr(C)]
+    pub struct SomeProtocolDeeplyNestedRequest<'de> {
+        pub(crate) table: ::fidl_next::wire::Table<'de>,
+    }
+
+    impl ::fidl_next::Constrained for SomeProtocolDeeplyNestedRequest<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for SomeProtocolDeeplyNestedRequest<'static> {
+        type Narrowed<'de> = SomeProtocolDeeplyNestedRequest<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { table } = out);
+            ::fidl_next::wire::Table::zero_padding(table);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for SomeProtocolDeeplyNestedRequest<'de>
+    where
+        ___D: ::fidl_next::Decoder<'de> + ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { table } = slot);
+
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
+                match ordinal {
+                    0 => unsafe { ::core::hint::unreachable_unchecked() },
+
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        crate::wire::OuterChoice<'de>,
+                    >(slot, decoder, ()),
+
+                    _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
+                }
+            })
+        }
+    }
+
+    impl<'de> SomeProtocolDeeplyNestedRequest<'de> {
+        pub fn outer(&self) -> ::core::option::Option<&crate::wire::OuterChoice<'de>> {
+            unsafe { Some(self.table.get(1)?.deref_unchecked()) }
+        }
+
+        pub fn take_outer(&mut self) -> ::core::option::Option<crate::wire::OuterChoice<'de>> {
+            unsafe { Some(self.table.get_mut(1)?.take_unchecked()) }
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for SomeProtocolDeeplyNestedRequest<'de> {
+        fn fmt(
+            &self,
+            f: &mut ::core::fmt::Formatter<'_>,
+        ) -> ::core::result::Result<(), ::core::fmt::Error> {
+            f.debug_struct("SomeProtocolDeeplyNestedRequest").field("outer", &self.outer()).finish()
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for SomeProtocolDeeplyNestedRequest<'de> {
+        type Natural = crate::natural::SomeProtocolDeeplyNestedRequest;
+    }
+
+    /// The wire type corresponding to [`StructWithOptionalInlineUnion`].
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct StructWithOptionalInlineUnion<'de> {
+        pub opt_union: crate::wire_optional::OptUnion<'de>,
+    }
+
+    static_assertions::const_assert_eq!(
+        std::mem::size_of::<StructWithOptionalInlineUnion<'_>>(),
+        16
+    );
+    static_assertions::const_assert_eq!(
+        std::mem::align_of::<StructWithOptionalInlineUnion<'_>>(),
+        8
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(StructWithOptionalInlineUnion<'_>, opt_union),
+        0
+    );
+
+    impl ::fidl_next::Constrained for StructWithOptionalInlineUnion<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for StructWithOptionalInlineUnion<'static> {
+        type Narrowed<'de> = StructWithOptionalInlineUnion<'de>;
+
+        #[inline]
+        fn zero_padding(out_: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge! {
+                let Self {
+                    opt_union,
+
+                } = &mut *out_;
+            }
+
+            ::fidl_next::Wire::zero_padding(opt_union);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for StructWithOptionalInlineUnion<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            slot_: ::fidl_next::Slot<'_, Self>,
+            decoder_: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge! {
+                let Self {
+                    mut opt_union,
+
+                } = slot_;
+            }
+
+            let _field = opt_union.as_mut();
+
+            ::fidl_next::Decode::decode(opt_union, decoder_, ())?;
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for StructWithOptionalInlineUnion<'de> {
+        type Natural = crate::natural::StructWithOptionalInlineUnion;
+    }
 }
 
 pub mod wire_optional {
@@ -2915,6 +4513,271 @@ pub mod wire_optional {
 
     impl<'de> ::fidl_next::IntoNatural for Expression<'de> {
         type Natural = ::core::option::Option<crate::natural::Expression>;
+    }
+
+    #[repr(transparent)]
+    pub struct InnerChoice<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for InnerChoice<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for InnerChoice<'static> {
+        type Narrowed<'de> = InnerChoice<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    impl<'de> InnerChoice<'de> {
+        pub fn is_some(&self) -> bool {
+            self.raw.is_some()
+        }
+
+        pub fn is_none(&self) -> bool {
+            self.raw.is_none()
+        }
+
+        pub fn as_ref(&self) -> ::core::option::Option<&crate::wire::InnerChoice<'de>> {
+            if self.is_some() { Some(unsafe { &*(self as *const Self).cast() }) } else { None }
+        }
+
+        pub fn into_option(self) -> ::core::option::Option<crate::wire::InnerChoice<'de>> {
+            if self.is_some() {
+                Some(crate::wire::InnerChoice {
+                    raw: self.raw,
+                    _phantom: ::core::marker::PhantomData,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for InnerChoice<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, crate::wire::LeafTable<'de>>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                0 => ::fidl_next::wire::Union::decode_absent(raw)?,
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for InnerChoice<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for InnerChoice<'de> {
+        type Natural = ::core::option::Option<crate::natural::InnerChoice>;
+    }
+
+    #[repr(transparent)]
+    pub struct OptUnion<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for OptUnion<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for OptUnion<'static> {
+        type Narrowed<'de> = OptUnion<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    impl<'de> OptUnion<'de> {
+        pub fn is_some(&self) -> bool {
+            self.raw.is_some()
+        }
+
+        pub fn is_none(&self) -> bool {
+            self.raw.is_none()
+        }
+
+        pub fn as_ref(&self) -> ::core::option::Option<&crate::wire::OptUnion<'de>> {
+            if self.is_some() { Some(unsafe { &*(self as *const Self).cast() }) } else { None }
+        }
+
+        pub fn into_option(self) -> ::core::option::Option<crate::wire::OptUnion<'de>> {
+            if self.is_some() {
+                Some(crate::wire::OptUnion { raw: self.raw, _phantom: ::core::marker::PhantomData })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for OptUnion<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Uint32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                2 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::String<'de>>(
+                    raw, decoder, 4294967295,
+                )?,
+
+                0 => ::fidl_next::wire::Union::decode_absent(raw)?,
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for OptUnion<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for OptUnion<'de> {
+        type Natural = ::core::option::Option<crate::natural::OptUnion>;
+    }
+
+    #[repr(transparent)]
+    pub struct OuterChoice<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for OuterChoice<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for OuterChoice<'static> {
+        type Narrowed<'de> = OuterChoice<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    impl<'de> OuterChoice<'de> {
+        pub fn is_some(&self) -> bool {
+            self.raw.is_some()
+        }
+
+        pub fn is_none(&self) -> bool {
+            self.raw.is_none()
+        }
+
+        pub fn as_ref(&self) -> ::core::option::Option<&crate::wire::OuterChoice<'de>> {
+            if self.is_some() { Some(unsafe { &*(self as *const Self).cast() }) } else { None }
+        }
+
+        pub fn into_option(self) -> ::core::option::Option<crate::wire::OuterChoice<'de>> {
+            if self.is_some() {
+                Some(crate::wire::OuterChoice {
+                    raw: self.raw,
+                    _phantom: ::core::marker::PhantomData,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for OuterChoice<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, crate::wire::InnerChoice<'de>>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                0 => ::fidl_next::wire::Union::decode_absent(raw)?,
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for OuterChoice<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for OuterChoice<'de> {
+        type Natural = ::core::option::Option<crate::natural::OuterChoice>;
     }
 
     #[repr(transparent)]
@@ -3269,6 +5132,71 @@ pub mod generic {
             Ok(())
         }
     }
+
+    /// The generic type corresponding to [`StructWithOptionalInlineUnion`].
+    pub struct StructWithOptionalInlineUnion<T0> {
+        pub opt_union: T0,
+    }
+
+    unsafe impl<___E, T0>
+        ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>
+        for StructWithOptionalInlineUnion<T0>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        T0: ::fidl_next::Encode<crate::wire_optional::OptUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithOptionalInlineUnion<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithOptionalInlineUnion {
+                    opt_union,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.opt_union, encoder_, opt_union, ())?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E, T0>
+        ::fidl_next::Encode<crate::wire::StructWithOptionalInlineUnion<'static>, ___E>
+        for &'a StructWithOptionalInlineUnion<T0>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        &'a T0: ::fidl_next::Encode<crate::wire_optional::OptUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithOptionalInlineUnion<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithOptionalInlineUnion {
+                    opt_union,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.opt_union, encoder_, opt_union, ())?;
+
+            Ok(())
+        }
+    }
 }
 
 pub use self::natural::*;
@@ -3288,6 +5216,8 @@ pub mod some_protocol {
             SomeProtocol, SomeProtocolClientHandler, SomeProtocolLocalClientHandler,
             SomeProtocolLocalServerHandler, SomeProtocolServerHandler, some_protocol,
         };
+
+        pub use crate::natural::SomeProtocolDeeplyNestedRequest;
 
         pub use crate::natural::SomeProtocolSomeMethodRequest;
 
@@ -3335,6 +5265,18 @@ pub mod some_protocol {
         fn respond_err(response: ___R) -> Self::Output {
             ::core::result::Result::Err(response)
         }
+    }
+
+    pub struct DeeplyNested;
+
+    impl ::fidl_next::Method for DeeplyNested {
+        const ORDINAL: u64 = 1141005668117224769;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::SomeProtocol;
+
+        type Request = crate::wire::SomeProtocolDeeplyNestedRequest<'static>;
     }
 
     mod ___detail {
@@ -3398,6 +5340,23 @@ pub mod some_protocol {
                     request,
                 ))
             }
+
+            pub fn deeply_nested_with<___R>(
+                &self,
+                request: ___R,
+            ) -> ::fidl_next::SendFuture<'_, ___T>
+            where
+                ___R: ::fidl_next::Encode<
+                        crate::wire::SomeProtocolDeeplyNestedRequest<'static>,
+                        <___T as ::fidl_next::Transport>::SendBuffer,
+                    >,
+            {
+                ::fidl_next::SendFuture::from_untyped(self.client.send_one_way(
+                    1141005668117224769,
+                    <super::DeeplyNested as ::fidl_next::Method>::FLEXIBILITY,
+                    request,
+                ))
+            }
         }
 
         /// The server for the `SomeProtocol` protocol.
@@ -3458,6 +5417,12 @@ pub trait SomeProtocolLocalServerHandler<
 
         responder: ::fidl_next::Responder<some_protocol::SomeMethod, ___T>,
     ) -> impl ::core::future::Future<Output = ()>;
+
+    fn deeply_nested(
+        &mut self,
+
+        request: ::fidl_next::Request<some_protocol::DeeplyNested, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
 }
 
 impl<___H, ___T> ::fidl_next::DispatchLocalServerMessage<___H, ___T> for SomeProtocol
@@ -3465,6 +5430,10 @@ where
     ___H: SomeProtocolLocalServerHandler<___T>,
     ___T: ::fidl_next::Transport,
     for<'de> crate::wire::SomeProtocolSomeMethodRequest<'de>: ::fidl_next::Decode<
+            <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
+            Constraint = (),
+        >,
+    for<'de> crate::wire::SomeProtocolDeeplyNestedRequest<'de>: ::fidl_next::Decode<
             <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
             Constraint = (),
         >,
@@ -3477,6 +5446,17 @@ where
         ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
     > {
         match *message.header().ordinal {
+            1141005668117224769 => match ::fidl_next::AsDecoderExt::into_decoded(message) {
+                Ok(decoded) => {
+                    handler.deeply_nested(::fidl_next::Request::from_decoded(decoded)).await;
+                    Ok(())
+                }
+                Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
+                    ordinal: 1141005668117224769,
+                    error,
+                }),
+            },
+
             ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
         }
     }
@@ -3552,6 +5532,12 @@ pub trait SomeProtocolServerHandler<
 
         responder: ::fidl_next::Responder<some_protocol::SomeMethod, ___T>,
     ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn deeply_nested(
+        &mut self,
+
+        request: ::fidl_next::Request<some_protocol::DeeplyNested, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
 }
 
 impl<___H, ___T> ::fidl_next::DispatchServerMessage<___H, ___T> for SomeProtocol
@@ -3559,6 +5545,10 @@ where
     ___H: SomeProtocolServerHandler<___T> + ::core::marker::Send,
     ___T: ::fidl_next::Transport,
     for<'de> crate::wire::SomeProtocolSomeMethodRequest<'de>: ::fidl_next::Decode<
+            <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
+            Constraint = (),
+        >,
+    for<'de> crate::wire::SomeProtocolDeeplyNestedRequest<'de>: ::fidl_next::Decode<
             <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
             Constraint = (),
         >,
@@ -3571,6 +5561,17 @@ where
         ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
     > {
         match *message.header().ordinal {
+            1141005668117224769 => match ::fidl_next::AsDecoderExt::into_decoded(message) {
+                Ok(decoded) => {
+                    handler.deeply_nested(::fidl_next::Request::from_decoded(decoded)).await;
+                    Ok(())
+                }
+                Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
+                    ordinal: 1141005668117224769,
+                    error,
+                }),
+            },
+
             ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
         }
     }
@@ -3631,5 +5632,13 @@ where
         responder: ::fidl_next::Responder<some_protocol::SomeMethod, ___T>,
     ) {
         ___H::some_method(&mut self.0, request, responder).await
+    }
+
+    async fn deeply_nested(
+        &mut self,
+
+        request: ::fidl_next::Request<some_protocol::DeeplyNested, ___T>,
+    ) {
+        ___H::deeply_nested(&mut self.0, request).await
     }
 }

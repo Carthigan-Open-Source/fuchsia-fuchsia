@@ -28,10 +28,16 @@ namespace wire {
 
 struct ExampleUseOfVectors;
 
+constexpr uint32_t kMaxLen = 16u;
+
 struct ExampleUseOfVectors {
   ::fidl::VectorView<uint8_t> vector_of_uint8 = {};
 
   ::fidl::VectorView<::fidl::VectorView<bool>> vector_of_vector_of_bool = {};
+
+  ::fidl::VectorView<uint8_t> const_bounded_vector = {};
+
+  ::fidl::StringView const_bounded_string = {};
 };
 
 }  // namespace wire
@@ -42,7 +48,7 @@ template <>
 struct TypeTraits<::test_vectors::wire::ExampleUseOfVectors> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 2;
-  static constexpr uint32_t kPrimarySize = 32;
+  static constexpr uint32_t kPrimarySize = 64;
   [[maybe_unused]]
   static constexpr uint32_t kMaxOutOfLine = 4294967295;
   static constexpr bool kHasFlexibleEnvelope = false;
@@ -58,8 +64,8 @@ struct IsStruct<::test_vectors::wire::ExampleUseOfVectors> : public std::true_ty
 
 template <bool IsRecursive>
 struct ::fidl::internal::WireCodingTraits<::test_vectors::wire::ExampleUseOfVectors, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
-  static constexpr size_t kInlineSize = 32;
-  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<::fidl::VectorView<bool>>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, false>, IsRecursive>());
+  static constexpr size_t kInlineSize = 64;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<::fidl::VectorView<bool>>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false>, false>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::VectorView<uint8_t>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintEmpty, false, 16>, IsRecursive>(), ::fidl::internal::WireStructMemberCodingInfo<::fidl::StringView, fidl::internal::WireCodingConstraintString<false, 16>, IsRecursive>());
   static constexpr bool kHasPadding = false;
   using Base = WireStructCodingTraitsBase<::test_vectors::wire::ExampleUseOfVectors, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
   static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;

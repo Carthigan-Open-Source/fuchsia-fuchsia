@@ -42,6 +42,8 @@ type Handles = resource struct {
     vmo_handle zx.Handle:VMO;
 
     rights_handle zx.Handle:<VMO, zx.Rights.DUPLICATE | zx.Rights.READ>;
+    rights_basic_handle zx.Handle:<SOCKET, zx.RIGHTS_BASIC | zx.Rights.READ | zx.Rights.WRITE>;
+    optional_rights_handle zx.Handle:<VMO, zx.Rights.MAP, optional>;
 
 
     aliased_plain_handle_field aliased_plain_handle;
@@ -50,6 +52,11 @@ type Handles = resource struct {
 
     some_protocol client_end:SomeProtocol;
     request_some_protocol server_end:SomeProtocol;
+};
+
+@bindings_denylist("syzkaller")
+type CounterHandle = resource struct {
+    counter_handle zx.Handle:COUNTER;
 };
 
 @transport("Driver")

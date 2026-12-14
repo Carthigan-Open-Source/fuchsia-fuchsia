@@ -15,6 +15,14 @@ std::ostream& fidl::ostream::Formatter<::test_arrays::StructSmallArray>::Format(
   os << "}";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_arrays::StructConstSizedArray>::Format(std::ostream& os, const ::test_arrays::StructConstSizedArray& value) {
+  os << "test_arrays::StructConstSizedArray";
+  os << "{ ";
+  os << "a";
+  os << " = " << fidl::ostream::Formatted<::std::array<uint32_t, 4>>(value.a()) << ", ";
+  os << "}";
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_arrays::StructLargeArray>::Format(std::ostream& os, const ::test_arrays::StructLargeArray& value) {
   os << "test_arrays::StructLargeArray";
   os << "{ ";
@@ -70,6 +78,10 @@ namespace test_arrays {
 
 std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructSmallArray& value) {
   return fidl::ostream::Formatter<::test_arrays::StructSmallArray>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructConstSizedArray& value) {
+  return fidl::ostream::Formatter<::test_arrays::StructConstSizedArray>::Format(os, value);
 }
 
 std::ostream& operator<<(std::ostream& os, const ::test_arrays::StructLargeArray& value) {

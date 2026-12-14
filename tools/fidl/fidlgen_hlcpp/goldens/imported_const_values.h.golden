@@ -16,6 +16,8 @@ namespace importedconstvalues {
 
 class MyStruct;
 
+class MyConstBounds;
+
 class MyStruct final {
  public:
   static const fidl_type_t* FidlType;
@@ -36,6 +38,31 @@ inline zx_status_t Clone(const ::test::importedconstvalues::MyStruct& _value,
 }
 
 using MyStructPtr = ::std::unique_ptr<MyStruct>;
+
+class MyConstBounds final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::std::array<uint8_t, 3> arr{};
+
+  ::std::vector<uint8_t> vec;
+
+  ::std::string str;
+
+  static ::std::unique_ptr<MyConstBounds> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, MyConstBounds* value, size_t _offset);
+  zx_status_t Clone(MyConstBounds* result) const;
+};
+
+inline zx_status_t Clone(const ::test::importedconstvalues::MyConstBounds& _value,
+                         ::test::importedconstvalues::MyConstBounds* _result) {
+  return _value.Clone(_result);
+}
+
+using MyConstBoundsPtr = ::std::unique_ptr<MyConstBounds>;
 
 constexpr ::test::dependent::MyBits BITS_MEMBER = ::test::dependent::MyBits::MEMBER;
 
@@ -62,6 +89,37 @@ template <>
 struct Equality<::test::importedconstvalues::MyStruct> {
   bool operator()(const ::test::importedconstvalues::MyStruct& _lhs, const ::test::importedconstvalues::MyStruct& _rhs) const {
     if (!::fidl::Equals(_lhs.__reserved, _rhs.__reserved)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct CodingTraits<::test::importedconstvalues::MyConstBounds>
+    : public EncodableCodingTraits<::test::importedconstvalues::MyConstBounds, 40> {};
+
+template <>
+struct HasPadding<::test::importedconstvalues::MyConstBounds> : public std::true_type {};
+
+template <>
+struct IsMemcpyCompatible<::test::importedconstvalues::MyConstBounds> : public internal::BoolConstant<
+                                                                            !HasPadding<::test::importedconstvalues::MyConstBounds>::value && IsMemcpyCompatible<::std::array<uint8_t, 3>>::value && IsMemcpyCompatible<::std::vector<uint8_t>>::value && IsMemcpyCompatible<::std::string>::value> {};
+
+inline zx_status_t Clone(const ::test::importedconstvalues::MyConstBounds& value,
+                         ::test::importedconstvalues::MyConstBounds* result) {
+  return ::test::importedconstvalues::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::importedconstvalues::MyConstBounds> {
+  bool operator()(const ::test::importedconstvalues::MyConstBounds& _lhs, const ::test::importedconstvalues::MyConstBounds& _rhs) const {
+    if (!::fidl::Equals(_lhs.arr, _rhs.arr)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.vec, _rhs.vec)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.str, _rhs.str)) {
       return false;
     }
     return true;

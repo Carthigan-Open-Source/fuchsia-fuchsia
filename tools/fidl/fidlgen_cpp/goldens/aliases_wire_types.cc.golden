@@ -62,6 +62,9 @@ void fidl::internal::WireCodingTraits<::test_aliases::wire::ExampleOfUseOfAliase
     internal::WireCodingTraits<::zx::channel, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->field_of_channel, position + 72, recursion_depth);
     internal::WireCodingTraits<::zx::channel, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->field_of_client_end, position + 76, recursion_depth);
     internal::WireCodingTraits<::zx::channel, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, true>, IsRecursive>::Encode(encoder, &value->field_of_nullable_client_end, position + 80, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<true>, IsRecursive>::Encode(encoder, &value->field_of_nullable_string, position + 88, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<::fidl::StringView>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintString<false>, true>, IsRecursive>::Encode(encoder, &value->field_of_nullable_vec, position + 104, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<::fidl::StringView>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintString<false>, true, 9>, IsRecursive>::Encode(encoder, &value->field_of_nullable_bounded_vec, position + 120, recursion_depth);
   }
 }
 
@@ -85,6 +88,12 @@ void fidl::internal::WireCodingTraits<::test_aliases::wire::ExampleOfUseOfAliase
         decoder, position + 76, recursion_depth);
     internal::WireCodingTraits<::zx::channel, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, true>, IsRecursive>::Decode(
         decoder, position + 80, recursion_depth);
+    internal::WireCodingTraits<::fidl::StringView, fidl::internal::WireCodingConstraintString<true>, IsRecursive>::Decode(
+        decoder, position + 88, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<::fidl::StringView>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintString<false>, true>, IsRecursive>::Decode(
+        decoder, position + 104, recursion_depth);
+    internal::WireCodingTraits<::fidl::VectorView<::fidl::StringView>, fidl::internal::WireCodingConstraintVector<fidl::internal::WireCodingConstraintString<false>, true, 9>, IsRecursive>::Decode(
+        decoder, position + 120, recursion_depth);
   }
   internal::WireCheckPadding<uint64_t>(decoder, position + 0, 0xffffffff00000000);
   internal::WireCheckPadding<uint64_t>(decoder, position + 80, 0xffffffff00000000);
@@ -102,6 +111,9 @@ static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_vec
 static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_channel) == 72);
 static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_client_end) == 76);
 static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_nullable_client_end) == 80);
+static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_nullable_string) == 88);
+static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_nullable_vec) == 104);
+static_assert(offsetof(::test_aliases::wire::ExampleOfUseOfAliases, field_of_nullable_bounded_vec) == 120);
 static_assert(sizeof(::test_aliases::wire::ExampleOfUseOfAliases) == ::fidl::TypeTraits<::test_aliases::wire::ExampleOfUseOfAliases>::kPrimarySize);
 
 #endif  // __FIDL_SUPPORT_HANDLES

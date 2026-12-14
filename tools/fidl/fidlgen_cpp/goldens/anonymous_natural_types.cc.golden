@@ -253,6 +253,46 @@ test_anonymous::SomeProtocolSomeMethodResponse::bits_member() const {
   return *this;
 }
 
+::test_anonymous::StructWithOptionalInlineUnion::StructWithOptionalInlineUnion(Storage_ storage) noexcept : storage_(std::move(storage)) {}
+::test_anonymous::StructWithOptionalInlineUnion::StructWithOptionalInlineUnion(::fidl::Box<::test_anonymous::OptUnion> opt_union) noexcept
+    : storage_({.opt_union = std::move(opt_union)}) {}
+
+::test_anonymous::StructWithOptionalInlineUnion::StructWithOptionalInlineUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : StructWithOptionalInlineUnion(Storage_{
+                                                                                                                                                 .opt_union = {},
+                                                                                                                                             }) {}
+::test_anonymous::StructWithOptionalInlineUnion::StructWithOptionalInlineUnion(const ::test_anonymous::StructWithOptionalInlineUnion& other) noexcept : ::test_anonymous::StructWithOptionalInlineUnion(other.CloneStorage_()) {}
+
+::test_anonymous::StructWithOptionalInlineUnion& test_anonymous::StructWithOptionalInlineUnion::operator=(const ::test_anonymous::StructWithOptionalInlineUnion& other) noexcept {
+  storage_ = other.CloneStorage_();
+  return *this;
+}
+
+bool test_anonymous::StructWithOptionalInlineUnion::operator==(const StructWithOptionalInlineUnion& other) const noexcept {
+  return ::fidl::internal::NaturalStructCodingTraits<::test_anonymous::StructWithOptionalInlineUnion, 16>::Equal(this, &other);
+}
+
+bool test_anonymous::StructWithOptionalInlineUnion::operator!=(const StructWithOptionalInlineUnion& other) const noexcept {
+  return !::fidl::internal::NaturalStructCodingTraits<::test_anonymous::StructWithOptionalInlineUnion, 16>::Equal(this, &other);
+}
+
+::test_anonymous::StructWithOptionalInlineUnion::Storage_ test_anonymous::StructWithOptionalInlineUnion::CloneStorage_() const {
+  return Storage_{
+      ::fidl::internal::NaturalClone(storage_.opt_union)};
+}
+const ::fidl::Box<::test_anonymous::OptUnion>&
+test_anonymous::StructWithOptionalInlineUnion::opt_union() const {
+  return storage_.opt_union;
+}
+
+::fidl::Box<::test_anonymous::OptUnion>& ::test_anonymous::StructWithOptionalInlineUnion::opt_union() {
+  return storage_.opt_union;
+}
+
+::test_anonymous::StructWithOptionalInlineUnion& ::test_anonymous::StructWithOptionalInlineUnion::opt_union(::fidl::Box<::test_anonymous::OptUnion> value) {
+  storage_.opt_union = std::move(value);
+  return *this;
+}
+
 ::test_anonymous::FunctionApplication::FunctionApplication(::test_anonymous::FunctionApplication::Storage_ storage) noexcept : storage_(std::move(storage)) {}
 
 ::test_anonymous::FunctionApplication::FunctionApplication(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : FunctionApplication(Storage_{}) {}
@@ -354,6 +394,84 @@ const std::optional<::std::vector<::test_anonymous::TableData>>& test_anonymous:
 
 ::test_anonymous::TableMember& test_anonymous::TableMember::table_data(std::optional<::std::vector<::test_anonymous::TableData>> value) {
   storage_.table_data = std::move(value);
+  return *this;
+}
+
+::test_anonymous::LeafTable::LeafTable(::test_anonymous::LeafTable::Storage_ storage) noexcept : storage_(std::move(storage)) {}
+
+::test_anonymous::LeafTable::LeafTable(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : LeafTable(Storage_{}) {}
+
+::test_anonymous::LeafTable::LeafTable(const ::test_anonymous::LeafTable& other) noexcept : LeafTable(other.CloneStorage_()) {}
+
+::test_anonymous::LeafTable& ::test_anonymous::LeafTable::operator=(const ::test_anonymous::LeafTable& other) noexcept {
+  storage_ = other.CloneStorage_();
+  return *this;
+}
+
+bool test_anonymous::LeafTable::operator==(const LeafTable& other) const noexcept {
+  return ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::LeafTable>::Equal(this, &other);
+}
+bool test_anonymous::LeafTable::operator!=(const LeafTable& other) const noexcept {
+  return !::fidl::internal::NaturalTableCodingTraits<::test_anonymous::LeafTable>::Equal(this, &other);
+}
+
+::test_anonymous::LeafTable::Storage_ test_anonymous::LeafTable::CloneStorage_() const {
+  return Storage_{
+      ::fidl::internal::NaturalClone(storage_.val)};
+}
+
+bool test_anonymous::LeafTable::IsEmpty() const {
+  return !(storage_.val.has_value());
+}
+const std::optional<uint32_t>& test_anonymous::LeafTable::val() const {
+  return storage_.val;
+}
+
+::std::optional<uint32_t>& test_anonymous::LeafTable::val() {
+  return storage_.val;
+}
+
+::test_anonymous::LeafTable& test_anonymous::LeafTable::val(std::optional<uint32_t> value) {
+  storage_.val = std::move(value);
+  return *this;
+}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(::test_anonymous::SomeProtocolDeeplyNestedRequest::Storage_ storage) noexcept : storage_(std::move(storage)) {}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : SomeProtocolDeeplyNestedRequest(Storage_{}) {}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest::SomeProtocolDeeplyNestedRequest(const ::test_anonymous::SomeProtocolDeeplyNestedRequest& other) noexcept : SomeProtocolDeeplyNestedRequest(other.CloneStorage_()) {}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest& ::test_anonymous::SomeProtocolDeeplyNestedRequest::operator=(const ::test_anonymous::SomeProtocolDeeplyNestedRequest& other) noexcept {
+  storage_ = other.CloneStorage_();
+  return *this;
+}
+
+bool test_anonymous::SomeProtocolDeeplyNestedRequest::operator==(const SomeProtocolDeeplyNestedRequest& other) const noexcept {
+  return ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest>::Equal(this, &other);
+}
+bool test_anonymous::SomeProtocolDeeplyNestedRequest::operator!=(const SomeProtocolDeeplyNestedRequest& other) const noexcept {
+  return !::fidl::internal::NaturalTableCodingTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest>::Equal(this, &other);
+}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest::Storage_ test_anonymous::SomeProtocolDeeplyNestedRequest::CloneStorage_() const {
+  return Storage_{
+      ::fidl::internal::NaturalClone(storage_.outer)};
+}
+
+bool test_anonymous::SomeProtocolDeeplyNestedRequest::IsEmpty() const {
+  return !(storage_.outer.has_value());
+}
+const std::optional<::test_anonymous::OuterChoice>& test_anonymous::SomeProtocolDeeplyNestedRequest::outer() const {
+  return storage_.outer;
+}
+
+::std::optional<::test_anonymous::OuterChoice>& test_anonymous::SomeProtocolDeeplyNestedRequest::outer() {
+  return storage_.outer;
+}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest& test_anonymous::SomeProtocolDeeplyNestedRequest::outer(std::optional<::test_anonymous::OuterChoice> value) {
+  storage_.outer = std::move(value);
   return *this;
 }
 
@@ -693,6 +811,294 @@ const ::fidl::internal::UnionMemberView<2, ::test_anonymous::SomeProtocolSomeMet
 }
 
 ::test_anonymous::SomeProtocolSomeMethodResult& test_anonymous::SomeProtocolSomeMethodResult::err(::test_anonymous::SomeProtocolSomeMethodError value) {
+  storage_->emplace<2>(std::move(value));
+  return *this;
+}
+
+::test_anonymous::InnerChoice::InnerChoice(InnerChoice&& other) noexcept : InnerChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}) {
+  *storage_ = std::move(*other.storage_);
+}
+
+::test_anonymous::InnerChoice& ::test_anonymous::InnerChoice::operator=(InnerChoice&& other) noexcept {
+  if (this != &other) {
+    *storage_ = std::move(*other.storage_);
+  }
+  return *this;
+}
+
+::test_anonymous::InnerChoice::InnerChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag)
+    : storage_(std::make_shared<Storage_>()) {}
+
+::test_anonymous::InnerChoice::InnerChoice(std::shared_ptr<Storage_> storage) : storage_(std::move(storage)) {}
+
+::test_anonymous::InnerChoice::Tag test_anonymous::InnerChoice::Which() const {
+  return InnerChoice::IndexToTag(storage_->index()).value();
+}
+
+size_t test_anonymous::InnerChoice::TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::InnerChoice::Tag tag) {
+  switch (tag) {
+    case ::test_anonymous::InnerChoice::Tag::kLeaf:
+      return 1;
+    default: {
+      return 0;
+    }
+  }
+}
+
+std::optional<::test_anonymous::InnerChoice::Tag> test_anonymous::InnerChoice::IndexToTag(size_t index) {
+  switch (index) {
+    case 1:
+      return ::test_anonymous::InnerChoice::Tag::kLeaf;
+    default:
+      return ::test_anonymous::InnerChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+}
+
+::test_anonymous::InnerChoice::InnerChoice(const InnerChoice& other) noexcept : InnerChoice(other.CloneStorage_()) {}
+
+::test_anonymous::InnerChoice& test_anonymous::InnerChoice::operator=(const InnerChoice& other) noexcept {
+  if (this != &other) {
+    storage_ = other.CloneStorage_();
+  }
+  return *this;
+}
+
+bool test_anonymous::InnerChoice::operator==(const InnerChoice& other) const noexcept {
+  return *storage_ == *other.storage_;
+}
+bool test_anonymous::InnerChoice::operator!=(const InnerChoice& other) const noexcept {
+  return *storage_ != *other.storage_;
+}
+
+std::shared_ptr<::test_anonymous::InnerChoice::Storage_> test_anonymous::InnerChoice::CloneStorage_() const {
+  const Storage_& storage = *storage_;
+  switch (storage_->index()) {
+    case 1:
+      return std::make_shared<Storage_>(
+          std::in_place_index<1>,
+          ::fidl::internal::NaturalClone(std::get<1>(storage)));
+    default:
+      return std::make_shared<Storage_>();
+  }
+}
+bool test_anonymous::InnerChoice::IsUnknown() const {
+  return Which() == ::test_anonymous::InnerChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+}
+::test_anonymous::InnerChoice test_anonymous::InnerChoice::WithLeaf(::test_anonymous::LeafTable val) {
+  return InnerChoice(std::make_shared<Storage_>(
+      std::in_place_index_t<1>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<1, ::test_anonymous::InnerChoice::Storage_> test_anonymous::InnerChoice::leaf() const {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<1, ::test_anonymous::InnerChoice::Storage_> test_anonymous::InnerChoice::leaf() {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::test_anonymous::InnerChoice& test_anonymous::InnerChoice::leaf(::test_anonymous::LeafTable value) {
+  storage_->emplace<1>(std::move(value));
+  return *this;
+}
+
+::test_anonymous::OuterChoice::OuterChoice(OuterChoice&& other) noexcept : OuterChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}) {
+  *storage_ = std::move(*other.storage_);
+}
+
+::test_anonymous::OuterChoice& ::test_anonymous::OuterChoice::operator=(OuterChoice&& other) noexcept {
+  if (this != &other) {
+    *storage_ = std::move(*other.storage_);
+  }
+  return *this;
+}
+
+::test_anonymous::OuterChoice::OuterChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag)
+    : storage_(std::make_shared<Storage_>()) {}
+
+::test_anonymous::OuterChoice::OuterChoice(std::shared_ptr<Storage_> storage) : storage_(std::move(storage)) {}
+
+::test_anonymous::OuterChoice::Tag test_anonymous::OuterChoice::Which() const {
+  return OuterChoice::IndexToTag(storage_->index()).value();
+}
+
+size_t test_anonymous::OuterChoice::TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::OuterChoice::Tag tag) {
+  switch (tag) {
+    case ::test_anonymous::OuterChoice::Tag::kInner:
+      return 1;
+    default: {
+      return 0;
+    }
+  }
+}
+
+std::optional<::test_anonymous::OuterChoice::Tag> test_anonymous::OuterChoice::IndexToTag(size_t index) {
+  switch (index) {
+    case 1:
+      return ::test_anonymous::OuterChoice::Tag::kInner;
+    default:
+      return ::test_anonymous::OuterChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+  }
+}
+
+::test_anonymous::OuterChoice::OuterChoice(const OuterChoice& other) noexcept : OuterChoice(other.CloneStorage_()) {}
+
+::test_anonymous::OuterChoice& test_anonymous::OuterChoice::operator=(const OuterChoice& other) noexcept {
+  if (this != &other) {
+    storage_ = other.CloneStorage_();
+  }
+  return *this;
+}
+
+bool test_anonymous::OuterChoice::operator==(const OuterChoice& other) const noexcept {
+  return *storage_ == *other.storage_;
+}
+bool test_anonymous::OuterChoice::operator!=(const OuterChoice& other) const noexcept {
+  return *storage_ != *other.storage_;
+}
+
+std::shared_ptr<::test_anonymous::OuterChoice::Storage_> test_anonymous::OuterChoice::CloneStorage_() const {
+  const Storage_& storage = *storage_;
+  switch (storage_->index()) {
+    case 1:
+      return std::make_shared<Storage_>(
+          std::in_place_index<1>,
+          ::fidl::internal::NaturalClone(std::get<1>(storage)));
+    default:
+      return std::make_shared<Storage_>();
+  }
+}
+bool test_anonymous::OuterChoice::IsUnknown() const {
+  return Which() == ::test_anonymous::OuterChoice::Tag::_do_not_handle_this__write_a_default_case_instead;
+}
+::test_anonymous::OuterChoice test_anonymous::OuterChoice::WithInner(::test_anonymous::InnerChoice val) {
+  return OuterChoice(std::make_shared<Storage_>(
+      std::in_place_index_t<1>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<1, ::test_anonymous::OuterChoice::Storage_> test_anonymous::OuterChoice::inner() const {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<1, ::test_anonymous::OuterChoice::Storage_> test_anonymous::OuterChoice::inner() {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::test_anonymous::OuterChoice& test_anonymous::OuterChoice::inner(::test_anonymous::InnerChoice value) {
+  storage_->emplace<1>(std::move(value));
+  return *this;
+}
+
+::test_anonymous::OptUnion::OptUnion(OptUnion&& other) noexcept : OptUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}) {
+  *storage_ = std::move(*other.storage_);
+}
+
+::test_anonymous::OptUnion& ::test_anonymous::OptUnion::operator=(OptUnion&& other) noexcept {
+  if (this != &other) {
+    *storage_ = std::move(*other.storage_);
+  }
+  return *this;
+}
+
+::test_anonymous::OptUnion::OptUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag)
+    : storage_(std::make_shared<Storage_>()) {}
+
+::test_anonymous::OptUnion::OptUnion(std::shared_ptr<Storage_> storage) : storage_(std::move(storage)) {}
+
+::test_anonymous::OptUnion::Tag test_anonymous::OptUnion::Which() const {
+  return OptUnion::IndexToTag(storage_->index()).value();
+}
+
+size_t test_anonymous::OptUnion::TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::OptUnion::Tag tag) {
+  switch (tag) {
+    case ::test_anonymous::OptUnion::Tag::kA:
+      return 1;
+    case ::test_anonymous::OptUnion::Tag::kB:
+      return 2;
+    default: {
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownUnionTag);
+      return 0;
+    }
+  }
+}
+
+std::optional<::test_anonymous::OptUnion::Tag> test_anonymous::OptUnion::IndexToTag(size_t index) {
+  switch (index) {
+    case 1:
+      return ::test_anonymous::OptUnion::Tag::kA;
+    case 2:
+      return ::test_anonymous::OptUnion::Tag::kB;
+    default:
+      return std::nullopt;
+  }
+}
+
+::test_anonymous::OptUnion::OptUnion(const OptUnion& other) noexcept : OptUnion(other.CloneStorage_()) {}
+
+::test_anonymous::OptUnion& test_anonymous::OptUnion::operator=(const OptUnion& other) noexcept {
+  if (this != &other) {
+    storage_ = other.CloneStorage_();
+  }
+  return *this;
+}
+
+bool test_anonymous::OptUnion::operator==(const OptUnion& other) const noexcept {
+  return *storage_ == *other.storage_;
+}
+bool test_anonymous::OptUnion::operator!=(const OptUnion& other) const noexcept {
+  return *storage_ != *other.storage_;
+}
+
+std::shared_ptr<::test_anonymous::OptUnion::Storage_> test_anonymous::OptUnion::CloneStorage_() const {
+  const Storage_& storage = *storage_;
+  switch (storage_->index()) {
+    case 1:
+      return std::make_shared<Storage_>(
+          std::in_place_index<1>,
+          ::fidl::internal::NaturalClone(std::get<1>(storage)));
+    case 2:
+      return std::make_shared<Storage_>(
+          std::in_place_index<2>,
+          ::fidl::internal::NaturalClone(std::get<2>(storage)));
+    default:
+      return std::make_shared<Storage_>();
+  }
+}
+::test_anonymous::OptUnion test_anonymous::OptUnion::WithA(uint32_t val) {
+  return OptUnion(std::make_shared<Storage_>(
+      std::in_place_index_t<1>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<1, ::test_anonymous::OptUnion::Storage_> test_anonymous::OptUnion::a() const {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<1, ::test_anonymous::OptUnion::Storage_> test_anonymous::OptUnion::a() {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::test_anonymous::OptUnion& test_anonymous::OptUnion::a(uint32_t value) {
+  storage_->emplace<1>(std::move(value));
+  return *this;
+}
+::test_anonymous::OptUnion test_anonymous::OptUnion::WithB(::std::string val) {
+  return OptUnion(std::make_shared<Storage_>(
+      std::in_place_index_t<2>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<2, ::test_anonymous::OptUnion::Storage_> test_anonymous::OptUnion::b() const {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<2, ::test_anonymous::OptUnion::Storage_> test_anonymous::OptUnion::b() {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::test_anonymous::OptUnion& test_anonymous::OptUnion::b(::std::string value) {
   storage_->emplace<2>(std::move(value));
   return *this;
 }

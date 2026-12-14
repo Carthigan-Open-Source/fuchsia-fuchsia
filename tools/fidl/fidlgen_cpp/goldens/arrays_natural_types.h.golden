@@ -19,6 +19,8 @@ namespace test_arrays {
 
 class StructSmallArray;
 
+class StructConstSizedArray;
+
 class StructLargeArray;
 
 class TableSmallArray;
@@ -28,6 +30,8 @@ class TableLargeArray;
 class UnionSmallArray;
 
 class UnionLargeArray;
+
+constexpr uint32_t kArrayLen = 4u;
 
 class StructSmallArray {
  private:
@@ -74,6 +78,55 @@ class StructSmallArray {
   friend struct ::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructSmallArray, 8>;
   friend struct ::fidl::internal::MemberVisitor<::test_arrays::StructSmallArray>;
   static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::std::array<uint32_t, 2>, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::a, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class StructConstSizedArray {
+ private:
+  struct Storage_;
+
+ public:
+  StructConstSizedArray(Storage_ storage) noexcept;
+  StructConstSizedArray(::std::array<uint32_t, 4> a) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |StructConstSizedArray| only if all of its members are default constructible.
+  StructConstSizedArray() = default;
+#pragma clang diagnostic pop
+
+  StructConstSizedArray(StructConstSizedArray&&) noexcept = default;
+  StructConstSizedArray& operator=(StructConstSizedArray&&) noexcept = default;
+  StructConstSizedArray(const StructConstSizedArray& other) noexcept;
+  StructConstSizedArray& operator=(const StructConstSizedArray& other) noexcept;
+
+  bool operator==(const StructConstSizedArray& other) const noexcept;
+  bool operator!=(const StructConstSizedArray& other) const noexcept;
+
+  const ::std::array<uint32_t, 4>&
+  a() const;
+
+  ::std::array<uint32_t, 4>& a();
+
+  // Setter for a.
+  //
+
+  StructConstSizedArray& a(::std::array<uint32_t, 4> value);
+
+  StructConstSizedArray(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::std::array<uint32_t, 4> a = {};
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructConstSizedArray, 16>;
+  friend struct ::fidl::internal::MemberVisitor<::test_arrays::StructConstSizedArray>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::std::array<uint32_t, 4>, fidl::internal::NaturalCodingConstraintEmpty>{
       &Storage_::a, 0});
   static constexpr auto kPadding = std::make_tuple();
 };
@@ -316,6 +369,24 @@ struct IsStruct<::test_arrays::StructSmallArray> : public std::true_type {};
 template <>
 struct internal::NaturalCodingTraits<::test_arrays::StructSmallArray, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructSmallArray, 8> {};
+template <>
+struct IsFidlType<::test_arrays::StructConstSizedArray> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_arrays::StructConstSizedArray> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_arrays::StructConstSizedArray> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_arrays::StructConstSizedArray, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_arrays::StructConstSizedArray, 16> {};
 template <>
 struct IsFidlType<::test_arrays::StructLargeArray> : public std::true_type {};
 

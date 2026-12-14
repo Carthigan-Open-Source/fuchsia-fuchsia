@@ -42,6 +42,9 @@ struct HLCPPToNaturalTraits<::test::aliases::ExampleOfUseOfAliases> {
   hlcpp.field_of_channel = ::fidl::NaturalToHLCPP(std::move(value.field_of_channel()));
   hlcpp.field_of_client_end = ::fidl::NaturalToHLCPP(std::move(value.field_of_client_end()));
   hlcpp.field_of_nullable_client_end = ::fidl::NaturalToHLCPP(std::move(value.field_of_nullable_client_end()));
+  hlcpp.field_of_nullable_string = ::fidl::NaturalToHLCPP(std::move(value.field_of_nullable_string()));
+  hlcpp.field_of_nullable_vec = ::fidl::NaturalToHLCPP(std::move(value.field_of_nullable_vec()));
+  hlcpp.field_of_nullable_bounded_vec = ::fidl::NaturalToHLCPP(std::move(value.field_of_nullable_bounded_vec()));
   return hlcpp;
 }
 
@@ -55,6 +58,9 @@ struct HLCPPToNaturalTraits<::test::aliases::ExampleOfUseOfAliases> {
       .field_of_channel = ::fidl::HLCPPToNatural(std::move(value.field_of_channel)),
       .field_of_client_end = ::fidl::HLCPPToNatural(std::move(value.field_of_client_end)),
       .field_of_nullable_client_end = ::fidl::HLCPPToNatural(std::move(value.field_of_nullable_client_end)),
+      .field_of_nullable_string = ::fidl::HLCPPToNatural(std::move(value.field_of_nullable_string)),
+      .field_of_nullable_vec = ::fidl::HLCPPToNatural(std::move(value.field_of_nullable_vec)),
+      .field_of_nullable_bounded_vec = ::fidl::HLCPPToNatural(std::move(value.field_of_nullable_bounded_vec)),
   }};
 }
 

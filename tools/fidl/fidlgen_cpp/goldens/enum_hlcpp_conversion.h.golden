@@ -31,6 +31,30 @@ template <>
 struct NaturalToHLCPPTraits<::test_enum::MyEmptyFlexibleEnum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyEmptyFlexibleEnum, ::test::enum_::MyEmptyFlexibleEnum, uint32_t> {};
 template <>
 struct HLCPPToNaturalTraits<::test::enum_::MyEmptyFlexibleEnum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyEmptyFlexibleEnum, ::test_enum::MyEmptyFlexibleEnum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyStrictUint8Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyStrictUint8Enum, ::test::enum_::MyStrictUint8Enum, uint8_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyStrictUint8Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyStrictUint8Enum, ::test_enum::MyStrictUint8Enum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyFlexibleUint16Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyFlexibleUint16Enum, ::test::enum_::MyFlexibleUint16Enum, uint16_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyFlexibleUint16Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyFlexibleUint16Enum, ::test_enum::MyFlexibleUint16Enum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyStrictUint64Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyStrictUint64Enum, ::test::enum_::MyStrictUint64Enum, uint64_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyStrictUint64Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyStrictUint64Enum, ::test_enum::MyStrictUint64Enum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyStrictInt8Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyStrictInt8Enum, ::test::enum_::MyStrictInt8Enum, int8_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyStrictInt8Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyStrictInt8Enum, ::test_enum::MyStrictInt8Enum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyFlexibleInt16Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyFlexibleInt16Enum, ::test::enum_::MyFlexibleInt16Enum, int16_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyFlexibleInt16Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyFlexibleInt16Enum, ::test_enum::MyFlexibleInt16Enum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_enum::MyStrictInt64Enum> : public NaturalToHLCPPTraitsEnum<::test_enum::MyStrictInt64Enum, ::test::enum_::MyStrictInt64Enum, int64_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::enum_::MyStrictInt64Enum> : public HLCPPToNaturalTraitsEnum<::test::enum_::MyStrictInt64Enum, ::test_enum::MyStrictInt64Enum> {};
 
 #pragma clang diagnostic pop
 

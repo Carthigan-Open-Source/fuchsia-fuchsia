@@ -27,6 +27,9 @@ pub struct ExampleOfUseOfAliases {
     pub field_of_channel: fidl::Channel,
     pub field_of_client_end: fidl::Channel,
     pub field_of_nullable_client_end: Option<fidl::Channel>,
+    pub field_of_nullable_string: Option<String>,
+    pub field_of_nullable_vec: Option<Vec<String>>,
+    pub field_of_nullable_bounded_vec: Option<Vec<String>>,
 }
 
 impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect> for ExampleOfUseOfAliases {}
@@ -53,7 +56,7 @@ mod internal {
 
         #[inline(always)]
         fn inline_size(_context: fidl::encoding::Context) -> usize {
-            88
+            136
         }
     }
 
@@ -83,6 +86,9 @@ mod internal {
                     <fidl::encoding::HandleType<fidl::Channel, { fidl::ObjectType::CHANNEL.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.field_of_channel),
                     <fidl::encoding::HandleType<fidl::Channel, { fidl::ObjectType::CHANNEL.into_raw() }, 2147483648> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.field_of_client_end),
                     <fidl::encoding::Optional<fidl::encoding::HandleType<fidl::Channel, { fidl::ObjectType::CHANNEL.into_raw() }, 2147483648>> as fidl::encoding::ResourceTypeMarker>::take_or_borrow(&mut self.field_of_nullable_client_end),
+                    <fidl::encoding::Optional<fidl::encoding::UnboundedString> as fidl::encoding::ValueTypeMarker>::borrow(&self.field_of_nullable_string),
+                    <fidl::encoding::Optional<fidl::encoding::UnboundedVector<fidl::encoding::UnboundedString>> as fidl::encoding::ValueTypeMarker>::borrow(&self.field_of_nullable_vec),
+                    <fidl::encoding::Optional<fidl::encoding::Vector<fidl::encoding::UnboundedString, 9>> as fidl::encoding::ValueTypeMarker>::borrow(&self.field_of_nullable_bounded_vec),
                 ),
                 encoder, offset, _depth
             )
@@ -132,9 +138,25 @@ mod internal {
                 >,
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >,
+        T8: fidl::encoding::Encode<
+                fidl::encoding::Optional<fidl::encoding::UnboundedString>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+        T9: fidl::encoding::Encode<
+                fidl::encoding::Optional<
+                    fidl::encoding::UnboundedVector<fidl::encoding::UnboundedString>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+        T10: fidl::encoding::Encode<
+                fidl::encoding::Optional<
+                    fidl::encoding::Vector<fidl::encoding::UnboundedString, 9>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
     >
         fidl::encoding::Encode<ExampleOfUseOfAliases, fidl::encoding::DefaultFuchsiaResourceDialect>
-        for (T0, T1, T2, T3, T4, T5, T6, T7)
+        for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10)
     {
         #[inline]
         unsafe fn encode(
@@ -166,6 +188,9 @@ mod internal {
             self.5.encode(encoder, offset + 72, depth)?;
             self.6.encode(encoder, offset + 76, depth)?;
             self.7.encode(encoder, offset + 80, depth)?;
+            self.8.encode(encoder, offset + 88, depth)?;
+            self.9.encode(encoder, offset + 104, depth)?;
+            self.10.encode(encoder, offset + 120, depth)?;
             Ok(())
         }
     }
@@ -193,6 +218,22 @@ mod internal {
                             { fidl::ObjectType::CHANNEL.into_raw() },
                             2147483648,
                         >,
+                    >,
+                    fidl::encoding::DefaultFuchsiaResourceDialect
+                ),
+                field_of_nullable_string: fidl::new_empty!(
+                    fidl::encoding::Optional<fidl::encoding::UnboundedString>,
+                    fidl::encoding::DefaultFuchsiaResourceDialect
+                ),
+                field_of_nullable_vec: fidl::new_empty!(
+                    fidl::encoding::Optional<
+                        fidl::encoding::UnboundedVector<fidl::encoding::UnboundedString>,
+                    >,
+                    fidl::encoding::DefaultFuchsiaResourceDialect
+                ),
+                field_of_nullable_bounded_vec: fidl::new_empty!(
+                    fidl::encoding::Optional<
+                        fidl::encoding::Vector<fidl::encoding::UnboundedString, 9>,
                     >,
                     fidl::encoding::DefaultFuchsiaResourceDialect
                 ),
@@ -262,6 +303,34 @@ mod internal {
                 &mut self.field_of_nullable_client_end,
                 decoder,
                 offset + 80,
+                _depth
+            )?;
+            fidl::decode!(
+                fidl::encoding::Optional<fidl::encoding::UnboundedString>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                &mut self.field_of_nullable_string,
+                decoder,
+                offset + 88,
+                _depth
+            )?;
+            fidl::decode!(
+                fidl::encoding::Optional<
+                    fidl::encoding::UnboundedVector<fidl::encoding::UnboundedString>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                &mut self.field_of_nullable_vec,
+                decoder,
+                offset + 104,
+                _depth
+            )?;
+            fidl::decode!(
+                fidl::encoding::Optional<
+                    fidl::encoding::Vector<fidl::encoding::UnboundedString, 9>,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                &mut self.field_of_nullable_bounded_vec,
+                decoder,
+                offset + 120,
                 _depth
             )?;
             Ok(())

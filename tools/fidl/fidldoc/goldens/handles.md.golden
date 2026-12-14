@@ -8,7 +8,7 @@
 ## **PROTOCOLS**
 
 ## DriverProtocol {#DriverProtocol}
-*Defined in [test.handles/handles.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/handles.test.fidl;l=56)*
+*Defined in [test.handles/handles.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/handles.test.fidl;l=63)*
 
 
 ## SomeProtocol {#SomeProtocol}
@@ -18,8 +18,23 @@
 
 ## **STRUCTS**
 
+### CounterHandle [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#CounterHandle data-text="CounterHandle"}
+*Defined in [test.handles/handles.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/handles.test.fidl;l=58)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="CounterHandle.counter_handle">
+            <td><code>counter_handle</code></td>
+            <td>
+                <code>handle&lt;counter&gt;</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
 ### FdfHandles [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#FdfHandles data-text="FdfHandles"}
-*Defined in [test.handles/handles.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/handles.test.fidl;l=59)*
+*Defined in [test.handles/handles.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/handles.test.fidl;l=66)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -290,6 +305,22 @@
             <td><code>rights_handle</code></td>
             <td>
                 <code>handle&lt;vmo&gt;</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="Handles.rights_basic_handle">
+            <td><code>rights_basic_handle</code></td>
+            <td>
+                <code>handle&lt;socket&gt;</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="Handles.optional_rights_handle">
+            <td><code>optional_rights_handle</code></td>
+            <td>
+                <code>handle&lt;vmo&gt;?</code>
             </td>
             <td></td>
             <td>No default</td>

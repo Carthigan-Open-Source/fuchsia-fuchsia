@@ -7,6 +7,15 @@
 static const struct FidlCodedArray Array100_21fidl_internal_kUint32Table;
 static const struct FidlCodedArray Array2_21fidl_internal_kUint32Table;
 
+const struct FidlCodedStruct test_arrays_StructConstSizedArrayTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.arrays/StructConstSizedArray",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 16,
+    .elements = NULL,
+    .element_count = 0,
+};
+
 const struct FidlCodedStruct test_arrays_StructLargeArrayTable = {
     .tag = kFidlTypeStruct,
     .name = "test.arrays/StructLargeArray",

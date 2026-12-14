@@ -67,6 +67,22 @@ template <>
 struct fidl::ostream::Formatter<::test_nullable::StructWithNullableUnion> {
   static std::ostream& Format(std::ostream& os, const ::test_nullable::StructWithNullableUnion& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedString> {
+  static std::ostream& Format(std::ostream& os, const ::test_nullable::StructWithNullableBoundedString& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_nullable::StructWithNullableBoundedVector> {
+  static std::ostream& Format(std::ostream& os, const ::test_nullable::StructWithNullableBoundedVector& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_nullable::RecursiveNode> {
+  static std::ostream& Format(std::ostream& os, const ::test_nullable::RecursiveNode& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_nullable::RecursiveUnion> {
+  static std::ostream& Format(std::ostream& os, const ::test_nullable::RecursiveUnion& value);
+};
 
 namespace test_nullable {
 
@@ -99,6 +115,14 @@ std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNull
 std::ostream& operator<<(std::ostream& os, const ::test_nullable::SimpleUnion& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableUnion& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableBoundedString& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::StructWithNullableBoundedVector& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::RecursiveNode& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_nullable::RecursiveUnion& value);
 
 }  // namespace test_nullable
 

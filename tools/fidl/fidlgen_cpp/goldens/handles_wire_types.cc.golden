@@ -40,6 +40,8 @@ void ::test_handles::wire::Handles::_CloseHandles() {
   vmar_handle.reset();
   vmo_handle.reset();
   rights_handle.reset();
+  rights_basic_handle.reset();
+  optional_rights_handle.reset();
   aliased_plain_handle_field.reset();
   aliased_subtype_handle_field.reset();
   aliased_rights_handle_field.reset();
@@ -83,11 +85,13 @@ void fidl::internal::WireCodingTraits<::test_handles::wire::Handles, ::fidl::int
     internal::WireCodingTraits<::zx::vmar, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMAR, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->vmar_handle, position + 108, recursion_depth);
     internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->vmo_handle, position + 112, recursion_depth);
     internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x5, false>, IsRecursive>::Encode(encoder, &value->rights_handle, position + 116, recursion_depth);
-    internal::WireCodingTraits<::zx::handle, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_NONE, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->aliased_plain_handle_field, position + 120, recursion_depth);
-    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->aliased_subtype_handle_field, position + 124, recursion_depth);
-    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x1, false>, IsRecursive>::Encode(encoder, &value->aliased_rights_handle_field, position + 128, recursion_depth);
-    internal::WireCodingTraits<::fidl::ClientEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Encode(encoder, &value->some_protocol, position + 132, recursion_depth);
-    internal::WireCodingTraits<::fidl::ServerEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Encode(encoder, &value->request_some_protocol, position + 136, recursion_depth);
+    internal::WireCodingTraits<::zx::socket, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_SOCKET, 0xc00f, false>, IsRecursive>::Encode(encoder, &value->rights_basic_handle, position + 120, recursion_depth);
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x20, true>, IsRecursive>::Encode(encoder, &value->optional_rights_handle, position + 124, recursion_depth);
+    internal::WireCodingTraits<::zx::handle, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_NONE, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->aliased_plain_handle_field, position + 128, recursion_depth);
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->aliased_subtype_handle_field, position + 132, recursion_depth);
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x1, false>, IsRecursive>::Encode(encoder, &value->aliased_rights_handle_field, position + 136, recursion_depth);
+    internal::WireCodingTraits<::fidl::ClientEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Encode(encoder, &value->some_protocol, position + 140, recursion_depth);
+    internal::WireCodingTraits<::fidl::ServerEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Encode(encoder, &value->request_some_protocol, position + 144, recursion_depth);
   }
 }
 
@@ -155,16 +159,20 @@ void fidl::internal::WireCodingTraits<::test_handles::wire::Handles, ::fidl::int
         decoder, position + 112, recursion_depth);
     internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x5, false>, IsRecursive>::Decode(
         decoder, position + 116, recursion_depth);
-    internal::WireCodingTraits<::zx::handle, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_NONE, 0x80000000, false>, IsRecursive>::Decode(
+    internal::WireCodingTraits<::zx::socket, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_SOCKET, 0xc00f, false>, IsRecursive>::Decode(
         decoder, position + 120, recursion_depth);
-    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x80000000, false>, IsRecursive>::Decode(
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x20, true>, IsRecursive>::Decode(
         decoder, position + 124, recursion_depth);
-    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x1, false>, IsRecursive>::Decode(
+    internal::WireCodingTraits<::zx::handle, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_NONE, 0x80000000, false>, IsRecursive>::Decode(
         decoder, position + 128, recursion_depth);
-    internal::WireCodingTraits<::fidl::ClientEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Decode(
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x80000000, false>, IsRecursive>::Decode(
         decoder, position + 132, recursion_depth);
-    internal::WireCodingTraits<::fidl::ServerEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Decode(
+    internal::WireCodingTraits<::zx::vmo, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_VMO, 0x1, false>, IsRecursive>::Decode(
         decoder, position + 136, recursion_depth);
+    internal::WireCodingTraits<::fidl::ClientEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Decode(
+        decoder, position + 140, recursion_depth);
+    internal::WireCodingTraits<::fidl::ServerEnd<::test_handles::SomeProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::Decode(
+        decoder, position + 144, recursion_depth);
   }
 }
 
@@ -202,12 +210,44 @@ static_assert(offsetof(::test_handles::wire::Handles, vcpu_handle) == 104);
 static_assert(offsetof(::test_handles::wire::Handles, vmar_handle) == 108);
 static_assert(offsetof(::test_handles::wire::Handles, vmo_handle) == 112);
 static_assert(offsetof(::test_handles::wire::Handles, rights_handle) == 116);
-static_assert(offsetof(::test_handles::wire::Handles, aliased_plain_handle_field) == 120);
-static_assert(offsetof(::test_handles::wire::Handles, aliased_subtype_handle_field) == 124);
-static_assert(offsetof(::test_handles::wire::Handles, aliased_rights_handle_field) == 128);
-static_assert(offsetof(::test_handles::wire::Handles, some_protocol) == 132);
-static_assert(offsetof(::test_handles::wire::Handles, request_some_protocol) == 136);
+static_assert(offsetof(::test_handles::wire::Handles, rights_basic_handle) == 120);
+static_assert(offsetof(::test_handles::wire::Handles, optional_rights_handle) == 124);
+static_assert(offsetof(::test_handles::wire::Handles, aliased_plain_handle_field) == 128);
+static_assert(offsetof(::test_handles::wire::Handles, aliased_subtype_handle_field) == 132);
+static_assert(offsetof(::test_handles::wire::Handles, aliased_rights_handle_field) == 136);
+static_assert(offsetof(::test_handles::wire::Handles, some_protocol) == 140);
+static_assert(offsetof(::test_handles::wire::Handles, request_some_protocol) == 144);
 static_assert(sizeof(::test_handles::wire::Handles) == ::fidl::TypeTraits<::test_handles::wire::Handles>::kPrimarySize);
+
+void ::test_handles::wire::CounterHandle::_CloseHandles() {
+  counter_handle.reset();
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_handles::wire::CounterHandle, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_handles::wire::CounterHandle* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_handles::wire::CounterHandle));
+  } else {
+    internal::WireCodingTraits<::zx::counter, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_COUNTER, 0x80000000, false>, IsRecursive>::Encode(encoder, &value->counter_handle, position + 0, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_handles::wire::CounterHandle, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<::zx::counter, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_COUNTER, 0x80000000, false>, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_handles::wire::CounterHandle, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_handles::wire::CounterHandle, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_handles::wire::CounterHandle>);
+static_assert(offsetof(::test_handles::wire::CounterHandle, counter_handle) == 0);
+static_assert(sizeof(::test_handles::wire::CounterHandle) == ::fidl::TypeTraits<::test_handles::wire::CounterHandle>::kPrimarySize);
 
 void ::test_handles::wire::FdfHandles::_CloseHandles() {
   fdf_channel_handle.reset();

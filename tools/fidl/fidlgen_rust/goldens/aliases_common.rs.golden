@@ -12,6 +12,8 @@ use zx_status;
 
 pub type ReferenceMe = fidl_test_someotherlibrary_common::ReferenceMe;
 
+pub type MyString = String;
+
 pub type U32 = u32;
 
 pub type VecOfStrings = Vec<String>;

@@ -52,6 +52,30 @@ template <>
 struct WireTypeForNaturalType<::test_bits::EmptyBits> {
   using type = ::test_bits::wire::EmptyBits;
 };
+template <>
+struct NaturalTypeForWireType<::test_bits::wire::StrictUint8Bits> {
+  using type = ::test_bits::StrictUint8Bits;
+};
+template <>
+struct WireTypeForNaturalType<::test_bits::StrictUint8Bits> {
+  using type = ::test_bits::wire::StrictUint8Bits;
+};
+template <>
+struct NaturalTypeForWireType<::test_bits::wire::FlexibleUint8Bits> {
+  using type = ::test_bits::FlexibleUint8Bits;
+};
+template <>
+struct WireTypeForNaturalType<::test_bits::FlexibleUint8Bits> {
+  using type = ::test_bits::wire::FlexibleUint8Bits;
+};
+template <>
+struct NaturalTypeForWireType<::test_bits::wire::StrictUint16Bits> {
+  using type = ::test_bits::StrictUint16Bits;
+};
+template <>
+struct WireTypeForNaturalType<::test_bits::StrictUint16Bits> {
+  using type = ::test_bits::wire::StrictUint16Bits;
+};
 
 #pragma clang diagnostic pop
 

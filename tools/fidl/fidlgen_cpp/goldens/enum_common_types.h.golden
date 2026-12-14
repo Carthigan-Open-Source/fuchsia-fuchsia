@@ -215,6 +215,198 @@ constexpr inline auto ToUnderlying(::test_enum::MyEmptyFlexibleEnum value) -> ui
   return static_cast<uint32_t>(value);
 }
 
+}  // namespace fidl
+namespace test_enum {
+
+enum class MyStrictUint8Enum : uint8_t {
+
+  kZero = 0u,
+
+  kMaxVal = 255u,
+};
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyStrictUint8Enum value) -> uint8_t {
+  return static_cast<uint8_t>(value);
+}
+
+}  // namespace fidl
+namespace test_enum {
+
+class MyFlexibleUint16Enum final {
+ private:
+  enum class EnumForSwitching_ : uint16_t {
+
+    kLow = 1u,
+
+    kHigh = 4096u,
+
+    _do_not_handle_this__write_a_default_case_instead = 0xffff,
+  };
+
+  constexpr explicit MyFlexibleUint16Enum(EnumForSwitching_ value) : value_(static_cast<uint16_t>(value)) {}
+
+ public:
+  constexpr MyFlexibleUint16Enum() : value_(static_cast<uint16_t>(Unknown())) {}
+  constexpr explicit MyFlexibleUint16Enum(uint16_t value) : value_(value) {}
+  constexpr operator EnumForSwitching_() const { return static_cast<EnumForSwitching_>(value_); }
+  constexpr explicit operator uint16_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    switch (value_) {
+      case 1u:
+
+      case 4096u:
+
+        return false;
+    }
+    return true;
+  }
+
+  // Returns an enum corresponding to the member designated as @unknown in the
+  // FIDL schema if exists, or a compiler-reserved unknown value otherwise.
+  constexpr static MyFlexibleUint16Enum Unknown() {
+    return MyFlexibleUint16Enum(0xffff);
+  }
+
+  static const MyFlexibleUint16Enum kLow;
+
+  static const MyFlexibleUint16Enum kHigh;
+
+ private:
+  uint16_t value_;
+};
+constexpr const ::test_enum::MyFlexibleUint16Enum MyFlexibleUint16Enum::kLow =
+    ::test_enum::MyFlexibleUint16Enum(1u);
+constexpr const ::test_enum::MyFlexibleUint16Enum MyFlexibleUint16Enum::kHigh =
+    ::test_enum::MyFlexibleUint16Enum(4096u);
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyFlexibleUint16Enum value) -> uint16_t {
+  return static_cast<uint16_t>(value);
+}
+
+}  // namespace fidl
+namespace test_enum {
+
+enum class MyStrictUint64Enum : uint64_t {
+
+  kSmall = 1u,
+
+  kLarge = 9223372036854775808u,
+};
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyStrictUint64Enum value) -> uint64_t {
+  return static_cast<uint64_t>(value);
+}
+
+}  // namespace fidl
+namespace test_enum {
+
+enum class MyStrictInt8Enum : int8_t {
+
+  kNeg = -1,
+
+  kPos = 1u,
+};
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyStrictInt8Enum value) -> int8_t {
+  return static_cast<int8_t>(value);
+}
+
+}  // namespace fidl
+namespace test_enum {
+
+class MyFlexibleInt16Enum final {
+ private:
+  enum class EnumForSwitching_ : int16_t {
+
+    kNeg = -100,
+
+    kZero = 0u,
+
+    kPos = 100u,
+
+    _do_not_handle_this__write_a_default_case_instead = 0x7fff,
+  };
+
+  constexpr explicit MyFlexibleInt16Enum(EnumForSwitching_ value) : value_(static_cast<int16_t>(value)) {}
+
+ public:
+  constexpr MyFlexibleInt16Enum() : value_(static_cast<int16_t>(Unknown())) {}
+  constexpr explicit MyFlexibleInt16Enum(int16_t value) : value_(value) {}
+  constexpr operator EnumForSwitching_() const { return static_cast<EnumForSwitching_>(value_); }
+  constexpr explicit operator int16_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    switch (value_) {
+      case -100:
+
+      case 0u:
+
+      case 100u:
+
+        return false;
+    }
+    return true;
+  }
+
+  // Returns an enum corresponding to the member designated as @unknown in the
+  // FIDL schema if exists, or a compiler-reserved unknown value otherwise.
+  constexpr static MyFlexibleInt16Enum Unknown() {
+    return MyFlexibleInt16Enum(0x7fff);
+  }
+
+  static const MyFlexibleInt16Enum kNeg;
+
+  static const MyFlexibleInt16Enum kZero;
+
+  static const MyFlexibleInt16Enum kPos;
+
+ private:
+  int16_t value_;
+};
+constexpr const ::test_enum::MyFlexibleInt16Enum MyFlexibleInt16Enum::kNeg =
+    ::test_enum::MyFlexibleInt16Enum(-100);
+constexpr const ::test_enum::MyFlexibleInt16Enum MyFlexibleInt16Enum::kZero =
+    ::test_enum::MyFlexibleInt16Enum(0u);
+constexpr const ::test_enum::MyFlexibleInt16Enum MyFlexibleInt16Enum::kPos =
+    ::test_enum::MyFlexibleInt16Enum(100u);
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyFlexibleInt16Enum value) -> int16_t {
+  return static_cast<int16_t>(value);
+}
+
+}  // namespace fidl
+namespace test_enum {
+
+enum class MyStrictInt64Enum : int64_t {
+
+  kMinVal = -1000000000000,
+
+  kMaxVal = 1000000000000u,
+};
+
+}  // namespace test_enum
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_enum::MyStrictInt64Enum value) -> int64_t {
+  return static_cast<int64_t>(value);
+}
+
 template <>
 struct IsFidlType<::test_enum::MyStrictEnum> : public std::true_type {};
 template <>
@@ -234,6 +426,36 @@ template <>
 struct IsFidlType<::test_enum::MyEmptyFlexibleEnum> : public std::true_type {};
 template <>
 struct ContainsHandle<::test_enum::MyEmptyFlexibleEnum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyStrictUint8Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyStrictUint8Enum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyFlexibleUint16Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyFlexibleUint16Enum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyStrictUint64Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyStrictUint64Enum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyStrictInt8Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyStrictInt8Enum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyFlexibleInt16Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyFlexibleInt16Enum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_enum::MyStrictInt64Enum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_enum::MyStrictInt64Enum> : public std::false_type {};
 
 #pragma clang diagnostic pop
 

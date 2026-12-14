@@ -64,6 +64,99 @@ std::ostream& fidl::ostream::Formatter<::test_enum::MyEmptyFlexibleEnum>::Format
   }
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_enum::MyStrictUint8Enum>::Format(std::ostream& os, const ::test_enum::MyStrictUint8Enum& value) {
+  os << "test_enum::MyStrictUint8Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyStrictUint8Enum::kZero:
+      os << "kZero";
+      break;
+    case ::test_enum::MyStrictUint8Enum::kMaxVal:
+      os << "kMaxVal";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<int>(static_cast<uint8_t>(value)) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_enum::MyFlexibleUint16Enum>::Format(std::ostream& os, const ::test_enum::MyFlexibleUint16Enum& value) {
+  os << "test_enum::MyFlexibleUint16Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyFlexibleUint16Enum::kLow:
+      os << "kLow";
+      break;
+    case ::test_enum::MyFlexibleUint16Enum::kHigh:
+      os << "kHigh";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<uint16_t>(value) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_enum::MyStrictUint64Enum>::Format(std::ostream& os, const ::test_enum::MyStrictUint64Enum& value) {
+  os << "test_enum::MyStrictUint64Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyStrictUint64Enum::kSmall:
+      os << "kSmall";
+      break;
+    case ::test_enum::MyStrictUint64Enum::kLarge:
+      os << "kLarge";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<uint64_t>(value) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_enum::MyStrictInt8Enum>::Format(std::ostream& os, const ::test_enum::MyStrictInt8Enum& value) {
+  os << "test_enum::MyStrictInt8Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyStrictInt8Enum::kNeg:
+      os << "kNeg";
+      break;
+    case ::test_enum::MyStrictInt8Enum::kPos:
+      os << "kPos";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<int>(static_cast<int8_t>(value)) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_enum::MyFlexibleInt16Enum>::Format(std::ostream& os, const ::test_enum::MyFlexibleInt16Enum& value) {
+  os << "test_enum::MyFlexibleInt16Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyFlexibleInt16Enum::kNeg:
+      os << "kNeg";
+      break;
+    case ::test_enum::MyFlexibleInt16Enum::kZero:
+      os << "kZero";
+      break;
+    case ::test_enum::MyFlexibleInt16Enum::kPos:
+      os << "kPos";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<int16_t>(value) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_enum::MyStrictInt64Enum>::Format(std::ostream& os, const ::test_enum::MyStrictInt64Enum& value) {
+  os << "test_enum::MyStrictInt64Enum";
+  os << "::";
+  switch (value) {
+    case ::test_enum::MyStrictInt64Enum::kMinVal:
+      os << "kMinVal";
+      break;
+    case ::test_enum::MyStrictInt64Enum::kMaxVal:
+      os << "kMaxVal";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<int64_t>(value) << ")";
+  }
+  return os;
+}
 
 namespace test_enum {
 
@@ -81,6 +174,30 @@ std::ostream& operator<<(std::ostream& os, const ::test_enum::MyFlexibleEnumWith
 
 std::ostream& operator<<(std::ostream& os, const ::test_enum::MyEmptyFlexibleEnum& value) {
   return fidl::ostream::Formatter<::test_enum::MyEmptyFlexibleEnum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyStrictUint8Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyStrictUint8Enum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyFlexibleUint16Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyFlexibleUint16Enum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyStrictUint64Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyStrictUint64Enum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyStrictInt8Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyStrictInt8Enum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyFlexibleInt16Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyFlexibleInt16Enum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_enum::MyStrictInt64Enum& value) {
+  return fidl::ostream::Formatter<::test_enum::MyStrictInt64Enum>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

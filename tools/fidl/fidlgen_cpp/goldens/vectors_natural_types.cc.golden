@@ -8,13 +8,17 @@
 #pragma clang diagnostic ignored "-Wshadow"
 
 ::test_vectors::ExampleUseOfVectors::ExampleUseOfVectors(Storage_ storage) noexcept : storage_(std::move(storage)) {}
-::test_vectors::ExampleUseOfVectors::ExampleUseOfVectors(::std::vector<uint8_t> vector_of_uint8, ::std::vector<::std::vector<bool>> vector_of_vector_of_bool) noexcept
+::test_vectors::ExampleUseOfVectors::ExampleUseOfVectors(::std::vector<uint8_t> vector_of_uint8, ::std::vector<::std::vector<bool>> vector_of_vector_of_bool, ::std::vector<uint8_t> const_bounded_vector, ::std::string const_bounded_string) noexcept
     : storage_({.vector_of_uint8 = std::move(vector_of_uint8),
-                .vector_of_vector_of_bool = std::move(vector_of_vector_of_bool)}) {}
+                .vector_of_vector_of_bool = std::move(vector_of_vector_of_bool),
+                .const_bounded_vector = std::move(const_bounded_vector),
+                .const_bounded_string = std::move(const_bounded_string)}) {}
 
 ::test_vectors::ExampleUseOfVectors::ExampleUseOfVectors(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : ExampleUseOfVectors(Storage_{
                                                                                                                            .vector_of_uint8 = {},
                                                                                                                            .vector_of_vector_of_bool = {},
+                                                                                                                           .const_bounded_vector = {},
+                                                                                                                           .const_bounded_string = {},
                                                                                                                        }) {}
 ::test_vectors::ExampleUseOfVectors::ExampleUseOfVectors(const ::test_vectors::ExampleUseOfVectors& other) noexcept : ::test_vectors::ExampleUseOfVectors(other.CloneStorage_()) {}
 
@@ -24,17 +28,19 @@
 }
 
 bool test_vectors::ExampleUseOfVectors::operator==(const ExampleUseOfVectors& other) const noexcept {
-  return ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 32>::Equal(this, &other);
+  return ::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 64>::Equal(this, &other);
 }
 
 bool test_vectors::ExampleUseOfVectors::operator!=(const ExampleUseOfVectors& other) const noexcept {
-  return !::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 32>::Equal(this, &other);
+  return !::fidl::internal::NaturalStructCodingTraits<::test_vectors::ExampleUseOfVectors, 64>::Equal(this, &other);
 }
 
 ::test_vectors::ExampleUseOfVectors::Storage_ test_vectors::ExampleUseOfVectors::CloneStorage_() const {
   return Storage_{
       ::fidl::internal::NaturalClone(storage_.vector_of_uint8),
-      ::fidl::internal::NaturalClone(storage_.vector_of_vector_of_bool)};
+      ::fidl::internal::NaturalClone(storage_.vector_of_vector_of_bool),
+      ::fidl::internal::NaturalClone(storage_.const_bounded_vector),
+      ::fidl::internal::NaturalClone(storage_.const_bounded_string)};
 }
 const ::std::vector<uint8_t>&
 test_vectors::ExampleUseOfVectors::vector_of_uint8() const {
@@ -60,6 +66,32 @@ test_vectors::ExampleUseOfVectors::vector_of_vector_of_bool() const {
 
 ::test_vectors::ExampleUseOfVectors& ::test_vectors::ExampleUseOfVectors::vector_of_vector_of_bool(::std::vector<::std::vector<bool>> value) {
   storage_.vector_of_vector_of_bool = std::move(value);
+  return *this;
+}
+const ::std::vector<uint8_t>&
+test_vectors::ExampleUseOfVectors::const_bounded_vector() const {
+  return storage_.const_bounded_vector;
+}
+
+::std::vector<uint8_t>& ::test_vectors::ExampleUseOfVectors::const_bounded_vector() {
+  return storage_.const_bounded_vector;
+}
+
+::test_vectors::ExampleUseOfVectors& ::test_vectors::ExampleUseOfVectors::const_bounded_vector(::std::vector<uint8_t> value) {
+  storage_.const_bounded_vector = std::move(value);
+  return *this;
+}
+const ::std::string&
+test_vectors::ExampleUseOfVectors::const_bounded_string() const {
+  return storage_.const_bounded_string;
+}
+
+::std::string& ::test_vectors::ExampleUseOfVectors::const_bounded_string() {
+  return storage_.const_bounded_string;
+}
+
+::test_vectors::ExampleUseOfVectors& ::test_vectors::ExampleUseOfVectors::const_bounded_string(::std::string value) {
+  storage_.const_bounded_string = std::move(value);
   return *this;
 }
 

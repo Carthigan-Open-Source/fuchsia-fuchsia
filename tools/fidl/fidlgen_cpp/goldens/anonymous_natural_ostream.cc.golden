@@ -115,6 +115,14 @@ std::ostream& fidl::ostream::Formatter<::test_anonymous::SomeProtocolSomeMethodR
   os << "}";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_anonymous::StructWithOptionalInlineUnion>::Format(std::ostream& os, const ::test_anonymous::StructWithOptionalInlineUnion& value) {
+  os << "test_anonymous::StructWithOptionalInlineUnion";
+  os << "{ ";
+  os << "opt_union";
+  os << " = " << fidl::ostream::Formatted<::fidl::Box<::test_anonymous::OptUnion>>(value.opt_union()) << ", ";
+  os << "}";
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_anonymous::FunctionApplication>::Format(std::ostream& os, const ::test_anonymous::FunctionApplication& value) {
   os << "test_anonymous::FunctionApplication";
   os << "{ ";
@@ -139,6 +147,26 @@ std::ostream& fidl::ostream::Formatter<::test_anonymous::TableMember>::Format(st
   if (value.table_data().has_value()) {
     os << "table_data";
     os << " = " << fidl::ostream::Formatted<::std::vector<::test_anonymous::TableData>>(value.table_data().value()) << ", ";
+  }
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_anonymous::LeafTable>::Format(std::ostream& os, const ::test_anonymous::LeafTable& value) {
+  os << "test_anonymous::LeafTable";
+  os << "{ ";
+  if (value.val().has_value()) {
+    os << "val";
+    os << " = " << fidl::ostream::Formatted<uint32_t>(value.val().value()) << ", ";
+  }
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_anonymous::SomeProtocolDeeplyNestedRequest>::Format(std::ostream& os, const ::test_anonymous::SomeProtocolDeeplyNestedRequest& value) {
+  os << "test_anonymous::SomeProtocolDeeplyNestedRequest";
+  os << "{ ";
+  if (value.outer().has_value()) {
+    os << "outer";
+    os << " = " << fidl::ostream::Formatted<::test_anonymous::OuterChoice>(value.outer().value()) << ", ";
   }
   os << "}";
   return os;
@@ -179,6 +207,42 @@ std::ostream& fidl::ostream::Formatter<::test_anonymous::SomeProtocolSomeMethodR
       break;
     case ::test_anonymous::SomeProtocolSomeMethodResult::Tag::kErr:
       os << "err(" << fidl::ostream::Formatted<::test_anonymous::SomeProtocolSomeMethodError>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_anonymous::InnerChoice>::Format(std::ostream& os, const ::test_anonymous::InnerChoice& value) {
+  os << "test_anonymous::InnerChoice::";
+  switch (value.Which()) {
+    case ::test_anonymous::InnerChoice::Tag::kLeaf:
+      os << "leaf(" << fidl::ostream::Formatted<::test_anonymous::LeafTable>(value.leaf().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_anonymous::OuterChoice>::Format(std::ostream& os, const ::test_anonymous::OuterChoice& value) {
+  os << "test_anonymous::OuterChoice::";
+  switch (value.Which()) {
+    case ::test_anonymous::OuterChoice::Tag::kInner:
+      os << "inner(" << fidl::ostream::Formatted<::test_anonymous::InnerChoice>(value.inner().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_anonymous::OptUnion>::Format(std::ostream& os, const ::test_anonymous::OptUnion& value) {
+  os << "test_anonymous::OptUnion::";
+  switch (value.Which()) {
+    case ::test_anonymous::OptUnion::Tag::kA:
+      os << "a(" << fidl::ostream::Formatted<uint32_t>(value.a().value()) << ")";
+      break;
+    case ::test_anonymous::OptUnion::Tag::kB:
+      os << "b(" << fidl::ostream::Formatted<::std::string>(value.b().value()) << ")";
       break;
     default:
       os << "Unknown";
@@ -256,6 +320,30 @@ std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolS
 
 std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolSomeMethodResult& value) {
   return fidl::ostream::Formatter<::test_anonymous::SomeProtocolSomeMethodResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::LeafTable& value) {
+  return fidl::ostream::Formatter<::test_anonymous::LeafTable>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::InnerChoice& value) {
+  return fidl::ostream::Formatter<::test_anonymous::InnerChoice>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::OuterChoice& value) {
+  return fidl::ostream::Formatter<::test_anonymous::OuterChoice>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolDeeplyNestedRequest& value) {
+  return fidl::ostream::Formatter<::test_anonymous::SomeProtocolDeeplyNestedRequest>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::StructWithOptionalInlineUnion& value) {
+  return fidl::ostream::Formatter<::test_anonymous::StructWithOptionalInlineUnion>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::OptUnion& value) {
+  return fidl::ostream::Formatter<::test_anonymous::OptUnion>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

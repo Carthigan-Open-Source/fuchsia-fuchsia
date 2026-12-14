@@ -23,6 +23,8 @@ using SomeProtocolHandle = ::fidl::InterfaceHandle<SomeProtocol>;
 
 class Handles;
 
+class CounterHandle;
+
 #ifdef __Fuchsia__
 
 class SomeProtocol_RequestEncoder {
@@ -103,6 +105,10 @@ class Handles final {
 
   ::zx::vmo rights_handle;
 
+  ::zx::socket rights_basic_handle;
+
+  ::zx::vmo optional_rights_handle;
+
   ::zx::handle aliased_plain_handle_field;
 
   ::zx::vmo aliased_subtype_handle_field;
@@ -128,6 +134,27 @@ inline zx_status_t Clone(const ::test::handles::Handles& _value,
 
 using HandlesPtr = ::std::unique_ptr<Handles>;
 
+class CounterHandle final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::zx::counter counter_handle;
+
+  static ::std::unique_ptr<CounterHandle> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, CounterHandle* value, size_t _offset);
+  zx_status_t Clone(CounterHandle* result) const;
+};
+
+inline zx_status_t Clone(const ::test::handles::CounterHandle& _value,
+                         ::test::handles::CounterHandle* _result) {
+  return _value.Clone(_result);
+}
+
+using CounterHandlePtr = ::std::unique_ptr<CounterHandle>;
+
 #endif  // __Fuchsia__
 
 }  // namespace handles
@@ -138,7 +165,7 @@ namespace fidl {
 
 template <>
 struct CodingTraits<::test::handles::Handles>
-    : public EncodableCodingTraits<::test::handles::Handles, 140> {};
+    : public EncodableCodingTraits<::test::handles::Handles, 148> {};
 
 template <>
 struct IsMemcpyCompatible<::test::handles::Handles> : public internal::BoolConstant<
@@ -242,6 +269,12 @@ struct Equality<::test::handles::Handles> {
     if (!::fidl::Equals(_lhs.rights_handle, _rhs.rights_handle)) {
       return false;
     }
+    if (!::fidl::Equals(_lhs.rights_basic_handle, _rhs.rights_basic_handle)) {
+      return false;
+    }
+    if (!::fidl::Equals(_lhs.optional_rights_handle, _rhs.optional_rights_handle)) {
+      return false;
+    }
     if (!::fidl::Equals(_lhs.aliased_plain_handle_field, _rhs.aliased_plain_handle_field)) {
       return false;
     }
@@ -255,6 +288,29 @@ struct Equality<::test::handles::Handles> {
       return false;
     }
     if (!::fidl::Equals(_lhs.request_some_protocol, _rhs.request_some_protocol)) {
+      return false;
+    }
+    return true;
+  }
+};
+
+template <>
+struct CodingTraits<::test::handles::CounterHandle>
+    : public EncodableCodingTraits<::test::handles::CounterHandle, 4> {};
+
+template <>
+struct IsMemcpyCompatible<::test::handles::CounterHandle> : public internal::BoolConstant<
+                                                                !HasPadding<::test::handles::CounterHandle>::value && IsMemcpyCompatible<::zx::counter>::value> {};
+
+inline zx_status_t Clone(const ::test::handles::CounterHandle& value,
+                         ::test::handles::CounterHandle* result) {
+  return ::test::handles::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::handles::CounterHandle> {
+  bool operator()(const ::test::handles::CounterHandle& _lhs, const ::test::handles::CounterHandle& _rhs) const {
+    if (!::fidl::Equals(_lhs.counter_handle, _rhs.counter_handle)) {
       return false;
     }
     return true;

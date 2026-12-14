@@ -154,7 +154,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 26,
+        "line": 27,
         "column": 6,
         "length": 21
       },
@@ -182,7 +182,7 @@
           "name": "field_of_u32",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 27,
+            "line": 28,
             "column": 5,
             "length": 12
           },
@@ -227,7 +227,7 @@
           "name": "field_of_vec_of_strings",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 28,
+            "line": 29,
             "column": 5,
             "length": 23
           },
@@ -283,7 +283,7 @@
           "name": "field_of_vec_of_strings_at_most_nine",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 29,
+            "line": 30,
             "column": 5,
             "length": 36
           },
@@ -329,7 +329,7 @@
           "name": "field_of_vec_of_strings_at_most_5",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 30,
+            "line": 31,
             "column": 5,
             "length": 33
           },
@@ -376,7 +376,7 @@
           "name": "field_of_vec_of_ref_me_at_most_5",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 31,
+            "line": 32,
             "column": 5,
             "length": 32
           },
@@ -412,7 +412,7 @@
           "name": "field_of_channel",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 32,
+            "line": 33,
             "column": 5,
             "length": 16
           },
@@ -448,7 +448,7 @@
           "name": "field_of_client_end",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 33,
+            "line": 34,
             "column": 5,
             "length": 19
           },
@@ -484,7 +484,7 @@
           "name": "field_of_nullable_client_end",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-            "line": 34,
+            "line": 35,
             "column": 5,
             "length": 28
           },
@@ -493,12 +493,145 @@
             "offset": 80,
             "padding": 4
           }
+        },
+        {
+          "type": {
+            "kind_v2": "string",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "experimental_maybe_from_alias": {
+            "name": "test.aliases/my_string",
+            "args": [],
+            "nullable": true
+          },
+          "name": "field_of_nullable_string",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
+            "line": 36,
+            "column": 5,
+            "length": 24
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 88,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "string",
+              "nullable": false,
+              "type_shape_v2": {
+                "inline_size": 16,
+                "alignment": 8,
+                "depth": 1,
+                "max_handles": 0,
+                "max_out_of_line": 4294967295,
+                "has_padding": true,
+                "has_flexible_envelope": false
+              }
+            },
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "experimental_maybe_from_alias": {
+            "name": "test.aliases/vec_of_strings",
+            "args": [],
+            "nullable": true
+          },
+          "name": "field_of_nullable_vec",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
+            "line": 37,
+            "column": 5,
+            "length": 21
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 104,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "string",
+              "nullable": false,
+              "type_shape_v2": {
+                "inline_size": 16,
+                "alignment": 8,
+                "depth": 1,
+                "max_handles": 0,
+                "max_out_of_line": 4294967295,
+                "has_padding": true,
+                "has_flexible_envelope": false
+              }
+            },
+            "maybe_element_count": 9,
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "experimental_maybe_from_alias": {
+            "name": "test.aliases/vec_of_strings",
+            "args": [],
+            "nullable": true,
+            "maybe_size": {
+              "kind": "literal",
+              "value": "9",
+              "expression": "9",
+              "literal": {
+                "kind": "numeric",
+                "value": "9",
+                "expression": "9"
+              }
+            }
+          },
+          "name": "field_of_nullable_bounded_vec",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
+            "line": 38,
+            "column": 5,
+            "length": 29
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 120,
+            "padding": 0
+          }
         }
       ],
       "resource": true,
       "is_empty_success_struct": false,
       "type_shape_v2": {
-        "inline_size": 88,
+        "inline_size": 136,
         "alignment": 8,
         "depth": 2,
         "max_handles": 3,
@@ -516,7 +649,7 @@
       "name": "test.aliases/ReferenceMe",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 24,
+        "line": 25,
         "column": 7,
         "length": 11
       },
@@ -545,7 +678,7 @@
       "name": "test.aliases/alias_of_channel",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 23,
+        "line": 24,
         "column": 7,
         "length": 16
       },
@@ -582,7 +715,7 @@
       "name": "test.aliases/channel",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 22,
+        "line": 23,
         "column": 7,
         "length": 7
       },
@@ -606,6 +739,34 @@
           "max_handles": 1,
           "max_out_of_line": 0,
           "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      }
+    },
+    {
+      "name": "test.aliases/my_string",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
+        "line": 20,
+        "column": 7,
+        "length": 9
+      },
+      "deprecated": false,
+      "partial_type_ctor": {
+        "name": "string",
+        "args": [],
+        "nullable": false
+      },
+      "type": {
+        "kind_v2": "string",
+        "nullable": false,
+        "type_shape_v2": {
+          "inline_size": 16,
+          "alignment": 8,
+          "depth": 1,
+          "max_handles": 0,
+          "max_out_of_line": 4294967295,
+          "has_padding": true,
           "has_flexible_envelope": false
         }
       }
@@ -642,7 +803,7 @@
       "name": "test.aliases/vec_of_strings",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 20,
+        "line": 21,
         "column": 7,
         "length": 14
       },
@@ -689,7 +850,7 @@
       "name": "test.aliases/vec_of_strings_at_most_5",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/aliases/example.test.fidl",
-        "line": 21,
+        "line": 22,
         "column": 7,
         "length": 24
       },
@@ -754,6 +915,7 @@
     "test.aliases/handle",
     "test.aliases/channel",
     "test.aliases/alias_of_channel",
+    "test.aliases/my_string",
     "test.aliases/ExampleOfUseOfAliases"
   ],
   "declarations": {
@@ -763,6 +925,7 @@
     "test.aliases/ReferenceMe": "alias",
     "test.aliases/alias_of_channel": "alias",
     "test.aliases/channel": "alias",
+    "test.aliases/my_string": "alias",
     "test.aliases/u32": "alias",
     "test.aliases/vec_of_strings": "alias",
     "test.aliases/vec_of_strings_at_most_5": "alias"

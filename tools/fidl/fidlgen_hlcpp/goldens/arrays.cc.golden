@@ -41,6 +41,35 @@ zx_status_t StructSmallArray::Clone(StructSmallArray* _result) const {
   return ZX_OK;
 }
 
+extern "C" const fidl_type_t test_arrays_StructConstSizedArrayTable;
+const fidl_type_t* StructConstSizedArray::FidlType = &test_arrays_StructConstSizedArrayTable;
+
+::std::unique_ptr<StructConstSizedArray> StructConstSizedArray::New() { return ::std::make_unique<StructConstSizedArray>(); }
+
+void StructConstSizedArray::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                   std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<StructConstSizedArray>::value) {
+    memcpy(_encoder->template GetPtr<StructConstSizedArray>(_offset), this, sizeof(StructConstSizedArray));
+  } else {
+    ::fidl::Encode(_encoder, &a, _offset + 0);
+  }
+}
+
+void StructConstSizedArray::Decode(::fidl::Decoder* _decoder, StructConstSizedArray* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<StructConstSizedArray>::value) {
+    memcpy(_value, _decoder->template GetPtr<StructConstSizedArray>(_offset), sizeof(StructConstSizedArray));
+  } else {
+    ::fidl::Decode(_decoder, &_value->a, _offset + 0);
+  }
+}
+
+zx_status_t StructConstSizedArray::Clone(StructConstSizedArray* _result) const {
+  zx_status_t _status = ::fidl::Clone(a, &_result->a);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
 extern "C" const fidl_type_t test_arrays_StructLargeArrayTable;
 const fidl_type_t* StructLargeArray::FidlType = &test_arrays_StructLargeArrayTable;
 

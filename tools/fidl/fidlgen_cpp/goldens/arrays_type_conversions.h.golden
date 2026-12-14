@@ -36,6 +36,21 @@ struct WireTypeForNaturalType<::test_arrays::StructSmallArray> {
 };
 
 template <>
+struct WireNaturalConversionTraits<::test_arrays::wire::StructConstSizedArray, ::test_arrays::StructConstSizedArray> {
+  static ::test_arrays::StructConstSizedArray ToNatural(::test_arrays::wire::StructConstSizedArray src);
+  static ::test_arrays::wire::StructConstSizedArray ToWire(fidl::AnyArena& arena, ::test_arrays::StructConstSizedArray src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_arrays::wire::StructConstSizedArray> {
+  using type = ::test_arrays::StructConstSizedArray;
+};
+template <>
+struct WireTypeForNaturalType<::test_arrays::StructConstSizedArray> {
+  using type = ::test_arrays::wire::StructConstSizedArray;
+};
+
+template <>
 struct WireNaturalConversionTraits<::test_arrays::wire::StructLargeArray, ::test_arrays::StructLargeArray> {
   static ::test_arrays::StructLargeArray ToNatural(::test_arrays::wire::StructLargeArray src);
   static ::test_arrays::wire::StructLargeArray ToWire(fidl::AnyArena& arena, ::test_arrays::StructLargeArray src);

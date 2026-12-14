@@ -47,3 +47,25 @@ type SimpleUnion = strict union {
 type StructWithNullableUnion = struct {
     val SimpleUnion:optional;
 };
+
+type StructWithNullableBoundedString = struct {
+    bounded string:<16, optional>;
+    max_bounded string:<MAX, optional>;
+};
+
+type StructWithNullableBoundedVector = struct {
+    bounded vector<int32>:<16, optional>;
+    max_bounded vector<int32>:<MAX, optional>;
+};
+
+@bindings_denylist("syzkaller")
+type RecursiveNode = struct {
+    value int32;
+    next box<RecursiveNode>;
+};
+
+@bindings_denylist("syzkaller")
+type RecursiveUnion = flexible union {
+    1: value int32;
+    2: children vector<RecursiveUnion:optional>;
+};

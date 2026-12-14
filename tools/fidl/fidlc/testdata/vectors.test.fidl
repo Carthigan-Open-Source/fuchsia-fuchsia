@@ -3,7 +3,11 @@
 // found in the LICENSE file.
 library test.vectors;
 
+const MAX_LEN uint32 = 16;
+
 type ExampleUseOfVectors = struct {
     vector_of_uint8 vector<uint8>;
     vector_of_vector_of_bool vector<vector<bool>:MAX>:MAX;
+    const_bounded_vector vector<uint8>:MAX_LEN;
+    const_bounded_string string:MAX_LEN;
 };

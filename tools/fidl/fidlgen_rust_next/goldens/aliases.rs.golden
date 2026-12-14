@@ -30,6 +30,13 @@ pub mod natural {
         pub field_of_client_end: ::fidl_next::fuchsia::zx::Channel,
 
         pub field_of_nullable_client_end: ::core::option::Option<::fidl_next::fuchsia::zx::Channel>,
+
+        pub field_of_nullable_string: ::core::option::Option<::std::string::String>,
+
+        pub field_of_nullable_vec: ::core::option::Option<::std::vec::Vec<::std::string::String>>,
+
+        pub field_of_nullable_bounded_vec:
+            ::core::option::Option<::std::vec::Vec<::std::string::String>>,
     }
 
     unsafe impl<___E> ::fidl_next::Encode<crate::wire::ExampleOfUseOfAliases<'static>, ___E>
@@ -56,6 +63,9 @@ pub mod natural {
                     field_of_channel,
                     field_of_client_end,
                     field_of_nullable_client_end,
+                    field_of_nullable_string,
+                    field_of_nullable_vec,
+                    field_of_nullable_bounded_vec,
 
                 } = out_;
             }
@@ -137,6 +147,40 @@ pub mod natural {
                 ::fidl_next::Slot::new_unchecked(field_of_nullable_client_end.as_mut_ptr())
             };
 
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_string,
+                encoder_,
+                field_of_nullable_string,
+                4294967295,
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(field_of_nullable_string.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 4294967295)?;
+
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_vec,
+                encoder_,
+                field_of_nullable_vec,
+                (4294967295, 4294967295),
+            )?;
+
+            let mut _field =
+                unsafe { ::fidl_next::Slot::new_unchecked(field_of_nullable_vec.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
+
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_bounded_vec,
+                encoder_,
+                field_of_nullable_bounded_vec,
+                (9, 4294967295),
+            )?;
+
+            let mut _field = unsafe {
+                ::fidl_next::Slot::new_unchecked(field_of_nullable_bounded_vec.as_mut_ptr())
+            };
+            ::fidl_next::Constrained::validate(_field, (9, 4294967295))?;
+
             Ok(())
         }
     }
@@ -200,6 +244,16 @@ pub mod natural {
                 field_of_nullable_client_end: ::fidl_next::FromWire::from_wire(
                     wire.field_of_nullable_client_end,
                 ),
+
+                field_of_nullable_string: ::fidl_next::FromWire::from_wire(
+                    wire.field_of_nullable_string,
+                ),
+
+                field_of_nullable_vec: ::fidl_next::FromWire::from_wire(wire.field_of_nullable_vec),
+
+                field_of_nullable_bounded_vec: ::fidl_next::FromWire::from_wire(
+                    wire.field_of_nullable_bounded_vec,
+                ),
             }
         }
     }
@@ -240,9 +294,17 @@ pub mod wire {
         pub field_of_client_end: ::fidl_next::wire::fuchsia::Channel,
 
         pub field_of_nullable_client_end: ::fidl_next::wire::fuchsia::OptionalChannel,
+
+        pub field_of_nullable_string: ::fidl_next::wire::OptionalString<'de>,
+
+        pub field_of_nullable_vec:
+            ::fidl_next::wire::OptionalVector<'de, ::fidl_next::wire::String<'de>>,
+
+        pub field_of_nullable_bounded_vec:
+            ::fidl_next::wire::OptionalVector<'de, ::fidl_next::wire::String<'de>>,
     }
 
-    static_assertions::const_assert_eq!(std::mem::size_of::<ExampleOfUseOfAliases<'_>>(), 88);
+    static_assertions::const_assert_eq!(std::mem::size_of::<ExampleOfUseOfAliases<'_>>(), 136);
     static_assertions::const_assert_eq!(std::mem::align_of::<ExampleOfUseOfAliases<'_>>(), 8);
 
     static_assertions::const_assert_eq!(
@@ -285,6 +347,21 @@ pub mod wire {
         80
     );
 
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(ExampleOfUseOfAliases<'_>, field_of_nullable_string),
+        88
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(ExampleOfUseOfAliases<'_>, field_of_nullable_vec),
+        104
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(ExampleOfUseOfAliases<'_>, field_of_nullable_bounded_vec),
+        120
+    );
+
     impl ::fidl_next::Constrained for ExampleOfUseOfAliases<'_> {
         type Constraint = ();
 
@@ -311,6 +388,9 @@ pub mod wire {
                     field_of_channel,
                     field_of_client_end,
                     field_of_nullable_client_end,
+                    field_of_nullable_string,
+                    field_of_nullable_vec,
+                    field_of_nullable_bounded_vec,
 
                 } = &mut *out_;
             }
@@ -330,6 +410,12 @@ pub mod wire {
             ::fidl_next::Wire::zero_padding(field_of_client_end);
 
             ::fidl_next::Wire::zero_padding(field_of_nullable_client_end);
+
+            ::fidl_next::Wire::zero_padding(field_of_nullable_string);
+
+            ::fidl_next::Wire::zero_padding(field_of_nullable_vec);
+
+            ::fidl_next::Wire::zero_padding(field_of_nullable_bounded_vec);
 
             unsafe {
                 out_.as_mut_ptr().cast::<u8>().add(84).write_bytes(0, 4);
@@ -370,6 +456,9 @@ pub mod wire {
                     mut field_of_channel,
                     mut field_of_client_end,
                     mut field_of_nullable_client_end,
+                    mut field_of_nullable_string,
+                    mut field_of_nullable_vec,
+                    mut field_of_nullable_bounded_vec,
 
                 } = slot_;
             }
@@ -418,6 +507,18 @@ pub mod wire {
 
             ::fidl_next::Decode::decode(field_of_nullable_client_end, decoder_, ())?;
 
+            let _field = field_of_nullable_string.as_mut();
+            ::fidl_next::Constrained::validate(_field, 4294967295)?;
+            ::fidl_next::Decode::decode(field_of_nullable_string, decoder_, 4294967295)?;
+
+            let _field = field_of_nullable_vec.as_mut();
+            ::fidl_next::Constrained::validate(_field, (4294967295, 4294967295))?;
+            ::fidl_next::Decode::decode(field_of_nullable_vec, decoder_, (4294967295, 4294967295))?;
+
+            let _field = field_of_nullable_bounded_vec.as_mut();
+            ::fidl_next::Constrained::validate(_field, (9, 4294967295))?;
+            ::fidl_next::Decode::decode(field_of_nullable_bounded_vec, decoder_, (9, 4294967295))?;
+
             Ok(())
         }
     }
@@ -437,7 +538,7 @@ pub mod generic {
     pub use fidl_next_common_test_aliases::generic::*;
 
     /// The generic type corresponding to [`ExampleOfUseOfAliases`].
-    pub struct ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7> {
+    pub struct ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {
         pub field_of_u32: T0,
 
         pub field_of_vec_of_strings: T1,
@@ -453,11 +554,17 @@ pub mod generic {
         pub field_of_client_end: T6,
 
         pub field_of_nullable_client_end: T7,
+
+        pub field_of_nullable_string: T8,
+
+        pub field_of_nullable_vec: T9,
+
+        pub field_of_nullable_bounded_vec: T10,
     }
 
-    unsafe impl<___E, T0, T1, T2, T3, T4, T5, T6, T7>
+    unsafe impl<___E, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>
         ::fidl_next::Encode<crate::wire::ExampleOfUseOfAliases<'static>, ___E>
-        for ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7>
+        for ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
         ___E: ::fidl_next::Encoder,
@@ -485,6 +592,15 @@ pub mod generic {
         T5: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Channel, ___E>,
         T6: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Channel, ___E>,
         T7: ::fidl_next::Encode<::fidl_next::wire::fuchsia::OptionalChannel, ___E>,
+        T8: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+        T9: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::String<'static>>,
+                ___E,
+            >,
+        T10: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::String<'static>>,
+                ___E,
+            >,
     {
         #[inline]
         fn encode(
@@ -503,6 +619,9 @@ pub mod generic {
                     field_of_channel,
                     field_of_client_end,
                     field_of_nullable_client_end,
+                    field_of_nullable_string,
+                    field_of_nullable_vec,
+                    field_of_nullable_bounded_vec,
 
                 } = out_;
             }
@@ -553,13 +672,34 @@ pub mod generic {
                 (),
             )?;
 
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_string,
+                encoder_,
+                field_of_nullable_string,
+                4294967295,
+            )?;
+
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_vec,
+                encoder_,
+                field_of_nullable_vec,
+                (4294967295, 4294967295),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                self.field_of_nullable_bounded_vec,
+                encoder_,
+                field_of_nullable_bounded_vec,
+                (9, 4294967295),
+            )?;
+
             Ok(())
         }
     }
 
-    unsafe impl<'a, ___E, T0, T1, T2, T3, T4, T5, T6, T7>
+    unsafe impl<'a, ___E, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>
         ::fidl_next::Encode<crate::wire::ExampleOfUseOfAliases<'static>, ___E>
-        for &'a ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7>
+        for &'a ExampleOfUseOfAliases<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>
     where
         ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
         ___E: ::fidl_next::Encoder,
@@ -587,6 +727,15 @@ pub mod generic {
         &'a T5: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Channel, ___E>,
         &'a T6: ::fidl_next::Encode<::fidl_next::wire::fuchsia::Channel, ___E>,
         &'a T7: ::fidl_next::Encode<::fidl_next::wire::fuchsia::OptionalChannel, ___E>,
+        &'a T8: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+        &'a T9: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::String<'static>>,
+                ___E,
+            >,
+        &'a T10: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::String<'static>>,
+                ___E,
+            >,
     {
         #[inline]
         fn encode(
@@ -605,6 +754,9 @@ pub mod generic {
                     field_of_channel,
                     field_of_client_end,
                     field_of_nullable_client_end,
+                    field_of_nullable_string,
+                    field_of_nullable_vec,
+                    field_of_nullable_bounded_vec,
 
                 } = out_;
             }
@@ -653,6 +805,27 @@ pub mod generic {
                 encoder_,
                 field_of_nullable_client_end,
                 (),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                &self.field_of_nullable_string,
+                encoder_,
+                field_of_nullable_string,
+                4294967295,
+            )?;
+
+            ::fidl_next::Encode::encode(
+                &self.field_of_nullable_vec,
+                encoder_,
+                field_of_nullable_vec,
+                (4294967295, 4294967295),
+            )?;
+
+            ::fidl_next::Encode::encode(
+                &self.field_of_nullable_bounded_vec,
+                encoder_,
+                field_of_nullable_bounded_vec,
+                (9, 4294967295),
             )?;
 
             Ok(())

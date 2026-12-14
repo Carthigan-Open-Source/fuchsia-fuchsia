@@ -19,6 +19,15 @@ namespace internal {
   };
 }
 
+::test_arrays::StructConstSizedArray WireNaturalConversionTraits<::test_arrays::wire::StructConstSizedArray, ::test_arrays::StructConstSizedArray>::ToNatural(::test_arrays::wire::StructConstSizedArray src) {
+  return ::test_arrays::StructConstSizedArray(WireNaturalConversionTraits<::fidl::Array<uint32_t, 4>, ::std::array<uint32_t, 4>>::ToNatural(std::move(src.a)));
+}
+::test_arrays::wire::StructConstSizedArray WireNaturalConversionTraits<::test_arrays::wire::StructConstSizedArray, ::test_arrays::StructConstSizedArray>::ToWire(fidl::AnyArena& arena, ::test_arrays::StructConstSizedArray src) {
+  return ::test_arrays::wire::StructConstSizedArray{
+      .a = WireNaturalConversionTraits<::fidl::Array<uint32_t, 4>, ::std::array<uint32_t, 4>>::ToWire(arena, std::move(src.a())),
+  };
+}
+
 ::test_arrays::StructLargeArray WireNaturalConversionTraits<::test_arrays::wire::StructLargeArray, ::test_arrays::StructLargeArray>::ToNatural(::test_arrays::wire::StructLargeArray src) {
   return ::test_arrays::StructLargeArray(WireNaturalConversionTraits<::fidl::Array<uint32_t, 100>, ::std::array<uint32_t, 100>>::ToNatural(std::move(src.a)));
 }

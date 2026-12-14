@@ -6,6 +6,15 @@
 # fidl_experiment = output_index_json
 
 include <test/arrays/c/fidl.h>
+test_arrays_StructConstSizedArrayInLine {
+    aInLine array[int32, 4]
+} [packed]
+test_arrays_StructConstSizedArrayOutOfLine {
+    void void
+} [packed]
+test_arrays_StructConstSizedArrayHandles {
+    void void
+} [packed]
 test_arrays_StructLargeArrayInLine {
     aInLine array[int32, 100]
 } [packed]

@@ -4,14 +4,20 @@
 
 #include <lib/fidl/internal.h>
 
+static const struct FidlCodedStructPointer Pointer27test_nullable_RecursiveNodeTable;
+const struct FidlCodedStruct test_nullable_RecursiveNodeTable;
+static const struct FidlCodedString String16nullableTable;
+static const struct FidlCodedString StringunboundednullableTable;
+static const struct FidlCodedVector Vector16nullable_20fidl_internal_kInt32Table;
+static const struct FidlCodedVector Vectorunboundednullable_20fidl_internal_kInt32Table;
 static const struct FidlCodedHandle Handlevmo2147483648nullableTable;
 static const struct FidlCodedHandle Protocol28test_nullable_SimpleProtocolnullableTable;
 static const struct FidlCodedHandle Request0nullableTable;
-static const struct FidlCodedString StringunboundednullableTable;
 static const struct FidlCodedStructPointer Pointer26test_nullable_Int32WrapperTable;
 const struct FidlCodedStruct test_nullable_Int32WrapperTable;
 const struct FidlCodedUnion test_nullable_SimpleUnionNullableRefTable;
-static const struct FidlCodedVector Vectorunboundednullable_20fidl_internal_kInt32Table;
+static const struct FidlCodedVector Vectorunboundednotnullable_39test_nullable_RecursiveUnionNullableRefTable;
+const struct FidlCodedUnion test_nullable_RecursiveUnionNullableRefTable;
 
 const struct FidlCodedStruct test_nullable_Int32WrapperTable = {
     .tag = kFidlTypeStruct,
@@ -20,6 +26,37 @@ const struct FidlCodedStruct test_nullable_Int32WrapperTable = {
     .size_v2 = 4,
     .elements = NULL,
     .element_count = 0,
+};
+
+static const struct FidlStructElement Fields27test_nullable_RecursiveNode[] = {
+    {
+        .padding = {
+            .header = {
+                .element_type = kFidlStructElementType_Padding64,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 0,
+            .mask_64 = 0xffffffff00000000,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 8,
+            .field_type = (const fidl_type_t*)&Pointer27test_nullable_RecursiveNodeTable,
+        },
+    },
+};
+const struct FidlCodedStruct test_nullable_RecursiveNodeTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.nullable/RecursiveNode",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 16,
+    .elements = Fields27test_nullable_RecursiveNode,
+    .element_count = 2,
 };
 
 const struct FidlCodedStruct test_nullable_SimpleProtocolAddRequestTable = {
@@ -38,6 +75,68 @@ const struct FidlCodedStruct test_nullable_SimpleProtocolAddResponseTable = {
     .size_v2 = 4,
     .elements = NULL,
     .element_count = 0,
+};
+
+static const struct FidlStructElement Fields45test_nullable_StructWithNullableBoundedString[] = {
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 0,
+            .field_type = (const fidl_type_t*)&String16nullableTable,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 16,
+            .field_type = (const fidl_type_t*)&StringunboundednullableTable,
+        },
+    },
+};
+const struct FidlCodedStruct test_nullable_StructWithNullableBoundedStringTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.nullable/StructWithNullableBoundedString",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 32,
+    .elements = Fields45test_nullable_StructWithNullableBoundedString,
+    .element_count = 2,
+};
+
+static const struct FidlStructElement Fields45test_nullable_StructWithNullableBoundedVector[] = {
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 0,
+            .field_type = (const fidl_type_t*)&Vector16nullable_20fidl_internal_kInt32Table,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 16,
+            .field_type = (const fidl_type_t*)&Vectorunboundednullable_20fidl_internal_kInt32Table,
+        },
+    },
+};
+const struct FidlCodedStruct test_nullable_StructWithNullableBoundedVectorTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.nullable/StructWithNullableBoundedVector",
+    .is_empty = kFidlEmpty_IsNotEmpty,
+    .size_v2 = 32,
+    .elements = Fields45test_nullable_StructWithNullableBoundedVector,
+    .element_count = 2,
 };
 
 static const struct FidlStructElement Fields38test_nullable_StructWithNullableHandle[] = {
@@ -187,6 +286,29 @@ const struct FidlCodedStruct test_nullable_StructWithNullableVectorTable = {
     .element_count = 1,
 };
 
+static const struct FidlUnionField Fields28test_nullable_RecursiveUnion[] = {
+    {.type = (const fidl_type_t*)&fidl_internal_kInt32Table},
+    {.type = (const fidl_type_t*)&Vectorunboundednotnullable_39test_nullable_RecursiveUnionNullableRefTable},
+};
+const struct FidlCodedUnion test_nullable_RecursiveUnionTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.nullable/RecursiveUnion",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields28test_nullable_RecursiveUnion,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_nullable_RecursiveUnionNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.nullable/RecursiveUnion",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields28test_nullable_RecursiveUnion,
+    .field_count = 2,
+};
+
 static const struct FidlUnionField Fields25test_nullable_SimpleUnion[] = {
     {.type = (const fidl_type_t*)&fidl_internal_kInt32Table},
     {.type = (const fidl_type_t*)&fidl_internal_kFloat32Table},
@@ -210,12 +332,34 @@ const struct FidlCodedUnion test_nullable_SimpleUnionNullableRefTable = {
     .field_count = 2,
 };
 
+static const struct FidlCodedVector Vector16nullable_20fidl_internal_kInt32Table = {
+    .tag = kFidlTypeVector,
+    .element = (const fidl_type_t*)&fidl_internal_kInt32Table,
+    .max_count = 16,
+    .nullable = kFidlNullability_Nullable,
+    .element_size_v2 = 4,
+};
+
 static const struct FidlCodedVector Vectorunboundednullable_20fidl_internal_kInt32Table = {
     .tag = kFidlTypeVector,
     .element = (const fidl_type_t*)&fidl_internal_kInt32Table,
     .max_count = 4294967295,
     .nullable = kFidlNullability_Nullable,
     .element_size_v2 = 4,
+};
+
+static const struct FidlCodedVector Vectorunboundednotnullable_39test_nullable_RecursiveUnionNullableRefTable = {
+    .tag = kFidlTypeVector,
+    .element = (const fidl_type_t*)&test_nullable_RecursiveUnionNullableRefTable,
+    .max_count = 4294967295,
+    .nullable = kFidlNullability_Nonnullable,
+    .element_size_v2 = 16,
+};
+
+static const struct FidlCodedString String16nullableTable = {
+    .tag = kFidlTypeString,
+    .max_size = 16,
+    .nullable = kFidlNullability_Nullable,
 };
 
 static const struct FidlCodedString StringunboundednullableTable = {
@@ -243,6 +387,11 @@ static const struct FidlCodedHandle Request0nullableTable = {
     .handle_subtype = ZX_OBJ_TYPE_CHANNEL,
     .handle_rights = ZX_DEFAULT_CHANNEL_RIGHTS,
     .nullable = kFidlNullability_Nullable,
+};
+
+static const struct FidlCodedStructPointer Pointer27test_nullable_RecursiveNodeTable = {
+    .tag = kFidlTypeStructPointer,
+    .struct_type = &test_nullable_RecursiveNodeTable,
 };
 
 static const struct FidlCodedStructPointer Pointer26test_nullable_Int32WrapperTable = {

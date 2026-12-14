@@ -12,6 +12,9 @@ static const struct FidlCodedVector Vector5notnullable_33test_someotherlibrary_R
 extern const struct FidlCodedStruct test_someotherlibrary_ReferenceMeTable;
 static const struct FidlCodedHandle Handlechannel2147483648notnullableTable;
 static const struct FidlCodedHandle Handlechannel2147483648nullableTable;
+static const struct FidlCodedString StringunboundednullableTable;
+static const struct FidlCodedVector Vectorunboundednullable_26StringunboundednotnullableTable;
+static const struct FidlCodedVector Vector9nullable_26StringunboundednotnullableTable;
 
 static bool EnumValidatorFor_test_aliases_obj_type(uint64_t v) {
   switch (v) {
@@ -121,14 +124,44 @@ static const struct FidlStructElement Fields34test_aliases_ExampleOfUseOfAliases
             .mask_64 = 0xffffffff00000000,
         },
     },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 88,
+            .field_type = (const fidl_type_t*)&StringunboundednullableTable,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 104,
+            .field_type = (const fidl_type_t*)&Vectorunboundednullable_26StringunboundednotnullableTable,
+        },
+    },
+    {
+        .field = {
+            .header = {
+                .element_type = kFidlStructElementType_Field,
+                .is_resource = kFidlIsResource_NotResource,
+            },
+            .offset_v2 = 120,
+            .field_type = (const fidl_type_t*)&Vector9nullable_26StringunboundednotnullableTable,
+        },
+    },
 };
 const struct FidlCodedStruct test_aliases_ExampleOfUseOfAliasesTable = {
     .tag = kFidlTypeStruct,
     .name = "test.aliases/ExampleOfUseOfAliases",
     .is_empty = kFidlEmpty_IsNotEmpty,
-    .size_v2 = 88,
+    .size_v2 = 136,
     .elements = Fields34test_aliases_ExampleOfUseOfAliases,
-    .element_count = 9,
+    .element_count = 12,
 };
 
 static const struct FidlCodedVector Vectorunboundednotnullable_26StringunboundednotnullableTable = {
@@ -163,10 +196,32 @@ static const struct FidlCodedVector Vector5notnullable_33test_someotherlibrary_R
     .element_size_v2 = 1,
 };
 
+static const struct FidlCodedVector Vectorunboundednullable_26StringunboundednotnullableTable = {
+    .tag = kFidlTypeVector,
+    .element = (const fidl_type_t*)&StringunboundednotnullableTable,
+    .max_count = 4294967295,
+    .nullable = kFidlNullability_Nullable,
+    .element_size_v2 = 16,
+};
+
+static const struct FidlCodedVector Vector9nullable_26StringunboundednotnullableTable = {
+    .tag = kFidlTypeVector,
+    .element = (const fidl_type_t*)&StringunboundednotnullableTable,
+    .max_count = 9,
+    .nullable = kFidlNullability_Nullable,
+    .element_size_v2 = 16,
+};
+
 static const struct FidlCodedString StringunboundednotnullableTable = {
     .tag = kFidlTypeString,
     .max_size = 4294967295,
     .nullable = kFidlNullability_Nonnullable,
+};
+
+static const struct FidlCodedString StringunboundednullableTable = {
+    .tag = kFidlTypeString,
+    .max_size = 4294967295,
+    .nullable = kFidlNullability_Nullable,
 };
 
 static const struct FidlCodedHandle Handlechannel2147483648notnullableTable = {

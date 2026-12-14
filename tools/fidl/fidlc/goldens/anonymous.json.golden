@@ -383,6 +383,37 @@
               "has_flexible_envelope": false
             }
           }
+        },
+        {
+          "kind": "oneway",
+          "ordinal": 1141005668117224769,
+          "name": "DeeplyNested",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 43,
+            "column": 12,
+            "length": 12
+          },
+          "deprecated": false,
+          "has_request": true,
+          "maybe_request_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.anonymous/SomeProtocolDeeplyNestedRequest",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 6,
+              "max_handles": 0,
+              "max_out_of_line": 64,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "has_response": false,
+          "is_composed": false,
+          "has_error": false
         }
       ]
     }
@@ -687,6 +718,60 @@
       }
     },
     {
+      "name": "test.anonymous/StructWithOptionalInlineUnion",
+      "naming_context": [
+        "StructWithOptionalInlineUnion"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 54,
+        "column": 6,
+        "length": 29
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.anonymous/OptUnion",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "opt_union",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 55,
+            "column": 5,
+            "length": 9
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 2,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
       "name": "test.anonymous/TableData",
       "naming_context": [
         "SomeProtocol",
@@ -859,6 +944,147 @@
         "max_handles": 0,
         "max_out_of_line": 4294967295,
         "has_padding": true,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.anonymous/LeafTable",
+      "naming_context": [
+        "SomeProtocol",
+        "DeeplyNested",
+        "Request",
+        "outer",
+        "inner",
+        "leaf"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 46,
+        "column": 54,
+        "length": 60
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "generated_name",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "LeafTable",
+                "expression": "\"LeafTable\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "LeafTable",
+                  "expression": "\"LeafTable\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+                "line": 46,
+                "column": 41,
+                "length": 11
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 46,
+            "column": 25,
+            "length": 28
+          }
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 1,
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 47,
+            "column": 24,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 2,
+        "max_handles": 0,
+        "max_out_of_line": 8,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.anonymous/SomeProtocolDeeplyNestedRequest",
+      "naming_context": [
+        "SomeProtocol",
+        "DeeplyNested",
+        "Request"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 43,
+        "column": 25,
+        "length": 288
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.anonymous/OuterChoice",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 4,
+              "max_handles": 0,
+              "max_out_of_line": 40,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "name": "outer",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 44,
+            "column": 12,
+            "length": 5
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 6,
+        "max_handles": 0,
+        "max_out_of_line": 64,
+        "has_padding": false,
         "has_flexible_envelope": true
       }
     },
@@ -1046,6 +1272,259 @@
       }
     },
     {
+      "name": "test.anonymous/InnerChoice",
+      "naming_context": [
+        "SomeProtocol",
+        "DeeplyNested",
+        "Request",
+        "outer",
+        "inner"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 45,
+        "column": 53,
+        "length": 145
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "generated_name",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "InnerChoice",
+                "expression": "\"InnerChoice\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "InnerChoice",
+                  "expression": "\"InnerChoice\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+                "line": 45,
+                "column": 38,
+                "length": 13
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 45,
+            "column": 22,
+            "length": 30
+          }
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "leaf",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.anonymous/LeafTable",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 0,
+              "max_out_of_line": 8,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 46,
+            "column": 20,
+            "length": 4
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": false,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 3,
+        "max_handles": 0,
+        "max_out_of_line": 24,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.anonymous/OptUnion",
+      "naming_context": [
+        "StructWithOptionalInlineUnion",
+        "opt_union"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 55,
+        "column": 15,
+        "length": 62
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "a",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 56,
+            "column": 12,
+            "length": 1
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "b",
+          "type": {
+            "kind_v2": "string",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 57,
+            "column": 12,
+            "length": 1
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 2,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.anonymous/OuterChoice",
+      "naming_context": [
+        "SomeProtocol",
+        "DeeplyNested",
+        "Request",
+        "outer"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+        "line": 44,
+        "column": 49,
+        "length": 225
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "generated_name",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "OuterChoice",
+                "expression": "\"OuterChoice\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "OuterChoice",
+                  "expression": "\"OuterChoice\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+                "line": 44,
+                "column": 34,
+                "length": 13
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 44,
+            "column": 18,
+            "length": 30
+          }
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "inner",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.anonymous/InnerChoice",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 3,
+              "max_handles": 0,
+              "max_out_of_line": 24,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/anonymous.test.fidl",
+            "line": 45,
+            "column": 16,
+            "length": 5
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": false,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 4,
+        "max_handles": 0,
+        "max_out_of_line": 40,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
       "name": "test.anonymous/SomeProtocol_SomeMethod_Result",
       "naming_context": [
         "SomeProtocol",
@@ -1188,6 +1667,10 @@
     "test.anonymous/Flags",
     "test.anonymous/FunctionApplication",
     "test.anonymous/Expression",
+    "test.anonymous/LeafTable",
+    "test.anonymous/InnerChoice",
+    "test.anonymous/OptUnion",
+    "test.anonymous/OuterChoice",
     "test.anonymous/UnionMember",
     "test.anonymous/TableData",
     "test.anonymous/TableMember",
@@ -1195,7 +1678,9 @@
     "test.anonymous/SomeProtocol_SomeMethod_Response",
     "test.anonymous/SomeProtocol_SomeMethod_Error",
     "test.anonymous/SomeProtocol_SomeMethod_Result",
-    "test.anonymous/SomeProtocol"
+    "test.anonymous/SomeProtocolDeeplyNestedRequest",
+    "test.anonymous/SomeProtocol",
+    "test.anonymous/StructWithOptionalInlineUnion"
   ],
   "declarations": {
     "test.anonymous/BitsMember": "bits",
@@ -1206,10 +1691,16 @@
     "test.anonymous/OverrideTest": "struct",
     "test.anonymous/SomeProtocolSomeMethodRequest": "struct",
     "test.anonymous/SomeProtocol_SomeMethod_Response": "struct",
+    "test.anonymous/StructWithOptionalInlineUnion": "struct",
     "test.anonymous/TableData": "struct",
     "test.anonymous/FunctionApplication": "table",
+    "test.anonymous/LeafTable": "table",
+    "test.anonymous/SomeProtocolDeeplyNestedRequest": "table",
     "test.anonymous/TableMember": "table",
     "test.anonymous/Expression": "union",
+    "test.anonymous/InnerChoice": "union",
+    "test.anonymous/OptUnion": "union",
+    "test.anonymous/OuterChoice": "union",
     "test.anonymous/SomeProtocol_SomeMethod_Result": "union",
     "test.anonymous/UnionMember": "union"
   }

@@ -168,6 +168,36 @@ struct HLCPPToNaturalTraits<::test::nullable::StructWithNullableUnion> {
   static inline ::test_nullable::StructWithNullableUnion Convert(::test::nullable::StructWithNullableUnion&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_nullable::StructWithNullableBoundedString> {
+  using HLCPPType = ::test::nullable::StructWithNullableBoundedString;
+  static inline ::test::nullable::StructWithNullableBoundedString Convert(::test_nullable::StructWithNullableBoundedString&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::nullable::StructWithNullableBoundedString> {
+  using NaturalType = ::test_nullable::StructWithNullableBoundedString;
+  static inline ::test_nullable::StructWithNullableBoundedString Convert(::test::nullable::StructWithNullableBoundedString&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_nullable::StructWithNullableBoundedVector> {
+  using HLCPPType = ::test::nullable::StructWithNullableBoundedVector;
+  static inline ::test::nullable::StructWithNullableBoundedVector Convert(::test_nullable::StructWithNullableBoundedVector&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::nullable::StructWithNullableBoundedVector> {
+  using NaturalType = ::test_nullable::StructWithNullableBoundedVector;
+  static inline ::test_nullable::StructWithNullableBoundedVector Convert(::test::nullable::StructWithNullableBoundedVector&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_nullable::RecursiveNode> {
+  using HLCPPType = ::test::nullable::RecursiveNode;
+  static inline ::test::nullable::RecursiveNode Convert(::test_nullable::RecursiveNode&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::nullable::RecursiveNode> {
+  using NaturalType = ::test_nullable::RecursiveNode;
+  static inline ::test_nullable::RecursiveNode Convert(::test::nullable::RecursiveNode&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_nullable::SimpleUnion> {
   using HLCPPType = ::test::nullable::SimpleUnion;
   static inline ::test::nullable::SimpleUnion Convert(::test_nullable::SimpleUnion&&);
@@ -176,6 +206,16 @@ template <>
 struct HLCPPToNaturalTraits<::test::nullable::SimpleUnion> {
   using NaturalType = ::test_nullable::SimpleUnion;
   static inline ::test_nullable::SimpleUnion Convert(::test::nullable::SimpleUnion&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_nullable::RecursiveUnion> {
+  using HLCPPType = ::test::nullable::RecursiveUnion;
+  static inline ::test::nullable::RecursiveUnion Convert(::test_nullable::RecursiveUnion&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::nullable::RecursiveUnion> {
+  using NaturalType = ::test_nullable::RecursiveUnion;
+  static inline ::test_nullable::RecursiveUnion Convert(::test::nullable::RecursiveUnion&&);
 };
 
 ::test::nullable::StructWithNullableString NaturalToHLCPPTraits<::test_nullable::StructWithNullableString>::Convert(::test_nullable::StructWithNullableString&& value) {
@@ -290,6 +330,45 @@ struct HLCPPToNaturalTraits<::test::nullable::SimpleUnion> {
       .val = ::fidl::HLCPPToNatural(std::move(value.val)),
   }};
 }
+::test::nullable::StructWithNullableBoundedString NaturalToHLCPPTraits<::test_nullable::StructWithNullableBoundedString>::Convert(::test_nullable::StructWithNullableBoundedString&& value) {
+  ::test::nullable::StructWithNullableBoundedString hlcpp;
+  hlcpp.bounded = ::fidl::NaturalToHLCPP(std::move(value.bounded()));
+  hlcpp.max_bounded = ::fidl::NaturalToHLCPP(std::move(value.max_bounded()));
+  return hlcpp;
+}
+
+::test_nullable::StructWithNullableBoundedString HLCPPToNaturalTraits<::test::nullable::StructWithNullableBoundedString>::Convert(::test::nullable::StructWithNullableBoundedString&& value) {
+  return ::test_nullable::StructWithNullableBoundedString{{
+      .bounded = ::fidl::HLCPPToNatural(std::move(value.bounded)),
+      .max_bounded = ::fidl::HLCPPToNatural(std::move(value.max_bounded)),
+  }};
+}
+::test::nullable::StructWithNullableBoundedVector NaturalToHLCPPTraits<::test_nullable::StructWithNullableBoundedVector>::Convert(::test_nullable::StructWithNullableBoundedVector&& value) {
+  ::test::nullable::StructWithNullableBoundedVector hlcpp;
+  hlcpp.bounded = ::fidl::NaturalToHLCPP(std::move(value.bounded()));
+  hlcpp.max_bounded = ::fidl::NaturalToHLCPP(std::move(value.max_bounded()));
+  return hlcpp;
+}
+
+::test_nullable::StructWithNullableBoundedVector HLCPPToNaturalTraits<::test::nullable::StructWithNullableBoundedVector>::Convert(::test::nullable::StructWithNullableBoundedVector&& value) {
+  return ::test_nullable::StructWithNullableBoundedVector{{
+      .bounded = ::fidl::HLCPPToNatural(std::move(value.bounded)),
+      .max_bounded = ::fidl::HLCPPToNatural(std::move(value.max_bounded)),
+  }};
+}
+::test::nullable::RecursiveNode NaturalToHLCPPTraits<::test_nullable::RecursiveNode>::Convert(::test_nullable::RecursiveNode&& value) {
+  ::test::nullable::RecursiveNode hlcpp;
+  hlcpp.value = ::fidl::NaturalToHLCPP(std::move(value.value()));
+  hlcpp.next = ::fidl::NaturalToHLCPP(std::move(value.next()));
+  return hlcpp;
+}
+
+::test_nullable::RecursiveNode HLCPPToNaturalTraits<::test::nullable::RecursiveNode>::Convert(::test::nullable::RecursiveNode&& value) {
+  return ::test_nullable::RecursiveNode{{
+      .value = ::fidl::HLCPPToNatural(std::move(value.value)),
+      .next = ::fidl::HLCPPToNatural(std::move(value.next)),
+  }};
+}
 
 ::test::nullable::SimpleUnion NaturalToHLCPPTraits<::test_nullable::SimpleUnion>::Convert(::test_nullable::SimpleUnion&& value) {
   ::test::nullable::SimpleUnion hlcpp;
@@ -317,6 +396,34 @@ struct HLCPPToNaturalTraits<::test::nullable::SimpleUnion> {
           ::fidl::HLCPPToNatural(std::move(value.b())));
     default:
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::nullable::SimpleUnion");
+  }
+}
+::test::nullable::RecursiveUnion NaturalToHLCPPTraits<::test_nullable::RecursiveUnion>::Convert(::test_nullable::RecursiveUnion&& value) {
+  ::test::nullable::RecursiveUnion hlcpp;
+  switch (value.Which()) {
+    case ::test_nullable::RecursiveUnion::Tag::kValue:
+      hlcpp.set_value(::fidl::NaturalToHLCPP(std::move(value.value().value())));
+      break;
+    case ::test_nullable::RecursiveUnion::Tag::kChildren:
+      hlcpp.set_children(::fidl::NaturalToHLCPP(std::move(value.children().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_nullable::RecursiveUnion HLCPPToNaturalTraits<::test::nullable::RecursiveUnion>::Convert(::test::nullable::RecursiveUnion&& value) {
+  using _NaturalUnion = ::test_nullable::RecursiveUnion;
+  switch (value.Which()) {
+    case ::test::nullable::RecursiveUnion::Tag::kValue:
+      return _NaturalUnion::WithValue(
+          ::fidl::HLCPPToNatural(std::move(value.value())));
+    case ::test::nullable::RecursiveUnion::Tag::kChildren:
+      return _NaturalUnion::WithChildren(
+          ::fidl::HLCPPToNatural(std::move(value.children())));
+    default:
+      return _NaturalUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
   }
 }
 

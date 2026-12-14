@@ -31,15 +31,27 @@ class SomeProtocolSomeMethodRequest;
 
 class SomeProtocolSomeMethodResponse;
 
+class StructWithOptionalInlineUnion;
+
 class FunctionApplication;
 
 class TableMember;
+
+class LeafTable;
+
+class SomeProtocolDeeplyNestedRequest;
 
 class Expression;
 
 class UnionMember;
 
 class SomeProtocolSomeMethodResult;
+
+class InnerChoice;
+
+class OuterChoice;
+
+class OptUnion;
 
 class OverrideTest {
  private:
@@ -537,6 +549,280 @@ class SomeProtocolSomeMethodResult {
   static std::optional<::test_anonymous::SomeProtocolSomeMethodResult::Tag> IndexToTag(size_t index);
 };
 
+class LeafTable {
+ private:
+  struct Storage_;
+
+ public:
+  LeafTable(Storage_ storage) noexcept;
+  LeafTable() noexcept = default;
+  LeafTable(LeafTable&&) noexcept = default;
+  LeafTable& operator=(LeafTable&&) noexcept = default;
+  LeafTable(const LeafTable& other) noexcept;
+  LeafTable& operator=(const LeafTable& other) noexcept;
+  bool operator==(const LeafTable& other) const noexcept;
+  bool operator!=(const LeafTable& other) const noexcept;
+
+  bool IsEmpty() const;
+
+  const std::optional<uint32_t>& val() const;
+  ::std::optional<uint32_t>& val();
+
+  // Setter for val.
+  //
+
+  LeafTable& val(std::optional<uint32_t> value);
+
+  LeafTable(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::std::optional<uint32_t> val;
+  };
+
+  // TODO(https://fxbug.dev/42172795): Box the storage.
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::LeafTable>;
+  friend struct ::fidl::internal::MemberVisitor<::test_anonymous::LeafTable>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalTableMember<Storage_, uint32_t, fidl::internal::NaturalCodingConstraintEmpty>{
+      1, &Storage_::val});
+};
+
+class InnerChoice {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, ::test_anonymous::LeafTable>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kLeaf = 1,  // 0x1
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  InnerChoice(InnerChoice&& other) noexcept;
+  InnerChoice& operator=(InnerChoice&& other) noexcept;
+  InnerChoice(const InnerChoice& other) noexcept;
+  InnerChoice& operator=(const InnerChoice& other) noexcept;
+  bool operator==(const InnerChoice& other) const noexcept;
+  bool operator!=(const InnerChoice& other) const noexcept;
+  bool IsUnknown() const;
+
+  ::test_anonymous::InnerChoice::Tag Which() const;
+  static InnerChoice WithLeaf(::test_anonymous::LeafTable val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> leaf() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> leaf();
+
+  // Sets the union to hold the leaf member.
+  //
+
+  InnerChoice& leaf(::test_anonymous::LeafTable value);
+
+  InnerChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::InnerChoice>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+
+  explicit InnerChoice(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::InnerChoice::Tag tag);
+  static std::optional<::test_anonymous::InnerChoice::Tag> IndexToTag(size_t index);
+};
+
+class OuterChoice {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, ::test_anonymous::InnerChoice>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kInner = 1,  // 0x1
+    _do_not_handle_this__write_a_default_case_instead = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  OuterChoice(OuterChoice&& other) noexcept;
+  OuterChoice& operator=(OuterChoice&& other) noexcept;
+  OuterChoice(const OuterChoice& other) noexcept;
+  OuterChoice& operator=(const OuterChoice& other) noexcept;
+  bool operator==(const OuterChoice& other) const noexcept;
+  bool operator!=(const OuterChoice& other) const noexcept;
+  bool IsUnknown() const;
+
+  ::test_anonymous::OuterChoice::Tag Which() const;
+  static OuterChoice WithInner(::test_anonymous::InnerChoice val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> inner() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> inner();
+
+  // Sets the union to hold the inner member.
+  //
+
+  OuterChoice& inner(::test_anonymous::InnerChoice value);
+
+  OuterChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::OuterChoice>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+
+  explicit OuterChoice(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::OuterChoice::Tag tag);
+  static std::optional<::test_anonymous::OuterChoice::Tag> IndexToTag(size_t index);
+};
+
+class SomeProtocolDeeplyNestedRequest {
+ private:
+  struct Storage_;
+
+ public:
+  SomeProtocolDeeplyNestedRequest(Storage_ storage) noexcept;
+  SomeProtocolDeeplyNestedRequest() noexcept = default;
+  SomeProtocolDeeplyNestedRequest(SomeProtocolDeeplyNestedRequest&&) noexcept = default;
+  SomeProtocolDeeplyNestedRequest& operator=(SomeProtocolDeeplyNestedRequest&&) noexcept = default;
+  SomeProtocolDeeplyNestedRequest(const SomeProtocolDeeplyNestedRequest& other) noexcept;
+  SomeProtocolDeeplyNestedRequest& operator=(const SomeProtocolDeeplyNestedRequest& other) noexcept;
+  bool operator==(const SomeProtocolDeeplyNestedRequest& other) const noexcept;
+  bool operator!=(const SomeProtocolDeeplyNestedRequest& other) const noexcept;
+
+  bool IsEmpty() const;
+
+  const std::optional<::test_anonymous::OuterChoice>& outer() const;
+  ::std::optional<::test_anonymous::OuterChoice>& outer();
+
+  // Setter for outer.
+  //
+
+  SomeProtocolDeeplyNestedRequest& outer(std::optional<::test_anonymous::OuterChoice> value);
+
+  SomeProtocolDeeplyNestedRequest(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::std::optional<::test_anonymous::OuterChoice> outer;
+  };
+
+  // TODO(https://fxbug.dev/42172795): Box the storage.
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest>;
+  friend struct ::fidl::internal::MemberVisitor<::test_anonymous::SomeProtocolDeeplyNestedRequest>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalTableMember<Storage_, ::test_anonymous::OuterChoice, fidl::internal::NaturalCodingConstraintEmpty>{
+      1, &Storage_::outer});
+};
+
+class StructWithOptionalInlineUnion {
+ private:
+  struct Storage_;
+
+ public:
+  StructWithOptionalInlineUnion(Storage_ storage) noexcept;
+  StructWithOptionalInlineUnion(::fidl::Box<::test_anonymous::OptUnion> opt_union) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |StructWithOptionalInlineUnion| only if all of its members are default constructible.
+  StructWithOptionalInlineUnion() = default;
+#pragma clang diagnostic pop
+
+  StructWithOptionalInlineUnion(StructWithOptionalInlineUnion&&) noexcept = default;
+  StructWithOptionalInlineUnion& operator=(StructWithOptionalInlineUnion&&) noexcept = default;
+  StructWithOptionalInlineUnion(const StructWithOptionalInlineUnion& other) noexcept;
+  StructWithOptionalInlineUnion& operator=(const StructWithOptionalInlineUnion& other) noexcept;
+
+  bool operator==(const StructWithOptionalInlineUnion& other) const noexcept;
+  bool operator!=(const StructWithOptionalInlineUnion& other) const noexcept;
+
+  const ::fidl::Box<::test_anonymous::OptUnion>&
+  opt_union() const;
+
+  ::fidl::Box<::test_anonymous::OptUnion>& opt_union();
+
+  // Setter for opt_union.
+  //
+
+  StructWithOptionalInlineUnion& opt_union(::fidl::Box<::test_anonymous::OptUnion> value);
+
+  StructWithOptionalInlineUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::fidl::Box<::test_anonymous::OptUnion> opt_union;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_anonymous::StructWithOptionalInlineUnion, 16>;
+  friend struct ::fidl::internal::MemberVisitor<::test_anonymous::StructWithOptionalInlineUnion>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::fidl::Box<::test_anonymous::OptUnion>, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::opt_union, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class OptUnion {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, uint32_t, ::std::string>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kA = 1,  // 0x1
+    kB = 2,  // 0x2
+  };
+
+  OptUnion(OptUnion&& other) noexcept;
+  OptUnion& operator=(OptUnion&& other) noexcept;
+  OptUnion(const OptUnion& other) noexcept;
+  OptUnion& operator=(const OptUnion& other) noexcept;
+  bool operator==(const OptUnion& other) const noexcept;
+  bool operator!=(const OptUnion& other) const noexcept;
+
+  ::test_anonymous::OptUnion::Tag Which() const;
+  static OptUnion WithA(uint32_t val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> a() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> a();
+
+  // Sets the union to hold the a member.
+  //
+
+  OptUnion& a(uint32_t value);
+  static OptUnion WithB(::std::string val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> b() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> b();
+
+  // Sets the union to hold the b member.
+  //
+
+  OptUnion& b(::std::string value);
+
+  OptUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::OptUnion>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintString<>>());
+
+  explicit OptUnion(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_anonymous::OptUnion::Tag tag);
+  static std::optional<::test_anonymous::OptUnion::Tag> IndexToTag(size_t index);
+};
+
 }  // namespace test_anonymous
 namespace fidl {
 
@@ -612,6 +898,24 @@ struct IsStruct<::test_anonymous::SomeProtocolSomeMethodResponse> : public std::
 template <>
 struct internal::NaturalCodingTraits<::test_anonymous::SomeProtocolSomeMethodResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalStructCodingTraits<::test_anonymous::SomeProtocolSomeMethodResponse, 4> {};
+template <>
+struct IsFidlType<::test_anonymous::StructWithOptionalInlineUnion> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::StructWithOptionalInlineUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsStruct<::test_anonymous::StructWithOptionalInlineUnion> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::StructWithOptionalInlineUnion, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_anonymous::StructWithOptionalInlineUnion, 16> {};
 
 template <>
 struct IsFidlType<::test_anonymous::FunctionApplication> : public std::true_type {};
@@ -647,6 +951,40 @@ struct IsTable<::test_anonymous::TableMember> : public std::true_type {};
 
 template <>
 struct internal::NaturalCodingTraits<::test_anonymous::TableMember, ::fidl::internal::NaturalCodingConstraintEmpty> : public ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::TableMember> {};
+template <>
+struct IsFidlType<::test_anonymous::LeafTable> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::LeafTable> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 8;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsTable<::test_anonymous::LeafTable> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::LeafTable, ::fidl::internal::NaturalCodingConstraintEmpty> : public ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::LeafTable> {};
+template <>
+struct IsFidlType<::test_anonymous::SomeProtocolDeeplyNestedRequest> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 6;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 64;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsTable<::test_anonymous::SomeProtocolDeeplyNestedRequest> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest, ::fidl::internal::NaturalCodingConstraintEmpty> : public ::fidl::internal::NaturalTableCodingTraits<::test_anonymous::SomeProtocolDeeplyNestedRequest> {};
 
 template <>
 struct IsFidlType<::test_anonymous::Expression> : public std::true_type {};
@@ -702,6 +1040,60 @@ struct IsUnion<::test_anonymous::SomeProtocolSomeMethodResult> : public std::tru
 template <>
 struct internal::NaturalCodingTraits<::test_anonymous::SomeProtocolSomeMethodResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::SomeProtocolSomeMethodResult> {};
+template <>
+struct IsFidlType<::test_anonymous::InnerChoice> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::InnerChoice> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 3;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 24;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_anonymous::InnerChoice> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::InnerChoice, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::InnerChoice> {};
+template <>
+struct IsFidlType<::test_anonymous::OuterChoice> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::OuterChoice> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 4;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 40;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_anonymous::OuterChoice> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::OuterChoice, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::OuterChoice> {};
+template <>
+struct IsFidlType<::test_anonymous::OptUnion> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_anonymous::OptUnion> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 2;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 4294967295;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_anonymous::OptUnion> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_anonymous::OptUnion, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_anonymous::OptUnion> {};
 
 template <>
 struct internal::NaturalCodingTraits<::test_anonymous::Flags, ::fidl::internal::NaturalCodingConstraintEmpty> {

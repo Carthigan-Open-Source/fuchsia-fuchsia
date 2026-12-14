@@ -22,6 +22,11 @@ class WireTestBase<::test_anonymous::SomeProtocol> : public ::fidl::WireServer<:
       SomeMethodCompleter::Sync& completer) override {
     NotImplemented_("SomeMethod", completer);
   }
+  virtual void DeeplyNested(
+      ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest* request,
+      DeeplyNestedCompleter::Sync& completer) override {
+    NotImplemented_("DeeplyNested", completer);
+  }
 };
 
 template <>

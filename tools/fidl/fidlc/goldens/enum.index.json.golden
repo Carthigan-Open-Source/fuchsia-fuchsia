@@ -119,6 +119,97 @@
     },
     {
       "is_anonymous": false,
+      "identifier": "test.enum/MyFlexibleInt16Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyFlexibleInt16Enum",
+        "start_offset": 710,
+        "end_offset": 729
+      },
+      "members": [
+        {
+          "name": "NEG",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "NEG",
+            "start_offset": 760,
+            "end_offset": 763
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "ZERO",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "ZERO",
+            "start_offset": 776,
+            "end_offset": 780
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "POS",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "POS",
+            "start_offset": 790,
+            "end_offset": 793
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.enum/MyFlexibleUint16Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyFlexibleUint16Enum",
+        "start_offset": 445,
+        "end_offset": 465
+      },
+      "members": [
+        {
+          "name": "LOW",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "LOW",
+            "start_offset": 497,
+            "end_offset": 500
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "HIGH",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "HIGH",
+            "start_offset": 510,
+            "end_offset": 514
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
       "identifier": "test.enum/MyStrictEnum",
       "location": {
         "is_virtual": false,
@@ -149,6 +240,162 @@
             "data": "BAR",
             "start_offset": 80,
             "end_offset": 83
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.enum/MyStrictInt64Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyStrictInt64Enum",
+        "start_offset": 810,
+        "end_offset": 827
+      },
+      "members": [
+        {
+          "name": "MIN_VAL",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "MIN_VAL",
+            "start_offset": 856,
+            "end_offset": 863
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "MAX_VAL",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "MAX_VAL",
+            "start_offset": 886,
+            "end_offset": 893
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.enum/MyStrictInt8Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyStrictInt8Enum",
+        "start_offset": 634,
+        "end_offset": 650
+      },
+      "members": [
+        {
+          "name": "NEG",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "NEG",
+            "start_offset": 678,
+            "end_offset": 681
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "POS",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "POS",
+            "start_offset": 692,
+            "end_offset": 695
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.enum/MyStrictUint64Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyStrictUint64Enum",
+        "start_offset": 534,
+        "end_offset": 552
+      },
+      "members": [
+        {
+          "name": "SMALL",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "SMALL",
+            "start_offset": 582,
+            "end_offset": 587
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "LARGE",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "LARGE",
+            "start_offset": 597,
+            "end_offset": 602
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.enum/MyStrictUint8Enum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+        "data": "MyStrictUint8Enum",
+        "start_offset": 361,
+        "end_offset": 378
+      },
+      "members": [
+        {
+          "name": "ZERO",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "ZERO",
+            "start_offset": 407,
+            "end_offset": 411
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "MAX_VAL",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/enum.test.fidl",
+            "data": "MAX_VAL",
+            "start_offset": 421,
+            "end_offset": 428
           },
           "value": {
             "type": "literal"

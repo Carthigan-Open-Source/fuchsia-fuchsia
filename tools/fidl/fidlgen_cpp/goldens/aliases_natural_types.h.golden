@@ -28,6 +28,8 @@ class ExampleOfUseOfAliases;
 
 using U32 = uint32_t;
 
+using MyString = ::std::string;
+
 using VecOfStrings = ::std::vector<::std::string>;
 
 using VecOfStringsAtMost5 = ::std::vector<::std::string>;
@@ -49,7 +51,7 @@ class ExampleOfUseOfAliases {
 
  public:
   ExampleOfUseOfAliases(Storage_ storage) noexcept;
-  ExampleOfUseOfAliases(uint32_t field_of_u32, ::std::vector<::std::string> field_of_vec_of_strings, ::std::vector<::std::string> field_of_vec_of_strings_at_most_nine, ::std::vector<::std::string> field_of_vec_of_strings_at_most_5, ::std::vector<::test_someotherlibrary::ReferenceMe> field_of_vec_of_ref_me_at_most_5, ::zx::channel field_of_channel, ::zx::channel field_of_client_end, ::zx::channel field_of_nullable_client_end) noexcept;
+  ExampleOfUseOfAliases(uint32_t field_of_u32, ::std::vector<::std::string> field_of_vec_of_strings, ::std::vector<::std::string> field_of_vec_of_strings_at_most_nine, ::std::vector<::std::string> field_of_vec_of_strings_at_most_5, ::std::vector<::test_someotherlibrary::ReferenceMe> field_of_vec_of_ref_me_at_most_5, ::zx::channel field_of_channel, ::zx::channel field_of_client_end, ::zx::channel field_of_nullable_client_end, ::std::optional<::std::string> field_of_nullable_string, ::std::optional<::std::vector<::std::string>> field_of_nullable_vec, ::std::optional<::std::vector<::std::string>> field_of_nullable_bounded_vec) noexcept;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
@@ -140,6 +142,36 @@ class ExampleOfUseOfAliases {
 
   ExampleOfUseOfAliases& field_of_nullable_client_end(::zx::channel value);
 
+  const ::std::optional<::std::string>&
+  field_of_nullable_string() const;
+
+  ::std::optional<::std::string>& field_of_nullable_string();
+
+  // Setter for field_of_nullable_string.
+  //
+
+  ExampleOfUseOfAliases& field_of_nullable_string(::std::optional<::std::string> value);
+
+  const ::std::optional<::std::vector<::std::string>>&
+  field_of_nullable_vec() const;
+
+  ::std::optional<::std::vector<::std::string>>& field_of_nullable_vec();
+
+  // Setter for field_of_nullable_vec.
+  //
+
+  ExampleOfUseOfAliases& field_of_nullable_vec(::std::optional<::std::vector<::std::string>> value);
+
+  const ::std::optional<::std::vector<::std::string>>&
+  field_of_nullable_bounded_vec() const;
+
+  ::std::optional<::std::vector<::std::string>>& field_of_nullable_bounded_vec();
+
+  // Setter for field_of_nullable_bounded_vec.
+  //
+
+  ExampleOfUseOfAliases& field_of_nullable_bounded_vec(::std::optional<::std::vector<::std::string>> value);
+
   ExampleOfUseOfAliases(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
 
  private:
@@ -152,15 +184,18 @@ class ExampleOfUseOfAliases {
     ::zx::channel field_of_channel;
     ::zx::channel field_of_client_end;
     ::zx::channel field_of_nullable_client_end;
+    ::std::optional<::std::string> field_of_nullable_string;
+    ::std::optional<::std::vector<::std::string>> field_of_nullable_vec;
+    ::std::optional<::std::vector<::std::string>> field_of_nullable_bounded_vec;
   };
 
   Storage_ storage_;
 
-  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_aliases::ExampleOfUseOfAliases, 88>;
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_aliases::ExampleOfUseOfAliases, 136>;
   friend struct ::fidl::internal::MemberVisitor<::test_aliases::ExampleOfUseOfAliases>;
   static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, uint32_t, fidl::internal::NaturalCodingConstraintEmpty>{
                                                        &Storage_::field_of_u32, 0},
-                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>>>{&Storage_::field_of_vec_of_strings, 8}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>, 9>>{&Storage_::field_of_vec_of_strings_at_most_nine, 24}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>, 5>>{&Storage_::field_of_vec_of_strings_at_most_5, 40}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::test_someotherlibrary::ReferenceMe>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty, 5>>{&Storage_::field_of_vec_of_ref_me_at_most_5, 56}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>>{&Storage_::field_of_channel, 72}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>>{&Storage_::field_of_client_end, 76}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, true>>{&Storage_::field_of_nullable_client_end, 80});
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>>>{&Storage_::field_of_vec_of_strings, 8}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>, 9>>{&Storage_::field_of_vec_of_strings_at_most_nine, 24}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::std::string>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>, 5>>{&Storage_::field_of_vec_of_strings_at_most_5, 40}, ::fidl::internal::NaturalStructMember<Storage_, ::std::vector<::test_someotherlibrary::ReferenceMe>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintEmpty, 5>>{&Storage_::field_of_vec_of_ref_me_at_most_5, 56}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>>{&Storage_::field_of_channel, 72}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, false>>{&Storage_::field_of_client_end, 76}, ::fidl::internal::NaturalStructMember<Storage_, ::zx::channel, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, 0x80000000, true>>{&Storage_::field_of_nullable_client_end, 80}, ::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::string>, fidl::internal::NaturalCodingConstraintString<>>{&Storage_::field_of_nullable_string, 88}, ::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::vector<::std::string>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>>>{&Storage_::field_of_nullable_vec, 104}, ::fidl::internal::NaturalStructMember<Storage_, ::std::optional<::std::vector<::std::string>>, fidl::internal::NaturalCodingConstraintVector<fidl::internal::NaturalCodingConstraintString<>, 9>>{&Storage_::field_of_nullable_bounded_vec, 120});
   static constexpr auto kPadding = std::make_tuple(::fidl::internal::NaturalStructPadding<uint64_t>{
                                                        .offset = 0,
                                                        .mask = 0xffffffff00000000,
@@ -187,7 +222,7 @@ template <>
 struct TypeTraits<::test_aliases::ExampleOfUseOfAliases> {
   static constexpr uint32_t kMaxNumHandles = 3;
   static constexpr uint32_t kMaxDepth = 2;
-  static constexpr uint32_t kPrimarySize = 88;
+  static constexpr uint32_t kPrimarySize = 136;
   static constexpr uint32_t kMaxOutOfLine = 4294967295;
   static constexpr bool kHasPointer = true;
 };
@@ -197,7 +232,7 @@ struct IsStruct<::test_aliases::ExampleOfUseOfAliases> : public std::true_type {
 
 template <>
 struct internal::NaturalCodingTraits<::test_aliases::ExampleOfUseOfAliases, ::fidl::internal::NaturalCodingConstraintEmpty> final
-    : public ::fidl::internal::NaturalStructCodingTraits<::test_aliases::ExampleOfUseOfAliases, 88> {};
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_aliases::ExampleOfUseOfAliases, 136> {};
 
 #endif  // __FIDL_SUPPORT_HANDLES
 

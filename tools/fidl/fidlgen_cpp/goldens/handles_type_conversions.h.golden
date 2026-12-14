@@ -38,6 +38,21 @@ struct WireTypeForNaturalType<::test_handles::Handles> {
 };
 
 template <>
+struct WireNaturalConversionTraits<::test_handles::wire::CounterHandle, ::test_handles::CounterHandle> {
+  static ::test_handles::CounterHandle ToNatural(::test_handles::wire::CounterHandle src);
+  static ::test_handles::wire::CounterHandle ToWire(fidl::AnyArena& arena, ::test_handles::CounterHandle src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_handles::wire::CounterHandle> {
+  using type = ::test_handles::CounterHandle;
+};
+template <>
+struct WireTypeForNaturalType<::test_handles::CounterHandle> {
+  using type = ::test_handles::wire::CounterHandle;
+};
+
+template <>
 struct WireNaturalConversionTraits<::test_handles::wire::FdfHandles, ::test_handles::FdfHandles> {
   static ::test_handles::FdfHandles ToNatural(::test_handles::wire::FdfHandles src);
   static ::test_handles::wire::FdfHandles ToWire(fidl::AnyArena& arena, ::test_handles::FdfHandles src);

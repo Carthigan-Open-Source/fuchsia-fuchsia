@@ -15,6 +15,8 @@ namespace arrays {
 
 class StructSmallArray;
 
+class StructConstSizedArray;
+
 class StructLargeArray;
 
 class TableSmallArray;
@@ -24,6 +26,8 @@ class TableLargeArray;
 class UnionSmallArray;
 
 class UnionLargeArray;
+
+constexpr uint32_t ARRAY_LEN = 4u;
 
 class StructSmallArray final {
  public:
@@ -45,6 +49,27 @@ inline zx_status_t Clone(const ::test::arrays::StructSmallArray& _value,
 }
 
 using StructSmallArrayPtr = ::std::unique_ptr<StructSmallArray>;
+
+class StructConstSizedArray final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  ::std::array<uint32_t, 4> a{};
+
+  static ::std::unique_ptr<StructConstSizedArray> New();
+
+  void Encode(::fidl::Encoder* _encoder, size_t _offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, StructConstSizedArray* value, size_t _offset);
+  zx_status_t Clone(StructConstSizedArray* result) const;
+};
+
+inline zx_status_t Clone(const ::test::arrays::StructConstSizedArray& _value,
+                         ::test::arrays::StructConstSizedArray* _result) {
+  return _value.Clone(_result);
+}
+
+using StructConstSizedArrayPtr = ::std::unique_ptr<StructConstSizedArray>;
 
 class StructLargeArray final {
  public:
@@ -385,6 +410,28 @@ inline zx_status_t Clone(const ::test::arrays::StructSmallArray& value,
 template <>
 struct Equality<::test::arrays::StructSmallArray> {
   bool operator()(const ::test::arrays::StructSmallArray& _lhs, const ::test::arrays::StructSmallArray& _rhs) const {
+    if (!::fidl::Equals(_lhs.a, _rhs.a)) {
+      return false;
+    }
+    return true;
+  }
+};
+template <>
+struct CodingTraits<::test::arrays::StructConstSizedArray>
+    : public EncodableCodingTraits<::test::arrays::StructConstSizedArray, 16> {};
+
+template <>
+struct IsMemcpyCompatible<::test::arrays::StructConstSizedArray> : public internal::BoolConstant<
+                                                                       !HasPadding<::test::arrays::StructConstSizedArray>::value && IsMemcpyCompatible<::std::array<uint32_t, 4>>::value> {};
+
+inline zx_status_t Clone(const ::test::arrays::StructConstSizedArray& value,
+                         ::test::arrays::StructConstSizedArray* result) {
+  return ::test::arrays::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::arrays::StructConstSizedArray> {
+  bool operator()(const ::test::arrays::StructConstSizedArray& _lhs, const ::test::arrays::StructConstSizedArray& _rhs) const {
     if (!::fidl::Equals(_lhs.a, _rhs.a)) {
       return false;
     }

@@ -79,5 +79,116 @@ struct std::formatter<::test_enum::MyEmptyFlexibleEnum> {
     return std::format_to(ctx.out(), "test_enum::MyEmptyFlexibleEnum::{}", output);
   }
 };
+template <>
+struct std::formatter<::test_enum::MyStrictUint8Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyStrictUint8Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyStrictUint8Enum::kZero:
+        output = "kZero";
+        break;
+      case ::test_enum::MyStrictUint8Enum::kMaxVal:
+        output = "kMaxVal";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyStrictUint8Enum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_enum::MyFlexibleUint16Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyFlexibleUint16Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyFlexibleUint16Enum::kLow:
+        output = "kLow";
+        break;
+      case ::test_enum::MyFlexibleUint16Enum::kHigh:
+        output = "kHigh";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyFlexibleUint16Enum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_enum::MyStrictUint64Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyStrictUint64Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyStrictUint64Enum::kSmall:
+        output = "kSmall";
+        break;
+      case ::test_enum::MyStrictUint64Enum::kLarge:
+        output = "kLarge";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyStrictUint64Enum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_enum::MyStrictInt8Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyStrictInt8Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyStrictInt8Enum::kNeg:
+        output = "kNeg";
+        break;
+      case ::test_enum::MyStrictInt8Enum::kPos:
+        output = "kPos";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyStrictInt8Enum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_enum::MyFlexibleInt16Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyFlexibleInt16Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyFlexibleInt16Enum::kNeg:
+        output = "kNeg";
+        break;
+      case ::test_enum::MyFlexibleInt16Enum::kZero:
+        output = "kZero";
+        break;
+      case ::test_enum::MyFlexibleInt16Enum::kPos:
+        output = "kPos";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyFlexibleInt16Enum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_enum::MyStrictInt64Enum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_enum::MyStrictInt64Enum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_enum::MyStrictInt64Enum::kMinVal:
+        output = "kMinVal";
+        break;
+      case ::test_enum::MyStrictInt64Enum::kMaxVal:
+        output = "kMaxVal";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_enum::MyStrictInt64Enum::{}", output);
+  }
+};
 
 #endif

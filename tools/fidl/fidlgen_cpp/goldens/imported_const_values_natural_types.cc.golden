@@ -47,4 +47,76 @@ uint8_t& ::test_importedconstvalues::MyStruct::__reserved() {
   return *this;
 }
 
+::test_importedconstvalues::MyConstBounds::MyConstBounds(Storage_ storage) noexcept : storage_(std::move(storage)) {}
+::test_importedconstvalues::MyConstBounds::MyConstBounds(::std::array<uint8_t, 3> arr, ::std::vector<uint8_t> vec, ::std::string str) noexcept
+    : storage_({.arr = std::move(arr),
+                .vec = std::move(vec),
+                .str = std::move(str)}) {}
+
+::test_importedconstvalues::MyConstBounds::MyConstBounds(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag) : MyConstBounds(Storage_{
+                                                                                                                           .arr = ::fidl::internal::DefaultConstructPossiblyInvalidObject<::std::array<uint8_t, 3>>::Make(),
+                                                                                                                           .vec = {},
+                                                                                                                           .str = {},
+                                                                                                                       }) {}
+::test_importedconstvalues::MyConstBounds::MyConstBounds(const ::test_importedconstvalues::MyConstBounds& other) noexcept : ::test_importedconstvalues::MyConstBounds(other.CloneStorage_()) {}
+
+::test_importedconstvalues::MyConstBounds& test_importedconstvalues::MyConstBounds::operator=(const ::test_importedconstvalues::MyConstBounds& other) noexcept {
+  storage_ = other.CloneStorage_();
+  return *this;
+}
+
+bool test_importedconstvalues::MyConstBounds::operator==(const MyConstBounds& other) const noexcept {
+  return ::fidl::internal::NaturalStructCodingTraits<::test_importedconstvalues::MyConstBounds, 40>::Equal(this, &other);
+}
+
+bool test_importedconstvalues::MyConstBounds::operator!=(const MyConstBounds& other) const noexcept {
+  return !::fidl::internal::NaturalStructCodingTraits<::test_importedconstvalues::MyConstBounds, 40>::Equal(this, &other);
+}
+
+::test_importedconstvalues::MyConstBounds::Storage_ test_importedconstvalues::MyConstBounds::CloneStorage_() const {
+  return Storage_{
+      ::fidl::internal::NaturalClone(storage_.arr),
+      ::fidl::internal::NaturalClone(storage_.vec),
+      ::fidl::internal::NaturalClone(storage_.str)};
+}
+const ::std::array<uint8_t, 3>&
+test_importedconstvalues::MyConstBounds::arr() const {
+  return storage_.arr;
+}
+
+::std::array<uint8_t, 3>& ::test_importedconstvalues::MyConstBounds::arr() {
+  return storage_.arr;
+}
+
+::test_importedconstvalues::MyConstBounds& ::test_importedconstvalues::MyConstBounds::arr(::std::array<uint8_t, 3> value) {
+  storage_.arr = std::move(value);
+  return *this;
+}
+const ::std::vector<uint8_t>&
+test_importedconstvalues::MyConstBounds::vec() const {
+  return storage_.vec;
+}
+
+::std::vector<uint8_t>& ::test_importedconstvalues::MyConstBounds::vec() {
+  return storage_.vec;
+}
+
+::test_importedconstvalues::MyConstBounds& ::test_importedconstvalues::MyConstBounds::vec(::std::vector<uint8_t> value) {
+  storage_.vec = std::move(value);
+  return *this;
+}
+const ::std::string&
+test_importedconstvalues::MyConstBounds::str() const {
+  return storage_.str;
+}
+
+::std::string& ::test_importedconstvalues::MyConstBounds::str() {
+  return storage_.str;
+}
+
+::test_importedconstvalues::MyConstBounds& ::test_importedconstvalues::MyConstBounds::str(::std::string value) {
+  storage_.str = std::move(value);
+  return *this;
+}
+
 #pragma clang diagnostic pop

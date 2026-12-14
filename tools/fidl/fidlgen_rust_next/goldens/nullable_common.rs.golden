@@ -148,6 +148,392 @@ pub mod natural {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct RecursiveNode {
+        pub value: i32,
+
+        pub next: ::core::option::Option<::std::boxed::Box<crate::natural::RecursiveNode>>,
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E> for RecursiveNode
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveNode<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::RecursiveNode {
+                    value,
+                    next,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.value, encoder_, value, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(value.as_mut_ptr()) };
+
+            ::fidl_next::Encode::encode(self.next, encoder_, next, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(next.as_mut_ptr()) };
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E>
+        for &'a RecursiveNode
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveNode<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::RecursiveNode {
+                    value,
+                    next,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.value, encoder_, value, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(value.as_mut_ptr()) };
+
+            ::fidl_next::Encode::encode(&self.next, encoder_, next, ())?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(next.as_mut_ptr()) };
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+            ___E,
+        > for RecursiveNode
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        RecursiveNode: ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+            ___E,
+        > for &'a RecursiveNode
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        &'a RecursiveNode: ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::RecursiveNode<'de>> for RecursiveNode {
+        #[inline]
+        fn from_wire(wire: crate::wire::RecursiveNode<'de>) -> Self {
+            Self {
+                value: ::fidl_next::FromWire::from_wire(wire.value),
+
+                next: ::fidl_next::FromWire::from_wire(wire.next),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::RecursiveNode<'de>> for RecursiveNode {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::RecursiveNode<'de>) -> Self {
+            Self {
+                value: ::fidl_next::FromWire::from_wire(&wire.value),
+
+                next: ::fidl_next::FromWire::from_wire(&wire.next),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum RecursiveUnion {
+        Value(i32),
+
+        Children(
+            ::std::vec::Vec<
+                ::core::option::Option<::std::boxed::Box<crate::natural::RecursiveUnion>>,
+            >,
+        ),
+
+        UnknownOrdinal_(u64),
+    }
+
+    impl RecursiveUnion {
+        pub fn is_unknown(&self) -> bool {
+            #[allow(unreachable_patterns)]
+            match self {
+                Self::UnknownOrdinal_(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::RecursiveUnion<'static>, ___E> for RecursiveUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::RecursiveUnion { raw, _phantom: _ } = out);
+
+            match self {
+                Self::Value(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::Int32,
+                >(value, 1, encoder, raw, ())?,
+
+                Self::Children(value) => {
+                    ::fidl_next::wire::Union::encode_as::<
+                        ___E,
+                        ::fidl_next::wire::Vector<
+                            'static,
+                            crate::wire_optional::RecursiveUnion<'static>,
+                        >,
+                    >(value, 2, encoder, raw, (4294967295, ()))?
+                }
+
+                Self::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::RecursiveUnion<'static>, ___E>
+        for &'a RecursiveUnion
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::RecursiveUnion { raw, _phantom: _ } = out);
+
+            match self {
+                RecursiveUnion::Value(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::Int32,
+                >(value, 1, encoder, raw, ())?,
+
+                RecursiveUnion::Children(value) => {
+                    ::fidl_next::wire::Union::encode_as::<
+                        ___E,
+                        ::fidl_next::wire::Vector<
+                            'static,
+                            crate::wire_optional::RecursiveUnion<'static>,
+                        >,
+                    >(value, 2, encoder, raw, (4294967295, ()))?
+                }
+
+                RecursiveUnion::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(*ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::EncodeOption<crate::wire_optional::RecursiveUnion<'static>, ___E>
+        for RecursiveUnion
+    where
+        ___E: ?Sized,
+        RecursiveUnion: ::fidl_next::Encode<crate::wire::RecursiveUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::RecursiveUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::RecursiveUnion { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<crate::wire_optional::RecursiveUnion<'static>, ___E>
+        for &'a RecursiveUnion
+    where
+        ___E: ?Sized,
+        &'a RecursiveUnion: ::fidl_next::Encode<crate::wire::RecursiveUnion<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire_optional::RecursiveUnion<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::RecursiveUnion { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::RecursiveUnion<'de>> for RecursiveUnion {
+        #[inline]
+        fn from_wire(wire: crate::wire::RecursiveUnion<'de>) -> Self {
+            let wire = ::core::mem::ManuallyDrop::new(wire);
+            match wire.raw.ordinal() {
+                1 => Self::Value(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::Int32>()
+                })),
+
+                2 => Self::Children(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::RecursiveUnion<'de>> for RecursiveUnion {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::RecursiveUnion<'de>) -> Self {
+            match wire.raw.ordinal() {
+                1 => Self::Value(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<::fidl_next::wire::Int32>()
+                })),
+
+                2 => Self::Children(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().deref_unchecked::<::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::RecursiveUnion<'de>>
+        for RecursiveUnion
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::RecursiveUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.into_option() {
+                Some(::fidl_next::FromWire::from_wire(inner))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWireOption<crate::wire_optional::RecursiveUnion<'de>>
+        for Box<RecursiveUnion>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::RecursiveUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            <RecursiveUnion as ::fidl_next::FromWireOption<
+                crate::wire_optional::RecursiveUnion<'de>,
+            >>::from_wire_option(wire)
+            .map(Box::new)
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWireOption<&'a crate::wire_optional::RecursiveUnion<'de>>
+        for Box<RecursiveUnion>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: &'a crate::wire_optional::RecursiveUnion<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.as_ref() {
+                Some(Box::new(::fidl_next::FromWire::from_wire(inner)))
+            } else {
+                None
+            }
+        }
+    }
+
     #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(C)]
     pub struct SimpleProtocolAddRequest {
@@ -677,6 +1063,361 @@ pub mod natural {
                 Some(Box::new(::fidl_next::FromWire::from_wire(inner)))
             } else {
                 None
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StructWithNullableBoundedString {
+        pub bounded: ::core::option::Option<::std::string::String>,
+
+        pub max_bounded: ::core::option::Option<::std::string::String>,
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>
+        for StructWithNullableBoundedString
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedString<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedString {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.bounded, encoder_, bounded, 16)?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 16)?;
+
+            ::fidl_next::Encode::encode(self.max_bounded, encoder_, max_bounded, 4294967295)?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(max_bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 4294967295)?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>
+        for &'a StructWithNullableBoundedString
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedString<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedString {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.bounded, encoder_, bounded, 16)?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 16)?;
+
+            ::fidl_next::Encode::encode(&self.max_bounded, encoder_, max_bounded, 4294967295)?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(max_bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, 4294967295)?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithNullableBoundedString<'static>>,
+            ___E,
+        > for StructWithNullableBoundedString
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        StructWithNullableBoundedString:
+            ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithNullableBoundedString<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithNullableBoundedString<'static>>,
+            ___E,
+        > for &'a StructWithNullableBoundedString
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        &'a StructWithNullableBoundedString:
+            ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithNullableBoundedString<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::StructWithNullableBoundedString<'de>>
+        for StructWithNullableBoundedString
+    {
+        #[inline]
+        fn from_wire(wire: crate::wire::StructWithNullableBoundedString<'de>) -> Self {
+            Self {
+                bounded: ::fidl_next::FromWire::from_wire(wire.bounded),
+
+                max_bounded: ::fidl_next::FromWire::from_wire(wire.max_bounded),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::StructWithNullableBoundedString<'de>>
+        for StructWithNullableBoundedString
+    {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::StructWithNullableBoundedString<'de>) -> Self {
+            Self {
+                bounded: ::fidl_next::FromWire::from_wire(&wire.bounded),
+
+                max_bounded: ::fidl_next::FromWire::from_wire(&wire.max_bounded),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StructWithNullableBoundedVector {
+        pub bounded: ::core::option::Option<::std::vec::Vec<i32>>,
+
+        pub max_bounded: ::core::option::Option<::std::vec::Vec<i32>>,
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>
+        for StructWithNullableBoundedVector
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedVector<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedVector {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.bounded, encoder_, bounded, (16, ()))?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+
+            ::fidl_next::Encode::encode(self.max_bounded, encoder_, max_bounded, (4294967295, ()))?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(max_bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>
+        for &'a StructWithNullableBoundedVector
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedVector<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedVector {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.bounded, encoder_, bounded, (16, ()))?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+
+            ::fidl_next::Encode::encode(
+                &self.max_bounded,
+                encoder_,
+                max_bounded,
+                (4294967295, ()),
+            )?;
+
+            let mut _field = unsafe { ::fidl_next::Slot::new_unchecked(max_bounded.as_mut_ptr()) };
+            ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithNullableBoundedVector<'static>>,
+            ___E,
+        > for StructWithNullableBoundedVector
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        StructWithNullableBoundedVector:
+            ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithNullableBoundedVector<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::EncodeOption<
+            ::fidl_next::wire::Box<'static, crate::wire::StructWithNullableBoundedVector<'static>>,
+            ___E,
+        > for &'a StructWithNullableBoundedVector
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        &'a StructWithNullableBoundedVector:
+            ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                ::fidl_next::wire::Box<
+                    'static,
+                    crate::wire::StructWithNullableBoundedVector<'static>,
+                >,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            if let Some(inner) = this {
+                ::fidl_next::EncoderExt::encode_next(encoder, inner)?;
+                ::fidl_next::wire::Box::encode_present(out);
+            } else {
+                ::fidl_next::wire::Box::encode_absent(out);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::StructWithNullableBoundedVector<'de>>
+        for StructWithNullableBoundedVector
+    {
+        #[inline]
+        fn from_wire(wire: crate::wire::StructWithNullableBoundedVector<'de>) -> Self {
+            Self {
+                bounded: ::fidl_next::FromWire::from_wire(wire.bounded),
+
+                max_bounded: ::fidl_next::FromWire::from_wire(wire.max_bounded),
+            }
+        }
+    }
+
+    impl<'a, 'de> ::fidl_next::FromWire<&'a crate::wire::StructWithNullableBoundedVector<'de>>
+        for StructWithNullableBoundedVector
+    {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::StructWithNullableBoundedVector<'de>) -> Self {
+            Self {
+                bounded: ::fidl_next::FromWire::from_wire(&wire.bounded),
+
+                max_bounded: ::fidl_next::FromWire::from_wire(&wire.max_bounded),
             }
         }
     }
@@ -1335,6 +2076,222 @@ pub mod wire {
         type Natural = crate::natural::Int32Wrapper;
     }
 
+    /// The wire type corresponding to [`RecursiveNode`].
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct RecursiveNode<'de> {
+        pub value: ::fidl_next::wire::Int32,
+
+        pub next: ::fidl_next::wire::Box<'de, crate::wire::RecursiveNode<'de>>,
+    }
+
+    static_assertions::const_assert_eq!(std::mem::size_of::<RecursiveNode<'_>>(), 16);
+    static_assertions::const_assert_eq!(std::mem::align_of::<RecursiveNode<'_>>(), 8);
+
+    static_assertions::const_assert_eq!(std::mem::offset_of!(RecursiveNode<'_>, value), 0);
+
+    static_assertions::const_assert_eq!(std::mem::offset_of!(RecursiveNode<'_>, next), 8);
+
+    impl ::fidl_next::Constrained for RecursiveNode<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for RecursiveNode<'static> {
+        type Narrowed<'de> = RecursiveNode<'de>;
+
+        #[inline]
+        fn zero_padding(out_: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge! {
+                let Self {
+                    value,
+                    next,
+
+                } = &mut *out_;
+            }
+
+            ::fidl_next::Wire::zero_padding(value);
+
+            ::fidl_next::Wire::zero_padding(next);
+
+            unsafe {
+                out_.as_mut_ptr().cast::<u8>().add(4).write_bytes(0, 4);
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for RecursiveNode<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            slot_: ::fidl_next::Slot<'_, Self>,
+            decoder_: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            if slot_.as_bytes()[4..8] != [0u8; 4] {
+                return Err(::fidl_next::DecodeError::InvalidPadding);
+            }
+
+            ::fidl_next::munge! {
+                let Self {
+                    mut value,
+                    mut next,
+
+                } = slot_;
+            }
+
+            let _field = value.as_mut();
+
+            ::fidl_next::Decode::decode(value, decoder_, ())?;
+
+            let _field = next.as_mut();
+
+            ::fidl_next::Decode::decode(next, decoder_, ())?;
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for RecursiveNode<'de> {
+        type Natural = crate::natural::RecursiveNode;
+    }
+
+    /// The wire type corresponding to [`RecursiveUnion`].
+    #[repr(transparent)]
+    pub struct RecursiveUnion<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for RecursiveUnion<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for RecursiveUnion<'static> {
+        type Narrowed<'de> = RecursiveUnion<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    pub mod recursive_union {
+        pub enum Ref<'de> {
+            Value(&'de ::fidl_next::wire::Int32),
+
+            Children(
+                &'de ::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>,
+            ),
+
+            UnknownOrdinal_(u64),
+        }
+
+        pub enum Value<'de> {
+            Value(::fidl_next::wire::Int32),
+
+            Children(::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>),
+
+            UnknownOrdinal_(u64),
+        }
+    }
+
+    impl<'de> RecursiveUnion<'de> {
+        pub fn as_ref(&self) -> crate::wire::recursive_union::Ref<'_> {
+            match self.raw.ordinal() {
+                1 => crate::wire::recursive_union::Ref::Value(unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Int32>()
+                }),
+
+                2 => crate::wire::recursive_union::Ref::Children(unsafe {
+                    self.raw.get().deref_unchecked::<::fidl_next::wire::Vector<'_, crate::wire_optional::RecursiveUnion<'_>>>()
+                }),
+
+                unknown => crate::wire::recursive_union::Ref::UnknownOrdinal_(unknown),
+            }
+        }
+
+        pub fn into_inner(self) -> crate::wire::recursive_union::Value<'de> {
+            let this = ::core::mem::ManuallyDrop::new(self);
+
+            match this.raw.ordinal() {
+                1 => crate::wire::recursive_union::Value::Value(unsafe {
+                    this.raw.get().read_unchecked::<::fidl_next::wire::Int32>()
+                }),
+
+                2 => crate::wire::recursive_union::Value::Children(unsafe {
+                    this.raw.get().read_unchecked::<::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>>()
+                }),
+
+                unknown => crate::wire::recursive_union::Value::UnknownOrdinal_(unknown),
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for RecursiveUnion<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Int32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                2 => ::fidl_next::wire::Union::decode_as::<
+                    ___D,
+                    ::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>,
+                >(raw, decoder, (4294967295, ()))?,
+
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for RecursiveUnion<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self.raw.ordinal() {
+                1 => unsafe { self.raw.get().deref_unchecked::<::fidl_next::wire::Int32>().fmt(f) },
+                2 => unsafe {
+                    self.raw.get().deref_unchecked::<
+                            ::fidl_next::wire::Vector<'_, crate::wire_optional::RecursiveUnion<'_>>
+                        >().fmt(f)
+                },
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for RecursiveUnion<'de> {
+        type Natural = crate::natural::RecursiveUnion;
+    }
+
     /// The wire type corresponding to [`SimpleProtocolAddRequest`].
     #[derive(Clone, Debug)]
     #[repr(C)]
@@ -1621,6 +2578,190 @@ pub mod wire {
         type Natural = crate::natural::SimpleUnion;
     }
 
+    /// The wire type corresponding to [`StructWithNullableBoundedString`].
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct StructWithNullableBoundedString<'de> {
+        pub bounded: ::fidl_next::wire::OptionalString<'de>,
+
+        pub max_bounded: ::fidl_next::wire::OptionalString<'de>,
+    }
+
+    static_assertions::const_assert_eq!(
+        std::mem::size_of::<StructWithNullableBoundedString<'_>>(),
+        32
+    );
+    static_assertions::const_assert_eq!(
+        std::mem::align_of::<StructWithNullableBoundedString<'_>>(),
+        8
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(StructWithNullableBoundedString<'_>, bounded),
+        0
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(StructWithNullableBoundedString<'_>, max_bounded),
+        16
+    );
+
+    impl ::fidl_next::Constrained for StructWithNullableBoundedString<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for StructWithNullableBoundedString<'static> {
+        type Narrowed<'de> = StructWithNullableBoundedString<'de>;
+
+        #[inline]
+        fn zero_padding(out_: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge! {
+                let Self {
+                    bounded,
+                    max_bounded,
+
+                } = &mut *out_;
+            }
+
+            ::fidl_next::Wire::zero_padding(bounded);
+
+            ::fidl_next::Wire::zero_padding(max_bounded);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for StructWithNullableBoundedString<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            slot_: ::fidl_next::Slot<'_, Self>,
+            decoder_: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge! {
+                let Self {
+                    mut bounded,
+                    mut max_bounded,
+
+                } = slot_;
+            }
+
+            let _field = bounded.as_mut();
+            ::fidl_next::Constrained::validate(_field, 16)?;
+            ::fidl_next::Decode::decode(bounded, decoder_, 16)?;
+
+            let _field = max_bounded.as_mut();
+            ::fidl_next::Constrained::validate(_field, 4294967295)?;
+            ::fidl_next::Decode::decode(max_bounded, decoder_, 4294967295)?;
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for StructWithNullableBoundedString<'de> {
+        type Natural = crate::natural::StructWithNullableBoundedString;
+    }
+
+    /// The wire type corresponding to [`StructWithNullableBoundedVector`].
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct StructWithNullableBoundedVector<'de> {
+        pub bounded: ::fidl_next::wire::OptionalVector<'de, ::fidl_next::wire::Int32>,
+
+        pub max_bounded: ::fidl_next::wire::OptionalVector<'de, ::fidl_next::wire::Int32>,
+    }
+
+    static_assertions::const_assert_eq!(
+        std::mem::size_of::<StructWithNullableBoundedVector<'_>>(),
+        32
+    );
+    static_assertions::const_assert_eq!(
+        std::mem::align_of::<StructWithNullableBoundedVector<'_>>(),
+        8
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(StructWithNullableBoundedVector<'_>, bounded),
+        0
+    );
+
+    static_assertions::const_assert_eq!(
+        std::mem::offset_of!(StructWithNullableBoundedVector<'_>, max_bounded),
+        16
+    );
+
+    impl ::fidl_next::Constrained for StructWithNullableBoundedVector<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for StructWithNullableBoundedVector<'static> {
+        type Narrowed<'de> = StructWithNullableBoundedVector<'de>;
+
+        #[inline]
+        fn zero_padding(out_: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge! {
+                let Self {
+                    bounded,
+                    max_bounded,
+
+                } = &mut *out_;
+            }
+
+            ::fidl_next::Wire::zero_padding(bounded);
+
+            ::fidl_next::Wire::zero_padding(max_bounded);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for StructWithNullableBoundedVector<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            slot_: ::fidl_next::Slot<'_, Self>,
+            decoder_: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge! {
+                let Self {
+                    mut bounded,
+                    mut max_bounded,
+
+                } = slot_;
+            }
+
+            let _field = bounded.as_mut();
+            ::fidl_next::Constrained::validate(_field, (16, ()))?;
+            ::fidl_next::Decode::decode(bounded, decoder_, (16, ()))?;
+
+            let _field = max_bounded.as_mut();
+            ::fidl_next::Constrained::validate(_field, (4294967295, ()))?;
+            ::fidl_next::Decode::decode(max_bounded, decoder_, (4294967295, ()))?;
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for StructWithNullableBoundedVector<'de> {
+        type Natural = crate::natural::StructWithNullableBoundedVector;
+    }
+
     /// The wire type corresponding to [`StructWithNullableString`].
     #[derive(Debug)]
     #[repr(C)]
@@ -1896,6 +3037,99 @@ pub mod wire {
 pub mod wire_optional {
 
     #[repr(transparent)]
+    pub struct RecursiveUnion<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for RecursiveUnion<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for RecursiveUnion<'static> {
+        type Narrowed<'de> = RecursiveUnion<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    impl<'de> RecursiveUnion<'de> {
+        pub fn is_some(&self) -> bool {
+            self.raw.is_some()
+        }
+
+        pub fn is_none(&self) -> bool {
+            self.raw.is_none()
+        }
+
+        pub fn as_ref(&self) -> ::core::option::Option<&crate::wire::RecursiveUnion<'de>> {
+            if self.is_some() { Some(unsafe { &*(self as *const Self).cast() }) } else { None }
+        }
+
+        pub fn into_option(self) -> ::core::option::Option<crate::wire::RecursiveUnion<'de>> {
+            if self.is_some() {
+                Some(crate::wire::RecursiveUnion {
+                    raw: self.raw,
+                    _phantom: ::core::marker::PhantomData,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D> for RecursiveUnion<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<___D, ::fidl_next::wire::Int32>(
+                    raw,
+                    decoder,
+                    (),
+                )?,
+
+                2 => ::fidl_next::wire::Union::decode_as::<
+                    ___D,
+                    ::fidl_next::wire::Vector<'de, crate::wire_optional::RecursiveUnion<'de>>,
+                >(raw, decoder, (4294967295, ()))?,
+
+                0 => ::fidl_next::wire::Union::decode_absent(raw)?,
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for RecursiveUnion<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for RecursiveUnion<'de> {
+        type Natural = ::core::option::Option<crate::natural::RecursiveUnion>;
+    }
+
+    #[repr(transparent)]
     pub struct SimpleUnion {
         pub(crate) raw: ::fidl_next::wire::Union,
         pub(crate) _phantom: ::core::marker::PhantomData<()>,
@@ -2074,6 +3308,81 @@ pub mod generic {
         }
     }
 
+    /// The generic type corresponding to [`RecursiveNode`].
+    pub struct RecursiveNode<T0, T1> {
+        pub value: T0,
+
+        pub next: T1,
+    }
+
+    unsafe impl<___E, T0, T1> ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E>
+        for RecursiveNode<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        T0: ::fidl_next::Encode<::fidl_next::wire::Int32, ___E>,
+        T1: ::fidl_next::Encode<
+                ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+                ___E,
+            >,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveNode<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::RecursiveNode {
+                    value,
+                    next,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.value, encoder_, value, ())?;
+
+            ::fidl_next::Encode::encode(self.next, encoder_, next, ())?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E, T0, T1> ::fidl_next::Encode<crate::wire::RecursiveNode<'static>, ___E>
+        for &'a RecursiveNode<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        &'a T0: ::fidl_next::Encode<::fidl_next::wire::Int32, ___E>,
+        &'a T1: ::fidl_next::Encode<
+                ::fidl_next::wire::Box<'static, crate::wire::RecursiveNode<'static>>,
+                ___E,
+            >,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<crate::wire::RecursiveNode<'static>>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::RecursiveNode {
+                    value,
+                    next,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.value, encoder_, value, ())?;
+
+            ::fidl_next::Encode::encode(&self.next, encoder_, next, ())?;
+
+            Ok(())
+        }
+    }
+
     /// The generic type corresponding to [`SimpleProtocolAddRequest`].
     pub struct SimpleProtocolAddRequest<T0, T1> {
         pub a: T0,
@@ -2193,6 +3502,173 @@ pub mod generic {
             }
 
             ::fidl_next::Encode::encode(&self.sum, encoder_, sum, ())?;
+
+            Ok(())
+        }
+    }
+
+    /// The generic type corresponding to [`StructWithNullableBoundedString`].
+    pub struct StructWithNullableBoundedString<T0, T1> {
+        pub bounded: T0,
+
+        pub max_bounded: T1,
+    }
+
+    unsafe impl<___E, T0, T1>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>
+        for StructWithNullableBoundedString<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        T0: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+        T1: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedString<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedString {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.bounded, encoder_, bounded, 16)?;
+
+            ::fidl_next::Encode::encode(self.max_bounded, encoder_, max_bounded, 4294967295)?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E, T0, T1>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedString<'static>, ___E>
+        for &'a StructWithNullableBoundedString<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        &'a T0: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+        &'a T1: ::fidl_next::Encode<::fidl_next::wire::OptionalString<'static>, ___E>,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedString<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedString {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.bounded, encoder_, bounded, 16)?;
+
+            ::fidl_next::Encode::encode(&self.max_bounded, encoder_, max_bounded, 4294967295)?;
+
+            Ok(())
+        }
+    }
+
+    /// The generic type corresponding to [`StructWithNullableBoundedVector`].
+    pub struct StructWithNullableBoundedVector<T0, T1> {
+        pub bounded: T0,
+
+        pub max_bounded: T1,
+    }
+
+    unsafe impl<___E, T0, T1>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>
+        for StructWithNullableBoundedVector<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        T0: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::Int32>,
+                ___E,
+            >,
+        T1: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::Int32>,
+                ___E,
+            >,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedVector<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedVector {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(self.bounded, encoder_, bounded, (16, ()))?;
+
+            ::fidl_next::Encode::encode(self.max_bounded, encoder_, max_bounded, (4294967295, ()))?;
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<'a, ___E, T0, T1>
+        ::fidl_next::Encode<crate::wire::StructWithNullableBoundedVector<'static>, ___E>
+        for &'a StructWithNullableBoundedVector<T0, T1>
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        &'a T0: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::Int32>,
+                ___E,
+            >,
+        &'a T1: ::fidl_next::Encode<
+                ::fidl_next::wire::OptionalVector<'static, ::fidl_next::wire::Int32>,
+                ___E,
+            >,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder_: &mut ___E,
+            out_: &mut ::core::mem::MaybeUninit<
+                crate::wire::StructWithNullableBoundedVector<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge! {
+                let crate::wire::StructWithNullableBoundedVector {
+                    bounded,
+                    max_bounded,
+
+                } = out_;
+            }
+
+            ::fidl_next::Encode::encode(&self.bounded, encoder_, bounded, (16, ()))?;
+
+            ::fidl_next::Encode::encode(
+                &self.max_bounded,
+                encoder_,
+                max_bounded,
+                (4294967295, ()),
+            )?;
 
             Ok(())
         }

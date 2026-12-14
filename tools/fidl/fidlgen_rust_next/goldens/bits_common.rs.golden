@@ -125,6 +125,68 @@ pub mod natural {
     }
 
     ::fidl_next::bitflags::bitflags! {
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, )]pub struct FlexibleUint8Bits: u8 {
+            const FIRST = 1;
+            const LAST = 128;
+            const _ = !0;
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::FlexibleUint8Bits, ___E> for FlexibleUint8Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::FlexibleUint8Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::FlexibleUint8Bits, ___E>
+        for &'a FlexibleUint8Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            _: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::FlexibleUint8Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::FlexibleUint8Bits { value } = out);
+
+            let _ = value.write(u8::from(self.bits()));
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::FlexibleUint8Bits> for FlexibleUint8Bits {
+        fn from(wire: crate::wire::FlexibleUint8Bits) -> Self {
+            Self::from_bits_retain(u8::from(wire.value))
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::FlexibleUint8Bits> for FlexibleUint8Bits {
+        #[inline]
+        fn from_wire(wire: crate::wire::FlexibleUint8Bits) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::FlexibleUint8Bits> for FlexibleUint8Bits {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::FlexibleUint8Bits) -> Self {
+            Self::from(*wire)
+        }
+    }
+
+    ::fidl_next::bitflags::bitflags! {
         #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, )]pub struct MyBits: u32 {
             const MY_FIRST_BIT = 1;
             const MY_OTHER_BIT = 2;
@@ -254,6 +316,138 @@ pub mod natural {
             Self::from(*wire)
         }
     }
+
+    ::fidl_next::bitflags::bitflags! {
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, )]pub struct StrictUint16Bits: u16 {
+            const FIRST = 1;
+            const LAST = 32768;
+
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::StrictUint16Bits, ___E> for StrictUint16Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::StrictUint16Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::StrictUint16Bits, ___E>
+        for &'a StrictUint16Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            _: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::StrictUint16Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::StrictUint16Bits { value } = out);
+
+            if ::fidl_next::bitflags::Flags::contains_unknown_bits(self) {
+                return Err(::fidl_next::EncodeError::InvalidStrictBits);
+            }
+
+            let _ = value.write(::fidl_next::wire::Uint16::from(self.bits()));
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::StrictUint16Bits> for StrictUint16Bits {
+        fn from(wire: crate::wire::StrictUint16Bits) -> Self {
+            Self::from_bits_retain(u16::from(wire.value))
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::StrictUint16Bits> for StrictUint16Bits {
+        #[inline]
+        fn from_wire(wire: crate::wire::StrictUint16Bits) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::StrictUint16Bits> for StrictUint16Bits {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::StrictUint16Bits) -> Self {
+            Self::from(*wire)
+        }
+    }
+
+    ::fidl_next::bitflags::bitflags! {
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, )]pub struct StrictUint8Bits: u8 {
+            const FIRST = 1;
+            const LAST = 128;
+
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::StrictUint8Bits, ___E> for StrictUint8Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::StrictUint8Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::StrictUint8Bits, ___E>
+        for &'a StrictUint8Bits
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            _: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::StrictUint8Bits>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::StrictUint8Bits { value } = out);
+
+            if ::fidl_next::bitflags::Flags::contains_unknown_bits(self) {
+                return Err(::fidl_next::EncodeError::InvalidStrictBits);
+            }
+
+            let _ = value.write(u8::from(self.bits()));
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::StrictUint8Bits> for StrictUint8Bits {
+        fn from(wire: crate::wire::StrictUint8Bits) -> Self {
+            Self::from_bits_retain(u8::from(wire.value))
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::StrictUint8Bits> for StrictUint8Bits {
+        #[inline]
+        fn from_wire(wire: crate::wire::StrictUint8Bits) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::StrictUint8Bits> for StrictUint8Bits {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::StrictUint8Bits) -> Self {
+            Self::from(*wire)
+        }
+    }
 }
 
 pub mod wire {
@@ -356,6 +550,56 @@ pub mod wire {
 
     impl ::fidl_next::IntoNatural for FlexibleBits {
         type Natural = crate::natural::FlexibleBits;
+    }
+
+    /// The wire type corresponding to [`FlexibleUint8Bits`](crate::natural::FlexibleUint8Bits).
+    #[derive(Clone, Copy, Debug)]
+    #[repr(transparent)]
+    pub struct FlexibleUint8Bits {
+        pub(crate) value: u8,
+    }
+
+    impl ::fidl_next::Constrained for FlexibleUint8Bits {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for FlexibleUint8Bits {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire bits have no padding
+        }
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for FlexibleUint8Bits
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::FlexibleUint8Bits> for FlexibleUint8Bits {
+        fn from(natural: crate::natural::FlexibleUint8Bits) -> Self {
+            Self { value: u8::from(natural.bits()) }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for FlexibleUint8Bits {
+        type Natural = crate::natural::FlexibleUint8Bits;
     }
 
     /// The wire type corresponding to [`MyBits`](crate::natural::MyBits).
@@ -474,6 +718,124 @@ pub mod wire {
 
     impl ::fidl_next::IntoNatural for StrictBits {
         type Natural = crate::natural::StrictBits;
+    }
+
+    /// The wire type corresponding to [`StrictUint16Bits`](crate::natural::StrictUint16Bits).
+    #[derive(Clone, Copy, Debug)]
+    #[repr(transparent)]
+    pub struct StrictUint16Bits {
+        pub(crate) value: ::fidl_next::wire::Uint16,
+    }
+
+    impl ::fidl_next::Constrained for StrictUint16Bits {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for StrictUint16Bits {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire bits have no padding
+        }
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for StrictUint16Bits
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { value } = slot);
+            let set = u16::from(*value);
+            if set & !crate::natural::StrictUint16Bits::all().bits() != 0 {
+                return Err(::fidl_next::DecodeError::InvalidBits {
+                    expected: crate::natural::StrictUint16Bits::all().bits() as usize,
+                    actual: set as usize,
+                });
+            }
+
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::StrictUint16Bits> for StrictUint16Bits {
+        fn from(natural: crate::natural::StrictUint16Bits) -> Self {
+            Self { value: ::fidl_next::wire::Uint16::from(natural.bits()) }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for StrictUint16Bits {
+        type Natural = crate::natural::StrictUint16Bits;
+    }
+
+    /// The wire type corresponding to [`StrictUint8Bits`](crate::natural::StrictUint8Bits).
+    #[derive(Clone, Copy, Debug)]
+    #[repr(transparent)]
+    pub struct StrictUint8Bits {
+        pub(crate) value: u8,
+    }
+
+    impl ::fidl_next::Constrained for StrictUint8Bits {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for StrictUint8Bits {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire bits have no padding
+        }
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for StrictUint8Bits
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { value } = slot);
+            let set = u8::from(*value);
+            if set & !crate::natural::StrictUint8Bits::all().bits() != 0 {
+                return Err(::fidl_next::DecodeError::InvalidBits {
+                    expected: crate::natural::StrictUint8Bits::all().bits() as usize,
+                    actual: set as usize,
+                });
+            }
+
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::StrictUint8Bits> for StrictUint8Bits {
+        fn from(natural: crate::natural::StrictUint8Bits) -> Self {
+            Self { value: u8::from(natural.bits()) }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for StrictUint8Bits {
+        type Natural = crate::natural::StrictUint8Bits;
     }
 }
 

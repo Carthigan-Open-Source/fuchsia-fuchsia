@@ -34,6 +34,22 @@ class SomeProtocol final {
 
     static constexpr uint64_t kOrdinal = 2515914517457749720;
   };
+  class DeeplyNested final {
+    DeeplyNested() = delete;
+
+   public:
+    using Protocol = ::test_anonymous::SomeProtocol;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = true;
+    static constexpr bool kHasServerToClient = false;
+    static constexpr bool kHasServerToClientBody = false;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 1141005668117224769;
+  };
 };
 
 }  // namespace test_anonymous

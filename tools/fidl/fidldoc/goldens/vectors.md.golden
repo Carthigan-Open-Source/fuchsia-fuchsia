@@ -9,7 +9,7 @@
 ## **STRUCTS**
 
 ### ExampleUseOfVectors  {#ExampleUseOfVectors data-text="ExampleUseOfVectors"}
-*Defined in [test.vectors/vectors.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/vectors.test.fidl;l=6)*
+*Defined in [test.vectors/vectors.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/vectors.test.fidl;l=8)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -29,6 +29,22 @@
             <td></td>
             <td>No default</td>
         </tr>
+        <tr id="ExampleUseOfVectors.const_bounded_vector">
+            <td><code>const_bounded_vector</code></td>
+            <td>
+                <code>vector&lt;uint8&gt;:16</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="ExampleUseOfVectors.const_bounded_string">
+            <td><code>const_bounded_string</code></td>
+            <td>
+                <code>string:16</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
 </table>
 
 
@@ -36,3 +52,16 @@
 
 
 
+## **CONSTANTS**
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Type</th><th>Description</th></tr>
+        <tr id="MAX_LEN">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/vectors.test.fidl;l=6">MAX_LEN</a></td>
+                <td>
+                    <code>16</code>
+                </td>
+                <td><code>uint32</code></td>
+            <td></td>
+        </tr>
+</table>

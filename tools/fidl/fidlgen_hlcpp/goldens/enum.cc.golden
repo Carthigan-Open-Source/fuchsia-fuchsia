@@ -26,6 +26,17 @@ constexpr const ::test::enum_::MyFlexibleEnumWithCustomUnknown MyFlexibleEnumWit
 #if (__cplusplus < 201703)
 #endif  // (__cplusplus < 201703)
 
+#if (__cplusplus < 201703)
+constexpr const ::test::enum_::MyFlexibleUint16Enum MyFlexibleUint16Enum::LOW = ::test::enum_::MyFlexibleUint16Enum(1u);
+constexpr const ::test::enum_::MyFlexibleUint16Enum MyFlexibleUint16Enum::HIGH = ::test::enum_::MyFlexibleUint16Enum(4096u);
+#endif  // (__cplusplus < 201703)
+
+#if (__cplusplus < 201703)
+constexpr const ::test::enum_::MyFlexibleInt16Enum MyFlexibleInt16Enum::NEG = ::test::enum_::MyFlexibleInt16Enum(-100);
+constexpr const ::test::enum_::MyFlexibleInt16Enum MyFlexibleInt16Enum::ZERO = ::test::enum_::MyFlexibleInt16Enum(0u);
+constexpr const ::test::enum_::MyFlexibleInt16Enum MyFlexibleInt16Enum::POS = ::test::enum_::MyFlexibleInt16Enum(100u);
+#endif  // (__cplusplus < 201703)
+
 //
 // Proxies and stubs definitions
 //

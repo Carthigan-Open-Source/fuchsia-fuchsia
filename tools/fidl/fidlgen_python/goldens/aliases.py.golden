@@ -33,6 +33,9 @@ class ExampleOfUseOfAliases:
     field_of_channel: int
     field_of_client_end: int
     field_of_nullable_client_end: typing.Optional[int]
+    field_of_nullable_string: typing.Optional[str]
+    field_of_nullable_vec: typing.Optional[typing.Sequence[str]]
+    field_of_nullable_bounded_vec: typing.Optional[typing.Sequence[str]]
 
     __fidl_kind__ = "struct"
     __fidl_type__ = "ExampleOfUseOfAliases"
@@ -46,11 +49,11 @@ class ExampleOfUseOfAliases:
         return getattr(self, item)
 
     def encode(self) -> tuple[bytes, list[typing.Any]]:
-        return fidl.encode_struct(self, type(self)._encode, 88)
+        return fidl.encode_struct(self, type(self)._encode, 136)
 
     @classmethod
     def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
-        return fidl.decode_struct(data, handles, cls._decode, 88)
+        return fidl.decode_struct(data, handles, cls._decode, 136)
 
     def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
         encoder.write_uint32(self.field_of_u32, _offset + 0)
@@ -93,6 +96,19 @@ class ExampleOfUseOfAliases:
             obj_type=4,
             rights=2147483648,
         )
+        encoder.write_string(self.field_of_nullable_string, _offset + 88)
+        encoder.write_vector(
+            self.field_of_nullable_vec,
+            _offset + 104,
+            lambda val, enc, off: enc.write_string(val, off),
+            16,
+        )
+        encoder.write_vector(
+            self.field_of_nullable_bounded_vec,
+            _offset + 120,
+            lambda val, enc, off: enc.write_string(val, off),
+            16,
+        )
 
     @classmethod
     def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
@@ -126,6 +142,21 @@ class ExampleOfUseOfAliases:
         field_of_nullable_client_end = decoder.read_handle(
             _offset + 80, nullable=True
         )
+        field_of_nullable_string = decoder.read_string(
+            _offset + 88, nullable=True
+        )
+        field_of_nullable_vec = decoder.read_vector(
+            _offset + 104,
+            lambda dec, off: dec.read_string(off, nullable=False),
+            16,
+            nullable=True,
+        )
+        field_of_nullable_bounded_vec = decoder.read_vector(
+            _offset + 120,
+            lambda dec, off: dec.read_string(off, nullable=False),
+            16,
+            nullable=True,
+        )
         return cls(
             field_of_u32=field_of_u32,
             field_of_vec_of_strings=field_of_vec_of_strings,
@@ -135,6 +166,9 @@ class ExampleOfUseOfAliases:
             field_of_channel=field_of_channel,
             field_of_client_end=field_of_client_end,
             field_of_nullable_client_end=field_of_nullable_client_end,
+            field_of_nullable_string=field_of_nullable_string,
+            field_of_nullable_vec=field_of_nullable_vec,
+            field_of_nullable_bounded_vec=field_of_nullable_bounded_vec,
         )
 
     # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
@@ -151,6 +185,9 @@ class ExampleOfUseOfAliases:
                 "field_of_channel": None,  # type: ignore[arg-type,unused-ignore]
                 "field_of_client_end": None,  # type: ignore[arg-type,unused-ignore]
                 "field_of_nullable_client_end": None,  # type: ignore[arg-type,unused-ignore]
+                "field_of_nullable_string": None,  # type: ignore[arg-type,unused-ignore]
+                "field_of_nullable_vec": None,  # type: ignore[arg-type,unused-ignore]
+                "field_of_nullable_bounded_vec": None,  # type: ignore[arg-type,unused-ignore]
             }
         )
 
@@ -181,6 +218,7 @@ class ObjType(enum.IntEnum):
 ReferenceMe = fidl_test_someotherlibrary.ReferenceMe
 AliasOfChannel = int
 Channel = int
+MyString = str
 U32 = int
 VecOfStrings = typing.Sequence[str]
 VecOfStringsAtMost5 = typing.Sequence[str]

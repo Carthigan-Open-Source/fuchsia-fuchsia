@@ -97,5 +97,72 @@ struct std::formatter<::test_bits::EmptyBits> {
     return out;
   }
 };
+template <>
+struct std::formatter<::test_bits::StrictUint8Bits> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_bits::StrictUint8Bits& value, std::format_context& ctx) const {
+    auto out = ctx.out();
+    out = std::format_to(out, "test_bits::StrictUint8Bits(");
+    bool first = true;
+    if (value & ::test_bits::StrictUint8Bits::kFirst) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kFirst");
+    }
+    if (value & ::test_bits::StrictUint8Bits::kLast) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kLast");
+    }
+    *out++ = ')';
+    return out;
+  }
+};
+template <>
+struct std::formatter<::test_bits::FlexibleUint8Bits> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_bits::FlexibleUint8Bits& value, std::format_context& ctx) const {
+    auto out = ctx.out();
+    out = std::format_to(out, "test_bits::FlexibleUint8Bits(");
+    bool first = true;
+    if (value & ::test_bits::FlexibleUint8Bits::kFirst) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kFirst");
+    }
+    if (value & ::test_bits::FlexibleUint8Bits::kLast) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kLast");
+    }
+    if (value.has_unknown_bits()) {
+      if (!first) *out++ = '|';
+      out = std::format_to(out, "{}", static_cast<int>(static_cast<uint8_t>(value.unknown_bits())));
+    }
+    *out++ = ')';
+    return out;
+  }
+};
+template <>
+struct std::formatter<::test_bits::StrictUint16Bits> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_bits::StrictUint16Bits& value, std::format_context& ctx) const {
+    auto out = ctx.out();
+    out = std::format_to(out, "test_bits::StrictUint16Bits(");
+    bool first = true;
+    if (value & ::test_bits::StrictUint16Bits::kFirst) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kFirst");
+    }
+    if (value & ::test_bits::StrictUint16Bits::kLast) {
+      if (!first) *out++ = '|';
+      first = false;
+      out = std::format_to(out, "kLast");
+    }
+    *out++ = ')';
+    return out;
+  }
+};
 
 #endif

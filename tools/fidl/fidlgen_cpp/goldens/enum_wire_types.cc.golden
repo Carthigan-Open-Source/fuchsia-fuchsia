@@ -80,4 +80,156 @@ void fidl::internal::WireCodingTraits<::test_enum::wire::MyEmptyFlexibleEnum, ::
 template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyEmptyFlexibleEnum, ::fidl::internal::WireCodingConstraintEmpty, true>;
 template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyEmptyFlexibleEnum, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyStrictUint8Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  switch (*value) {
+    case ::test_enum::wire::MyStrictUint8Enum::kZero:
+    case ::test_enum::wire::MyStrictUint8Enum::kMaxVal:
+      break;
+    default:
+      encoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+  *position.As<::test_enum::wire::MyStrictUint8Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  [[maybe_unused]] ::test_enum::wire::MyStrictUint8Enum value = *position.As<::test_enum::wire::MyStrictUint8Enum>();
+  switch (value) {
+    case ::test_enum::wire::MyStrictUint8Enum::kZero:
+    case ::test_enum::wire::MyStrictUint8Enum::kMaxVal:
+      break;
+    default:
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint8Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint8Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleUint16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyFlexibleUint16Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<::test_enum::wire::MyFlexibleUint16Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleUint16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleUint16Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleUint16Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyStrictUint64Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  switch (*value) {
+    case ::test_enum::wire::MyStrictUint64Enum::kSmall:
+    case ::test_enum::wire::MyStrictUint64Enum::kLarge:
+      break;
+    default:
+      encoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+  *position.As<::test_enum::wire::MyStrictUint64Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  [[maybe_unused]] ::test_enum::wire::MyStrictUint64Enum value = *position.As<::test_enum::wire::MyStrictUint64Enum>();
+  switch (value) {
+    case ::test_enum::wire::MyStrictUint64Enum::kSmall:
+    case ::test_enum::wire::MyStrictUint64Enum::kLarge:
+      break;
+    default:
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint64Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictUint64Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyStrictInt8Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  switch (*value) {
+    case ::test_enum::wire::MyStrictInt8Enum::kNeg:
+    case ::test_enum::wire::MyStrictInt8Enum::kPos:
+      break;
+    default:
+      encoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+  *position.As<::test_enum::wire::MyStrictInt8Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt8Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  [[maybe_unused]] ::test_enum::wire::MyStrictInt8Enum value = *position.As<::test_enum::wire::MyStrictInt8Enum>();
+  switch (value) {
+    case ::test_enum::wire::MyStrictInt8Enum::kNeg:
+    case ::test_enum::wire::MyStrictInt8Enum::kPos:
+      break;
+    default:
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt8Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt8Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleInt16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyFlexibleInt16Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  *position.As<::test_enum::wire::MyFlexibleInt16Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleInt16Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleInt16Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyFlexibleInt16Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_enum::wire::MyStrictInt64Enum* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  switch (*value) {
+    case ::test_enum::wire::MyStrictInt64Enum::kMinVal:
+    case ::test_enum::wire::MyStrictInt64Enum::kMaxVal:
+      break;
+    default:
+      encoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+  *position.As<::test_enum::wire::MyStrictInt64Enum>() = *value;
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt64Enum, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  [[maybe_unused]] ::test_enum::wire::MyStrictInt64Enum value = *position.As<::test_enum::wire::MyStrictInt64Enum>();
+  switch (value) {
+    case ::test_enum::wire::MyStrictInt64Enum::kMinVal:
+    case ::test_enum::wire::MyStrictInt64Enum::kMaxVal:
+      break;
+    default:
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownEnumValue);
+      return;
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt64Enum, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_enum::wire::MyStrictInt64Enum, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
 #pragma clang diagnostic pop

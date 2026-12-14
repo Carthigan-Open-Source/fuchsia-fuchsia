@@ -184,6 +184,130 @@ impl MyFlexibleEnumWithCustomUnknown {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum MyFlexibleInt16Enum {
+    Neg,
+    Zero,
+    Pos,
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: i16,
+    },
+}
+
+/// Pattern that matches an unknown `MyFlexibleInt16Enum` member.
+#[macro_export]
+macro_rules! MyFlexibleInt16EnumUnknown {
+    () => {
+        _
+    };
+}
+
+impl MyFlexibleInt16Enum {
+    #[inline]
+    pub fn from_primitive(prim: i16) -> Option<Self> {
+        match prim {
+            -100 => Some(Self::Neg),
+            0 => Some(Self::Zero),
+            100 => Some(Self::Pos),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: i16) -> Self {
+        match prim {
+            -100 => Self::Neg,
+            0 => Self::Zero,
+            100 => Self::Pos,
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0x7fff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> i16 {
+        match self {
+            Self::Neg => -100,
+            Self::Zero => 0,
+            Self::Pos => 100,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum MyFlexibleUint16Enum {
+    Low,
+    High,
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u16,
+    },
+}
+
+/// Pattern that matches an unknown `MyFlexibleUint16Enum` member.
+#[macro_export]
+macro_rules! MyFlexibleUint16EnumUnknown {
+    () => {
+        _
+    };
+}
+
+impl MyFlexibleUint16Enum {
+    #[inline]
+    pub fn from_primitive(prim: u16) -> Option<Self> {
+        match prim {
+            1 => Some(Self::Low),
+            4096 => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: u16) -> Self {
+        match prim {
+            1 => Self::Low,
+            4096 => Self::High,
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0xffff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u16 {
+        match self {
+            Self::Low => 1,
+            Self::High => 4096,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(u32)]
 pub enum MyStrictEnum {
     Foo = 1,
@@ -203,6 +327,98 @@ impl MyStrictEnum {
     #[inline]
     pub const fn into_primitive(self) -> u32 {
         self as u32
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(i64)]
+pub enum MyStrictInt64Enum {
+    MinVal = -1000000000000,
+    MaxVal = 1000000000000,
+}
+
+impl MyStrictInt64Enum {
+    #[inline]
+    pub fn from_primitive(prim: i64) -> Option<Self> {
+        match prim {
+            -1000000000000 => Some(Self::MinVal),
+            1000000000000 => Some(Self::MaxVal),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> i64 {
+        self as i64
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(i8)]
+pub enum MyStrictInt8Enum {
+    Neg = -1,
+    Pos = 1,
+}
+
+impl MyStrictInt8Enum {
+    #[inline]
+    pub fn from_primitive(prim: i8) -> Option<Self> {
+        match prim {
+            -1 => Some(Self::Neg),
+            1 => Some(Self::Pos),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> i8 {
+        self as i8
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u64)]
+pub enum MyStrictUint64Enum {
+    Small = 1,
+    Large = 9223372036854775808,
+}
+
+impl MyStrictUint64Enum {
+    #[inline]
+    pub fn from_primitive(prim: u64) -> Option<Self> {
+        match prim {
+            1 => Some(Self::Small),
+            9223372036854775808 => Some(Self::Large),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u64 {
+        self as u64
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum MyStrictUint8Enum {
+    Zero = 0,
+    MaxVal = 255,
+}
+
+impl MyStrictUint8Enum {
+    #[inline]
+    pub fn from_primitive(prim: u8) -> Option<Self> {
+        match prim {
+            0 => Some(Self::Zero),
+            255 => Some(Self::MaxVal),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u8 {
+        self as u8
     }
 }
 
@@ -412,6 +628,142 @@ mod internal {
             Ok(())
         }
     }
+    unsafe impl fidl::encoding::TypeMarker for MyFlexibleInt16Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<i16>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<i16>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyFlexibleInt16Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyFlexibleInt16Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyFlexibleInt16Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<i16>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for MyFlexibleUint16Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u16>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u16>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyFlexibleUint16Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyFlexibleUint16Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyFlexibleUint16Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u16>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
+            Ok(())
+        }
+    }
     unsafe impl fidl::encoding::TypeMarker for MyStrictEnum {
         type Owned = Self;
 
@@ -473,6 +825,278 @@ mod internal {
         ) -> fidl::Result<()> {
             decoder.debug_check_bounds::<Self>(offset);
             let prim = decoder.read_num::<u32>(offset);
+
+            *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for MyStrictInt64Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<i64>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<i64>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            true
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyStrictInt64Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyStrictInt64Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyStrictInt64Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::MinVal
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<i64>(offset);
+
+            *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for MyStrictInt8Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<i8>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<i8>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            true
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyStrictInt8Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyStrictInt8Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyStrictInt8Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::Neg
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<i8>(offset);
+
+            *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for MyStrictUint64Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u64>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u64>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            true
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyStrictUint64Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyStrictUint64Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyStrictUint64Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::Small
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u64>(offset);
+
+            *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for MyStrictUint8Enum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u8>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u8>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            true
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for MyStrictUint8Enum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for MyStrictUint8Enum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for MyStrictUint8Enum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::Zero
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u8>(offset);
 
             *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
             Ok(())

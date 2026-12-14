@@ -60,6 +60,31 @@ impl FlexibleBits {
 
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct FlexibleUint8Bits: u8 {
+        const FIRST = 1;
+        const LAST = 128;
+    }
+}
+
+impl FlexibleUint8Bits {
+    #[inline(always)]
+    pub fn from_bits_allow_unknown(bits: u8) -> Self {
+        Self::from_bits_retain(bits)
+    }
+
+    #[inline(always)]
+    pub fn has_unknown_bits(&self) -> bool {
+        self.get_unknown_bits() != 0
+    }
+
+    #[inline(always)]
+    pub fn get_unknown_bits(&self) -> u8 {
+        self.bits() & !Self::all().bits()
+    }
+}
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct MyBits: u32 {
         const MY_FIRST_BIT = 1;
         const MY_OTHER_BIT = 2;
@@ -78,6 +103,26 @@ bitflags! {
 }
 
 impl StrictBits {}
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StrictUint16Bits: u16 {
+        const FIRST = 1;
+        const LAST = 32768;
+    }
+}
+
+impl StrictUint16Bits {}
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct StrictUint8Bits: u8 {
+        const FIRST = 1;
+        const LAST = 128;
+    }
+}
+
+impl StrictUint8Bits {}
 
 mod internal {
     use super::*;
@@ -187,6 +232,63 @@ mod internal {
         ) -> fidl::Result<()> {
             decoder.debug_check_bounds::<Self>(offset);
             let prim = decoder.read_num::<u64>(offset);
+            *self = Self::from_bits_allow_unknown(prim);
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for FlexibleUint8Bits {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            1
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            1
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for FlexibleUint8Bits {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for FlexibleUint8Bits
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.bits(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for FlexibleUint8Bits {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::empty()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u8>(offset);
             *self = Self::from_bits_allow_unknown(prim);
             Ok(())
         }
@@ -303,6 +405,126 @@ mod internal {
         ) -> fidl::Result<()> {
             decoder.debug_check_bounds::<Self>(offset);
             let prim = decoder.read_num::<u64>(offset);
+            *self = Self::from_bits(prim).ok_or(fidl::Error::InvalidBitsValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for StrictUint16Bits {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            2
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            2
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for StrictUint16Bits {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for StrictUint16Bits
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            if self.bits() & Self::all().bits() != self.bits() {
+                return Err(fidl::Error::InvalidBitsValue);
+            }
+            encoder.write_num(self.bits(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for StrictUint16Bits {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::empty()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u16>(offset);
+            *self = Self::from_bits(prim).ok_or(fidl::Error::InvalidBitsValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for StrictUint8Bits {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            1
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            1
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for StrictUint8Bits {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for StrictUint8Bits
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            if self.bits() & Self::all().bits() != self.bits() {
+                return Err(fidl::Error::InvalidBitsValue);
+            }
+            encoder.write_num(self.bits(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for StrictUint8Bits {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::empty()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u8>(offset);
             *self = Self::from_bits(prim).ok_or(fidl::Error::InvalidBitsValue)?;
             Ok(())
         }

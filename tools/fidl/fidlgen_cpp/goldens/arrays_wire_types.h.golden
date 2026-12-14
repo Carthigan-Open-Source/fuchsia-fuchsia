@@ -28,6 +28,8 @@ namespace wire {
 
 struct StructSmallArray;
 
+struct StructConstSizedArray;
+
 struct StructLargeArray;
 
 class TableSmallArray;
@@ -461,8 +463,14 @@ class UnionLargeArray {
   ::fidl::UntypedEnvelope envelope_;
 };
 
+constexpr uint32_t kArrayLen = 4u;
+
 struct StructSmallArray {
   ::fidl::Array<uint32_t, 2> a = {};
+};
+
+struct StructConstSizedArray {
+  ::fidl::Array<uint32_t, 4> a = {};
 };
 
 struct StructLargeArray {
@@ -501,6 +509,38 @@ struct ::fidl::internal::WireCodingTraits<::test_arrays::wire::StructSmallArray,
 
   static void Encode(
       internal::WireEncoder* encoder, ::test_arrays::wire::StructSmallArray* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_arrays::wire::StructConstSizedArray> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsFidlType<::test_arrays::wire::StructConstSizedArray> : public std::true_type {};
+template <>
+struct IsWire<::test_arrays::wire::StructConstSizedArray> : public std::true_type {};
+template <>
+struct IsStruct<::test_arrays::wire::StructConstSizedArray> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_arrays::wire::StructConstSizedArray, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<::fidl::Array<uint32_t, 4>, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_arrays::wire::StructConstSizedArray, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_arrays::wire::StructConstSizedArray* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
   static void Decode(
       internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };

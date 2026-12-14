@@ -55,6 +55,15 @@ namespace internal {
       .bits_member = WireNaturalConversionTraits<::test_anonymous::wire::BitsMember, ::test_anonymous::BitsMember>::ToWire(arena, std::move(src.bits_member())),
   };
 }
+
+::test_anonymous::StructWithOptionalInlineUnion WireNaturalConversionTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::test_anonymous::StructWithOptionalInlineUnion>::ToNatural(::test_anonymous::wire::StructWithOptionalInlineUnion src) {
+  return ::test_anonymous::StructWithOptionalInlineUnion(WireNaturalConversionTraits<::fidl::WireOptional<::test_anonymous::wire::OptUnion>, ::fidl::Box<::test_anonymous::OptUnion>>::ToNatural(std::move(src.opt_union)));
+}
+::test_anonymous::wire::StructWithOptionalInlineUnion WireNaturalConversionTraits<::test_anonymous::wire::StructWithOptionalInlineUnion, ::test_anonymous::StructWithOptionalInlineUnion>::ToWire(fidl::AnyArena& arena, ::test_anonymous::StructWithOptionalInlineUnion src) {
+  return ::test_anonymous::wire::StructWithOptionalInlineUnion{
+      .opt_union = WireNaturalConversionTraits<::fidl::WireOptional<::test_anonymous::wire::OptUnion>, ::fidl::Box<::test_anonymous::OptUnion>>::ToWire(arena, std::move(src.opt_union())),
+  };
+}
 ::test_anonymous::FunctionApplication WireNaturalConversionTraits<::test_anonymous::wire::FunctionApplication, ::test_anonymous::FunctionApplication>::ToNatural(::test_anonymous::wire::FunctionApplication src) {
   ::test_anonymous::FunctionApplication dst;
   if (src.has_func()) {
@@ -103,6 +112,42 @@ namespace internal {
   if (src.table_data().has_value()) {
     builder.table_data(
         WireNaturalConversionTraits<::fidl::VectorView<::test_anonymous::wire::TableData>, ::std::vector<::test_anonymous::TableData>>::ToWire(arena, std::move(src.table_data().value())));
+  }
+  return builder.Build();
+}
+
+::test_anonymous::LeafTable WireNaturalConversionTraits<::test_anonymous::wire::LeafTable, ::test_anonymous::LeafTable>::ToNatural(::test_anonymous::wire::LeafTable src) {
+  ::test_anonymous::LeafTable dst;
+  if (src.has_val()) {
+    dst.val() =
+        WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.val()));
+  }
+
+  return dst;
+}
+::test_anonymous::wire::LeafTable WireNaturalConversionTraits<::test_anonymous::wire::LeafTable, ::test_anonymous::LeafTable>::ToWire(fidl::AnyArena& arena, ::test_anonymous::LeafTable src) {
+  auto builder = ::test_anonymous::wire::LeafTable::Builder(arena);
+  if (src.val().has_value()) {
+    builder.val(
+        WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.val().value())));
+  }
+  return builder.Build();
+}
+
+::test_anonymous::SomeProtocolDeeplyNestedRequest WireNaturalConversionTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::test_anonymous::SomeProtocolDeeplyNestedRequest>::ToNatural(::test_anonymous::wire::SomeProtocolDeeplyNestedRequest src) {
+  ::test_anonymous::SomeProtocolDeeplyNestedRequest dst;
+  if (src.has_outer()) {
+    dst.outer() =
+        WireNaturalConversionTraits<::test_anonymous::wire::OuterChoice, ::test_anonymous::OuterChoice>::ToNatural(std::move(src.outer()));
+  }
+
+  return dst;
+}
+::test_anonymous::wire::SomeProtocolDeeplyNestedRequest WireNaturalConversionTraits<::test_anonymous::wire::SomeProtocolDeeplyNestedRequest, ::test_anonymous::SomeProtocolDeeplyNestedRequest>::ToWire(fidl::AnyArena& arena, ::test_anonymous::SomeProtocolDeeplyNestedRequest src) {
+  auto builder = ::test_anonymous::wire::SomeProtocolDeeplyNestedRequest::Builder(arena);
+  if (src.outer().has_value()) {
+    builder.outer(
+        WireNaturalConversionTraits<::test_anonymous::wire::OuterChoice, ::test_anonymous::OuterChoice>::ToWire(arena, std::move(src.outer().value())));
   }
   return builder.Build();
 }
@@ -177,6 +222,67 @@ namespace internal {
     case ::test_anonymous::SomeProtocolSomeMethodResult::Tag::kErr:
       return ::test_anonymous::wire::SomeProtocolSomeMethodResult::WithErr(
           WireNaturalConversionTraits<::test_anonymous::wire::SomeProtocolSomeMethodError, ::test_anonymous::SomeProtocolSomeMethodError>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_anonymous::InnerChoice WireNaturalConversionTraits<::test_anonymous::wire::InnerChoice, ::test_anonymous::InnerChoice>::ToNatural(::test_anonymous::wire::InnerChoice src) {
+  switch (src.Which()) {
+    case ::test_anonymous::wire::InnerChoice::Tag::kLeaf:
+      return ::test_anonymous::InnerChoice::WithLeaf(
+          WireNaturalConversionTraits<::test_anonymous::wire::LeafTable, ::test_anonymous::LeafTable>::ToNatural(std::move(src.leaf())));
+    default:
+      return ::test_anonymous::InnerChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test_anonymous::wire::InnerChoice WireNaturalConversionTraits<::test_anonymous::wire::InnerChoice, ::test_anonymous::InnerChoice>::ToWire(fidl::AnyArena& arena, ::test_anonymous::InnerChoice src) {
+  switch (src.Which()) {
+    case ::test_anonymous::InnerChoice::Tag::kLeaf:
+      return ::test_anonymous::wire::InnerChoice::WithLeaf(arena,
+                                                           WireNaturalConversionTraits<::test_anonymous::wire::LeafTable, ::test_anonymous::LeafTable>::ToWire(arena, std::move(src.leaf().value())));
+    default:
+      return ::test_anonymous::wire::InnerChoice();
+  }
+}
+
+::test_anonymous::OuterChoice WireNaturalConversionTraits<::test_anonymous::wire::OuterChoice, ::test_anonymous::OuterChoice>::ToNatural(::test_anonymous::wire::OuterChoice src) {
+  switch (src.Which()) {
+    case ::test_anonymous::wire::OuterChoice::Tag::kInner:
+      return ::test_anonymous::OuterChoice::WithInner(
+          WireNaturalConversionTraits<::test_anonymous::wire::InnerChoice, ::test_anonymous::InnerChoice>::ToNatural(std::move(src.inner())));
+    default:
+      return ::test_anonymous::OuterChoice(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test_anonymous::wire::OuterChoice WireNaturalConversionTraits<::test_anonymous::wire::OuterChoice, ::test_anonymous::OuterChoice>::ToWire(fidl::AnyArena& arena, ::test_anonymous::OuterChoice src) {
+  switch (src.Which()) {
+    case ::test_anonymous::OuterChoice::Tag::kInner:
+      return ::test_anonymous::wire::OuterChoice::WithInner(arena,
+                                                            WireNaturalConversionTraits<::test_anonymous::wire::InnerChoice, ::test_anonymous::InnerChoice>::ToWire(arena, std::move(src.inner().value())));
+    default:
+      return ::test_anonymous::wire::OuterChoice();
+  }
+}
+
+::test_anonymous::OptUnion WireNaturalConversionTraits<::test_anonymous::wire::OptUnion, ::test_anonymous::OptUnion>::ToNatural(::test_anonymous::wire::OptUnion src) {
+  switch (src.Which()) {
+    case ::test_anonymous::wire::OptUnion::Tag::kA:
+      return ::test_anonymous::OptUnion::WithA(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.a())));
+    case ::test_anonymous::wire::OptUnion::Tag::kB:
+      return ::test_anonymous::OptUnion::WithB(
+          WireNaturalConversionTraits<::fidl::StringView, ::std::string>::ToNatural(std::move(src.b())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_anonymous::wire::OptUnion WireNaturalConversionTraits<::test_anonymous::wire::OptUnion, ::test_anonymous::OptUnion>::ToWire(fidl::AnyArena& arena, ::test_anonymous::OptUnion src) {
+  switch (src.Which()) {
+    case ::test_anonymous::OptUnion::Tag::kA:
+      return ::test_anonymous::wire::OptUnion::WithA(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.a().value())));
+    case ::test_anonymous::OptUnion::Tag::kB:
+      return ::test_anonymous::wire::OptUnion::WithB(arena,
+                                                     WireNaturalConversionTraits<::fidl::StringView, ::std::string>::ToWire(arena, std::move(src.b().value())));
   }
 }
 

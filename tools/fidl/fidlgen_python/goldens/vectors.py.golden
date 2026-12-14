@@ -23,6 +23,8 @@ _UNDEFINED: typing.Any = object()
 class ExampleUseOfVectors:
     vector_of_uint8: typing.Sequence[int]
     vector_of_vector_of_bool: typing.Sequence[typing.Sequence[bool]]
+    const_bounded_vector: typing.Sequence[int]
+    const_bounded_string: str
 
     __fidl_kind__ = "struct"
     __fidl_type__ = "ExampleUseOfVectors"
@@ -36,11 +38,11 @@ class ExampleUseOfVectors:
         return getattr(self, item)
 
     def encode(self) -> tuple[bytes, list[typing.Any]]:
-        return fidl.encode_struct(self, type(self)._encode, 32)
+        return fidl.encode_struct(self, type(self)._encode, 64)
 
     @classmethod
     def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
-        return fidl.decode_struct(data, handles, cls._decode, 32)
+        return fidl.decode_struct(data, handles, cls._decode, 64)
 
     def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
         encoder.write_vector(
@@ -57,6 +59,13 @@ class ExampleUseOfVectors:
             ),
             16,
         )
+        encoder.write_vector(
+            self.const_bounded_vector,
+            _offset + 32,
+            lambda val, enc, off: enc.write_uint8(val, off),
+            1,
+        )
+        encoder.write_string(self.const_bounded_string, _offset + 48)
 
     @classmethod
     def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
@@ -71,9 +80,18 @@ class ExampleUseOfVectors:
             16,
             nullable=False,
         )
+        const_bounded_vector = decoder.read_vector(
+            _offset + 32,
+            lambda dec, off: dec.read_uint8(off),
+            1,
+            nullable=False,
+        )
+        const_bounded_string = decoder.read_string(_offset + 48, nullable=False)
         return cls(
             vector_of_uint8=vector_of_uint8,
             vector_of_vector_of_bool=vector_of_vector_of_bool,
+            const_bounded_vector=const_bounded_vector,
+            const_bounded_string=const_bounded_string,
         )
 
     # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
@@ -84,5 +102,11 @@ class ExampleUseOfVectors:
             **{
                 "vector_of_uint8": None,  # type: ignore[arg-type,unused-ignore]
                 "vector_of_vector_of_bool": None,  # type: ignore[arg-type,unused-ignore]
+                "const_bounded_vector": None,  # type: ignore[arg-type,unused-ignore]
+                "const_bounded_string": None,  # type: ignore[arg-type,unused-ignore]
             }
         )
+
+
+# Generated constants
+MAX_LEN: int = 16

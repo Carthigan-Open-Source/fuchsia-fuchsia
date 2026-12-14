@@ -20,3 +20,18 @@ type FlexibleBits = flexible bits : uint64 {
 };
 
 type EmptyBits = flexible bits {};
+
+type StrictUint8Bits = strict bits : uint8 {
+    FIRST = 1;
+    LAST = 0x80;
+};
+
+type FlexibleUint8Bits = flexible bits : uint8 {
+    FIRST = 1;
+    LAST = 0x80;
+};
+
+type StrictUint16Bits = strict bits : uint16 {
+    FIRST = 1;
+    LAST = 0x8000;
+};

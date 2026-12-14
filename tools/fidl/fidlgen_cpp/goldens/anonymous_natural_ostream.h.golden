@@ -64,6 +64,30 @@ template <>
 struct fidl::ostream::Formatter<::test_anonymous::SomeProtocolSomeMethodResult> {
   static std::ostream& Format(std::ostream& os, const ::test_anonymous::SomeProtocolSomeMethodResult& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::LeafTable> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::LeafTable& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::InnerChoice> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::InnerChoice& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::OuterChoice> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::OuterChoice& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::SomeProtocolDeeplyNestedRequest> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::SomeProtocolDeeplyNestedRequest& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::StructWithOptionalInlineUnion> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::StructWithOptionalInlineUnion& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_anonymous::OptUnion> {
+  static std::ostream& Format(std::ostream& os, const ::test_anonymous::OptUnion& value);
+};
 
 namespace test_anonymous {
 
@@ -92,6 +116,18 @@ std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolS
 std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolSomeMethodError& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolSomeMethodResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::LeafTable& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::InnerChoice& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::OuterChoice& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::SomeProtocolDeeplyNestedRequest& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::StructWithOptionalInlineUnion& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_anonymous::OptUnion& value);
 
 }  // namespace test_anonymous
 
