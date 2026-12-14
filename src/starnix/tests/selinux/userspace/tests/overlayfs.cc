@@ -597,12 +597,18 @@ TEST_F(OverlayFsTest, ChownNoOpDeniedBeforeCopyUp) {
 }
 
 // Verify that no-op `chown()` on an upper file enforces the mounter's `file { setattr }` (for
-// same-UID/GID `chown`) and `file { write }` (for `chown(-1, -1)`) checks even when the file has
-// no `security.capability`.
+// same-UID/GID `chown` or `chown(-1, -1)` that clears SUID/SGID) and `file { write }` (for
+// `chown(-1, -1)` without mode changes) checks even when the file has no `security.capability`.
 // Regression test for https://fxbug.dev/591938580.
 TEST_F(OverlayFsTest, ChownNoOpEnforcesMounterAccessOnUpper) {
   ASSERT_TRUE(files::WriteFile(upper_ + "/no_setattr", "upper_data"));
   ASSERT_THAT(SetLabel(upper_ + "/no_setattr",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+  ASSERT_TRUE(files::WriteFile(upper_ + "/no_setattr_suid", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/no_setattr_suid").c_str(), S_ISUID | S_ISGID | 0755),
+              SyscallSucceeds());
+  ASSERT_THAT(SetLabel(upper_ + "/no_setattr_suid",
                        "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
               SyscallResultIsOk());
   ASSERT_TRUE(files::WriteFile(upper_ + "/no_write", "upper_data"));
@@ -620,8 +626,15 @@ TEST_F(OverlayFsTest, ChownNoOpEnforcesMounterAccessOnUpper) {
     EXPECT_THAT(
         chown((overlay_ + "/no_setattr").c_str(), no_setattr_st.st_uid, no_setattr_st.st_gid),
         SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(chown((overlay_ + "/no_setattr_suid").c_str(), -1, -1),
+                SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(chown((overlay_ + "/no_write").c_str(), -1, -1), SyscallFailsWithErrno(EACCES));
   }));
+
+  struct stat suid_st{};
+  ASSERT_THAT(stat((upper_ + "/no_setattr_suid").c_str(), &suid_st), SyscallSucceeds());
+  EXPECT_EQ(suid_st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+            static_cast<mode_t>(S_ISUID | S_ISGID));
 }
 
 // Verify that `chown()` on an upper file carrying `security.capability` fails with `EPERM` when

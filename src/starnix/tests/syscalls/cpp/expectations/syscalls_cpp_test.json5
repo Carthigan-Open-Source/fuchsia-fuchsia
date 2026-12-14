@@ -143,11 +143,6 @@
                 // SO_ATTACH_FILTER only on AF_PACKET sockets.
                 "SocketAttachFilter/SocketAttachFilterTest.AttachValidFilter/*",
 
-                // TODO(https://fxbug.dev/591938580): Update `ctime` on no-op `chown`/`chmod` and
-                // revoke privileges before committing ownership changes.
-                "*/FsMountTest.NoOpChownAndChmodUpdateCtime/*",
-                "OverlayFsAccessTest.ChownUpperWithCapsFailsWhenMounterLacksCapSetfcap",
-
                 // TODO(https://fxbug.dev/594238623): Directory entry creation and unlinking on
                 // Linux require combined `W_OK | X_OK` permission rather than letting
                 // `CAP_DAC_READ_SEARCH` satisfy lookup separately; Starnix currently evaluates

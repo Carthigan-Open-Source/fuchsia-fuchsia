@@ -2047,6 +2047,10 @@ impl FsNodeOps for FuseNode {
         }
         let mut valid = 0u32;
         // Nb: There is no mechanism for 'FATTR_*TIME_NOW'.
+        // `FsNodeAttrFlags::TIME_CHANGE` is intentionally not mapped to `FATTR_CTIME`:
+        // `FATTR_CTIME` is only sent when `FUSE_WRITEBACK_CACHE` is negotiated; otherwise the
+        // FUSE server updates `ctime` itself on `FUSE_SETATTR` (including `valid == 0` for
+        // `chown(-1, -1)`).
         if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
             valid |= uapi::FATTR_MTIME;
         }

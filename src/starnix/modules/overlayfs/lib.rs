@@ -1047,19 +1047,26 @@ impl FsNodeOps for OverlayNodeOps {
             .union(FsNodeAttrFlags::MODE)
             .union(FsNodeAttrFlags::UID)
             .union(FsNodeAttrFlags::GID)
-            .union(FsNodeAttrFlags::RDEV);
+            .union(FsNodeAttrFlags::RDEV)
+            .union(FsNodeAttrFlags::TIME_CHANGE);
         let forwarded_attrs = has & FORWARDED_ATTRS;
         let forwarded = forwarded_attrs | FsNodeAttrFlags::FORCE;
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
             // When forwarding attributes and `upper`'s `ctime` lags `new_info.time_status_change`
-            // by more than 1ns (for example, copying up a lower node onto a backstop-clock upper
-            // filesystem), seed `upper` to `new_info.time_status_change - 1ns` before forwarding
-            // so `upper.node.update_attributes(...)` advances `upper` (and any backing monotonic
-            // floor) to `new_info.time_status_change` rather than leaving `upper` behind or `1ns`
-            // ahead of `overlay`'s `*info = new_info`, rolling back the pre-seed on error.
-            let seed_nanos = (!forwarded_attrs.is_empty())
-                .then(|| new_info.time_status_change.into_nanos().saturating_sub(1));
+            // (for example, copying up a lower node onto a backstop-clock upper filesystem), seed
+            // `upper` so `upper.node.update_attributes(...)` advances `upper` (and any backing
+            // monotonic floor) to match `overlay`'s resulting `ctime`, rolling back the pre-seed
+            // on error. `FilesystemManaged` nodes already bumped `new_info.time_status_change`
+            // before calling `update_attributes`, so seed `new_info.time_status_change - 1ns`;
+            // unmanaged nodes call `update_ctime` afterward, so seed `new_info.time_status_change`.
+            let seed_nanos = (!forwarded_attrs.is_empty()).then(|| {
+                if self.node.stack.upper_manages_timestamps() {
+                    new_info.time_status_change.into_nanos().saturating_sub(1)
+                } else {
+                    new_info.time_status_change.into_nanos()
+                }
+            });
             with_seeded_upper_ctime(&upper.node, seed_nanos, || {
                 upper.node.update_attributes(current_task, forwarded, |info| {
                     if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
@@ -1109,16 +1116,17 @@ impl FsNodeOps for OverlayNodeOps {
         }
     }
 
-    fn update_ctime(&self, node: &FsNode) {
+    fn update_ctime(&self, info: &mut FsNodeInfo) {
         // Mirror `upper`'s already-updated `time_status_change` when it moved forward, and still
         // advance `overlay` strictly past its prior `ctime` when `upper` lagged (for example after
         // `write` or `fallocate`). `OverlayStack::store_node_info` preserves that floor across
         // refreshes on unmanaged upper filesystems.
         if let Some(upper) = self.node.upper.get() {
             let upper_ctime = upper.entry().node.info().time_status_change;
-            node.advance_ctime_past(upper_ctime);
+            info.time_status_change =
+                FsNode::clamp_ctime_past(upper_ctime, info.time_status_change);
         } else {
-            node.default_update_ctime();
+            info.time_status_change = FsNode::advance_ctime(info.time_status_change);
         }
     }
 
@@ -4870,7 +4878,9 @@ mod test {
                         CopyUpEvent::UpdateParentAttributes(
                             FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
                         ),
-                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::MODE | FsNodeAttrFlags::TIME_CHANGE,
+                        ),
                     ],
                     "expected payload copy, child check+timestamps, parent refresh, rename, parent check+restore, and mode for reg (timestamp_policy={timestamp_policy:?})"
                 );
@@ -4990,7 +5000,9 @@ mod test {
                         CopyUpEvent::CheckParentSetattrAccess(
                             FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
                         ),
-                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::MODE | FsNodeAttrFlags::TIME_CHANGE,
+                        ),
                     ],
                     "expected best-effort copy-up success when parent check_setattr_access returns EACCES (timestamp_policy={timestamp_policy:?})"
                 );
@@ -6947,39 +6959,54 @@ mod test {
             // With `upper_fs.timestamp_policy() == TimestampPolicy::FilesystemManaged`, Starnix's
             // VFS `FsNode::update_ctime()` must not overwrite cached `ctime` locally on either
             // `overlay_node` or `upper`.
-            let assert_fxfs_xattr_op = |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
-                overlay_node.update_info(|info| {
-                    info.time_status_change = sentinel_ctime;
-                });
-                upper.update_info(|info| {
-                    info.time_status_change = sentinel_ctime;
-                });
+            let assert_fxfs_op =
+                |label: &str, expect_ctime_advance: bool, op: &dyn Fn() -> Result<(), Errno>| {
+                    overlay_node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
+                    upper.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
 
-                op().expect(label);
-                assert_eq!(
-                    overlay_node.info().time_status_change,
-                    sentinel_ctime,
-                    "{label}: VFS must not locally overwrite overlay ctime when upper manages timestamps"
-                );
-                assert_eq!(
-                    upper.info().time_status_change,
-                    sentinel_ctime,
-                    "{label}: VFS must not locally overwrite upper ctime when upper manages timestamps"
-                );
-                let refreshed = overlay_node
-                    .fetch_and_refresh_info(current_task)
-                    .expect(label)
-                    .time_status_change;
-                // TODO(https://fxbug.dev/595543696): Once Fxfs updates `change_time` on
-                // `SetExtendedAttribute`/`RemoveExtendedAttribute`, flip this to assert
-                // advancement instead of equality with `initial_ctime`.
-                assert_eq!(
-                    refreshed, initial_ctime,
-                    "{label}: Fxfs currently leaves change_time unchanged on xattr operations"
-                );
-            };
+                    op().expect(label);
+                    let expected_local_ctime = if expect_ctime_advance {
+                        // `FilesystemManaged` attribute updates bump cached `ctime` by `+1ns` for
+                        // monotonicity rather than jumping to `utc::utc_now()`.
+                        zx::Instant::from_nanos(sentinel_ctime.into_nanos() + 1)
+                    } else {
+                        sentinel_ctime
+                    };
+                    assert_eq!(
+                        overlay_node.info().time_status_change,
+                        expected_local_ctime,
+                        "{label}: VFS must keep overlay ctime anchored when upper manages timestamps"
+                    );
+                    assert_eq!(
+                        upper.info().time_status_change,
+                        expected_local_ctime,
+                        "{label}: VFS must keep upper ctime anchored when upper manages timestamps"
+                    );
+                    let refreshed = overlay_node
+                        .fetch_and_refresh_info(current_task)
+                        .expect(label)
+                        .time_status_change;
+                    if expect_ctime_advance {
+                        assert!(
+                            refreshed > initial_ctime,
+                            "{label}: expected Fxfs UpdateAttributes to advance change_time"
+                        );
+                    } else {
+                        // TODO(https://fxbug.dev/595543696): Once Fxfs updates `change_time` on
+                        // `SetExtendedAttribute`/`RemoveExtendedAttribute`, flip this to assert
+                        // advancement instead of equality with `initial_ctime`.
+                        assert_eq!(
+                            refreshed, initial_ctime,
+                            "{label}: Fxfs currently leaves change_time unchanged on xattr operations"
+                        );
+                    }
+                };
 
-            assert_fxfs_xattr_op("fxfs set_xattr user.*", &|| {
+            assert_fxfs_op("fxfs set_xattr user.*", false, &|| {
                 overlay_node.set_xattr(
                     current_task,
                     &file_entry.mount,
@@ -6988,22 +7015,27 @@ mod test {
                     XattrOp::Create,
                 )
             });
-            assert_fxfs_xattr_op("fxfs remove_xattr user.*", &|| {
+            assert_fxfs_op("fxfs remove_xattr user.*", false, &|| {
                 overlay_node.remove_xattr(current_task, &file_entry.mount, user_xattr)
             });
 
-            // Setting and stripping `security.capability` via `clear_privilege_bits` and no-op
-            // `chown` follow the same VFS gating on Fxfs-backed OverlayFs.
-            assert_fxfs_xattr_op("fxfs set security.capability for clear_privilege_bits", &|| {
-                overlay_node.set_xattr(
-                    current_task,
-                    &file_entry.mount,
-                    cap_name,
-                    &cap_bytes,
-                    XattrOp::Create,
-                )
-            });
-            assert_fxfs_xattr_op("fxfs clear_privilege_bits", &|| {
+            // Setting and stripping `security.capability` via `clear_privilege_bits` follow the
+            // same VFS gating on Fxfs-backed OverlayFs; no-op `chown` with a UID also forwards
+            // `UpdateAttributes` to Fxfs, advancing `change_time` on refresh.
+            assert_fxfs_op(
+                "fxfs set security.capability for clear_privilege_bits",
+                false,
+                &|| {
+                    overlay_node.set_xattr(
+                        current_task,
+                        &file_entry.mount,
+                        cap_name,
+                        &cap_bytes,
+                        XattrOp::Create,
+                    )
+                },
+            );
+            assert_fxfs_op("fxfs clear_privilege_bits", false, &|| {
                 overlay_node.clear_privilege_bits(current_task)
             });
             assert_eq!(
@@ -7011,7 +7043,7 @@ mod test {
                 error!(ENODATA)
             );
 
-            assert_fxfs_xattr_op("fxfs set security.capability for noop chown", &|| {
+            assert_fxfs_op("fxfs set security.capability for noop chown", false, &|| {
                 overlay_node.set_xattr(
                     current_task,
                     &file_entry.mount,
@@ -7020,7 +7052,7 @@ mod test {
                     XattrOp::Create,
                 )
             });
-            assert_fxfs_xattr_op("fxfs noop chown killpriv", &|| {
+            assert_fxfs_op("fxfs noop chown killpriv", true, &|| {
                 overlay_node.chown(current_task, &file_entry.mount, Some(uid), None)
             });
             assert_eq!(

@@ -63,15 +63,6 @@
                 "SysFs/SysFsTest.SubdirectoryLabels/InheritsParentXattrLabel",
                 "SysFs/SysFsTest.SubdirectoryLabels/AppliesTypeTransitionWhenParentHasXattr",
                 "SysFs/SysFsTest.SubdirectoryLabels/UsesFscreateLabelWhenParentHasXattr",
-
-                // TODO: https://fxbug.dev/591938580 - Enforce SELinux setattr/write checks on
-                // no-op `chown`/`chmod` and revoke privileges before committing ownership changes.
-                "FsTest.ChmodSameModeRequiresSetattr",
-                "FsTest.ChownNoOpRequiresWriteAndPreservesCapabilities",
-                "FsTest.ChownSameOwnerRequiresSetattrAndPreservesCapabilities",
-                "OverlayFsTest.ChownNoOpDeniedBeforeCopyUp",
-                "OverlayFsTest.ChownNoOpEnforcesMounterAccessOnUpper",
-                "OverlayFsTest.ChownUpperWithCapsDeniedIfMounterLacksSetfcap",
             ],
         },
         {

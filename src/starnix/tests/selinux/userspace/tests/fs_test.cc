@@ -400,6 +400,35 @@ TEST(FsTest, ChownNoOpRequiresWriteAndPreservesCapabilities) {
               SyscallFailsWithErrno(ENODATA));
 }
 
+// Verify that `fchown(fd, -1, -1)` by an unprivileged owner on an SUID/SGID file requires
+// `file { setattr }` (not just `file { write }`), preserving set-ID bits when denied and clearing
+// them when allowed.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, ChownNoOpOwnerOnSuidRequiresSetattr) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | S_ISGID | S_IRWXU | S_IXGRP), SyscallSucceeds());
+
+  test_helper::UnsetCapability(CAP_CHOWN);
+  auto restore_chown = fit::defer([] { test_helper::SetCapabilityEffective(CAP_CHOWN); });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallFailsWithErrno(EACCES));
+  }));
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+            static_cast<mode_t>(S_ISUID | S_ISGID));
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallSucceeds());
+  }));
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+}
+
 // Verify that same-UID/GID `fchown()` (both fields and each field individually) by an unprivileged
 // owner on a non-SUID/SGID file requires `file { setattr }` (not `file { write }`), preserving
 // `security.capability` when denied and clearing it when allowed.

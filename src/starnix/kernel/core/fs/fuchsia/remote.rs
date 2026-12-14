@@ -4921,8 +4921,8 @@ mod test {
         let (client, mut stream) = create_request_stream::<fio::DirectoryMarker>();
         let get_attrs_count = Arc::new(AtomicU32::new(0));
         let get_attrs_count_clone = get_attrs_count.clone();
-        let update_attrs_count = Arc::new(AtomicU32::new(0));
-        let update_attrs_count_clone = update_attrs_count.clone();
+        let update_attrs_payloads = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+        let update_attrs_payloads_clone = update_attrs_payloads.clone();
         const DIR_MODE: FileMode = mode!(IFDIR, 0o755);
 
         let server_task = fasync::Task::spawn(async move {
@@ -4932,7 +4932,7 @@ mod test {
                     fio::DirectoryRequest::Open { path, object, flags, .. } => {
                         assert_eq!(path, ".", "Unexpected open() for non-self");
                         let get_attrs_count = get_attrs_count_clone.clone();
-                        let update_attrs_count = update_attrs_count_clone.clone();
+                        let update_attrs_payloads = update_attrs_payloads_clone.clone();
                         sub_tasks.push(fasync::Task::spawn(async move {
                             let (mut stream, control_handle) =
                                 ServerEnd::<fio::DirectoryMarker>::new(object)
@@ -4987,10 +4987,10 @@ mod test {
                                             .unwrap();
                                     }
                                     fio::DirectoryRequest::UpdateAttributes {
-                                        payload: _,
+                                        payload,
                                         responder,
                                     } => {
-                                        update_attrs_count.fetch_add(1, Ordering::SeqCst);
+                                        update_attrs_payloads.lock().push(payload);
                                         responder.send(Ok(())).unwrap();
                                     }
                                     fio::DirectoryRequest::Close { responder } => {
@@ -5044,7 +5044,11 @@ mod test {
                     Ok(())
                 })
                 .expect("update_attributes failed");
-            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            {
+                let payloads = update_attrs_payloads.lock();
+                assert_eq!(payloads.len(), 1);
+                assert!(payloads[0].modification_time.is_some());
+            }
 
             // 3a. `AT_STATX_DONT_SYNC` returns cached info without refreshing while dirty.
             {
@@ -5071,28 +5075,52 @@ mod test {
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
-            // 5. Updates with no mutable remote attributes skip `UpdateAttributes` and keep cache
-            // clean.
-            root.entry.node.update_info(|info| {
-                root.entry
-                    .node
-                    .ops()
-                    .update_attributes(
-                        &root.entry.node,
-                        current_task,
-                        info,
-                        FsNodeAttrFlags::SIZE,
-                        WriteProofToken::from(&*info),
-                    )
-                    .expect("empty update_attributes failed");
-            });
-            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            // 5. `TIME_CHANGE`-only `chown(None, None)` skips `UpdateAttributes`, bumps cached
+            // `time_status_change` by `+1ns` for monotonicity, and keeps the attribute cache clean.
+            root.entry.node.chown(current_task, &root.mount, None, None).expect("chown failed");
+            assert_eq!(update_attrs_payloads.lock().len(), 1);
             {
                 let info =
                     root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
-                assert_eq!(info.time_status_change, ctime_after_first_refresh);
+                assert_eq!(
+                    info.time_status_change,
+                    UtcInstant::from_nanos(ctime_after_first_refresh.into_nanos() + 1)
+                );
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
+
+            // 6. Same-UID/GID `chown` still issues `UpdateAttributes` and invalidates the cache.
+            root.entry
+                .node
+                .chown(current_task, &root.mount, Some(0), Some(0))
+                .expect("same-owner chown failed");
+            assert_eq!(
+                update_attrs_payloads.lock().as_slice()[1..],
+                [fio::MutableNodeAttributes { uid: Some(0), gid: Some(0), ..Default::default() }]
+            );
+            let ctime_after_chown = {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert!(info.time_status_change > ctime_after_first_refresh);
+                info.time_status_change
+            };
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
+
+            // 7. Same-mode `chmod` still issues `UpdateAttributes` and invalidates the cache.
+            root.entry
+                .node
+                .chmod(current_task, &root.mount, DIR_MODE)
+                .expect("same-mode chmod failed");
+            assert_eq!(
+                update_attrs_payloads.lock().as_slice()[2..],
+                [fio::MutableNodeAttributes { mode: Some(DIR_MODE.bits()), ..Default::default() }]
+            );
+            {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert!(info.time_status_change > ctime_after_chown);
+            }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
         })
         .await;
 
