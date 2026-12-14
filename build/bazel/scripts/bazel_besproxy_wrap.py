@@ -14,8 +14,9 @@ from pathlib import Path
 
 from build.auth import auth_env
 from build.bazel.scripts import bazel_invocation, build_utils
+from build.rbe import rbe_profile
 from build.resultstore import related_invocations as rel_inv
-from build.resultstore import rsclient
+from build.resultstore import rs_profile, rsclient
 
 _DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -59,19 +60,65 @@ def _generate_besproxy_prefix(
         yield "--log-dir"
         yield str(log_dir / _BESPROXY_LOG_SUBDIR)
 
+    rs_enabled = env.get(bazel_invocation.ENV_RESULTSTORE_BAZEL) not in (
+        "0",
+        "",
+        None,
+    )
+    # In --bes_sink mode (ResultStore disabled, e.g. --resultstore=none
+    # --tui), besproxy only dials CAS. Prefer the active RbeProfile (which
+    # main_build.py exports even when ResultStore is disabled), falling back
+    # to RsProfile if no RbeProfile is present.
+    rbe_prof = (
+        None if rs_enabled else rbe_profile.load_if_present(fuchsia_dir, env)
+    )
+    if rbe_prof is not None:
+        cas_endpoint = rbe_prof.effective_cas_endpoint
+        bes_endpoint = None
+        profile_auth_type = rbe_prof.auth_type
+        resolved_ca_cert = rbe_prof.resolve_tls_ca_cert(fuchsia_dir)
+        auth_env_var = auth_env.ENV_RBE_AUTH_TYPE
+    else:
+        rs_prof = rs_profile.load_if_present(fuchsia_dir, env)
+        if rs_prof is not None:
+            cas_endpoint = rs_prof.cas_endpoint
+            bes_endpoint = rs_prof.bes_endpoint
+            profile_auth_type = rs_prof.auth_type
+            resolved_ca_cert = rs_prof.resolve_tls_ca_cert(fuchsia_dir)
+        else:
+            cas_endpoint = rs_profile.DEFAULT_CAS_ENDPOINT
+            bes_endpoint = rs_profile.DEFAULT_BES_ENDPOINT
+            profile_auth_type = None
+            resolved_ca_cert = None
+        auth_env_var = auth_env.ENV_RS_AUTH_TYPE
+        if not rs_enabled:
+            bes_endpoint = None
+    if (
+        bes_endpoint is not None
+        and cas_endpoint.no_security != bes_endpoint.no_security
+    ):
+        raise ValueError(
+            "besproxy requires cas_service and bes_backend to use the same "
+            "scheme ('grpcs://' or 'grpc://'), got "
+            f"cas_service='{cas_endpoint.uri}' and "
+            f"bes_backend='{bes_endpoint.uri}'"
+        )
+    service_no_security = cas_endpoint.no_security
+
     besproxy_opts: list[str] = []
 
     # 1. CAS Backend: Route besproxy's CAS upstream to RBE, optionally through a proxy socket.
-    besproxy_opts.append(
-        "--cas_backend=remotebuildexecution.googleapis.com:443"
-    )
+    besproxy_opts.append(f"--cas_backend={cas_endpoint.host_port}")
     rbe_socket = env.get(bazel_invocation.ENV_BAZEL_RBE_SOCKET)
     if rbe_socket:
         if not rbe_socket.startswith("unix://"):
             rbe_socket = f"unix://{rbe_socket}"
         besproxy_opts.append(f"--cas_proxy={rbe_socket}")
+    if not service_no_security and (
+        rbe_socket or cas_endpoint.tls_server_name is not None
+    ):
         besproxy_opts.append(
-            "--cas_tls_server_name=remotebuildexecution.googleapis.com"
+            f"--cas_tls_server_name={cas_endpoint.effective_tls_server_name}"
         )
 
     # Lineage options: Link child Bazel invocation to parent invocation/action(s) for Buildminder.
@@ -82,7 +129,8 @@ def _generate_besproxy_prefix(
     resolved_auth = auth_env.resolve_build_auth_type(
         fuchsia_dir=fuchsia_dir,
         env=env,
-        service_env_var=auth_env.ENV_RS_AUTH_TYPE,
+        service_env_var=auth_env_var,
+        profile_auth_type=profile_auth_type,
     )
     if resolved_auth == auth_env.AuthType.LOAS:
         tag = build_utils.get_host_tag()
@@ -99,27 +147,26 @@ def _generate_besproxy_prefix(
     elif resolved_auth == auth_env.AuthType.NONE:
         besproxy_opts.append("--service_no_auth")
 
+    if service_no_security:
+        besproxy_opts.append("--service_no_security")
+    elif resolved_ca_cert is not None:
+        besproxy_opts.append(f"--tls_ca_cert={resolved_ca_cert}")
+
     # 3. Upstream BES: If ResultStore is disabled, operate besproxy in sink mode.
-    # Otherwise, forward to buildeventservice (optionally via proxy socket in infra).
-    rs_enabled = env.get(bazel_invocation.ENV_RESULTSTORE_BAZEL) not in (
-        "0",
-        "",
-        None,
-    )
-    if not rs_enabled:
+    # Otherwise, forward to the configured BES backend (optionally via proxy socket in infra).
+    if bes_endpoint is None:
         besproxy_opts.append("--bes_sink")
     else:
-        besproxy_opts.append(
-            "--bes_backend=buildeventservice.googleapis.com:443"
-        )
+        besproxy_opts.append(f"--bes_backend={bes_endpoint.host_port}")
         bes_socket = env.get(bazel_invocation.ENV_BAZEL_BES_SOCKET)
         if bes_socket:
             if not bes_socket.startswith("unix://"):
                 bes_socket = f"unix://{bes_socket}"
             besproxy_opts.append(f"--bes_proxy={bes_socket}")
-        besproxy_opts.append(
-            "--bes_tls_server_name=buildeventservice.googleapis.com"
-        )
+        if not service_no_security:
+            besproxy_opts.append(
+                f"--bes_tls_server_name={bes_endpoint.effective_tls_server_name}"
+            )
 
     if besproxy_opts:
         yield "--besproxy_options"
@@ -209,12 +256,12 @@ def _parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
     return parsed_args, wrapped_command
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     args, command = _parse_args(argv)
     wrapped = compose_besproxy_command(
         command=command,
         fuchsia_dir=args.fuchsia_dir,
-        env=os.environ,
+        env=env,
         log_dir=args.log_dir,
     )
     os.execvpe(wrapped.command[0], wrapped.command, wrapped.env)
@@ -222,4 +269,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

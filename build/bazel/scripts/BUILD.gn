@@ -338,7 +338,9 @@ if (is_host) {
       ":bazel_invocation",
       ":build_utils",
       "//build/auth:auth_env",
+      "//build/rbe:rbe_profile",
       "//build/resultstore:related_invocations",
+      "//build/resultstore:rs_profile",
       "//build/resultstore:rsclient",
     ]
     enable_mypy = false

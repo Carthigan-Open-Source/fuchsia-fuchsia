@@ -29,8 +29,7 @@ py_library(
     deps = ["//build/scripts:luci"],
 )
 
-# Bazel-only: no GN consumers.
-# @bazel2gn:skip
+# @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "rs_profile",
     srcs = ["rs_profile.py"],
