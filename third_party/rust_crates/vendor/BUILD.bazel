@@ -3736,14 +3736,14 @@ alias(
 )
 
 alias(
-    name = "zip-9.8.2",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
+    name = "zip-9.9.0",
+    actual = "//third_party/rust_crates/vendor/zip-9.9.0:zip",
     tags = ["manual"],
 )
 
 alias(
     name = "zip",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
+    actual = "//third_party/rust_crates/vendor/zip-9.9.0:zip",
     tags = ["manual"],
 )
 
