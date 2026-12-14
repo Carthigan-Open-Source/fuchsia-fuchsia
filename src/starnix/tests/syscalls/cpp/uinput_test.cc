@@ -447,6 +447,80 @@ TEST_F(UinputTest, WriteEVABS) {
   EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
 }
 
+TEST_F(UinputTest, WriteTypeBMultitouchWithSingleTouchMirrorEvents) {
+  // Setting EV_KEY (for BTN_TOUCH) alongside EV_ABS keeps Starnix device
+  // classification as a Touchscreen because EV_ABS is enabled.
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY), 0) << strerror(errno);
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_KEYBIT, BTN_TOUCH), 0) << strerror(errno);
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_ABS), 0) << strerror(errno);
+
+  struct AbsAxis {
+    uint16_t code;
+    int32_t maximum;
+  };
+  constexpr AbsAxis kAbsAxes[] = {
+      {ABS_MT_SLOT, 9},
+      {ABS_MT_TRACKING_ID, 65535},
+      {ABS_MT_POSITION_X, 1000},
+      {ABS_MT_POSITION_Y, 1000},
+      {ABS_MT_PRESSURE, 255},
+      {ABS_MT_TOUCH_MAJOR, 255},
+      {ABS_MT_TOUCH_MINOR, 255},
+      {ABS_X, 1000},
+      {ABS_Y, 1000},
+      {ABS_PRESSURE, 255},
+  };
+  for (const AbsAxis& axis : kAbsAxes) {
+    uinput_abs_setup uabs{};
+    uabs.code = axis.code;
+    uabs.absinfo.minimum = 0;
+    uabs.absinfo.maximum = axis.maximum;
+    ASSERT_EQ(ioctl(uinput_fd_.get(), UI_ABS_SETUP, &uabs), 0)
+        << "UI_ABS_SETUP failed for code " << axis.code << ": " << strerror(errno);
+  }
+
+  uinput_setup usetup{.id = {.bustype = BUS_USB, .vendor = GOOGLE_VENDOR_ID, .product = 10}};
+  strcpy(usetup.name, "TouchscreenWithMirrorEvents");
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup), 0) << strerror(errno);
+
+  auto ls_before = test_helper::ListDirectory("/dev/input").value_or(std::set<std::string>{});
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_DEV_CREATE), 0) << strerror(errno);
+  auto diff = test_helper::WaitForDevice(ls_before);
+  // Linux `mousedev` may also create a `mouse*` node alongside `event*` for ABS_X/ABS_Y/BTN_TOUCH.
+  ASSERT_FALSE(diff.empty());
+
+  const timeval t = {.tv_sec = 0, .tv_usec = 0};
+  const input_event events[] = {
+      // Touch down: Type B multitouch events, BTN_TOUCH, and legacy single-touch mirrors.
+      {.time = t, .type = EV_ABS, .code = ABS_MT_SLOT, .value = 0},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = 1},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 100},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_POSITION_Y, .value = 200},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_PRESSURE, .value = 50},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_TOUCH_MAJOR, .value = 10},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_TOUCH_MINOR, .value = 8},
+      {.time = t, .type = EV_KEY, .code = BTN_TOUCH, .value = 1},
+      {.time = t, .type = EV_ABS, .code = ABS_X, .value = 100},
+      {.time = t, .type = EV_ABS, .code = ABS_Y, .value = 200},
+      {.time = t, .type = EV_ABS, .code = ABS_PRESSURE, .value = 50},
+      {.time = t, .type = EV_SYN, .code = SYN_REPORT, .value = 0},
+      // Touch up: lift contact with button release and mirror pressure zero.
+      {.time = t, .type = EV_ABS, .code = ABS_MT_SLOT, .value = 0},
+      {.time = t, .type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = -1},
+      {.time = t, .type = EV_KEY, .code = BTN_TOUCH, .value = 0},
+      {.time = t, .type = EV_ABS, .code = ABS_PRESSURE, .value = 0},
+      {.time = t, .type = EV_SYN, .code = SYN_REPORT, .value = 0},
+  };
+  for (const input_event& ev : events) {
+    EXPECT_EQ(write(uinput_fd_.get(), &ev, sizeof(ev)), static_cast<ssize_t>(sizeof(ev)))
+        << "write failed for type=" << ev.type << " code=" << ev.code << ": " << strerror(errno);
+  }
+
+  EXPECT_EQ(ioctl(uinput_fd_.get(), UI_DEV_DESTROY), 0) << strerror(errno);
+  uinput_fd_.reset();
+  EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
+}
+
 TEST_F(UinputTest, VirtualKeyboardNavigationKeys) {
   constexpr uint16_t kKeys[] = {KEY_BACK, KEY_APPSELECT, KEY_FULL_SCREEN, KEY_ASSISTANT};
   ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY), 0) << strerror(errno);
