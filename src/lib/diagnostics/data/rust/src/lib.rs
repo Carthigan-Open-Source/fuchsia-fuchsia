@@ -2649,7 +2649,7 @@ mod tests {
             d.data_source = DataSource::Logs;
             d
         }; "different data source")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_data_merge_noop(other: InspectData) {
         let mut data = new_test_data("a/b/c", Some("v1"), 100);
         let original = data.clone();
@@ -2660,7 +2660,7 @@ mod tests {
     #[test_case(None, Some("val2"), Some("val2") ; "none_with_some")]
     #[test_case(Some("val1"), None, Some("val1") ; "some_with_none")]
     #[test_case(Some("val1"), Some("val2"), Some("val2") ; "some_with_some")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_data_merge_payloads(
         payload: Option<&str>,
         other_payload: Option<&str>,

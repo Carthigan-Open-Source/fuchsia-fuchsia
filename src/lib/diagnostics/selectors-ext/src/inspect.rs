@@ -107,7 +107,7 @@ mod tests {
     #[test_case(r"a/b:c\*/d:e" ; "with_escaped_wildcard_tree")]
     #[test_case(r"a/b/c/d:e/f:g*" ; "with_wildcard_property")]
     #[test_case("a/b/c/d:e/f/g/h:k" ; "with_deep_nesting")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_serialization(selector: &str) {
         // Escape double quotes and forward slashes then wrap in double quotes.
         let selector_escaped = serde_json::to_string(&format!("{PREFIX}{selector}")).unwrap();
@@ -123,7 +123,7 @@ mod tests {
     #[test_case("🦀a🦀" ; "unicode_split_at_boundary_emoji")]
     #[test_case("日本語" ; "unicode_split_at_boundary_cjk")]
     #[test_case("test:🔥" ; "unicode_split_at_boundary_short_prefix")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_deserialization_invalid_prefix_unicode(input: &str) {
         let json = serde_json::to_string(&vec![input]).unwrap();
         let result = serde_json::from_str::<TestConfig>(&json);

@@ -588,7 +588,7 @@ mod tests {
     #[test_case(vec![Property::Int("11".to_string(), -4)], "root/foo:11" ; "specific_property")]
     #[test_case(make_all_foo_props(), "root/foo:*" ; "many_properties")]
     #[test_case(vec![], "root/foo:none" ; "property_not_there")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_select_from_hierarchy_property_selectors(expected: Vec<Property>, tree_selector: &str) {
         let hierarchy = get_test_hierarchy();
         let parsed_selector =
@@ -611,7 +611,7 @@ mod tests {
     #[test_case(make_zed(), "root/foo/zed" ; "properties_only")]
     #[test_case(vec![make_foo()], "root/foo" ; "nodes_and_properties")]
     #[test_case(vec![get_test_hierarchy()], "root" ; "select_root")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_select_from_hierarchy_tree_selectors(
         expected: Vec<DiagnosticsHierarchy>,
         tree_selector: &str,

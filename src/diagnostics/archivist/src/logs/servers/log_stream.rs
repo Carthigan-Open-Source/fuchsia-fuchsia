@@ -426,7 +426,7 @@ mod tests {
         "fuchsia-pkg://UNKNOWN",
         42
         ; "with_all")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn extend_record_with_metadata(
         opts: ExtendRecordOpts,
         expected_moniker: &str,

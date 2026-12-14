@@ -1183,7 +1183,7 @@ foo:baz
     #[test_case(r"a/b/c/d:e/f:g*", r#"a/b/c/d:e/f:g*"# ; "no_wrap_with_wildcard_property")]
     #[test_case(r"a/b/c/d:e/f:g*", r#"a/b/c/d:e/f:g*"# ; "no_wrap_with_escaped_wildcard_property")]
     #[test_case("a/b/c/d:e/f/g/h:k", "a/b/c/d:e/f/g/h:k" ; "no_wrap_with_deep_nesting")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn selector_to_string_test_never_wrap(input: &str, expected: &str) {
         let selector = parse_verbose(input).unwrap();
         assert_eq!(
@@ -1213,7 +1213,7 @@ foo:baz
     #[test_case(r"a/b/c/d:e/f:g*", r#""a/b/c/d:e/f:g*""# ; "with_wildcard_property")]
     #[test_case(r"a/b/c/d:e/f:g*", r#""a/b/c/d:e/f:g*""# ; "with_escaped_wildcard_property")]
     #[test_case("a/b/c/d:e/f/g/h:k", "a/b/c/d:e/f/g/h:k" ; "with_deep_nesting")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn selector_to_string_test_default(input: &str, expected: &str) {
         let selector = parse_verbose(input).unwrap();
         assert_eq!(
@@ -1228,7 +1228,7 @@ foo:baz
     #[test_case(":", r"\:" ; "when_colon_leading")]
     #[test_case("*", r"\*" ; "when_star_leading")]
     #[test_case(r"*:\abc", r"\*\:\\abc" ; "when_mixed_with_leading_special_chars")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn sanitize_string_for_selectors_works(input: &str, expected: &str) {
         assert_eq!(sanitize_string_for_selectors(input), expected);
     }

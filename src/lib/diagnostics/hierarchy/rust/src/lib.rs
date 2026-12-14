@@ -1799,7 +1799,7 @@ mod tests {
         vec![],
         vec![DiagnosticsHierarchy::new_root()],
     ) ; "children")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn test_merge_hierarchy_empty(other: DiagnosticsHierarchy) {
         let mut hierarchy = DiagnosticsHierarchy::new_root();
         hierarchy.merge(other.clone());
