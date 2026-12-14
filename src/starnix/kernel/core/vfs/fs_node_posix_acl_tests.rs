@@ -4,17 +4,20 @@
 
 use super::*;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-use crate::testing::spawn_kernel_and_run;
+use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
 use crate::time::utc;
 use crate::vfs::{
-    CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, PosixAclEntry, PosixAclTag, TimestampPolicy,
+    CacheMode, CheckAccessReason, DirEntry, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
+    FileSystemOptions, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, Mount,
+    MountInfo, PosixAclEntry, PosixAclTag, TimestampPolicy, WhatToMount, XattrStorage,
     fs_node_impl_not_dir, fs_node_impl_symlink,
 };
-use fuchsia_runtime::UtcInstant;
 use starnix_sync::Mutex;
-use starnix_uapi::auth::FsCred;
+use starnix_uapi::auth::{
+    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, Capabilities, Credentials, FsCred,
+};
 use starnix_uapi::file_mode::{Access, mode};
+use starnix_uapi::mount_flags::MountpointFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::{errno, statfs};
@@ -26,10 +29,20 @@ const RWX: Access = Access::ACCESS_MASK;
 const RW: Access = Access::READ.union(Access::WRITE);
 const RX: Access = Access::READ.union(Access::EXEC);
 const R: Access = Access::READ;
+const W: Access = Access::WRITE;
+const X: Access = Access::EXEC;
 const NONE: Access = Access::EXIST;
 
 fn entry(tag: PosixAclTag, perm: Access) -> PosixAclEntry {
     PosixAclEntry { tag, perm }
+}
+
+fn from_xattr_op(acl: Option<Arc<PosixAcl>>, keep_sgid: bool) -> PosixAclSetOp {
+    PosixAclSetOp::FromXattr {
+        acl,
+        owner_auth: PosixAclOwnerAuth::CapFowner,
+        sgid_auth: if keep_sgid { PosixAclSgidAuth::CapFsetid } else { PosixAclSgidAuth::Clear },
+    }
 }
 
 fn sample_extended_acl() -> PosixAcl {
@@ -532,7 +545,7 @@ async fn negative_fast_path_zero_rare_data_allocation() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(minimal), keep_sgid: false },
+                from_xattr_op(Some(minimal), false),
             )
             .expect("apply minimal access acl");
         assert_eq!(mem_node.info().mode, mode!(IFREG, 0o600));
@@ -540,11 +553,7 @@ async fn negative_fast_path_zero_rare_data_allocation() {
         assert!(mem_node.rare_data.get().is_none());
 
         mem_node
-            .apply_posix_acl_op(
-                &current_task,
-                PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-            )
+            .apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
             .expect("remove absent access acl");
         assert!(mem_node.rare_data.get().is_none());
     })
@@ -572,7 +581,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .expect("set extended access");
         assert_eq!(dir.info().mode, mode!(IFDIR, 0o770));
@@ -584,7 +593,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Default,
-            PosixAclSetOp::FromXattr { acl: Some(min_default.clone()), keep_sgid: false },
+            from_xattr_op(Some(min_default.clone()), false),
         )
         .expect("set minimal default");
         assert_eq!(
@@ -604,7 +613,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(minimal_dir), keep_sgid: false },
+            from_xattr_op(Some(minimal_dir), false),
         )
         .expect("minimize present access acl");
         assert_eq!(dir.info().mode, mode!(IFDIR, 0o700));
@@ -615,24 +624,16 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .expect("re-set extended access");
-        dir.apply_posix_acl_op(
-            &current_task,
-            PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-        )
-        .expect("remove present access acl");
+        dir.apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
+            .expect("remove present access acl");
         assert!(dir.has_no_access_acl());
         assert_eq!(dir.get_posix_acl(&current_task, PosixAclKind::Access), Ok(None));
 
-        dir.apply_posix_acl_op(
-            &current_task,
-            PosixAclKind::Default,
-            PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-        )
-        .expect("remove present default acl");
+        dir.apply_posix_acl_op(&current_task, PosixAclKind::Default, from_xattr_op(None, false))
+            .expect("remove present default acl");
         assert!(dir.flags.load(Ordering::Acquire).contains(FsNodeFlags::NO_DEFAULT_ACL));
         assert_eq!(dir.get_posix_acl(&current_task, PosixAclKind::Default), Ok(None));
 
@@ -648,7 +649,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: true },
+                from_xattr_op(Some(acl.clone()), true),
             )
             .expect("set extended access preserving sgid");
         assert_eq!(sgid_dir.info().mode, mode!(IFDIR, 0o2770));
@@ -672,7 +673,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: true },
+                from_xattr_op(Some(acl.clone()), true),
             )
             .expect("set extended access turning on S_IXGRP with keep_sgid");
         assert_eq!(sgid_file.info().mode, mode!(IFREG, 0o2770));
@@ -726,7 +727,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Default,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             ),
             error!(EACCES)
         );
@@ -742,7 +743,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Default,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
+                from_xattr_op(None, false),
             ),
             Ok(())
         );
@@ -761,7 +762,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             sealed.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             ),
             error!(EPERM)
         );
@@ -781,7 +782,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(no_exec_extended.clone()), keep_sgid: false },
+                from_xattr_op(Some(no_exec_extended.clone()), false),
             )
             .expect("F_SEAL_EXEC permits unchanged execute bits");
         assert_eq!(sealed.info().mode, mode!(IFREG, 0o644));
@@ -802,7 +803,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             reject_attr_file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             ),
             error!(EIO)
         );
@@ -821,7 +822,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             non_acl_file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
+                from_xattr_op(None, false),
             ),
             error!(ENOTSUP)
         );
@@ -837,7 +838,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             private_file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
+                from_xattr_op(None, false),
             ),
             error!(ENOTSUP)
         );
@@ -853,7 +854,7 @@ async fn in_memory_apply_posix_acl_op_lifecycle() {
             symlink.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
+                from_xattr_op(None, false),
             ),
             error!(ENOTSUP)
         );
@@ -1004,7 +1005,7 @@ async fn uncached_policy_delegates_every_call() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .expect("apply on uncached");
         assert_eq!(state.set_calls.lock().len(), 1);
@@ -1160,6 +1161,7 @@ struct MockXattrState {
     fail_next_remove_xattr: Mutex<Option<Errno>>,
     on_get_access_barrier: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     on_set_access_barrier: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    on_set_posix_acl_barrier: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     on_persist_mode_barrier: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
 
@@ -1180,6 +1182,7 @@ impl MockXattrState {
             fail_next_remove_xattr: Mutex::new(None),
             on_get_access_barrier: Mutex::new(None),
             on_set_access_barrier: Mutex::new(None),
+            on_set_posix_acl_barrier: Mutex::new(None),
             on_persist_mode_barrier: Mutex::new(None),
         })
     }
@@ -1302,6 +1305,11 @@ impl FsNodeOps for MockXattrNodeOps {
         kind: PosixAclKind,
         op: PosixAclSetOp,
     ) -> Result<(), Errno> {
+        let barrier = self.state.on_set_posix_acl_barrier.lock().take();
+        if let Some((entered, proceed)) = barrier {
+            entered.wait();
+            proceed.wait();
+        }
         node.xattr_set_posix_acl(current_task, kind, op, |info, mode_changed| {
             let barrier = self.state.on_persist_mode_barrier.lock().take();
             if let Some((entered, proceed)) = barrier {
@@ -1319,6 +1327,21 @@ impl FsNodeOps for MockXattrNodeOps {
             }
             Ok(())
         })
+    }
+
+    fn update_attributes(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        if has.contains(FsNodeAttrFlags::MODE) && node.fs().supports_posix_acl() {
+            node.xattr_sync_posix_acl_on_chmod(current_task, info.mode, info_write_proof, || Ok(()))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1398,7 +1421,7 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .expect("xattr set extended access");
 
@@ -1422,7 +1445,7 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(minimal), keep_sgid: true },
+            from_xattr_op(Some(minimal), true),
         )
         .expect("xattr set minimal access");
         assert_eq!(dir.info().mode, mode!(IFDIR, 0o750));
@@ -1435,12 +1458,8 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         let future_ctime =
             UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
         dir.update_info(|info| info.time_status_change = future_ctime);
-        dir.apply_posix_acl_op(
-            &current_task,
-            PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-        )
-        .expect("remove absent xattr");
+        dir.apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
+            .expect("remove absent xattr");
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), 2);
         assert!(dir.has_no_access_acl());
         assert_eq!(
@@ -1465,7 +1484,7 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: true },
+                from_xattr_op(Some(acl.clone()), true),
             )
             .expect("xattr set extended access turning on S_IXGRP with keep_sgid");
         assert_eq!(sgid_file.info().mode, mode!(IFREG, 0o2770));
@@ -1581,7 +1600,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             )
             .expect("managed timestamps mode-changing xattr set");
         assert_eq!(managed_file.info().mode, mode!(IFREG, 0o770));
@@ -1600,7 +1619,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(same_mode_acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(same_mode_acl.clone()), false),
             )
             .expect("managed timestamps mode-preserving xattr set");
         assert_eq!(managed_file.info().mode, mode!(IFREG, 0o770));
@@ -1615,11 +1634,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
         // advances `ctime` monotonically when the callback returns a non-advancing timestamp.
         managed_state.next_persist_ctime.lock().push_back(UtcInstant::from_nanos(100));
         managed_file
-            .apply_posix_acl_op(
-                &current_task,
-                PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-            )
+            .apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
             .expect("managed timestamps mode-preserving xattr remove");
         assert_eq!(managed_file.info().time_status_change, UtcInstant::from_nanos(501));
         assert!(managed_file.has_no_access_acl());
@@ -1637,7 +1652,7 @@ async fn xattr_helpers_fs_manages_timestamps() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Default,
-                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+                from_xattr_op(Some(acl), false),
             )
             .expect("skip write updates default xattr set");
         assert!(skip_write_state.persisted_modes.lock().is_empty());
@@ -1667,7 +1682,7 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl_v1.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl_v1.clone()), false),
         )
         .expect("seed acl_v1");
         let ctime_after_seed = node.info().time_status_change;
@@ -1679,7 +1694,7 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl_v2_same_mode), keep_sgid: false },
+                from_xattr_op(Some(acl_v2_same_mode), false),
             ),
             error!(ENOSPC)
         );
@@ -1701,7 +1716,7 @@ async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
+                from_xattr_op(None, false),
             ),
             error!(ENOSPC)
         );
@@ -1728,7 +1743,7 @@ async fn xattr_helpers_exec_seal() {
             sealed_file.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+                from_xattr_op(Some(acl), false),
             ),
             error!(EPERM)
         );
@@ -1743,7 +1758,7 @@ async fn xattr_helpers_exec_seal() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(non_exec_acl), keep_sgid: false },
+                from_xattr_op(Some(non_exec_acl), false),
             )
             .expect("non-exec ACL change allowed under F_SEAL_EXEC");
         assert_eq!(sealed_file.info().mode, mode!(IFREG, 0o640));
@@ -1781,7 +1796,7 @@ async fn xattr_helpers_uncached_policy() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(uncached_acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(uncached_acl.clone()), false),
             )
             .expect("uncached from_xattr extended");
         assert_eq!(uncached_file.info().mode, mode!(IFREG, 0o770));
@@ -1812,10 +1827,7 @@ async fn xattr_helpers_mode_preserving_set() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr {
-                    acl: Some(mode_preserving_access.clone()),
-                    keep_sgid: false,
-                },
+                from_xattr_op(Some(mode_preserving_access.clone()), false),
             )
             .expect("mode-preserving extended access set");
         assert_eq!(mp_dir.info().mode, mode!(IFDIR, 0o770));
@@ -1835,7 +1847,7 @@ async fn xattr_helpers_mode_preserving_set() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Default,
-                PosixAclSetOp::FromXattr { acl: Some(default_acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(default_acl.clone()), false),
             )
             .expect("default acl set");
         assert_ne!(mp_dir.info().time_status_change, sentinel_ctime);
@@ -1870,7 +1882,7 @@ async fn xattr_helpers_set_xattr_failure_skips_persist_mode() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+                from_xattr_op(Some(acl), false),
             ),
             error!(ENOSPC)
         );
@@ -1897,7 +1909,7 @@ async fn xattr_helpers_persist_mode_failure_rolls_back_new_xattr() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+                from_xattr_op(Some(acl), false),
             ),
             error!(EIO)
         );
@@ -1926,7 +1938,7 @@ async fn xattr_helpers_persist_mode_failure_rollback_error_invalidates_cache() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             ),
             error!(EIO)
         );
@@ -1950,7 +1962,7 @@ async fn xattr_helpers_persist_mode_failure_rolls_back_replaced_xattr() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .unwrap();
         assert_eq!(node.info().mode, mode!(IFREG, 0o770));
@@ -1960,7 +1972,7 @@ async fn xattr_helpers_persist_mode_failure_rolls_back_replaced_xattr() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl_alt), keep_sgid: false },
+                from_xattr_op(Some(acl_alt), false),
             ),
             error!(EIO)
         );
@@ -1983,7 +1995,7 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .unwrap();
         assert_eq!(node.info().mode, mode!(IFREG, 0o770));
@@ -1997,7 +2009,7 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(minimal_640.clone()), keep_sgid: false },
+                from_xattr_op(Some(minimal_640.clone()), false),
             ),
             error!(EIO)
         );
@@ -2022,7 +2034,7 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(minimal_640), keep_sgid: false },
+                from_xattr_op(Some(minimal_640), false),
             ),
             error!(EIO)
         );
@@ -2057,7 +2069,7 @@ async fn xattr_helpers_overwrite_corrupt_and_unsupported_xattr() {
             bad_node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             ),
             error!(EIO)
         );
@@ -2081,7 +2093,7 @@ async fn xattr_helpers_overwrite_corrupt_and_unsupported_xattr() {
             .apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+                from_xattr_op(Some(acl.clone()), false),
             )
             .expect("mode-changing setxattr overwrites malformed backing ACL");
         assert_eq!(corrupt_node.info().mode, mode!(IFREG, 0o770));
@@ -2117,7 +2129,7 @@ async fn xattr_sync_posix_acl_on_chmod_noop_and_update() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .unwrap();
         let sets_before = state.set_xattr_calls.load(Ordering::SeqCst);
@@ -2171,7 +2183,7 @@ async fn xattr_sync_posix_acl_on_chmod_failure_and_rollback() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: false },
+            from_xattr_op(Some(acl.clone()), false),
         )
         .unwrap();
 
@@ -2369,7 +2381,7 @@ async fn xattr_get_xattr_error_passthrough_and_abort() {
             set_node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl_v2), keep_sgid: false },
+                from_xattr_op(Some(acl_v2), false),
             ),
             error!(EIO)
         );
@@ -2437,7 +2449,7 @@ async fn xattr_concurrency_cold_negative_read_races_with_set() {
                     .apply_posix_acl_op(
                         task,
                         PosixAclKind::Access,
-                        PosixAclSetOp::FromXattr { acl: Some(acl_v1_bg), keep_sgid: false },
+                        from_xattr_op(Some(acl_v1_bg), false),
                     )
                     .expect("concurrent xattr set");
             })
@@ -2485,7 +2497,7 @@ async fn xattr_concurrency_access_mutation_does_not_fence_default_read() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl_v1), keep_sgid: false },
+            from_xattr_op(Some(acl_v1), false),
         )
         .expect("set access during default read");
         done().expect("default reader thread");
@@ -2523,7 +2535,7 @@ async fn xattr_concurrency_forget_during_set_success_leaves_uncached() {
         node.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: Some(acl_v1), keep_sgid: false },
+            from_xattr_op(Some(acl_v1), false),
         )
         .expect("set access raced with forget");
         done().expect("forget thread");
@@ -2550,12 +2562,8 @@ async fn xattr_concurrency_forget_during_set_failure_drop_leaves_uncached() {
         let (node, state) = make_xattr_node(&acl_fs, mode!(IFDIR, 0o700));
 
         // Warm to Absent.
-        node.apply_posix_acl_op(
-            &current_task,
-            PosixAclKind::Access,
-            PosixAclSetOp::FromXattr { acl: None, keep_sgid: false },
-        )
-        .unwrap();
+        node.apply_posix_acl_op(&current_task, PosixAclKind::Access, from_xattr_op(None, false))
+            .unwrap();
         assert!(node.has_no_access_acl());
 
         let entered = Arc::new(Barrier::new(2));
@@ -2583,7 +2591,7 @@ async fn xattr_concurrency_forget_during_set_failure_drop_leaves_uncached() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl_v1), keep_sgid: false },
+                from_xattr_op(Some(acl_v1), false),
             ),
             error!(EIO)
         );
@@ -2639,7 +2647,7 @@ async fn xattr_concurrency_cold_read_during_in_flight_mutation_not_cached() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(minimal_700), keep_sgid: false },
+                from_xattr_op(Some(minimal_700), false),
             ),
             error!(EIO)
         );
@@ -2655,6 +2663,1983 @@ async fn xattr_concurrency_cold_read_during_in_flight_mutation_not_cached() {
         let reads_before = state.get_xattr_calls.load(Ordering::SeqCst);
         assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl_v2)));
         assert_eq!(state.get_xattr_calls.load(Ordering::SeqCst), reads_before + 1);
+    })
+    .await;
+}
+
+struct MockListXattrOps {
+    policy: PosixAclCachePolicy,
+    list_result: Mutex<Result<ValueOrSize<Vec<FsString>>, Errno>>,
+}
+
+impl FsNodeOps for MockListXattrOps {
+    fs_node_impl_not_dir!();
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        error!(ENOTSUP)
+    }
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        self.policy
+    }
+
+    fn list_xattrs(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _size: usize,
+    ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
+        self.list_result.lock().clone()
+    }
+}
+
+fn make_creds_with_caps(uid: uid_t, gid: gid_t, groups: &[u32], caps: Capabilities) -> Credentials {
+    let mut creds = Credentials::with_ids(uid, gid);
+    creds.groups = groups.to_vec();
+    creds.cap_permitted = caps;
+    creds.cap_effective = caps;
+    creds
+}
+
+#[::fuchsia::test]
+async fn in_memory_xattr_and_chmod_lifecycle() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let mount = MountInfo::detached();
+        let dir = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFDIR, 0o2700),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        current_task.set_creds(Credentials::with_ids(1000, 2000));
+
+        let access_name = PosixAclKind::Access.xattr_name();
+        let default_name = PosixAclKind::Default.xattr_name();
+
+        // Initially absent -> ENODATA.
+        assert_eq!(dir.get_xattr(&current_task, &mount, access_name, 0), error!(ENODATA));
+        assert_eq!(dir.get_xattr(&current_task, &mount, default_name, 0), error!(ENODATA));
+
+        // Set extended access ACL via XattrOp::Create / Replace (both accepted/ignored).
+        let acl = sample_extended_acl();
+        let raw = acl.to_xattr();
+        dir.set_xattr(&current_task, &mount, access_name, &raw, XattrOp::Replace)
+            .expect("XATTR_REPLACE ignored on ACL set");
+        // Owner not in group 1000 and no CAP_FSETID -> S_ISGID cleared.
+        assert_eq!(dir.info().mode, mode!(IFDIR, 0o770));
+        assert_eq!(
+            dir.get_xattr(&current_task, &mount, access_name, 0),
+            Ok(ValueOrSize::Size(raw.len()))
+        );
+        assert_eq!(
+            dir.get_xattr(&current_task, &mount, access_name, raw.len() - 1),
+            error!(ERANGE)
+        );
+        assert_eq!(
+            dir.get_xattr(&current_task, &mount, access_name, raw.len()),
+            Ok(ValueOrSize::Value(raw.clone().into_boxed_slice()))
+        );
+
+        // Second set with XATTR_CREATE also succeeds (XATTR_CREATE ignored).
+        dir.set_xattr(&current_task, &mount, access_name, &raw, XattrOp::Create)
+            .expect("XATTR_CREATE ignored on ACL set");
+
+        // chmod updates UserObj/Mask/Other in place while preserving GroupObj & named entries.
+        dir.chmod(&current_task, &mount, mode!(IFDIR, 0o754)).expect("chmod");
+        assert_eq!(dir.info().mode, mode!(IFDIR, 0o754));
+        let mut expected = acl.clone();
+        expected.chmod(mode!(IFDIR, 0o754));
+        assert_eq!(
+            dir.get_xattr(&current_task, &mount, access_name, 4096),
+            Ok(ValueOrSize::Value(expected.to_xattr().into_boxed_slice()))
+        );
+
+        // Minimal access ACL updates mode and clears stored ACL (getxattr -> ENODATA).
+        let minimal = PosixAcl::from_mode(mode!(IFDIR, 0o750));
+        dir.set_xattr(&current_task, &mount, access_name, &minimal.to_xattr(), XattrOp::Set)
+            .expect("set minimal access");
+        assert_eq!(dir.info().mode, mode!(IFDIR, 0o750));
+        assert!(dir.has_no_access_acl());
+        assert_eq!(dir.get_xattr(&current_task, &mount, access_name, 4096), error!(ENODATA));
+
+        // Minimal default ACL IS stored and readable via get_xattr, then removable.
+        let min_default = PosixAcl::from_mode(mode!(IFDIR, 0o700));
+        dir.set_xattr(&current_task, &mount, default_name, &min_default.to_xattr(), XattrOp::Set)
+            .expect("set minimal default");
+        assert_eq!(
+            dir.get_xattr(&current_task, &mount, default_name, 4096),
+            Ok(ValueOrSize::Value(min_default.to_xattr().into_boxed_slice()))
+        );
+        dir.remove_xattr(&current_task, &mount, default_name).expect("remove default");
+        assert_eq!(dir.get_xattr(&current_task, &mount, default_name, 4096), error!(ENODATA));
+        // Idempotent remove on absent ACL returns Ok(()).
+        dir.remove_xattr(&current_task, &mount, default_name).expect("remove absent default");
+        dir.remove_xattr(&current_task, &mount, access_name).expect("remove absent access");
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn list_xattrs_in_memory_size_enotsup_and_non_acl_filtering() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let non_acl_fs = create_test_fs(&current_task, false);
+        let mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+        let default_name = PosixAclKind::Default.xattr_name();
+
+        // 1. InMemory node whose ops().list_xattrs returns ENOTSUP synthesizes ACL names.
+        let enotsup_dir = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::InMemory,
+                list_result: Mutex::new(error!(ENOTSUP)),
+            },
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(enotsup_dir.list_xattrs(&current_task, 4096), Ok(ValueOrSize::Value(vec![])));
+        enotsup_dir
+            .set_xattr(
+                &current_task,
+                &mount,
+                access_name,
+                &sample_extended_acl().to_xattr(),
+                XattrOp::Set,
+            )
+            .unwrap();
+        enotsup_dir
+            .set_xattr(
+                &current_task,
+                &mount,
+                default_name,
+                &PosixAcl::from_mode(mode!(IFDIR, 0o750)).to_xattr(),
+                XattrOp::Set,
+            )
+            .unwrap();
+        assert_eq!(
+            enotsup_dir.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec![access_name.to_owned(), default_name.to_owned()]))
+        );
+
+        // 2. InMemory node whose ops().list_xattrs returns Size(n) adds present ACL name sizes.
+        let size_dir = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::InMemory,
+                list_result: Mutex::new(Ok(ValueOrSize::Size(12))),
+            },
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(size_dir.list_xattrs(&current_task, 0), Ok(ValueOrSize::Size(12)));
+        size_dir
+            .set_xattr(
+                &current_task,
+                &mount,
+                access_name,
+                &sample_extended_acl().to_xattr(),
+                XattrOp::Set,
+            )
+            .unwrap();
+        assert_eq!(
+            size_dir.list_xattrs(&current_task, 0),
+            Ok(ValueOrSize::Size(12 + access_name.len() + 1))
+        );
+
+        // 2b. InMemory node whose ops().list_xattrs returns Value containing stale
+        // system.posix_acl_* names alongside non-ACL xattrs treats the in-memory cache as the sole
+        // source of truth without leaking stale names or duplicating present ones.
+        let value_in_memory_dir = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::InMemory,
+                list_result: Mutex::new(Ok(ValueOrSize::Value(vec![
+                    "user.keep".into(),
+                    access_name.to_owned(),
+                    default_name.to_owned(),
+                ]))),
+            },
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            value_in_memory_dir.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into()]))
+        );
+        value_in_memory_dir
+            .set_xattr(
+                &current_task,
+                &mount,
+                access_name,
+                &sample_extended_acl().to_xattr(),
+                XattrOp::Set,
+            )
+            .unwrap();
+        assert_eq!(
+            value_in_memory_dir.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into(), access_name.to_owned()]))
+        );
+        value_in_memory_dir
+            .set_xattr(
+                &current_task,
+                &mount,
+                default_name,
+                &PosixAcl::from_mode(mode!(IFDIR, 0o750)).to_xattr(),
+                XattrOp::Set,
+            )
+            .unwrap();
+        assert_eq!(
+            value_in_memory_dir.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec![
+                "user.keep".into(),
+                access_name.to_owned(),
+                default_name.to_owned(),
+            ]))
+        );
+
+        // 3. Non-ACL FS filters out raw system.posix_acl_* names from Value, keeping others.
+        let non_acl_node = make_node(
+            &non_acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::Cached,
+                list_result: Mutex::new(Ok(ValueOrSize::Value(vec![
+                    "user.keep".into(),
+                    access_name.to_owned(),
+                    default_name.to_owned(),
+                ]))),
+            },
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            non_acl_node.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into()]))
+        );
+
+        // Non-ACL FS Size(n) passes through upper bound unchanged.
+        let non_acl_size_node = make_node(
+            &non_acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::Cached,
+                list_result: Mutex::new(Ok(ValueOrSize::Size(42))),
+            },
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(non_acl_size_node.list_xattrs(&current_task, 0), Ok(ValueOrSize::Size(42)));
+
+        // 4. Symlink and private node on ACL-capable FS filter out raw system.posix_acl_*,
+        // and a regular file filters out raw system.posix_acl_default while keeping access.
+        let acl_symlink = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::Cached,
+                list_result: Mutex::new(Ok(ValueOrSize::Value(vec![
+                    "user.keep".into(),
+                    access_name.to_owned(),
+                    default_name.to_owned(),
+                ]))),
+            },
+            mode!(IFLNK, 0o777),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            acl_symlink.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into()]))
+        );
+
+        let acl_private = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::Cached,
+                list_result: Mutex::new(Ok(ValueOrSize::Value(vec![
+                    "user.keep".into(),
+                    access_name.to_owned(),
+                    default_name.to_owned(),
+                ]))),
+            },
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::IS_PRIVATE,
+        );
+        assert_eq!(
+            acl_private.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into()]))
+        );
+
+        let acl_regular = make_node(
+            &acl_fs,
+            MockListXattrOps {
+                policy: PosixAclCachePolicy::Cached,
+                list_result: Mutex::new(Ok(ValueOrSize::Value(vec![
+                    "user.keep".into(),
+                    access_name.to_owned(),
+                    default_name.to_owned(),
+                ]))),
+            },
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            acl_regular.list_xattrs(&current_task, 4096),
+            Ok(ValueOrSize::Value(vec!["user.keep".into(), access_name.to_owned()]))
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn xattr_error_precedence_sgid_and_exec_seal() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let non_acl_fs = create_test_fs(&current_task, false);
+        let rw_mount = MountInfo::detached();
+        let ro_mount: MountInfo = {
+            let mounts_guard = current_task.kernel().mounts_lock();
+            Some(
+                Mount::new(&mounts_guard, WhatToMount::Fs(acl_fs.clone()), MountpointFlags::RDONLY)
+                    .expect("ro mount"),
+            )
+            .into()
+        };
+        let access_name = PosixAclKind::Access.xattr_name();
+        let default_name = PosixAclKind::Default.xattr_name();
+        let valid_raw = sample_extended_acl().to_xattr();
+        let header_only: [u8; 4] = 2u32.to_le_bytes();
+        let bad_version: [u8; 4] = 99u32.to_le_bytes();
+        let malformed: [u8; 3] = [0, 0, 0];
+        let encode_raw = |entries: &[(u32, u16, u32)]| {
+            let mut buf = linux_uapi::POSIX_ACL_XATTR_VERSION.to_le_bytes().to_vec();
+            for &(tag, perm, id) in entries {
+                buf.extend_from_slice(&(tag as u16).to_le_bytes());
+                buf.extend_from_slice(&perm.to_le_bytes());
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+            buf
+        };
+        let undef = linux_uapi::ACL_UNDEFINED_ID as u32;
+        let wire_invalid_payloads = [
+            malformed.to_vec(),
+            // Named user with ACL_UNDEFINED_ID fails during wire decoding before ENOTSUP/EACCES/EPERM.
+            encode_raw(&[
+                (linux_uapi::ACL_USER_OBJ, 7, undef),
+                (linux_uapi::ACL_USER, 7, undef),
+                (linux_uapi::ACL_GROUP_OBJ, 4, undef),
+                (linux_uapi::ACL_MASK, 7, undef),
+                (linux_uapi::ACL_OTHER, 4, undef),
+            ]),
+            // Named group with ACL_UNDEFINED_ID also fails during wire decoding.
+            encode_raw(&[
+                (linux_uapi::ACL_USER_OBJ, 7, undef),
+                (linux_uapi::ACL_GROUP_OBJ, 4, undef),
+                (linux_uapi::ACL_GROUP, 4, undef),
+                (linux_uapi::ACL_MASK, 7, undef),
+                (linux_uapi::ACL_OTHER, 4, undef),
+            ]),
+        ];
+        let semantic_invalid_payloads = [
+            // Named user without required Mask entry.
+            encode_raw(&[
+                (linux_uapi::ACL_USER_OBJ, 7, undef),
+                (linux_uapi::ACL_USER, 4, 2000),
+                (linux_uapi::ACL_GROUP_OBJ, 5, undef),
+                (linux_uapi::ACL_OTHER, 0, undef),
+            ]),
+            // Invalid permission bit (0x08).
+            encode_raw(&[
+                (linux_uapi::ACL_USER_OBJ, 0x08, undef),
+                (linux_uapi::ACL_GROUP_OBJ, 4, undef),
+                (linux_uapi::ACL_OTHER, 4, undef),
+            ]),
+            // Out-of-order singleton tags.
+            encode_raw(&[
+                (linux_uapi::ACL_GROUP_OBJ, 4, undef),
+                (linux_uapi::ACL_USER_OBJ, 7, undef),
+                (linux_uapi::ACL_OTHER, 4, undef),
+            ]),
+        ];
+
+        // 1. EROFS on read-only mount (even with malformed payload), while get_xattr works.
+        let file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o2640),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let dir = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFDIR, 0o755),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            file.set_xattr(&current_task, &ro_mount, access_name, &malformed, XattrOp::Set),
+            error!(EROFS)
+        );
+        assert_eq!(file.remove_xattr(&current_task, &ro_mount, access_name), error!(EROFS));
+        assert_eq!(file.get_xattr(&current_task, &ro_mount, access_name, 0), error!(ENODATA));
+
+        // 2. Wire decoding (EINVAL) precedes ENOTSUP on non-ACL FS and symlinks, while
+        // valid and wire-valid semantically invalid payloads fail with ENOTSUP before EPERM.
+        current_task.set_creds(Credentials::with_ids(2000, 2000));
+        let non_acl_file = make_node(
+            &non_acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o644),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        for raw in &wire_invalid_payloads {
+            assert_eq!(
+                non_acl_file.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+        }
+        assert_eq!(
+            non_acl_file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set),
+            error!(ENOTSUP)
+        );
+        for raw in &semantic_invalid_payloads {
+            assert_eq!(
+                non_acl_file.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(ENOTSUP)
+            );
+        }
+        assert_eq!(
+            non_acl_file.remove_xattr(&current_task, &rw_mount, access_name),
+            error!(ENOTSUP)
+        );
+        assert_eq!(
+            non_acl_file.get_xattr(&current_task, &rw_mount, access_name, 0),
+            error!(ENOTSUP)
+        );
+
+        let symlink = make_node(
+            &acl_fs,
+            InMemorySymlinkOps,
+            mode!(IFLNK, 0o777),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        for raw in &wire_invalid_payloads {
+            assert_eq!(
+                symlink.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+        }
+        assert_eq!(
+            symlink.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set),
+            error!(ENOTSUP)
+        );
+        for raw in &semantic_invalid_payloads {
+            assert_eq!(
+                symlink.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(ENOTSUP)
+            );
+        }
+        assert_eq!(symlink.get_xattr(&current_task, &rw_mount, access_name, 0), error!(ENOTSUP));
+
+        // 3. Wire decoding (EINVAL / ENOTSUP) precedes EPERM and non-dir EACCES.
+        for raw in &wire_invalid_payloads {
+            assert_eq!(
+                file.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                dir.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+        }
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, default_name, &bad_version, XattrOp::Set),
+            error!(ENOTSUP)
+        );
+
+        // 4. Non-directory Default checks (EACCES for non-empty, Ok(()) for empty/remove) run
+        // BEFORE owner/CAP_FOWNER EPERM and semantic validation; ownership EPERM on owned-by-
+        // another nodes also precedes semantic validation (EINVAL).
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, default_name, &valid_raw, XattrOp::Set),
+            error!(EACCES)
+        );
+        for raw in &semantic_invalid_payloads {
+            assert_eq!(
+                file.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EACCES)
+            );
+            assert_eq!(
+                dir.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EPERM)
+            );
+            assert_eq!(
+                dir.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(EPERM)
+            );
+        }
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, default_name, &header_only, XattrOp::Set),
+            Ok(())
+        );
+        assert_eq!(file.remove_xattr(&current_task, &rw_mount, default_name), Ok(()));
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set),
+            error!(EPERM)
+        );
+        assert_eq!(file.remove_xattr(&current_task, &rw_mount, access_name), error!(EPERM));
+
+        // Non-owner WITH CAP_FOWNER succeeds on set_xattr and remove_xattr.
+        current_task.set_creds(make_creds_with_caps(2000, 2000, &[], CAP_FOWNER | CAP_FSETID));
+        file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set)
+            .expect("non-owner with CAP_FOWNER can set access ACL");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+        assert!(!file.has_no_access_acl());
+
+        // Removing a present extended Access ACL via remove_xattr preserves info.mode
+        // (including S_ISGID) while clearing the ACL.
+        file.remove_xattr(&current_task, &rw_mount, access_name)
+            .expect("non-owner with CAP_FOWNER can remove access ACL");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+        assert!(file.has_no_access_acl());
+        assert_eq!(file.get_xattr(&current_task, &rw_mount, access_name, 4096), error!(ENODATA));
+
+        // Empty set_xattr(&[]) on a present extended Access ACL likewise preserves info.mode
+        // (including S_ISGID) while clearing the ACL.
+        file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set)
+            .expect("re-install access ACL");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+        file.set_xattr(&current_task, &rw_mount, access_name, &[], XattrOp::Set)
+            .expect("empty set_xattr clears present access ACL");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+        assert!(file.has_no_access_acl());
+        assert_eq!(file.get_xattr(&current_task, &rw_mount, access_name, 4096), error!(ENODATA));
+
+        // Owner on non-directory Default gets EACCES for non-empty (including wire-valid
+        // semantically invalid payloads), Ok(()) for empty/remove, and ENODATA on get_xattr;
+        // semantic validation triggers EINVAL on an owned directory or owned file Access ACL.
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, default_name, &valid_raw, XattrOp::Set),
+            error!(EACCES)
+        );
+        for raw in &semantic_invalid_payloads {
+            assert_eq!(
+                file.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EACCES)
+            );
+            assert_eq!(
+                dir.set_xattr(&current_task, &rw_mount, default_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                file.set_xattr(&current_task, &rw_mount, access_name, raw, XattrOp::Set),
+                error!(EINVAL)
+            );
+        }
+        assert_eq!(
+            file.set_xattr(&current_task, &rw_mount, default_name, &header_only, XattrOp::Set),
+            Ok(())
+        );
+        assert_eq!(file.remove_xattr(&current_task, &rw_mount, default_name), Ok(()));
+        assert_eq!(file.get_xattr(&current_task, &rw_mount, default_name, 0), error!(ENODATA));
+
+        // 5. S_ISGID retained when owner is in file's group (or holds CAP_FSETID).
+        file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set)
+            .expect("owner in group retains sgid");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+
+        // Owner NOT in group with CAP_FSETID also retains S_ISGID.
+        current_task.set_creds(make_creds_with_caps(1000, 2000, &[], CAP_FSETID));
+        file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set)
+            .expect("CAP_FSETID retains sgid");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o2770));
+
+        // Owner NOT in group without CAP_FSETID clears S_ISGID.
+        current_task.set_creds(Credentials::with_ids(1000, 2000));
+        file.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set)
+            .expect("non-member clears sgid");
+        assert_eq!(file.info().mode, mode!(IFREG, 0o770));
+
+        // 6. F_SEAL_EXEC rejects changing exec bits via set_xattr while permitting unchanged
+        // exec bits.
+        let sealed = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o640),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        sealed.write_guard_state.lock().enable_sealing(SealFlags::NO_EXEC);
+        // sample_extended_acl changes mode to 0o770 (adds exec bits) -> EPERM.
+        assert_eq!(
+            sealed.set_xattr(&current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set),
+            error!(EPERM)
+        );
+        // Extended ACL with mode 0o660 preserves all exec bits (none set) -> Ok(()).
+        let no_exec_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RW),
+            entry(PosixAclTag::User(2000), R),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Mask, RW),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        sealed
+            .set_xattr(&current_task, &rw_mount, access_name, &no_exec_acl.to_xattr(), XattrOp::Set)
+            .expect("preserving exec bits under F_SEAL_EXEC succeeds");
+        assert_eq!(sealed.info().mode, mode!(IFREG, 0o660));
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn check_access_and_apply_suid_and_sgid_enforcement() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+        let check = |node: &FsNodeHandle, access: Access| {
+            node.check_access(
+                &current_task,
+                &mount,
+                access,
+                CheckAccessReason::InternalPermissionChecks,
+                security::Auditable::Location(std::panic::Location::caller()),
+            )
+        };
+
+        // 1. Extended ACL enforcement, chmod mask restriction, and 0o707 explicit-deny-by-mask.
+        let file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o600),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), RW),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Mask, RWX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        file.set_xattr(&current_task, &mount, access_name, &acl.to_xattr(), XattrOp::Set).unwrap();
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        assert_eq!(check(&file, RW), Ok(()));
+        assert_eq!(check(&file, X), error!(EACCES));
+
+        // Restrict Mask to --- while granting Other rwx (mode 0o707): UID 2000 matches
+        // User(2000) masked to --- and MUST NOT fall through to Other!
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        file.chmod(&current_task, &mount, mode!(IFREG, 0o707)).unwrap();
+        assert_eq!(file.info().mode, mode!(IFREG, 0o707));
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        assert_eq!(check(&file, R), error!(EACCES));
+        current_task.set_creds(Credentials::with_ids(3333, 9999));
+        assert_eq!(check(&file, RWX), Ok(()));
+
+        // 2. Linux `generic_permission()` capability semantics: when ACL/mode DAC fails,
+        // CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE are evaluated against the FULL requested
+        // access mask (never combining with partial ACL/mode grants).
+        let partial_file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o600),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let partial_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RW),
+            entry(PosixAclTag::User(2000), W),
+            entry(PosixAclTag::User(2001), R),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Group(3000), W),
+            entry(PosixAclTag::Mask, RW),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        partial_file
+            .set_xattr(&current_task, &mount, access_name, &partial_acl.to_xattr(), XattrOp::Set)
+            .unwrap();
+
+        // UID 2000 has WRITE via ACL: read-only R passes with CAP_DAC_READ_SEARCH, but RW
+        // fails EACCES because CAP_DAC_READ_SEARCH only bypasses read-only file requests.
+        current_task.set_creds(make_creds_with_caps(2000, 9999, &[], CAP_DAC_READ_SEARCH));
+        assert_eq!(check(&partial_file, R), Ok(()));
+        assert_eq!(check(&partial_file, RW), error!(EACCES));
+        // UID 2001 has READ via ACL; CAP_DAC_READ_SEARCH cannot bypass RW either.
+        current_task.set_creds(make_creds_with_caps(2001, 9999, &[], CAP_DAC_READ_SEARCH));
+        assert_eq!(check(&partial_file, RW), error!(EACCES));
+        // With CAP_DAC_OVERRIDE, both UID 2000 and UID 2001 succeed on RW.
+        current_task.set_creds(make_creds_with_caps(2000, 9999, &[], CAP_DAC_OVERRIDE));
+        assert_eq!(check(&partial_file, RW), Ok(()));
+        current_task.set_creds(make_creds_with_caps(2001, 9999, &[], CAP_DAC_OVERRIDE));
+        assert_eq!(check(&partial_file, RW), Ok(()));
+
+        // Multi-group caller (GroupObj=r--, Group(3000)=-w-) fails RW without caps (no union)
+        // and with CAP_DAC_READ_SEARCH alone, and succeeds with CAP_DAC_OVERRIDE.
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], Capabilities::empty()));
+        assert_eq!(check(&partial_file, RW), error!(EACCES));
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_READ_SEARCH));
+        assert_eq!(check(&partial_file, RW), error!(EACCES));
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_OVERRIDE));
+        assert_eq!(check(&partial_file, RW), Ok(()));
+
+        // Directory with CAP_DAC_READ_SEARCH: bypasses R, X, and RX, but denies RWX (contains
+        // WRITE) even when a matching group grants W; CAP_DAC_OVERRIDE bypasses RWX.
+        let partial_dir = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFDIR, 0o700),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let dir_rwx_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::GroupObj, NONE),
+            entry(PosixAclTag::Group(3000), W),
+            entry(PosixAclTag::Mask, RWX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        partial_dir
+            .set_xattr(&current_task, &mount, access_name, &dir_rwx_acl.to_xattr(), XattrOp::Set)
+            .unwrap();
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_READ_SEARCH));
+        assert_eq!(check(&partial_dir, R), Ok(()));
+        assert_eq!(check(&partial_dir, X), Ok(()));
+        assert_eq!(check(&partial_dir, RX), Ok(()));
+        assert_eq!(check(&partial_dir, RWX), error!(EACCES));
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_OVERRIDE));
+        assert_eq!(check(&partial_dir, RWX), Ok(()));
+
+        // Regular file RX: CAP_DAC_READ_SEARCH denies RX (not read-only), while
+        // CAP_DAC_OVERRIDE allows RX only when at least one execute bit is set in mode.
+        let rx_file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o700),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let file_rx_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Group(3000), X),
+            entry(PosixAclTag::Mask, RWX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        rx_file
+            .set_xattr(&current_task, &mount, access_name, &file_rx_acl.to_xattr(), XattrOp::Set)
+            .unwrap();
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_READ_SEARCH));
+        assert_eq!(check(&rx_file, RX), error!(EACCES));
+        current_task.set_creds(make_creds_with_caps(4000, 1000, &[3000], CAP_DAC_OVERRIDE));
+        assert_eq!(check(&rx_file, RX), Ok(()));
+        // Without any execute bit in mode, CAP_DAC_OVERRIDE denies RX on a regular file.
+        assert_eq!(check(&partial_file, RX), error!(EACCES));
+
+        // 3. Cold-miss vs fast-path caching in default_check_access_impl, plus
+        // ChangeTimestamps { now: true / false }.
+        let cold_state = MockCachedState::new();
+        *cold_state.access.lock() = Some(Arc::new(acl.clone()));
+        let cold_node = make_node(
+            &acl_fs,
+            MockCachedNodeOps::new(cold_state.clone()),
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        // ChangeTimestamps { now: false } requires owner/CAP_FOWNER -> EPERM and skips cold
+        // ACL fetch completely.
+        assert_eq!(
+            cold_node.check_access(
+                &current_task,
+                &mount,
+                Access::WRITE,
+                CheckAccessReason::ChangeTimestamps { now: false },
+                security::Auditable::Location(std::panic::Location::caller()),
+            ),
+            error!(EPERM)
+        );
+        assert_eq!(cold_state.get_access_calls.load(Ordering::SeqCst), 0);
+
+        // ChangeTimestamps { now: true } succeeds via POSIX ACL WRITE grant (fetching once).
+        assert_eq!(
+            cold_node.check_access(
+                &current_task,
+                &mount,
+                Access::WRITE,
+                CheckAccessReason::ChangeTimestamps { now: true },
+                security::Auditable::Location(std::panic::Location::caller()),
+            ),
+            Ok(())
+        );
+        assert_eq!(cold_state.get_access_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent check hits warm cache (0 extra backing calls).
+        assert_eq!(check(&cold_node, RW), Ok(()));
+        assert_eq!(cold_state.get_access_calls.load(Ordering::SeqCst), 1);
+
+        // Mode 0o700 skips ACL lookup completely even when cold.
+        let zero_other_state = MockCachedState::new();
+        let zero_other_node = make_node(
+            &acl_fs,
+            MockCachedNodeOps::new(zero_other_state.clone()),
+            mode!(IFREG, 0o700),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(check(&zero_other_node, R), error!(EACCES));
+        assert_eq!(zero_other_state.get_access_calls.load(Ordering::SeqCst), 0);
+
+        // 4. apply_suid_and_sgid enforces extended ACL for execute permission.
+        let suid_file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o6750),
+            FsCred { uid: 0, gid: 0 },
+            FsNodeFlags::empty(),
+        );
+        let exec_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), R),
+            entry(PosixAclTag::User(2001), RX),
+            entry(PosixAclTag::GroupObj, RX),
+            entry(PosixAclTag::Mask, RX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        current_task.set_creds(Credentials::with_ids(0, 0));
+        suid_file
+            .set_xattr(&current_task, &mount, access_name, &exec_acl.to_xattr(), XattrOp::Set)
+            .unwrap();
+        assert_eq!(suid_file.info().mode, mode!(IFREG, 0o6750));
+
+        // UID 2000 lacks EXEC via ACL -> apply_suid_and_sgid fails EACCES without escalating.
+        let mut creds_2000 = Credentials::with_ids(2000, 2000);
+        current_task.set_creds(creds_2000.clone());
+        assert_eq!(suid_file.apply_suid_and_sgid(&current_task, &mut creds_2000), error!(EACCES));
+        assert_eq!(creds_2000.euid, 2000);
+        assert_eq!(creds_2000.egid, 2000);
+
+        // UID 2001 has EXEC via ACL -> apply_suid_and_sgid succeeds and sets euid/egid to 0.
+        let mut creds_2001 = Credentials::with_ids(2001, 2001);
+        current_task.set_creds(creds_2001.clone());
+        suid_file
+            .apply_suid_and_sgid(&current_task, &mut creds_2001)
+            .expect("apply_suid_and_sgid for allowed user");
+        assert_eq!(creds_2001.euid, 0);
+        assert_eq!(creds_2001.egid, 0);
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn cold_access_and_suid_check_race_with_set_xattr_and_chmod() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+
+        let allow_2000_acl = Arc::new(
+            PosixAcl::new(vec![
+                entry(PosixAclTag::UserObj, RWX),
+                entry(PosixAclTag::User(2000), RWX),
+                entry(PosixAclTag::GroupObj, RX),
+                entry(PosixAclTag::Mask, RWX),
+                entry(PosixAclTag::Other, NONE),
+            ])
+            .unwrap(),
+        );
+        let deny_2000_acl = Arc::new(
+            PosixAcl::new(vec![
+                entry(PosixAclTag::UserObj, RWX),
+                entry(PosixAclTag::User(2000), NONE),
+                entry(PosixAclTag::GroupObj, RX),
+                entry(PosixAclTag::Mask, RX),
+                entry(PosixAclTag::Other, NONE),
+            ])
+            .unwrap(),
+        );
+
+        // 1. Cached node: cold check_access races with concurrent chmod(0o700) that revokes
+        // Mask/group/other bits. The stale cold fetch result (allow_2000_acl) must not grant
+        // access after refreshing info + re-peeking under self.info.read().
+        let state1 = MockXattrState::new();
+        state1.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node1 = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new(state1.clone()),
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let entered1 = Arc::new(Barrier::new(2));
+        let proceed1 = Arc::new(Barrier::new(2));
+        *state1.on_get_access_barrier.lock() = Some((entered1.clone(), proceed1.clone()));
+
+        let node1_bg = node1.clone();
+        let mount_bg1 = mount.clone();
+        let (done1, req1) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(1000, 1000));
+                entered1.wait();
+                node1_bg.chmod(task, &mount_bg1, mode!(IFREG, 0o700)).expect("concurrent chmod");
+                proceed1.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req1);
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        let res1 = node1.check_access(
+            &current_task,
+            &mount,
+            Access::READ,
+            CheckAccessReason::InternalPermissionChecks,
+            security::Auditable::Location(std::panic::Location::caller()),
+        );
+        done1().expect("chmod thread");
+        assert_eq!(res1, error!(EACCES));
+        assert_eq!(state1.get_xattr_calls.load(Ordering::SeqCst), 2);
+
+        // 1b. Cached node: cold check_access races with concurrent set_xattr that revokes
+        // UID 2000 while keeping IRWXG bits set (0o770 -> 0o750). After the cold fetch
+        // unblocks, re-peeking under self.info.read() observes the newly committed
+        // deny_2000_acl with zero extra get_xattr calls and denies access.
+        let state1b = MockXattrState::new();
+        state1b.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node1b = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new(state1b.clone()),
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let entered1b = Arc::new(Barrier::new(2));
+        let proceed1b = Arc::new(Barrier::new(2));
+        *state1b.on_get_access_barrier.lock() = Some((entered1b.clone(), proceed1b.clone()));
+
+        let node1b_bg = node1b.clone();
+        let mount_bg1b = mount.clone();
+        let deny_raw_1b = deny_2000_acl.to_xattr();
+        let (done1b, req1b) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(1000, 1000));
+                entered1b.wait();
+                node1b_bg
+                    .set_xattr(task, &mount_bg1b, access_name, &deny_raw_1b, XattrOp::Set)
+                    .expect("concurrent set_xattr");
+                proceed1b.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req1b);
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        let res1b = node1b.check_access(
+            &current_task,
+            &mount,
+            Access::READ,
+            CheckAccessReason::InternalPermissionChecks,
+            security::Auditable::Location(std::panic::Location::caller()),
+        );
+        done1b().expect("set_xattr thread 1b");
+        assert_eq!(res1b, error!(EACCES));
+        // 1 cold fetch from check_access + 1 cold read inside xattr_set_posix_acl to capture
+        // previous_acl for rollback; 0 extra reads after waking because re-peek hit warm cache.
+        assert_eq!(state1b.get_xattr_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Uncached node (DONT_CACHE_POSIX_ACL): cold apply_suid_and_sgid races with
+        // concurrent set_xattr revoking UID 2000's execute permission (changing mode 0o6770 ->
+        // 0o6750). Because (uid, gid, mode, ctime) changed during the fetch,
+        // resolve_access_posix_acl retries and observes the new ACL instead of elevating euid.
+        let state2 = MockXattrState::new();
+        state2.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node2 = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new_uncached(state2.clone()),
+            mode!(IFREG, 0o6770),
+            FsCred { uid: 0, gid: 0 },
+            FsNodeFlags::empty(),
+        );
+        let entered2 = Arc::new(Barrier::new(2));
+        let proceed2 = Arc::new(Barrier::new(2));
+        *state2.on_get_access_barrier.lock() = Some((entered2.clone(), proceed2.clone()));
+
+        let node2_bg = node2.clone();
+        let mount_bg2 = mount.clone();
+        let deny_raw = deny_2000_acl.to_xattr();
+        let (done2, req2) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(0, 0));
+                entered2.wait();
+                node2_bg
+                    .set_xattr(task, &mount_bg2, access_name, &deny_raw, XattrOp::Set)
+                    .expect("concurrent set_xattr");
+                proceed2.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req2);
+
+        let mut creds_2000 = Credentials::with_ids(2000, 2000);
+        current_task.set_creds(creds_2000.clone());
+        let res2 = node2.apply_suid_and_sgid(&current_task, &mut creds_2000);
+        done2().expect("set_xattr thread");
+        assert_eq!(res2, error!(EACCES));
+        assert_eq!(creds_2000.euid, 2000);
+        assert_eq!(creds_2000.egid, 2000);
+
+        // 2b. Uncached node (DONT_CACHE_POSIX_ACL) ABA race: concurrent `chmod(0o6700)` +
+        // `set_xattr` restores the exact original `(uid, gid, mode = 0o6770)` while revoking
+        // UID 2000's permissions. Only `AccessCheckSnapshot::time_status_change` differs
+        // before vs after the fetch, which must still trigger the retry in
+        // `resolve_access_posix_acl` and deny SUID/SGID elevation.
+        let deny_2000_same_mode_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), NONE),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Mask, RWX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        let sentinel_ctime = UtcInstant::from_nanos(1);
+
+        let state2b = MockXattrState::new();
+        state2b.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node2b = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new_uncached(state2b.clone()),
+            mode!(IFREG, 0o6770),
+            FsCred { uid: 0, gid: 0 },
+            FsNodeFlags::empty(),
+        );
+        node2b.update_info(|info| info.time_status_change = sentinel_ctime);
+        let entered2b = Arc::new(Barrier::new(2));
+        let proceed2b = Arc::new(Barrier::new(2));
+        *state2b.on_get_access_barrier.lock() = Some((entered2b.clone(), proceed2b.clone()));
+
+        let node2b_bg = node2b.clone();
+        let mount_bg2b = mount.clone();
+        let deny_same_mode_raw_2b = deny_2000_same_mode_acl.to_xattr();
+        let (done2b, req2b) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(0, 0));
+                entered2b.wait();
+                node2b_bg.chmod(task, &mount_bg2b, mode!(IFREG, 0o6700)).expect("ABA chmod 0o6700");
+                node2b_bg
+                    .set_xattr(task, &mount_bg2b, access_name, &deny_same_mode_raw_2b, XattrOp::Set)
+                    .expect("ABA set_xattr restoring 0o6770");
+                proceed2b.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req2b);
+
+        let mut creds_2000_2b = Credentials::with_ids(2000, 2000);
+        current_task.set_creds(creds_2000_2b.clone());
+        let res2b = node2b.apply_suid_and_sgid(&current_task, &mut creds_2000_2b);
+        done2b().expect("ABA thread");
+        assert_eq!(res2b, error!(EACCES));
+        assert_eq!(creds_2000_2b.euid, 2000);
+        assert_eq!(creds_2000_2b.egid, 2000);
+        {
+            let info = node2b.info();
+            assert_eq!(info.uid, 0);
+            assert_eq!(info.gid, 0);
+            assert_eq!(info.mode, mode!(IFREG, 0o6770));
+            assert_ne!(info.time_status_change, sentinel_ctime);
+        }
+
+        // 2c. Uncached node (DONT_CACHE_POSIX_ACL) `check_access` race: mode-preserving
+        // `set_xattr` keeps `(uid, gid, mode = 0o770)` identical while revoking UID 2000 and
+        // advancing `time_status_change`, forcing `check_access` to retry and deny access.
+        let state2c = MockXattrState::new();
+        state2c.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node2c = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new_uncached(state2c.clone()),
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        node2c.update_info(|info| info.time_status_change = sentinel_ctime);
+        let entered2c = Arc::new(Barrier::new(2));
+        let proceed2c = Arc::new(Barrier::new(2));
+        *state2c.on_get_access_barrier.lock() = Some((entered2c.clone(), proceed2c.clone()));
+
+        let node2c_bg = node2c.clone();
+        let mount_bg2c = mount.clone();
+        let deny_same_mode_raw_2c = deny_2000_same_mode_acl.to_xattr();
+        let (done2c, req2c) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(1000, 1000));
+                entered2c.wait();
+                node2c_bg
+                    .set_xattr(task, &mount_bg2c, access_name, &deny_same_mode_raw_2c, XattrOp::Set)
+                    .expect("mode-preserving set_xattr");
+                proceed2c.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req2c);
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        let res2c = node2c.check_access(
+            &current_task,
+            &mount,
+            Access::READ,
+            CheckAccessReason::InternalPermissionChecks,
+            security::Auditable::Location(std::panic::Location::caller()),
+        );
+        done2c().expect("check_access race thread");
+        assert_eq!(res2c, error!(EACCES));
+        assert_eq!(node2c.info().mode, mode!(IFREG, 0o770));
+        assert_ne!(node2c.info().time_status_change, sentinel_ctime);
+        // 1 stale fetch + 1 retry fetch (mode-preserving set_xattr skips get_posix_acl).
+        assert_eq!(state2c.get_xattr_calls.load(Ordering::SeqCst), 2);
+
+        // 2d. Post-refresh `ChangeTimestamps { now: true } && fsuid == snapshot.uid`: a read-only
+        // `0o444` cold cached or uncached node concurrently `chown`ed to the caller during the ACL
+        // lookup must succeed without falling through to `check_access(..., Access::WRITE)`.
+        let ro_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, R),
+            entry(PosixAclTag::User(2000), R),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Mask, R),
+            entry(PosixAclTag::Other, R),
+        ])
+        .unwrap();
+        for uncached in [false, true] {
+            let state2d = MockXattrState::new();
+            state2d.xattrs.lock().insert(access_name.to_owned(), ro_acl.to_xattr().into());
+            let ops2d = if uncached {
+                MockXattrNodeOps::new_uncached(state2d.clone())
+            } else {
+                MockXattrNodeOps::new(state2d.clone())
+            };
+            let node2d = make_node(
+                &acl_fs,
+                ops2d,
+                mode!(IFREG, 0o444),
+                FsCred { uid: 1000, gid: 1000 },
+                FsNodeFlags::empty(),
+            );
+            let entered2d = Arc::new(Barrier::new(2));
+            let proceed2d = Arc::new(Barrier::new(2));
+            *state2d.on_get_access_barrier.lock() = Some((entered2d.clone(), proceed2d.clone()));
+
+            let node2d_bg = node2d.clone();
+            let mount_bg2d = mount.clone();
+            let (done2d, req2d) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |task: &CurrentTask| {
+                    task.set_creds(Credentials::with_ids(0, 0));
+                    entered2d.wait();
+                    node2d_bg.chown(task, &mount_bg2d, Some(2000), None).expect("concurrent chown");
+                    proceed2d.wait();
+                })
+                .build_with_sync_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req2d);
+
+            current_task.set_creds(Credentials::with_ids(2000, 9999));
+            let res2d = node2d.check_access(
+                &current_task,
+                &mount,
+                Access::WRITE,
+                CheckAccessReason::ChangeTimestamps { now: true },
+                security::Auditable::Location(std::panic::Location::caller()),
+            );
+            done2d().expect("chown race thread");
+            assert_eq!(res2d, Ok(()), "uncached={uncached}");
+            assert_eq!(node2d.info().uid, 2000, "uncached={uncached}");
+        }
+
+        // 2e. Strict `advance_ctime` even when `info.time_status_change` is ahead of
+        // `utc::utc_now()` (simulating same-tick mutations, UTC step-back, or a future floor):
+        // - Uncached mode-preserving `xattr_set_posix_acl` and ABA `chmod` strictly advance
+        //   `time_status_change` and force `resolve_access_posix_acl` to retry.
+        // - In-memory `simple_set_posix_acl` also strictly advances `time_status_change`.
+        let future_ctime =
+            UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
+        let state2e = MockXattrState::new();
+        state2e.xattrs.lock().insert(access_name.to_owned(), allow_2000_acl.to_xattr().into());
+        let node2e = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new_uncached(state2e.clone()),
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        node2e.update_info(|info| info.time_status_change = future_ctime);
+        let entered2e = Arc::new(Barrier::new(2));
+        let proceed2e = Arc::new(Barrier::new(2));
+        *state2e.on_get_access_barrier.lock() = Some((entered2e.clone(), proceed2e.clone()));
+
+        let node2e_bg = node2e.clone();
+        let mount_bg2e = mount.clone();
+        let deny_same_mode_raw_2e = deny_2000_same_mode_acl.to_xattr();
+        let (done2e, req2e) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::with_ids(1000, 1000));
+                entered2e.wait();
+                node2e_bg
+                    .set_xattr(task, &mount_bg2e, access_name, &deny_same_mode_raw_2e, XattrOp::Set)
+                    .expect("future-ctime mode-preserving set_xattr");
+                proceed2e.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req2e);
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        let res2e = node2e.check_access(
+            &current_task,
+            &mount,
+            Access::READ,
+            CheckAccessReason::InternalPermissionChecks,
+            security::Auditable::Location(std::panic::Location::caller()),
+        );
+        done2e().expect("future-ctime set_xattr thread");
+        assert_eq!(res2e, error!(EACCES));
+        assert_eq!(
+            node2e.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+        );
+        assert_eq!(state2e.get_xattr_calls.load(Ordering::SeqCst), 2);
+
+        // ABA `chmod(0o700)` -> `chmod(0o770)` against a future ctime also advances strictly.
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        node2e.chmod(&current_task, &mount, mode!(IFREG, 0o700)).expect("future-ctime chmod 1");
+        assert_eq!(
+            node2e.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 2)
+        );
+        node2e.chmod(&current_task, &mount, mode!(IFREG, 0o770)).expect("future-ctime chmod 2");
+        assert_eq!(
+            node2e.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 3)
+        );
+        let mode_changing_acl = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), R),
+            entry(PosixAclTag::GroupObj, R),
+            entry(PosixAclTag::Mask, RX),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .unwrap();
+        node2e
+            .set_xattr(
+                &current_task,
+                &mount,
+                access_name,
+                &mode_changing_acl.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("future-ctime mode-changing set_xattr");
+        assert_eq!(node2e.info().mode, mode!(IFREG, 0o750));
+        assert_eq!(
+            node2e.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 4)
+        );
+
+        // In-memory `simple_set_posix_acl` strictly advances past a future ctime as well.
+        let in_mem_node = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        in_mem_node.update_info(|info| info.time_status_change = future_ctime);
+        in_mem_node
+            .set_xattr(&current_task, &mount, access_name, &allow_2000_acl.to_xattr(), XattrOp::Set)
+            .expect("in-memory future-ctime set_xattr");
+        assert_eq!(
+            in_mem_node.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn uncached_get_xattr_dispatches_get_posix_acl_for_xattr() {
+    spawn_kernel_and_run(async |current_task| {
+        struct XattrHookNodeOps {
+            acl: Arc<PosixAcl>,
+            get_acl_calls: Arc<AtomicUsize>,
+            get_acl_for_xattr_calls: Arc<AtomicUsize>,
+        }
+
+        impl FsNodeOps for XattrHookNodeOps {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOTSUP)
+            }
+
+            fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+                PosixAclCachePolicy::Uncached
+            }
+
+            fn get_posix_acl(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                kind: PosixAclKind,
+            ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+                self.get_acl_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((kind == PosixAclKind::Access).then(|| Arc::clone(&self.acl)))
+            }
+
+            fn get_posix_acl_for_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                kind: PosixAclKind,
+            ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+                self.get_acl_for_xattr_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((kind == PosixAclKind::Access).then(|| Arc::clone(&self.acl)))
+            }
+        }
+
+        let acl_fs = create_test_fs(&current_task, true);
+        let mount = MountInfo::detached();
+        let acl = Arc::new(sample_extended_acl());
+        let get_acl_calls = Arc::new(AtomicUsize::new(0));
+        let get_acl_for_xattr_calls = Arc::new(AtomicUsize::new(0));
+        let node = make_node(
+            &acl_fs,
+            XattrHookNodeOps {
+                acl: acl.clone(),
+                get_acl_calls: get_acl_calls.clone(),
+                get_acl_for_xattr_calls: get_acl_for_xattr_calls.clone(),
+            },
+            mode!(IFREG, 0o770),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+
+        // Internal access check calls get_posix_acl (not get_posix_acl_for_xattr).
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        node.check_access(
+            &current_task,
+            &mount,
+            Access::READ,
+            CheckAccessReason::InternalPermissionChecks,
+            security::Auditable::Location(std::panic::Location::caller()),
+        )
+        .expect("check_access");
+        assert_eq!(get_acl_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(get_acl_for_xattr_calls.load(Ordering::SeqCst), 0);
+
+        // User-facing get_xattr calls get_posix_acl_for_xattr (not get_posix_acl).
+        assert_eq!(
+            node.get_xattr(&current_task, &mount, PosixAclKind::Access.xattr_name(), 4096),
+            Ok(ValueOrSize::Value(acl.to_xattr().into_boxed_slice()))
+        );
+        assert_eq!(get_acl_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(get_acl_for_xattr_calls.load(Ordering::SeqCst), 1);
+
+        // Default `FsNodeOps::get_posix_acl_for_xattr` on a non-directory `Uncached` node
+        // short-circuits `PosixAclKind::Default` to `Ok(None)` (`ENODATA`) without invoking
+        // `get_posix_acl`.
+        struct DefaultUncachedOps {
+            acl: Arc<PosixAcl>,
+            get_acl_calls: Arc<AtomicUsize>,
+        }
+
+        impl FsNodeOps for DefaultUncachedOps {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                error!(ENOTSUP)
+            }
+
+            fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+                PosixAclCachePolicy::Uncached
+            }
+
+            fn get_posix_acl(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _kind: PosixAclKind,
+            ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+                self.get_acl_calls.fetch_add(1, Ordering::SeqCst);
+                // Even if backing storage returned a stray ACL, non-dir Default must never
+                // call `get_posix_acl`.
+                Ok(Some(Arc::clone(&self.acl)))
+            }
+        }
+
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let default_uncached = make_node(
+            &acl_fs,
+            DefaultUncachedOps { acl: acl.clone(), get_acl_calls: default_calls.clone() },
+            mode!(IFREG, 0o644),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            default_uncached.get_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                4096
+            ),
+            error!(ENODATA)
+        );
+        assert_eq!(default_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            default_uncached.get_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Access.xattr_name(),
+                4096
+            ),
+            Ok(ValueOrSize::Value(acl.to_xattr().into_boxed_slice()))
+        );
+        assert_eq!(default_calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn set_and_remove_xattr_reverify_ownership_and_sgid_under_lock() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+        let acl = Arc::new(sample_extended_acl());
+
+        // 1. Direct `apply_posix_acl_op` re-verification on `InMemory` node:
+        // `Owner(1000)` fails with `EPERM` if `info.uid` changed to 0, while `CapFowner`
+        // succeeds; `IfInGroup(1000)` clears `S_ISGID` if `info.gid` changed to 0.
+        let mem_node = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o2640),
+            FsCred { uid: 0, gid: 0 },
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            mem_node.apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr {
+                    acl: Some(acl.clone()),
+                    owner_auth: PosixAclOwnerAuth::Owner(1000),
+                    sgid_auth: PosixAclSgidAuth::IfInGroup(1000),
+                },
+            ),
+            error!(EPERM)
+        );
+        assert_eq!(mem_node.info().mode, mode!(IFREG, 0o2640));
+        assert!(mem_node.has_no_access_acl());
+
+        assert_eq!(
+            mem_node.apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr {
+                    acl: None,
+                    owner_auth: PosixAclOwnerAuth::Owner(1000),
+                    sgid_auth: PosixAclSgidAuth::Clear,
+                },
+            ),
+            error!(EPERM)
+        );
+
+        // `CapFowner` succeeds even when `uid == 0`, but stale `IfInGroup(1000)` clears
+        // `S_ISGID` because `info.gid` is now `0`.
+        mem_node
+            .apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr {
+                    acl: Some(acl.clone()),
+                    owner_auth: PosixAclOwnerAuth::CapFowner,
+                    sgid_auth: PosixAclSgidAuth::IfInGroup(1000),
+                },
+            )
+            .expect("CapFowner allowed; stale IfInGroup clears S_ISGID");
+        assert_eq!(mem_node.info().mode, mode!(IFREG, 0o770));
+
+        // 2. Concurrent `chown` racing between unlocked owner check in `set_posix_acl_xattr`
+        // and `self.info.write()` inside `xattr_set_posix_acl`: former owner (1000:1000, no
+        // CAP_FOWNER) fails closed with `EPERM` instead of mutating the now-root-owned node.
+        let state_chown = MockXattrState::new();
+        let entered_chown = Arc::new(Barrier::new(2));
+        let proceed_chown = Arc::new(Barrier::new(2));
+        *state_chown.on_set_posix_acl_barrier.lock() =
+            Some((entered_chown.clone(), proceed_chown.clone()));
+        let node_chown = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new(state_chown.clone()),
+            mode!(IFREG, 0o2640),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        let node_chown_bg = node_chown.clone();
+        let mount_chown_bg = mount.clone();
+        let (done_chown, req_chown) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |task: &CurrentTask| {
+                task.set_creds(Credentials::clone(&Credentials::root()));
+                entered_chown.wait();
+                node_chown_bg
+                    .chown(task, &mount_chown_bg, Some(0), Some(0))
+                    .expect("concurrent root chown");
+                proceed_chown.wait();
+            })
+            .build_with_sync_result();
+        current_task.kernel().kthreads.spawner().spawn_from_request(req_chown);
+
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        let res_chown =
+            node_chown.set_xattr(&current_task, &mount, access_name, &acl.to_xattr(), XattrOp::Set);
+        done_chown().expect("chown thread");
+        assert_eq!(res_chown, error!(EPERM));
+        assert_eq!(node_chown.info().uid, 0);
+        assert_eq!(node_chown.info().gid, 0);
+        assert_eq!(node_chown.info().mode, mode!(IFREG, 0o2640));
+        assert_eq!(state_chown.set_xattr_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Concurrent `chmod +s` racing between unlocked snapshot (when S_ISGID was clear)
+        // and `self.info.write()`:
+        // - owner in file's group (1000:1000) preserves newly-set S_ISGID (`IfInGroup`);
+        // - owner outside file's group holding CAP_FSETID (1000:2000) exercises the
+        //   `has_sgid == false` `is_task_capable_noaudit(..., CAP_FSETID)` branch and
+        //   preserves newly-set S_ISGID;
+        // - owner outside file's group without CAP_FSETID (1000:2000) clears newly-set S_ISGID.
+        let sgid_cases = [
+            ("owner_in_group", Credentials::with_ids(1000, 1000), mode!(IFREG, 0o2770)),
+            (
+                "out_of_group_with_cap_fsetid",
+                make_creds_with_caps(1000, 2000, &[], CAP_FSETID),
+                mode!(IFREG, 0o2770),
+            ),
+            ("out_of_group_no_cap", Credentials::with_ids(1000, 2000), mode!(IFREG, 0o770)),
+        ];
+        for (label, caller_creds, expected_mode) in sgid_cases {
+            let state_sgid = MockXattrState::new();
+            let entered_sgid = Arc::new(Barrier::new(2));
+            let proceed_sgid = Arc::new(Barrier::new(2));
+            *state_sgid.on_set_posix_acl_barrier.lock() =
+                Some((entered_sgid.clone(), proceed_sgid.clone()));
+            let node_sgid = make_node(
+                &acl_fs,
+                MockXattrNodeOps::new(state_sgid.clone()),
+                mode!(IFREG, 0o640),
+                FsCred { uid: 1000, gid: 1000 },
+                FsNodeFlags::empty(),
+            );
+            let node_sgid_bg = node_sgid.clone();
+            let mount_sgid_bg = mount.clone();
+            let (done_sgid, req_sgid) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |task: &CurrentTask| {
+                    task.set_creds(Credentials::with_ids(1000, 1000));
+                    entered_sgid.wait();
+                    node_sgid_bg
+                        .chmod(task, &mount_sgid_bg, mode!(IFREG, 0o2640))
+                        .expect("concurrent chmod +s");
+                    proceed_sgid.wait();
+                })
+                .build_with_sync_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req_sgid);
+
+            current_task.set_creds(caller_creds);
+            node_sgid
+                .set_xattr(&current_task, &mount, access_name, &acl.to_xattr(), XattrOp::Set)
+                .unwrap_or_else(|e| panic!("{label}: set_xattr failed: {e:?}"));
+            done_sgid().expect("chmod +s thread");
+            assert_eq!(node_sgid.info().mode, expected_mode, "{label}");
+        }
+    })
+    .await;
+}
+
+// TODO(https://fxbug.dev/594238623): Remove once Fxfs enables full POSIX ACL support.
+struct TempPassthroughFsOps;
+
+impl FileSystemOps for TempPassthroughFsOps {
+    fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+        Ok(Default::default())
+    }
+
+    fn name(&self) -> &'static FsStr {
+        "temp_passthrough_acl_fs".into()
+    }
+
+    fn allow_raw_posix_acl_xattr_passthrough(&self) -> bool {
+        true
+    }
+}
+
+struct TempPassthroughNodeOps {
+    xattrs: crate::vfs::MemoryXattrStorage,
+}
+
+impl FsNodeOps for TempPassthroughNodeOps {
+    fs_node_impl_not_dir!();
+    crate::vfs::fs_node_impl_xattr_delegate!(self, self.xattrs);
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        error!(ENOTSUP)
+    }
+}
+
+#[::fuchsia::test]
+async fn temp_posix_acl_xattr_passthrough_preserves_raw_xattrs() {
+    spawn_kernel_and_run(async |current_task| {
+        let passthrough_fs = FileSystem::new(
+            current_task.kernel(),
+            CacheMode::Uncached,
+            TempPassthroughFsOps,
+            FileSystemOptions::default(),
+        )
+        .expect("create passthrough fs");
+        passthrough_fs.create_root(1, InMemoryNodeOps);
+        assert!(!passthrough_fs.supports_posix_acl());
+        assert!(passthrough_fs.allow_raw_posix_acl_xattr_passthrough());
+
+        let non_acl_fs = create_test_fs(&current_task, false);
+        assert!(!non_acl_fs.supports_posix_acl());
+        assert!(!non_acl_fs.allow_raw_posix_acl_xattr_passthrough());
+
+        let mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+        let default_name = PosixAclKind::Default.xattr_name();
+        let raw_acl = sample_extended_acl().to_xattr();
+
+        let passthrough_node = make_node(
+            &passthrough_fs,
+            TempPassthroughNodeOps { xattrs: Default::default() },
+            mode!(IFDIR, 0o750),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        for name in [access_name, default_name] {
+            passthrough_node
+                .set_xattr(&current_task, &mount, name, &raw_acl, XattrOp::Set)
+                .expect("raw passthrough set_xattr");
+            assert_eq!(
+                passthrough_node.get_xattr(&current_task, &mount, name, 1024),
+                Ok(ValueOrSize::Value(raw_acl.clone().into_boxed_slice()))
+            );
+        }
+        let listed = passthrough_node
+            .list_xattrs(&current_task, 1024)
+            .expect("raw passthrough list_xattrs")
+            .unwrap();
+        assert!(listed.contains(&access_name.to_owned()));
+        assert!(listed.contains(&default_name.to_owned()));
+
+        // An unprivileged task (without `CAP_SYS_ADMIN`) is governed by standard `system.*` xattr
+        // policy (`EPERM` on write/remove, `ENODATA` on read instead of `ENOTSUP`) and
+        // `check_access` ignores the raw `system.posix_acl_access` xattr even though `raw_acl`
+        // grants UID 2000 `RX`.
+        current_task.set_creds(Credentials::with_ids(2000, 2000));
+        assert_eq!(
+            passthrough_node.set_xattr(&current_task, &mount, access_name, &raw_acl, XattrOp::Set),
+            error!(EPERM)
+        );
+        assert_eq!(
+            passthrough_node.remove_xattr(&current_task, &mount, access_name),
+            error!(EPERM)
+        );
+        assert_eq!(
+            passthrough_node.get_xattr(&current_task, &mount, access_name, 1024),
+            error!(ENODATA)
+        );
+        assert_eq!(
+            passthrough_node.check_access(
+                &current_task,
+                &mount,
+                Access::READ,
+                CheckAccessReason::InternalPermissionChecks,
+                security::Auditable::Location(std::panic::Location::caller()),
+            ),
+            error!(EACCES)
+        );
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+
+        for name in [access_name, default_name] {
+            passthrough_node
+                .remove_xattr(&current_task, &mount, name)
+                .expect("raw passthrough remove_xattr");
+            assert_eq!(
+                passthrough_node.get_xattr(&current_task, &mount, name, 1024),
+                error!(ENODATA)
+            );
+        }
+
+        // Standard non-ACL filesystems without passthrough still reject with ENOTSUP and hide
+        // POSIX ACL xattrs in list_xattrs.
+        let non_acl_xattrs = crate::vfs::MemoryXattrStorage::default();
+        non_acl_xattrs.set_xattr(access_name, &raw_acl, XattrOp::Set).expect("seed raw xattr");
+        let non_acl_node = make_node(
+            &non_acl_fs,
+            TempPassthroughNodeOps { xattrs: non_acl_xattrs },
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert_eq!(
+            non_acl_node.get_xattr(&current_task, &mount, access_name, 1024),
+            error!(ENOTSUP)
+        );
+        assert_eq!(
+            non_acl_node.set_xattr(&current_task, &mount, access_name, &raw_acl, XattrOp::Set),
+            error!(ENOTSUP)
+        );
+        assert_eq!(non_acl_node.remove_xattr(&current_task, &mount, access_name), error!(ENOTSUP));
+        let non_acl_listed =
+            non_acl_node.list_xattrs(&current_task, 1024).expect("non-acl list_xattrs").unwrap();
+        assert!(non_acl_listed.is_empty());
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+fn auth_basis_intersect_and_allows() {
+    // PosixAclOwnerAuth::allows_uid & intersect
+    assert!(PosixAclOwnerAuth::Owner(1000).allows_uid(1000));
+    assert!(!PosixAclOwnerAuth::Owner(1000).allows_uid(2000));
+    assert!(PosixAclOwnerAuth::CapFowner.allows_uid(1000));
+    assert!(PosixAclOwnerAuth::CapFowner.allows_uid(2000));
+
+    assert_eq!(
+        PosixAclOwnerAuth::Owner(1000).intersect(PosixAclOwnerAuth::Owner(1000)),
+        Ok(PosixAclOwnerAuth::Owner(1000))
+    );
+    assert_eq!(
+        PosixAclOwnerAuth::Owner(1000).intersect(PosixAclOwnerAuth::Owner(2000)),
+        error!(EPERM)
+    );
+    assert_eq!(
+        PosixAclOwnerAuth::CapFowner.intersect(PosixAclOwnerAuth::Owner(1000)),
+        Ok(PosixAclOwnerAuth::Owner(1000))
+    );
+    assert_eq!(
+        PosixAclOwnerAuth::Owner(1000).intersect(PosixAclOwnerAuth::CapFowner),
+        Ok(PosixAclOwnerAuth::Owner(1000))
+    );
+    assert_eq!(
+        PosixAclOwnerAuth::CapFowner.intersect(PosixAclOwnerAuth::CapFowner),
+        Ok(PosixAclOwnerAuth::CapFowner)
+    );
+
+    // PosixAclSgidAuth::allows_retain & intersect
+    assert!(!PosixAclSgidAuth::Clear.allows_retain(1000));
+    assert!(PosixAclSgidAuth::IfInGroup(1000).allows_retain(1000));
+    assert!(!PosixAclSgidAuth::IfInGroup(1000).allows_retain(2000));
+    assert!(PosixAclSgidAuth::CapFsetid.allows_retain(1000));
+    assert!(PosixAclSgidAuth::CapFsetid.allows_retain(2000));
+
+    for other in
+        [PosixAclSgidAuth::Clear, PosixAclSgidAuth::IfInGroup(1000), PosixAclSgidAuth::CapFsetid]
+    {
+        assert_eq!(PosixAclSgidAuth::Clear.intersect(other), PosixAclSgidAuth::Clear);
+        assert_eq!(other.intersect(PosixAclSgidAuth::Clear), PosixAclSgidAuth::Clear);
+        assert_eq!(PosixAclSgidAuth::CapFsetid.intersect(other), other);
+        assert_eq!(other.intersect(PosixAclSgidAuth::CapFsetid), other);
+    }
+    assert_eq!(
+        PosixAclSgidAuth::IfInGroup(1000).intersect(PosixAclSgidAuth::IfInGroup(1000)),
+        PosixAclSgidAuth::IfInGroup(1000)
+    );
+    assert_eq!(
+        PosixAclSgidAuth::IfInGroup(1000).intersect(PosixAclSgidAuth::IfInGroup(2000)),
+        PosixAclSgidAuth::Clear
+    );
+}
+
+#[::fuchsia::test]
+async fn xattr_selinux_denials_precede_support_and_non_dir_default() {
+    spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+        let policy_bytes =
+            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                .to_vec();
+        security_server.set_enforcing(false);
+        security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+        let acl_fs = create_test_fs(current_task, true);
+        let non_acl_fs = create_test_fs(current_task, false);
+        security::file_system_resolve_security(current_task, &acl_fs).expect("resolve acl_fs");
+        security::file_system_resolve_security(current_task, &non_acl_fs)
+            .expect("resolve non_acl_fs");
+
+        let rw_mount = MountInfo::detached();
+        let access_name = PosixAclKind::Access.xattr_name();
+        let default_name = PosixAclKind::Default.xattr_name();
+        let valid_raw = sample_extended_acl().to_xattr();
+        let header_only: [u8; 4] = 2u32.to_le_bytes();
+        let malformed: [u8; 3] = [0, 0, 0];
+
+        let init_label = |node: &FsNodeHandle| {
+            let entry = DirEntry::new_unrooted(node.clone());
+            security::fs_node_init_with_dentry_no_xattr(current_task, &entry)
+                .expect("init node label");
+        };
+
+        // Under `hooks_tests_policy`, `kernel_t` lacks both `getattr` and `setattr` on
+        // unlabeled files and symlinks.
+        let non_acl_file = make_node(
+            &non_acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        init_label(&non_acl_file);
+
+        let symlink = make_node(
+            &acl_fs,
+            InMemorySymlinkOps,
+            mode!(IFLNK, 0o777),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        init_label(&symlink);
+
+        let acl_file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        init_label(&acl_file);
+
+        let private_file = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::IS_PRIVATE,
+        );
+
+        // In permissive mode, non-ACL FS / symlink / IS_PRIVATE nodes return ENOTSUP and
+        // non-directory Default xattrs take their early-return paths.
+        assert_eq!(
+            non_acl_file.get_xattr(current_task, &rw_mount, access_name, 0),
+            error!(ENOTSUP)
+        );
+        assert_eq!(symlink.get_xattr(current_task, &rw_mount, access_name, 0), error!(ENOTSUP));
+        assert_eq!(
+            acl_file.set_xattr(current_task, &rw_mount, default_name, &[], XattrOp::Set),
+            Ok(())
+        );
+        assert_eq!(acl_file.remove_xattr(current_task, &rw_mount, default_name), Ok(()));
+        assert_eq!(
+            acl_file.set_xattr(current_task, &rw_mount, default_name, &valid_raw, XattrOp::Set),
+            error!(EACCES)
+        );
+        assert_eq!(
+            private_file.get_xattr(current_task, &rw_mount, access_name, 0),
+            error!(ENOTSUP)
+        );
+
+        // In enforcing mode, SELinux `getattr`/`setattr` denials return EACCES ahead of
+        // `check_posix_acl_supported()` (ENOTSUP) and ahead of non-directory Default early
+        // returns (`Ok(())` / `EACCES`).
+        security_server.set_enforcing(true);
+        for unsupported in [&non_acl_file, &symlink] {
+            assert_eq!(
+                unsupported.get_xattr(current_task, &rw_mount, access_name, 0),
+                error!(EACCES)
+            );
+            assert_eq!(
+                unsupported.set_xattr(
+                    current_task,
+                    &rw_mount,
+                    access_name,
+                    &valid_raw,
+                    XattrOp::Set,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                unsupported.set_xattr(
+                    current_task,
+                    &rw_mount,
+                    access_name,
+                    &malformed,
+                    XattrOp::Set,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                unsupported.remove_xattr(current_task, &rw_mount, access_name),
+                error!(EACCES)
+            );
+        }
+
+        assert_eq!(acl_file.get_xattr(current_task, &rw_mount, default_name, 0), error!(EACCES));
+        assert_eq!(
+            acl_file.set_xattr(current_task, &rw_mount, default_name, &[], XattrOp::Set),
+            error!(EACCES)
+        );
+        assert_eq!(
+            acl_file.set_xattr(current_task, &rw_mount, default_name, &header_only, XattrOp::Set),
+            error!(EACCES)
+        );
+        assert_eq!(
+            acl_file.set_xattr(current_task, &rw_mount, default_name, &valid_raw, XattrOp::Set),
+            error!(EACCES)
+        );
+        assert_eq!(acl_file.remove_xattr(current_task, &rw_mount, default_name), error!(EACCES));
+
+        // `FsNodeFlags::IS_PRIVATE` nodes bypass SELinux checks and still return ENOTSUP.
+        assert_eq!(
+            private_file.get_xattr(current_task, &rw_mount, access_name, 0),
+            error!(ENOTSUP)
+        );
+        assert_eq!(
+            private_file.set_xattr(current_task, &rw_mount, access_name, &valid_raw, XattrOp::Set,),
+            error!(ENOTSUP)
+        );
+        assert_eq!(
+            private_file.remove_xattr(current_task, &rw_mount, access_name),
+            error!(ENOTSUP)
+        );
     })
     .await;
 }
@@ -2689,7 +4674,7 @@ async fn simple_set_posix_acl_keeps_ctime_monotonic() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(Arc::clone(&acl)), keep_sgid: false },
+                from_xattr_op(Some(Arc::clone(&acl)), false),
             )
             .expect("simple_set_posix_acl with past ctime");
             if fs_manages_timestamps {
@@ -2710,7 +4695,7 @@ async fn simple_set_posix_acl_keeps_ctime_monotonic() {
             node.apply_posix_acl_op(
                 &current_task,
                 PosixAclKind::Access,
-                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+                from_xattr_op(Some(acl), false),
             )
             .expect("simple_set_posix_acl with future ctime");
             assert_eq!(

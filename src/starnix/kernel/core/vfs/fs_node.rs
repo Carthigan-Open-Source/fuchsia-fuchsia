@@ -9,7 +9,8 @@ use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::{CurrentTask, WaitQueue, Waiter, register_delayed_release};
 use crate::time::utc;
 use crate::vfs::fs_node_posix_acl::{
-    PosixAclCache, PosixAclCachePolicy, PosixAclKind, PosixAclSetOp,
+    AccessCheckSnapshot, CachedPosixAcl, PosixAclCache, PosixAclCachePolicy, PosixAclKind,
+    PosixAclSetOp,
 };
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
@@ -1061,6 +1062,26 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         _kind: PosixAclKind,
     ) -> Result<Option<Arc<PosixAcl>>, Errno> {
         error!(ENOTSUP)
+    }
+
+    /// Reads the POSIX.1e ACL of `kind` for user-facing `getxattr(2)` requests.
+    ///
+    /// Defaults to [`Self::get_posix_acl`], short-circuiting to `Ok(None)` when
+    /// `kind == PosixAclKind::Default && !node.is_dir()`. Stacked
+    /// [`PosixAclCachePolicy::Uncached`] filesystems with mounter credentials (such as OverlayFs)
+    /// may override this hook (and may be called with [`PosixAclKind::Default`] on
+    /// non-directories) to enforce backing-node `getxattr` LSM checks without requiring mounter
+    /// `getattr` during internal discretionary access checks.
+    fn get_posix_acl_for_xattr(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        if kind == PosixAclKind::Default && !node.is_dir() {
+            return Ok(None);
+        }
+        self.get_posix_acl(node, current_task, kind)
     }
 
     /// Persists a POSIX.1e ACL mutation of `kind` to backing storage.
@@ -2448,6 +2469,21 @@ impl FsNode {
         Ok(())
     }
 
+    /// Captures a metadata snapshot and peeks the cached access ACL while holding `self.info()`.
+    fn capture_access_snapshot(
+        &self,
+        info: &FsNodeInfo,
+        needs_acl: impl FnOnce(&AccessCheckSnapshot) -> bool,
+    ) -> (AccessCheckSnapshot, CachedPosixAcl) {
+        let snapshot = AccessCheckSnapshot::from(info);
+        let cached_acl = if needs_acl(&snapshot) {
+            self.peek_cached_posix_acl(PosixAclKind::Access)
+        } else {
+            CachedPosixAcl::Absent
+        };
+        (snapshot, cached_acl)
+    }
+
     pub fn default_check_access_impl(
         &self,
         current_task: &CurrentTask,
@@ -2456,14 +2492,21 @@ impl FsNode {
         info: LockDepReadGuard<'_, FsNodeInfo>,
         audit_context: Auditable<'_>,
     ) -> Result<(), Errno> {
-        let (node_uid, node_gid, mode) = (info.uid, info.gid, info.mode);
+        let fsuid = current_task.current_creds().fsuid;
+        let needs_acl = |s: &AccessCheckSnapshot| {
+            !permission_flags.as_access().is_empty()
+                && !matches!(reason, CheckAccessReason::ChangeTimestamps { now: false })
+                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
+                && fsuid != s.uid
+        };
+        let (snapshot, cached_acl) = self.capture_access_snapshot(&info, needs_acl);
         std::mem::drop(info);
         if let CheckAccessReason::ChangeTimestamps { now } = reason {
             // To set the timestamps to the current time the caller must either have write access to
             // the file, be the file owner, or hold the CAP_DAC_OVERRIDE or CAP_FOWNER capability.
             // To set the timestamps to other values the caller must either be the file owner or hold
             // the CAP_FOWNER capability.
-            if current_task.current_creds().fsuid == node_uid {
+            if fsuid == snapshot.uid {
                 return Ok(());
             }
             if now {
@@ -2475,7 +2518,22 @@ impl FsNode {
                 return Ok(());
             }
         }
-        check_access(self, current_task, permission_flags, node_uid, node_gid, mode)?;
+        let (snapshot, acl) =
+            self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
+        if matches!(reason, CheckAccessReason::ChangeTimestamps { now: true })
+            && fsuid == snapshot.uid
+        {
+            return Ok(());
+        }
+        check_access(
+            self,
+            current_task,
+            permission_flags,
+            snapshot.uid,
+            snapshot.gid,
+            snapshot.mode,
+            acl.as_deref(),
+        )?;
         security::fs_node_permission(current_task, self, permission_flags, audit_context)
     }
 
@@ -2556,11 +2614,6 @@ impl FsNode {
         current_task: &CurrentTask,
         creds: &mut Credentials,
     ) -> Result<(), Errno> {
-        let (uid, gid, mode) = {
-            let info = self.info();
-            (info.uid, info.gid, info.mode)
-        };
-        let apply_uid = mode.contains(FileMode::ISUID);
         // See <https://man7.org/linux/man-pages/man7/inode.7.html>:
         //
         //   For an executable file, the set-group-ID bit causes the
@@ -2568,14 +2621,41 @@ impl FsNode {
         //   as described in execve(2).  For a file that does not have the
         //   group execution bit (S_IXGRP) set, the set-group-ID bit indicates
         //   mandatory file/record locking.
-        let apply_gid = mode.contains(FileMode::ISGID | FileMode::IXGRP);
+        let apply_bits = |mode: FileMode| {
+            (mode.contains(FileMode::ISUID), mode.contains(FileMode::ISGID | FileMode::IXGRP))
+        };
+        let fsuid = current_task.current_creds().fsuid;
+        let needs_acl = |s: &AccessCheckSnapshot| {
+            let (apply_uid, apply_gid) = apply_bits(s.mode);
+            (apply_uid || apply_gid)
+                && s.mode.intersects(FileMode::IRWXG | FileMode::IRWXO)
+                && fsuid != s.uid
+        };
+        let (snapshot, cached_acl) = {
+            let info = self.info();
+            self.capture_access_snapshot(&info, needs_acl)
+        };
+        let (apply_uid, apply_gid) = apply_bits(snapshot.mode);
         if apply_uid || apply_gid {
-            check_access(self, current_task, PermissionFlags::EXEC, uid, gid, mode)?;
-            if apply_uid {
-                creds.euid = uid;
-            }
-            if apply_gid {
-                creds.egid = gid;
+            let (snapshot, acl) =
+                self.resolve_access_posix_acl(current_task, snapshot, cached_acl, needs_acl)?;
+            let (apply_uid, apply_gid) = apply_bits(snapshot.mode);
+            if apply_uid || apply_gid {
+                check_access(
+                    self,
+                    current_task,
+                    PermissionFlags::EXEC,
+                    snapshot.uid,
+                    snapshot.gid,
+                    snapshot.mode,
+                    acl.as_deref(),
+                )?;
+                if apply_uid {
+                    creds.euid = snapshot.uid;
+                }
+                if apply_gid {
+                    creds.egid = snapshot.gid;
+                }
             }
         }
         Ok(())
@@ -2707,8 +2787,8 @@ impl FsNode {
         }
 
         // Advance `time_status_change` strictly past `info.time_status_change` so concurrent
-        // lookups detect same-tick or UTC-step-back ABA attribute mutations and attribute updates
-        // cannot regress a backing-filesystem or synthetic timestamp floor.
+        // uncached ACL lookups detect same-tick or UTC-step-back ABA attribute mutations and
+        // attribute updates cannot regress a backing-filesystem or synthetic timestamp floor.
         new_info.time_status_change = self.next_ctime_for_mutation(info.time_status_change);
 
         // Call `update_attributes(..)` if any persisted attributes changed or were requested.
@@ -2722,7 +2802,12 @@ impl FsNode {
             )?;
         }
 
+        let perm_changed =
+            (info.mode & FileMode::ALLOW_ALL) != (new_info.mode & FileMode::ALLOW_ALL);
         *info = new_info;
+        if perm_changed {
+            self.sync_in_memory_posix_acl_on_chmod(info.mode);
+        }
         self.update_has_no_privileges(&info);
         self.sync_cached_mode(info.mode);
         Ok(())
@@ -3136,6 +3221,19 @@ impl FsNode {
         error!(ENOTSUP)
     }
 
+    /// Returns the POSIX ACL kind if `name` should be diverted through VFS POSIX ACL handling
+    /// rather than raw backing xattr operations.
+    fn posix_acl_xattr_kind(&self, name: &FsStr) -> Option<PosixAclKind> {
+        let kind = PosixAclKind::from_xattr_name(name)?;
+        // TODO(https://fxbug.dev/594238623): Remove `allow_raw_posix_acl_xattr_passthrough`
+        // once Fxfs enables full POSIX ACL support.
+        if self.fs().supports_posix_acl() || !self.fs().allow_raw_posix_acl_xattr_passthrough() {
+            Some(kind)
+        } else {
+            None
+        }
+    }
+
     pub fn get_xattr(
         &self,
         current_task: &CurrentTask,
@@ -3143,6 +3241,10 @@ impl FsNode {
         name: &FsStr,
         max_size: usize,
     ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
+        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+            return self.get_posix_acl_xattr(current_task, kind, max_size);
+        }
+
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::READ)?;
 
@@ -3170,6 +3272,10 @@ impl FsNode {
         op: XattrOp,
     ) -> Result<(), Errno> {
         let _mount_write_guard = mount.try_add_writer()?;
+
+        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+            return self.set_posix_acl_xattr(current_task, kind, value, op);
+        }
 
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
@@ -3199,6 +3305,10 @@ impl FsNode {
     ) -> Result<(), Errno> {
         let _mount_write_guard = mount.try_add_writer()?;
 
+        if let Some(kind) = self.posix_acl_xattr_kind(name) {
+            return self.remove_posix_acl_xattr(current_task, kind);
+        }
+
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
 
@@ -3220,16 +3330,49 @@ impl FsNode {
         max_size: usize,
     ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
         security::check_fs_node_listxattr_access(current_task, self)?;
-        Ok(self.ops().list_xattrs(self, current_task, max_size)?.map(|mut v| {
-            // Extended attributes may be listed even if the caller would not be able to read
-            // (or modify) the attribute's value.
-            // trusted.* attributes are only accessible with CAP_SYS_ADMIN and are omitted by
-            // `listxattr()` unless the caller holds CAP_SYS_ADMIN.
-            if !security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN) {
-                v.retain(|name| !name.starts_with(XATTR_TRUSTED_PREFIX.to_bytes()));
+        let supports_posix_acl = self.check_posix_acl_supported().is_ok();
+        // TODO(https://fxbug.dev/594238623): Remove `allow_raw_posix_acl_xattr_passthrough`
+        // once Fxfs enables full POSIX ACL support.
+        let passthrough_posix_acl =
+            !supports_posix_acl && self.fs().allow_raw_posix_acl_xattr_passthrough();
+        let is_in_memory_posix_acl = supports_posix_acl
+            && self.ops().posix_acl_cache_policy() == PosixAclCachePolicy::InMemory;
+        let listed = match self.ops().list_xattrs(self, current_task, max_size) {
+            Ok(listed) => listed,
+            Err(err) if err == ENOTSUP && is_in_memory_posix_acl => ValueOrSize::Value(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        Ok(match listed {
+            ValueOrSize::Size(size) => {
+                // Filesystems that return only a raw byte count for `max_size == 0` (such as FUSE)
+                // do not expose individual attribute names here, so `Size` acts as an upper bound
+                // (consistent with `trusted.*` filtering below and avoiding `ERANGE` if the caller
+                // subsequently allocates `size` bytes for `listxattr(buf, size)`).
+                let extra =
+                    if is_in_memory_posix_acl { self.in_memory_posix_acl_xattrs_size() } else { 0 };
+                ValueOrSize::Size(size + extra)
             }
-            v
-        }))
+            ValueOrSize::Value(mut v) => {
+                // Extended attributes may be listed even if the caller would not be able to read
+                // (or modify) the attribute's value.
+                // trusted.* attributes are only accessible with CAP_SYS_ADMIN and are omitted by
+                // `listxattr()` unless the caller holds CAP_SYS_ADMIN.
+                if !security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN) {
+                    v.retain(|name| !name.starts_with(XATTR_TRUSTED_PREFIX.to_bytes()));
+                }
+                if (!supports_posix_acl && !passthrough_posix_acl) || is_in_memory_posix_acl {
+                    v.retain(|name| PosixAclKind::from_xattr_name(name.as_ref()).is_none());
+                    if is_in_memory_posix_acl {
+                        self.list_in_memory_posix_acl_xattrs(&mut v);
+                    }
+                } else if supports_posix_acl && !self.is_dir() {
+                    v.retain(|name| {
+                        PosixAclKind::from_xattr_name(name.as_ref()) != Some(PosixAclKind::Default)
+                    });
+                }
+                ValueOrSize::Value(v)
+            }
+        })
     }
 
     /// Returns current `FsNodeInfo`.
@@ -3642,21 +3785,26 @@ fn check_access(
     node_uid: uid_t,
     node_gid: gid_t,
     mode: FileMode,
+    access_acl: Option<&PosixAcl>,
 ) -> Result<(), Errno> {
-    // Determine which of the access bits apply to the `current_task`.
+    let access = permission_flags.as_access();
     let granted = {
         let current_creds = current_task.current_creds();
-        if current_creds.fsuid == node_uid {
-            mode.user_access()
-        } else if current_creds.is_in_fs_group(node_gid) {
-            mode.group_access()
+        if let Some(acl) = access_acl {
+            acl.check_access(FsCred { uid: node_uid, gid: node_gid }, &current_creds, access)
         } else {
-            mode.other_access()
+            let class_access = if current_creds.fsuid == node_uid {
+                mode.user_access()
+            } else if current_creds.is_in_fs_group(node_gid) {
+                mode.group_access()
+            } else {
+                mode.other_access()
+            };
+            class_access.contains(access)
         }
     };
 
-    let access = permission_flags.as_access();
-    if granted.contains(access) {
+    if granted {
         return Ok(());
     }
 
