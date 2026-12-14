@@ -3091,13 +3091,36 @@ impl MemoryManagerState {
     ) -> Result<(), Errno> {
         let Range { start: start_addr, end: end_addr } = range;
         // Batch the same operation on the nearby ranges together.
-        let mut current_op: Option<(zx::VmarOp, UserAddress, usize)> = None;
+        let mut current_op: Option<(zx::VmarOp, Range<UserAddress>)> = None;
+        let flush = |op: zx::VmarOp, range: Range<UserAddress>| -> Result<(), Errno> {
+            match context.user_vmar.op_range(op, range.start.ptr(), range.end - range.start) {
+                Ok(()) => Ok(()),
+                // `ZX_VMAR_OP_PREFETCH` requires `ZX_RIGHT_READ` on the backing VMO, which an
+                // execute-only mapping on XOM-capable architectures may lack. Fall back to
+                // prefetching each locked mapping individually and skip those that return
+                // `ACCESS_DENIED`, so `mlock()` still succeeds and populates subsequent mappings.
+                Err(zx::Status::ACCESS_DENIED) if op == zx::VmarOp::PREFETCH => {
+                    for (sub_range, mapping) in self.mappings.range(range.clone()) {
+                        if !mapping.flags().contains(MappingFlags::LOCKED) {
+                            continue;
+                        }
+                        let sub_start = std::cmp::max(sub_range.start, range.start);
+                        let sub_end = std::cmp::min(sub_range.end, range.end);
+                        match context.user_vmar.op_range(op, sub_start.ptr(), sub_end - sub_start) {
+                            Ok(()) | Err(zx::Status::ACCESS_DENIED) => {}
+                            Err(e) => return Err(Self::mlock_op_range_status_to_errno(e)),
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(Self::mlock_op_range_status_to_errno(e)),
+            }
+        };
 
         for (range, mapping) in self.mappings.range(start_addr..end_addr) {
             let sub_start = std::cmp::max(range.start, start_addr);
             let sub_end = std::cmp::min(range.end, end_addr);
             debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
-            let sub_len = sub_end - sub_start;
 
             if !mapping.flags().contains(MappingFlags::LOCKED) {
                 continue;
@@ -3123,30 +3146,18 @@ impl MemoryManagerState {
                 break;
             };
 
-            match current_op {
-                Some((cur_op, cur_start, cur_len))
-                    if cur_op == new_op && cur_start.checked_add(cur_len) == Some(sub_start) =>
-                {
-                    current_op = Some((cur_op, cur_start, cur_len + sub_len));
-                }
-                Some((cur_op, cur_start, cur_len)) => {
-                    context
-                        .user_vmar
-                        .op_range(cur_op, cur_start.ptr(), cur_len)
-                        .map_err(Self::mlock_op_range_status_to_errno)?;
-                    current_op = Some((new_op, sub_start, sub_len));
-                }
-                None => {
-                    current_op = Some((new_op, sub_start, sub_len));
-                }
+            if let Some((op, range)) = &mut current_op
+                && *op == new_op
+                && range.end == sub_start
+            {
+                range.end = sub_end;
+            } else if let Some((op, range)) = current_op.replace((new_op, sub_start..sub_end)) {
+                flush(op, range)?;
             }
         }
 
-        if let Some((cur_op, cur_start, cur_len)) = current_op {
-            context
-                .user_vmar
-                .op_range(cur_op, cur_start.ptr(), cur_len)
-                .map_err(Self::mlock_op_range_status_to_errno)?;
+        if let Some((op, range)) = current_op {
+            flush(op, range)?;
         }
 
         Ok(())
@@ -3156,17 +3167,17 @@ impl MemoryManagerState {
         match e {
             // mlock(2): EAGAIN if some or all of the range could not be locked.
             zx::Status::NO_MEMORY => errno!(EAGAIN),
-            // Includes errors a pager can return while paging in file contents.
-            zx::Status::BAD_STATE
+            // Includes errors a pager can return while paging in file contents, and a defensive
+            // mapping for ACCESS_DENIED in case a mapped VMO lacks the rights required by an
+            // op_range operation (rather than panicking with unreachable!()).
+            zx::Status::ACCESS_DENIED
+            | zx::Status::BAD_STATE
             | zx::Status::NOT_SUPPORTED
             | zx::Status::IO
             | zx::Status::IO_DATA_INTEGRITY
             | zx::Status::NO_SPACE
             | zx::Status::BUFFER_TOO_SMALL => errno!(ENOMEM),
             zx::Status::INVALID_ARGS | zx::Status::OUT_OF_RANGE => errno!(EINVAL),
-            zx::Status::ACCESS_DENIED => {
-                unreachable!("user vmar should always have needed rights")
-            }
             zx::Status::BAD_HANDLE => {
                 unreachable!("user vmar should always be a valid handle")
             }
@@ -10641,6 +10652,131 @@ mod tests {
                 assert_eq!(stats.vm_lck, page_size * 3);
             },
             KernelFeatures { cached_zx_map_info_bytes: *PAGE_SIZE as u32, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mlock_vmo_without_read_right() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+
+                // A VMO handle lacking `ZX_RIGHT_READ` can be mapped `PROT_NONE` and pinned in
+                // `ShadowProcess` via `mlock2(..., MLOCK_ONFAULT)`. `PROT_NONE` mappings report
+                // `ENOMEM` from `mlock()`/`mlock2()` while still being locked and pinned.
+                let map_only_vmo = zx::Vmo::create(*PAGE_SIZE)
+                    .unwrap()
+                    .replace_handle(
+                        zx::Rights::MAP | zx::Rights::DUPLICATE | zx::Rights::GET_PROPERTY,
+                    )
+                    .unwrap();
+                let map_only_koid = map_only_vmo.koid().unwrap();
+                let prot_none_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        Arc::new(MemoryObject::from(map_only_vmo)),
+                        0,
+                        page_size,
+                        ProtectionFlags::empty(),
+                        MappingOptions::SHARED,
+                        MappingName::None,
+                    )
+                    .expect("map_memory PROT_NONE failed");
+                assert_eq!(mm.mlock(current_task, prot_none_addr, page_size, true), error!(ENOMEM));
+                assert_eq!(
+                    MlockShadowProcess::pinned_vmo_koids(current_task.kernel()),
+                    vec![map_only_koid]
+                );
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+                assert_eq!(stats.vm_lck, page_size);
+                assert_eq!(mm.munlock(current_task, prot_none_addr, page_size), Ok(()));
+                assert!(MlockShadowProcess::pinned_vmo_koids(current_task.kernel()).is_empty());
+
+                // Map a `ZX_RIGHT_MAP`-only VMO (lacking `ZX_RIGHT_READ`) as `PROT_NONE` at page 0
+                // so the underlying Zircon mapping lacks `CAN_MAP_READ` on all architectures, then
+                // mark page 0's Starnix flags with `MappingFlags::EXEC` and place a pager-backed
+                // `PROT_READ | MAP_SHARED` mapping at page 1. Both pages select
+                // `ZX_VMAR_OP_PREFETCH` and coalesce into a single `op_range(PREFETCH, ...)` call;
+                // `mlock()` must tolerate `ACCESS_DENIED` on page 0 and fall back to prefetching
+                // page 1 (triggering the pager request and populating it).
+                let prefetch_vmo = zx::Vmo::create(*PAGE_SIZE)
+                    .unwrap()
+                    .replace_handle(
+                        zx::Rights::MAP | zx::Rights::DUPLICATE | zx::Rights::GET_PROPERTY,
+                    )
+                    .unwrap();
+                let range_base = do_mmap(
+                    current_task,
+                    UserAddress::default(),
+                    page_size * 2,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    FdNumber::from_raw(-1),
+                    0,
+                )
+                .expect("mmap reservation failed");
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite(range_base),
+                    Arc::new(MemoryObject::from(prefetch_vmo)),
+                    0,
+                    page_size,
+                    ProtectionFlags::empty(),
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory map-only VMO failed");
+                mm.state
+                    .write()
+                    .mappings
+                    .update_exact(&(range_base..(range_base + page_size).unwrap()), |mapping| {
+                        mapping.set_flags(mapping.flags() | MappingFlags::EXEC);
+                        Ok::<_, Errno>(())
+                    })
+                    .expect("update_exact failed");
+
+                let pager = zx::Pager::create(zx::PagerOptions::empty()).unwrap();
+                let port = zx::Port::create();
+                let pager_vmo =
+                    pager.create_vmo(zx::VmoOptions::empty(), &port, 1, *PAGE_SIZE).unwrap();
+                let pager_child =
+                    pager_vmo.create_child(zx::VmoChildOptions::REFERENCE, 0, 0).unwrap();
+                mm.map_memory(
+                    DesiredAddress::FixedOverwrite((range_base + page_size).unwrap()),
+                    Arc::new(MemoryObject::from(pager_child)),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map_memory pager VMO failed");
+
+                let pager_vmo_for_thread =
+                    pager_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                let pager_thread = std::thread::spawn(move || {
+                    let packet = port
+                        .wait(zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(10)))
+                        .expect("expected pager request from PREFETCH fallback");
+                    assert_eq!(packet.key(), 1);
+                    let aux_vmo = zx::Vmo::create(*PAGE_SIZE).unwrap();
+                    aux_vmo.write(&[0x42; 16], 0).unwrap();
+                    pager.supply_pages(&pager_vmo_for_thread, 0..*PAGE_SIZE, &aux_vmo, 0).unwrap();
+                });
+
+                assert_eq!(mm.mlock(current_task, range_base, page_size * 2, false), Ok(()));
+                pager_thread.join().expect("pager thread panicked");
+                assert_eq!(pager_vmo.info().unwrap().committed_bytes, *PAGE_SIZE);
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+                assert_eq!(stats.vm_lck, page_size * 2);
+                assert_eq!(mm.munlock(current_task, range_base, page_size * 2), Ok(()));
+            },
+            KernelFeatures {
+                mlock_pin_flavor: MlockPinFlavor::ShadowProcess,
+                cached_zx_map_info_bytes: *PAGE_SIZE as u32,
+                ..Default::default()
+            },
         )
         .await;
     }

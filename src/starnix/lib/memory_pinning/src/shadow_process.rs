@@ -82,8 +82,10 @@ fn pin_in_vmar(
     offset: u64,
     length: usize,
 ) -> Result<Arc<PinnedMapping>, Errno> {
+    // The shadow process never accesses the mapping, so map with no permissions to allow pinning
+    // VMOs holding only `ZX_RIGHT_MAP` (lacking `ZX_RIGHT_READ`).
     let base = vmar
-        .map(0, vmo, offset, length, zx::VmarFlags::PERM_READ)
+        .map(0, vmo, offset, length, zx::VmarFlags::empty())
         .map_err(|e| from_status_like_fdio!(e))?;
     Ok(Arc::new(PinnedMapping { vmar: weak_vmar, base, length }))
 }
@@ -207,10 +209,10 @@ mod tests {
         let mappings_after_pinning = get_shadow_mappings();
         assert_eq!(mappings_after_pinning.len(), 1, "there should only be one mapping in VMAR");
 
-        // Check the mapping in the shadow process' VMAR. It should be a read-only mapping and
-        // be fully committed & populated.
+        // Check the mapping in the shadow process' VMAR. It should have no access permissions
+        // (so VMOs without `ZX_RIGHT_READ` can be pinned) and be fully committed & populated.
         let pinned_mapping_info = &mappings_after_pinning[0];
-        assert_eq!(pinned_mapping_info.mmu_flags, zx::VmarFlagsExtended::PERM_READ);
+        assert_eq!(pinned_mapping_info.mmu_flags, zx::VmarFlagsExtended::empty());
         assert_eq!(pinned_mapping_info.vmo_koid, to_map.koid().unwrap());
         assert_eq!(pinned_mapping_info.vmo_offset, 0);
         assert_eq!(pinned_mapping_info.committed_bytes, 8192);
@@ -218,5 +220,12 @@ mod tests {
 
         drop(pinned_mapping);
         assert_eq!(get_shadow_mappings(), &[], "dropping PinnedMap must clean up");
+
+        // Pinning also succeeds for a VMO handle that only has `ZX_RIGHT_MAP` (no `ZX_RIGHT_READ`).
+        let map_only = to_map.duplicate_handle(zx::Rights::MAP).unwrap();
+        let pinned_map_only = shadow_process.pin_pages(&map_only, 0, 8192).unwrap();
+        assert_eq!(get_shadow_mappings().len(), 1);
+        drop(pinned_map_only);
+        assert_eq!(get_shadow_mappings(), &[]);
     }
 }
