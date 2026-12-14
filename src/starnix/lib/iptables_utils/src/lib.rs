@@ -33,11 +33,10 @@ use std::ops::RangeInclusive;
 use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use {
-    fidl_fuchsia_ebpf as febpf, fidl_fuchsia_net as fnet,
-    fidl_fuchsia_net_filter_ext as fnet_filter_ext,
-    fidl_fuchsia_net_matchers_ext as fnet_matchers_ext,
-};
+use fidl_fuchsia_ebpf as febpf;
+use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_filter_ext as fnet_filter_ext;
+use fidl_fuchsia_net_matchers_ext as fnet_matchers_ext;
 
 const TABLE_FILTER: &str = "filter";
 const TABLE_MANGLE: &str = "mangle";
@@ -2052,6 +2051,8 @@ pub fn ipv6_to_subnet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fidl_fuchsia_net as fnet;
+    use fidl_fuchsia_net_filter_ext as fnet_filter_ext;
     use itertools::Itertools;
     use net_declare::{fidl_ip, fidl_subnet};
     use starnix_uapi::{
@@ -2059,7 +2060,6 @@ mod tests {
         ipt_entry, ipt_ip, ipt_replace, xt_tcp, xt_udp,
     };
     use test_case::test_case;
-    use {fidl_fuchsia_net as fnet, fidl_fuchsia_net_filter_ext as fnet_filter_ext};
 
     const IPV4_SUBNET: fnet::Subnet = fidl_subnet!("192.0.2.0/24");
     const IPV4_ADDR: fnet::IpAddress = fidl_ip!("192.0.2.0");

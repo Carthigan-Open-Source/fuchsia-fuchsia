@@ -36,6 +36,7 @@ group("tests") {
     "extended_pstate:tests",
     "features:tests",
     "fs_args:tests",
+    "iptables_utils:tests",
     "line_discipline:tests",
     "linux_uapi:tests",
     "memory_pinning:tests",

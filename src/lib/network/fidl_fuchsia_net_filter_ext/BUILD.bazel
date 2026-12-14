@@ -37,6 +37,7 @@ rustc_library(
         "//src/connectivity/policy/netcfg:__pkg__",
         "//src/connectivity/policy/tests/integration/management:__pkg__",
         "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/lib/iptables_utils:__pkg__",
         "//src/starnix/tests/iptables:__pkg__",
     ],
     deps = _COMMON_DEPS + [

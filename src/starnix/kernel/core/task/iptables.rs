@@ -6,9 +6,6 @@ use crate::bpf::fs::resolve_pinned_bpf_object;
 use crate::bpf::program::{Program, ProgramHandle};
 use crate::security;
 use crate::task::CurrentTask;
-use crate::vfs::socket::iptables_utils::{
-    self, Ip, IpTableParseError, IptReplaceContext, TableId, string_to_ascii_buffer,
-};
 use crate::vfs::socket::{SockOptValue, SocketDomain, SocketHandle, SocketType};
 use bstr::BString;
 use fidl_fuchsia_ebpf as febpf;
@@ -18,6 +15,7 @@ use fidl_fuchsia_net_filter_ext::{
     Change, CommitError, ControllerId, PushChangesError, RegisterEbpfProgramError,
 };
 use fuchsia_component::client::connect_to_protocol_sync;
+use iptables_utils::{Ip, IpTableParseError, IptReplaceContext, TableId, string_to_ascii_buffer};
 use itertools::Itertools;
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{KernelIpTables, LockDepRwLock};
@@ -342,19 +340,19 @@ impl IpTable {
     }
 }
 
-type IpTablesArray = [IpTable; iptables_utils::NUM_TABLES];
+struct IpTablesArray([IpTable; iptables_utils::NUM_TABLES]);
 
 impl Index<TableId> for IpTablesArray {
     type Output = IpTable;
 
     fn index(&self, index: TableId) -> &Self::Output {
-        &self[index as usize]
+        &self.0[index as usize]
     }
 }
 
 impl IndexMut<TableId> for IpTablesArray {
     fn index_mut(&mut self, index: TableId) -> &mut Self::Output {
-        &mut self[index as usize]
+        &mut self.0[index as usize]
     }
 }
 
@@ -363,21 +361,21 @@ fn default_ipv4_tables() -> IpTablesArray {
     const_assert_eq!(TableId::Mangle as usize, 1);
     const_assert_eq!(TableId::Nat as usize, 2);
     const_assert_eq!(TableId::Raw as usize, 3);
-    [
+    IpTablesArray([
         IpTable::default_ipv4_filter_table(),
         IpTable::default_ipv4_mangle_table(),
         IpTable::default_ipv4_nat_table(),
         IpTable::default_ipv4_raw_table(),
-    ]
+    ])
 }
 
 fn default_ipv6_tables() -> IpTablesArray {
-    [
+    IpTablesArray([
         IpTable::default_ipv6_filter_table(),
         IpTable::default_ipv6_mangle_table(),
         IpTable::default_ipv6_nat_table(),
         IpTable::default_ipv6_raw_table(),
-    ]
+    ])
 }
 
 /// Defines a set of table.
