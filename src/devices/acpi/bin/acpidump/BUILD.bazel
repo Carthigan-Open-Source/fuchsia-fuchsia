@@ -13,10 +13,15 @@ fx_cc_library(
     name = "src",
     srcs = ["acpidump.cc"],
     hdrs = ["acpidump.h"],
+    implementation_deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/zircon/lib/zircon",
+    ],
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
         "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/stdcompat",
         "//src/lib/cmdline",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",

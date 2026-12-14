@@ -116,6 +116,11 @@ dml_outputs(
     driver_name = "sherlock",
 )
 
+# Includes headers from visibility-restricted internal targets or
+# transitive public_deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "sherlock-driver",
     srcs = _SHERLOCK_DRIVER_SRCS,
@@ -147,6 +152,11 @@ dml_outputs(
     driver_name = "sherlock-factory",
 )
 
+# Includes headers from visibility-restricted internal targets or
+# transitive public_deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "sherlock-factory-driver",
     srcs = _SHERLOCK_DRIVER_SRCS,

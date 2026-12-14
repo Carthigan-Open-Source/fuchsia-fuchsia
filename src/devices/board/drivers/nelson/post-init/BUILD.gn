@@ -65,9 +65,11 @@ fuchsia_cc_driver("post-init-driver") {
     "//src/graphics/display/lib/device-protocol-display",
     "//src/lib/ddk",
     "//src/lib/ddk:ddk-metadata-headers",
+    "//zircon/system/public",
     "//zircon/system/ulib/ddk-platform-defs",
     "//zircon/system/ulib/inspect",
   ]
+  public = []
 }
 
 fuchsia_driver_component("post-init") {

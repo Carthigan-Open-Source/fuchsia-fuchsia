@@ -37,7 +37,9 @@ fx_cc_library(
     # rather than builders.
     build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
     implementation_deps = [
+        "//sdk/lib/zircon-assert",
         "//src/devices/lib/acpi:util",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
     ],
     # device-for-host.h errors out on Fuchsia (`#ifdef __Fuchsia__`).
@@ -46,11 +48,13 @@ fx_cc_library(
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/lib/fit",
         "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
         "//src/lib/ddktl",
         "//third_party/acpica",
+        "//zircon/system/public",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -103,10 +107,12 @@ fx_cc_library(
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/lib/driver/outgoing/cpp",
         "//src/devices/lib/acpi:util",
         "//src/devices/pci/lib/cpp:headers",
         "//src/devices/pci/lib/pci",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zircon-internal",
     ],
@@ -120,6 +126,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit-promise",
         "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
@@ -127,9 +134,11 @@ fx_cc_library(
         "//src/lib/ddk",
         "//src/lib/ddk:ddk-deprecated-binding-headers",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//third_party/acpica",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/region-alloc:headers",
         "//zircon/system/ulib/svc",
         "//zircon/system/ulib/zx",
     ],

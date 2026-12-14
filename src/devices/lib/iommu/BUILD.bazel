@@ -12,11 +12,13 @@ fx_cc_library(
     name = "iommu-x86",
     srcs = ["iommu-x86.cc"],
     hdrs = ["iommu-x86.h"],
+    implementation_deps = ["//src/zircon/lib/zircon"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/devices/board/drivers/x86:__pkg__"],
     deps = [
         ":iommu",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//src/lib/ddk",
         "//third_party/acpica",
         "//zircon/system/ulib/fbl",
@@ -40,7 +42,10 @@ fx_cc_library(
 fx_cc_library(
     name = "iommu",
     hdrs = ["iommu.h"],
-    visibility = ["//src/devices/board/lib/acpi:__pkg__"],
+    visibility = [
+        "//src/devices/board/drivers/x86:__pkg__",
+        "//src/devices/board/lib/acpi:__pkg__",
+    ],
     deps = ["//zircon/system/ulib/zx"],
     alwayslink = True,
 )

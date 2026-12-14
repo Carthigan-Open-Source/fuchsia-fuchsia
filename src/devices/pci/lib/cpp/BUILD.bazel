@@ -21,6 +21,9 @@ fx_cc_library_headers(
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
             "//sdk/lib/driver/mmio/cpp",
+            # On Fuchsia, //zircon/system/public would shadow the sysroot's
+            # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+            "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
             "//zircon/system/ulib/hwreg",
             "//zircon/system/ulib/zx",
         ],

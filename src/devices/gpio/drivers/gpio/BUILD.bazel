@@ -73,6 +73,7 @@ fx_cc_library(
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/devfs/cpp",
         "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
         "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
@@ -124,6 +125,9 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":common",
+        ":gpio-config",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
         "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
         "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
         "//sdk/lib/async_patterns/testing/cpp",

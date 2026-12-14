@@ -30,6 +30,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "driver",
     srcs = [
@@ -38,7 +39,9 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     ],
     output_name = "intel-thermal",
     deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/lib/async",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//src/devices/lib/acpi",
         "//src/devices/lib/driver",
@@ -60,6 +63,7 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "intel-thermal-unit-tests",
     srcs = [
@@ -68,6 +72,7 @@ fx_cc_test_binary(
         "unit-tests.cc",
     ],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",

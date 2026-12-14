@@ -176,6 +176,8 @@ fuchsia_cc_driver("sherlock-driver") {
   output_name = "sherlock"
   deps = _SHERLOCK_DRIVER_DEPS
   legacy = true
+  check_includes = false
+  public = []
 }
 
 fuchsia_driver_component("sherlock-component") {
@@ -204,6 +206,8 @@ fuchsia_cc_driver("sherlock-factory-driver") {
   output_name = "sherlock-factory"
   deps = _SHERLOCK_DRIVER_DEPS
   legacy = true
+  check_includes = false
+  public = []
 }
 
 fuchsia_driver_component("sherlock-factory-component") {

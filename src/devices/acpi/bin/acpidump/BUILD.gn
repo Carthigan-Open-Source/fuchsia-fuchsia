@@ -36,10 +36,15 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("src") {
   sources = [ "acpidump.cc" ]
   public = [ "acpidump.h" ]
+  deps = [
+    "//sdk/lib/fidl/cpp/wire",
+    "//src/zircon/lib/zircon",
+  ]
   visibility = [ ":*" ]
   public_deps = [
     "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
     "//sdk/lib/device-watcher/cpp",
+    "//sdk/lib/stdcompat",
     "//src/lib/cmdline",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",

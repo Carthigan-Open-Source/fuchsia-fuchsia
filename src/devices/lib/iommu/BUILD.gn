@@ -31,6 +31,7 @@ if (is_fuchsia) {
   source_set("iommu-x86") {
     sources = [ "iommu-x86.cc" ]
     public = [ "iommu-x86.h" ]
+    deps = [ "//src/zircon/lib/zircon" ]
     visibility = [
       ":*",
       "//src/devices/board/drivers/x86:*",
@@ -38,6 +39,7 @@ if (is_fuchsia) {
     public_deps = [
       ":iommu",
       "//sdk/lib/fit",
+      "//sdk/lib/stdcompat",
       "//src/lib/ddk",
       "//third_party/acpica",
       "//zircon/system/ulib/fbl",
@@ -60,6 +62,7 @@ source_set("iommu") {
   public = [ "iommu.h" ]
   visibility = [
     ":*",
+    "//src/devices/board/drivers/x86:*",
     "//src/devices/board/lib/acpi:*",
   ]
   public_deps = [ "//zircon/system/ulib/zx" ]

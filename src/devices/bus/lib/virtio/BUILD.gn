@@ -54,6 +54,7 @@ library_headers("virtio-headers") {
     "//sdk/lib/memory_barriers",
     "//src/devices/lib/dma-buffer",
     "//src/devices/pci/lib/cpp:headers",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/virtio",
     "//zircon/system/ulib/zircon-internal",
@@ -72,8 +73,17 @@ source_set("virtio-common") {
   ]
   configs += [ "//build/config:all_source" ]
   deps = [
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/memory_barriers",
     "//sdk/lib/stdcompat",
+    "//src/devices/lib/dma-buffer",
+    "//src/devices/pci/lib/cpp:headers",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/mmio-ptr",
+    "//zircon/system/ulib/virtio",
+    "//zircon/system/ulib/zx",
   ]
   visibility = [ ":*" ]
   public_deps = [
@@ -84,7 +94,10 @@ source_set("virtio-common") {
 
 source_set("virtio-dfv1") {
   sources = [ "driver_utils_dfv1.cc" ]
-  deps = [ "//src/lib/ddktl" ]
+  deps = [
+    "//src/lib/ddktl",
+    "//zircon/system/public",
+  ]
   visibility = [
     ":*",
     "//src/devices/misc/drivers/virtio-socket:*",
@@ -116,15 +129,21 @@ cc_test_executable("virtio-backend-test") {
   sources = [ "backend_tests.cc" ]
   deps = [
     ":virtio-dfv1",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
+    "//sdk/lib/driver/mmio/cpp",
     "//src/devices/pci/testing:pci-protocol-fake",
     "//src/devices/testing/mock-ddk",
     "//src/lib/ddktl",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/virtio",
     "//zircon/system/ulib/zxtest",
   ]
   testonly = true

@@ -58,6 +58,7 @@ power_config(
     output_name = "power_config.fidl",
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "test-power-integration-board-driver",
     srcs = [
@@ -67,6 +68,7 @@ cc_driver(
     output_name = "power-integration-board",
     deps = [
         "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
@@ -94,6 +96,7 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "test-power-parent-driver",
     srcs = [
@@ -123,6 +126,7 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "test-power-child-driver",
     srcs = [
@@ -228,6 +232,7 @@ fx_cc_test_binary(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/fbl",
     ],
 )
 

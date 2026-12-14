@@ -57,6 +57,7 @@ executable("i2cutil2") {
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 executable("i2cutil") {
@@ -65,7 +66,9 @@ executable("i2cutil") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/stdcompat",
     "//src/lib/fxl",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -91,6 +94,7 @@ cc_test_executable("i2cutil-test-bin") {
   testonly = true
   emit_tool_path = false
   include_dirs = [ "." ]
+  public = []
 }
 
 fuchsia_unittest_package("i2cutil-test") {

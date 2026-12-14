@@ -42,6 +42,8 @@ source_set("smbios") {
   public = [ "smbios.h" ]
   deps = [
     ":parser",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/fidl_driver",
     "//src/lib/ddk",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",

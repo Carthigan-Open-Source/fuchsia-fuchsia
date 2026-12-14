@@ -54,6 +54,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "intel-i2c-driver",
     srcs = [
@@ -74,6 +75,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/driver/outgoing/cpp",
         "//sdk/lib/driver/pci/cpp",
@@ -84,9 +86,11 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//src/lib/ddk",
         "//src/lib/ddk:ddk-metadata-headers",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
     ],
 )
 

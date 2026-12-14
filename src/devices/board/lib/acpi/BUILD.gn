@@ -78,9 +78,12 @@ test("acpi-test") {
          shared_fuchsia_public_deps +
          [
            "test:mock-acpi",
+           "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
            "//sdk/lib/async-loop-testing/cpp",
            "//sdk/lib/component/incoming/cpp",
            "//sdk/lib/driver/incoming/cpp",
+           "//sdk/lib/driver/runtime:driver_runtime_cpp",
+           "//sdk/lib/fit-promise",
            "//src/devices/testing/fake-msi",
            "//src/devices/testing/fake-resource",
            "//src/devices/testing/mock-ddk",
@@ -90,6 +93,14 @@ test("acpi-test") {
   # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
   # rather than builders.
   configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
+  if (!defined(deps)) {
+    deps = []
+  }
+  deps += [
+    "//src/devices/lib/acpi:util",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+  ]
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/board/lib/acpi/test:mock-acpi migrate
@@ -155,7 +166,9 @@ if (is_host) {
     ]
     configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
     deps = [
+      "//sdk/lib/zircon-assert",
       "//src/devices/lib/acpi:util",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/fbl",
     ]
     visibility = [
@@ -165,11 +178,13 @@ if (is_host) {
     public_deps = [
       "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
       "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+      "//sdk/lib/fit",
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
       "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
       "//src/lib/ddktl",
       "//third_party/acpica",
+      "//zircon/system/public",
       "//zircon/system/ulib/zx",
     ]
   }
@@ -219,10 +234,12 @@ if (is_fuchsia) {
     deps = [
       "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
       "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/lib/driver/outgoing/cpp",
       "//src/devices/lib/acpi:util",
       "//src/devices/pci/lib/cpp:headers",
       "//src/devices/pci/lib/pci",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/sync:sync-cpp",
       "//zircon/system/ulib/zircon-internal",
     ]
@@ -237,6 +254,7 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/component/outgoing/cpp",
+      "//sdk/lib/fit-promise",
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
       "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
@@ -245,8 +263,10 @@ if (is_fuchsia) {
       "//src/lib/ddk:ddk-deprecated-binding-headers",
       "//src/lib/ddktl",
       "//third_party/acpica",
+      "//zircon/system/public",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/region-alloc",
+      "//zircon/system/ulib/region-alloc:headers",
       "//zircon/system/ulib/svc",
       "//zircon/system/ulib/zx",
     ]

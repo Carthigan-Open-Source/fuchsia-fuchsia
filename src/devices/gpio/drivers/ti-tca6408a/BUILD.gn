@@ -53,7 +53,10 @@ driver_bind_rules("ti-tca6408a-bind") {
 source_set("common") {
   sources = [ "ti-tca6408a.cc" ]
   public = [ "ti-tca6408a.h" ]
-  deps = [ "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp" ]
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//src/lib/ddk",
+  ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
     "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
@@ -90,10 +93,12 @@ cc_test_executable("ti-tca6408a-test-bin") {
   output_name = "ti-tca6408a-test"
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/i2c/testing/fake-i2c",
+    "//src/lib/ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
   ]

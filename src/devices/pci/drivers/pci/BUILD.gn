@@ -84,11 +84,10 @@ source_set("user_pci") {
   configs += [ "//build/config:Wno-conversion" ]
   deps = [
     "//sdk/lib/driver/metadata/cpp",
-    "//sdk/lib/fidl/cpp/wire",
     "//sdk/lib/fit",
     "//sdk/lib/stdcompat",
     "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
-    "//src/zircon/lib/zircon:headers",
+    "//src/zircon/lib/zircon",
   ]
   visibility = [
     ":*",
@@ -103,10 +102,12 @@ source_set("user_pci") {
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/pci/lib/cpp:headers",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/pretty",
