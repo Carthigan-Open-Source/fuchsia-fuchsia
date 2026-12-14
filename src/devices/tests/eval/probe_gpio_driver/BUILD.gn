@@ -2,6 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged in GN for external callers passing
+# `--with //src/devices/tests/eval/probe_gpio_driver`.
+bazel_fuchsia_package("probe_gpio_driver") {
+  bazel_config = "fuchsia_platform"
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
