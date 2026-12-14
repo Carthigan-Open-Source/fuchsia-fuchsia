@@ -494,6 +494,122 @@ func TestParseArgsAndEnv(t *testing.T) {
 	}
 }
 
+func TestParseArgsAndEnvPrewarmConfig(t *testing.T) {
+	testCases := []struct {
+		name          string
+		configContent *string
+		envVal        string
+		args          []string
+		want          prewarmMode
+	}{
+		{
+			name: "no config file defaults to off",
+			args: []string{"core.x64"},
+			want: prewarmOff,
+		},
+		{
+			name:          "config file enables prewarm",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file supports export, comments, quotes, and last-wins",
+			configContent: strPtr("# header comment\n// slash comment\nFX_SET_PREWARM=0\nexport FX_SET_PREWARM=\"yes\" # inline comment\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file single-quoted value",
+			configContent: strPtr("FX_SET_PREWARM='true'\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "config file explicit zero disables prewarm",
+			configContent: strPtr("FX_SET_PREWARM=1\nFX_SET_PREWARM=0\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "config file invalid value evaluates to off",
+			configContent: strPtr("FX_SET_PREWARM=maybe\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "config file unclosed quote is ignored",
+			configContent: strPtr("FX_SET_PREWARM=\"1\n"),
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "FX_SET_PREWARM=0 env overrides enabled config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			envVal:        "0",
+			args:          []string{"core.x64"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "FX_SET_PREWARM=1 env overrides disabled config file",
+			configContent: strPtr("FX_SET_PREWARM=0\n"),
+			envVal:        "1",
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "invalid FX_SET_PREWARM env falls back to config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			envVal:        "invalid",
+			args:          []string{"core.x64"},
+			want:          prewarmAuto,
+		},
+		{
+			name:          "--prewarm=false overrides enabled config file",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64", "--prewarm=false"},
+			want:          prewarmOff,
+		},
+		{
+			name:          "explicit --prewarm overrides disabled config file and env",
+			configContent: strPtr("FX_SET_PREWARM=0\n"),
+			envVal:        "0",
+			args:          []string{"core.x64", "--prewarm"},
+			want:          prewarmExplicit,
+		},
+		{
+			name:          "config-enabled prewarm allows incompatible flags for runtime fallback",
+			configContent: strPtr("FX_SET_PREWARM=1\n"),
+			args:          []string{"core.x64", "--ide", "json"},
+			want:          prewarmAuto,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkoutDir := t.TempDir()
+			if tc.configContent != nil {
+				writeFileWithMode(t, *tc.configContent, 0o644, checkoutDir, ".fx", "config", "prewarm")
+			}
+			env := map[string]string{
+				checkoutDirEnvVar: checkoutDir,
+			}
+			if tc.envVal != "" {
+				env[prewarmEnvVar] = tc.envVal
+			}
+			cmd, err := parseArgsAndEnv(tc.args, env)
+			if err != nil {
+				t.Fatalf("parseArgsAndEnv() unexpected error: %v", err)
+			}
+			if cmd.prewarm != tc.want {
+				t.Errorf("cmd.prewarm = %v, want %v", cmd.prewarm, tc.want)
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 type fakeSubprocessRunner struct {
 	fail bool
 }

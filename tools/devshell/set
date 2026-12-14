@@ -139,7 +139,8 @@
 ##                         prewarm hook (e.g. `fx remote-build pull --lkgb`) when the
 ##                         target build directory does not yet contain `build.ninja`.
 ##                         Falls back to `gn gen` on a clean miss. Can also be enabled
-##                         via `FX_SET_PREWARM=1` (overridden by `--prewarm=false`).
+##                         via `FX_SET_PREWARM=1` or `.fx/config/prewarm` (overridden
+##                         by `--prewarm=false` or `FX_SET_PREWARM=0`).
 ##
 ## Example:
 ##

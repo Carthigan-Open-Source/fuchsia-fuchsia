@@ -45,6 +45,10 @@ const (
 	// `--prewarm` is not explicitly specified on the command line.
 	prewarmEnvVar = "FX_SET_PREWARM"
 
+	// Workspace-sticky configuration file for pre-warmed build directories,
+	// relative to FUCHSIA_DIR (KEY=VALUE format matching .fx/config/rbe_casfs).
+	prewarmConfigRelPath = ".fx/config/prewarm"
+
 	// Subcommand used to materialize pre-warmed build directories.
 	prewarmSubcommand = "remote-build"
 
@@ -220,13 +224,142 @@ type fintSetFunc func(
 	[]string,
 ) (*fintpb.SetArtifacts, error)
 
-func envBool(raw string) bool {
+func parsePrewarmBool(raw string) (bool, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes":
-		return true
+		return true, true
+	case "0", "false", "no":
+		return false, true
 	default:
+		return false, false
+	}
+}
+
+func stripExportPrefix(key string) string {
+	key = strings.TrimSpace(key)
+	if strings.HasPrefix(key, "export") && len(key) > len("export") {
+		if c := key[len("export")]; c == ' ' || c == '\t' {
+			return strings.TrimSpace(key[len("export"):])
+		}
+	}
+	return key
+}
+
+// parsePropertyValue extracts the first shell-like token from the RHS of a
+// KEY=VALUE line (matching shlex.split(v.strip(), comments=True)[0] in
+// //build/rbe/casfs.py).
+func parsePropertyValue(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s[0] == '#' {
+		return "", false
+	}
+	if s[0] == '\'' {
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return "", false
+		}
+		return s[1 : 1+end], true
+	}
+	if s[0] == '"' {
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if escaped {
+				b.WriteByte(c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				return b.String(), true
+			}
+			b.WriteByte(c)
+		}
+		return "", false
+	}
+	end := strings.IndexAny(s, " \t#")
+	if end >= 0 {
+		s = s[:end]
+	}
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func parseProperties(content string) map[string]string {
+	props := make(map[string]string)
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		rawKey, rawVal, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := stripExportPrefix(rawKey)
+		if key == "" {
+			continue
+		}
+		if val, ok := parsePropertyValue(rawVal); ok {
+			props[key] = val
+		}
+	}
+	return props
+}
+
+func readPrewarmConfig(checkoutDir string) bool {
+	configPath := filepath.Join(checkoutDir, prewarmConfigRelPath)
+	data, err := os.ReadFile(configPath)
+	if err != nil {
 		return false
 	}
+	props := parseProperties(string(data))
+	raw, ok := props[prewarmEnvVar]
+	if !ok {
+		return false
+	}
+	val, valid := parsePrewarmBool(raw)
+	if !valid {
+		fmt.Fprintf(
+			os.Stderr,
+			"Warning: Invalid %s value %q in %s; expected 0, 1, true, false, yes, or no.\n",
+			prewarmEnvVar, raw, configPath,
+		)
+		return false
+	}
+	return val
+}
+
+func resolvePrewarmMode(flagChanged, flagValue bool, checkoutDir string, env map[string]string) prewarmMode {
+	if flagChanged {
+		if flagValue {
+			return prewarmExplicit
+		}
+		return prewarmOff
+	}
+	if rawEnv := strings.TrimSpace(env[prewarmEnvVar]); rawEnv != "" {
+		if val, valid := parsePrewarmBool(rawEnv); valid {
+			if val {
+				return prewarmAuto
+			}
+			return prewarmOff
+		}
+		fmt.Fprintf(
+			os.Stderr,
+			"Warning: Invalid %s environment value %q; expected 0, 1, true, false, yes, or no.\n",
+			prewarmEnvVar, env[prewarmEnvVar],
+		)
+	}
+	if readPrewarmConfig(checkoutDir) {
+		return prewarmAuto
+	}
+	return prewarmOff
 }
 
 func isUnresolvedMainPb(mainPb string) bool {
@@ -630,15 +763,7 @@ func parseArgsAndEnv(args []string, env map[string]string) (*setArgs, error) {
 		return nil, err
 	}
 
-	if flagSet.Changed("prewarm") {
-		if prewarmFlag {
-			cmd.prewarm = prewarmExplicit
-		} else {
-			cmd.prewarm = prewarmOff
-		}
-	} else if envBool(env[prewarmEnvVar]) {
-		cmd.prewarm = prewarmAuto
-	}
+	cmd.prewarm = resolvePrewarmMode(flagSet.Changed("prewarm"), prewarmFlag, cmd.checkoutDir, env)
 
 	if env["FUCHSIA_BUILD_DIR_FROM_FX"] != "" && flagSet.Changed("dir") {
 		return nil, fmt.Errorf("cannot specify --dir both as global flag and as subcommand flag")
