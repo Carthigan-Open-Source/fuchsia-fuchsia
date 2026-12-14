@@ -28,6 +28,7 @@ rustc_library(
     visibility = [
         "//src/bringup/bin/netsvc/test/integration:__pkg__",
         "//src/connectivity:__subpackages__",
+        "//src/developer/ffx/tools/tether:__pkg__",
         "//src/lib/network:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/procfs:__pkg__",
