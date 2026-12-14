@@ -147,6 +147,7 @@ fx_package(
         "//src/settings/service/integration_tests/keyboard_tests:__pkg__",
         "//src/settings/service/integration_tests/light_tests:__pkg__",
         "//src/settings/service/integration_tests/night_mode_tests:__pkg__",
+        "//src/settings/service/integration_tests/privacy_tests:__pkg__",
         "//src/settings/service/integration_tests/setup_tests:__pkg__",
     ],
 )

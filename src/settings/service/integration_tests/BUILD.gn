@@ -11,6 +11,5 @@ group("integration_tests") {
     "do_not_disturb_tests",
     "input_tests",
     "intl_tests",
-    "privacy_tests",
   ]
 }
