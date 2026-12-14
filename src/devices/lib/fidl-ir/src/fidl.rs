@@ -167,6 +167,7 @@ pub enum HandleSubtype {
     Bti,
     Channel,
     Clock,
+    Counter,
     Debuglog,
     Event,
     EventPair,
