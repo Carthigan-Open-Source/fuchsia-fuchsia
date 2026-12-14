@@ -9,7 +9,17 @@ package(default_applicable_licenses = ["//:license"])
 # The `fx_bootfs_test()` targets migrated from GN's `:bootfs-tests` group.
 # TODO(https://fxbug.dev/590684026): Migrate the remaining `bootfs_test()`s.
 _BOOTFS_TESTS = [
+    "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
+    "//src/devices/board/lib/smbios:smbios-bootfs-test",
+    "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
+    "//src/devices/usb/tests/usb:usb-bootfs-test",
+]
+
+_X64_BOOTFS_TESTS = [
+    "//src/devices/acpi/bin/acpidump:acpidump-test-bootfs-test",
+    "//src/devices/board/drivers/x86/test:x86-board-bootfs-test",
+    "//src/devices/lib/iommu:iommu-bootfs-test",
 ]
 
 # The BootFS files of the migrated tests. Merged with the GN-built
@@ -18,6 +28,9 @@ _BOOTFS_TESTS = [
 fx_bootfs_files_package(
     name = "bootfs_tests_package",
     testonly = True,
-    resources = _BOOTFS_TESTS,
+    resources = _BOOTFS_TESTS + select({
+        "@platforms//cpu:x86_64": _X64_BOOTFS_TESTS,
+        "//conditions:default": [],
+    }),
     visibility = ["//products/bringup:__pkg__"],
 )

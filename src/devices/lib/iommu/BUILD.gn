@@ -2,15 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/testing/bootfs_test.gni")
-
-# bootfs_test() has no bazel2gn GN equivalent; keep for
-# //src/bringup/tests:bootfs-tests.
-bootfs_test("iommu-bootfs-test") {
-  name = "iommu-test"
-  deps = [ ":iommu-test" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -72,27 +63,4 @@ source_set("iommu") {
     "//src/devices/board/lib/acpi:*",
   ]
   public_deps = [ "//zircon/system/ulib/zx" ]
-}
-
-cc_test_executable("iommu-test") {
-  sources = [ "iommu-x86-test.cc" ]
-  deps = [
-    ":iommu-x86",
-    "//src/devices/testing/no_ddk",
-    "//src/lib/ddk",
-    "//third_party/acpica",
-    "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxtest",
-  ]
-  testonly = true
-  emit_tool_path = false
-  metadata = {
-    distribution_entries = [
-      {
-        source = rebase_path("$root_out_dir/iommu-test", root_build_dir)
-        destination = "test/iommu-test"
-        label = get_label_info(":iommu-test", "label_with_toolchain")
-      },
-    ]
-  }
 }

@@ -17,18 +17,23 @@ group("tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/bringup/..." ]
   exclude_tests = [
-    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
-    # not core/minimal images.
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # them in BootFS.
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
-
-    # Exported by //src/bringup/tests:bazel_bootfs_tests instead, only in
-    # builds that install it in BootFS.
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
 
     # Runs from //src/bringup/tests:emulator_tests instead, only on bringup
     # builders.
     "//src/bringup/bin/console-launcher/qemu-tests/...",
   ]
+}
+
+# Exports migrated Bazel `fx_bootfs_test()` targets under //src/bringup
+# outside //src/bringup/tests to `tests.json`, only in builds whose product
+# includes the bringup BootFS test files package.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [ "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test" ]
 }
 
 group("boot_tests") {

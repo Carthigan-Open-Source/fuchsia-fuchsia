@@ -29,12 +29,10 @@ group("bootfs-tests") {
     ":bazel_bootfs_tests",
     "//sdk/lib/c:bootfs-tests",
     "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
-    "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+    "//src/bringup:bazel_bootfs_tests",
     "//src/bringup/bin/critical-services/crashsvc:crashsvc-test-bootfs-test",
     "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
-    "//src/devices/board/lib/smbios:smbios-bootfs-test",
-    "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
-    "//src/devices/usb/tests/usb:usb-bootfs-test",  # HW-required.
+    "//src/devices:bazel_bootfs_tests",
     "//src/lib/elf-search/test:elf-search-bootfs-test",
     "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
     "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
@@ -66,12 +64,4 @@ group("bootfs-tests") {
     "//zircon/system/utest/trace:trace-bootfs-test",
     "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
   ]
-
-  if (target_cpu == "x64") {
-    deps += [
-      "//src/devices/acpi/bin/acpidump:acpidump-test-bootfs-test",
-      "//src/devices/board/drivers/x86/test:x86-board-bootfs-test",
-      "//src/devices/lib/iommu:iommu-bootfs-test",
-    ]
-  }
 }
