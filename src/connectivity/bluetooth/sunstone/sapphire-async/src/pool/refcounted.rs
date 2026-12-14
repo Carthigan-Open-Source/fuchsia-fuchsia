@@ -88,9 +88,9 @@ use core::ops::{Deref, DerefMut, Drop};
 use core::sync::atomic::Ordering;
 
 use sapphire_collections::AllocError;
-use sapphire_collections::vec::Vec;
+use sapphire_collections::storage::{ArrayStorage, DefaultStorageFamily};
 
-use crate::pool::{PoolCfg, PoolSlot, UnsafePool};
+use crate::pool::{PoolCfg, UnsafePool};
 use sapphire_sync::atomic::{
     AtomicAdd, AtomicFamily, AtomicLoad, AtomicNew, AtomicNum, AtomicOf, AtomicSub, AtomicWraps,
 };
@@ -101,13 +101,13 @@ struct RcSlot<T, A: AtomicNum<Item = usize>> {
     refs: A,
 }
 
-impl<T: Default, A: AtomicNum<Item = usize>> Default for RcSlot<T, A> {
-    fn default() -> Self {
-        Self { payload: T::default(), refs: AtomicNew::new(0) }
+impl<T, A: AtomicNum<Item = usize>> RcSlot<T, A> {
+    fn new(payload: T) -> Self {
+        Self { payload, refs: AtomicNew::new(0) }
     }
 }
 
-/// Configuration trait for an [`Pool`], extending [`PoolCfg`] with atomic types.
+/// Configuration trait for a [`Pool`], extending [`PoolCfg`] with atomic types.
 pub trait RcPoolCfg: PoolCfg {
     /// The atomic family used for reference counters.
     type Atomics: AtomicFamily<usize, Atomic: AtomicNum>;
@@ -118,6 +118,14 @@ pub struct Pool<T, Cfg: RcPoolCfg> {
     inner: UnsafePool<RcSlot<T, AtomicOf<Cfg::Atomics, usize>>, Cfg>,
 }
 
+impl<T: Default, const N: usize, Cfg: RcPoolCfg<Storage = ArrayStorage<N>>> Default
+    for Pool<T, Cfg>
+{
+    fn default() -> Self {
+        Self::new(N).expect("ArrayStorage<N> allocates N slots")
+    }
+}
+
 impl<T, Cfg: RcPoolCfg> Pool<T, Cfg> {
     /// Creates a new reference-counted pool with capacity for `count` elements.
     ///
@@ -126,10 +134,50 @@ impl<T, Cfg: RcPoolCfg> Pool<T, Cfg> {
     /// Returns [`AllocError`] if the backing storage fails to allocate the requested capacity.
     pub fn new(count: usize) -> Result<Self, AllocError>
     where
-        Vec<PoolSlot<RcSlot<T, AtomicOf<Cfg::Atomics, usize>>>, Cfg::Storage>: Default,
+        Cfg::Storage: DefaultStorageFamily,
         T: Default,
     {
-        Ok(Self { inner: UnsafePool::new(count)? })
+        Self::new_with(count, T::default)
+    }
+
+    /// Creates a reference-counted pool with capacity for `count` elements initialized by `init`.
+    ///
+    /// Calls `init` once per slot, supporting element types such as `[u8; 64]` that do not
+    /// implement [`Default`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AllocError`] if the backing storage cannot allocate `count` slots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sapphire_async::pool::refcounted::Pool;
+    /// # use sapphire_async::pool::PoolCfg;
+    /// # use sapphire_async::pool::refcounted::RcPoolCfg;
+    /// # use sapphire_collections::storage::ArrayStorage;
+    /// # use sapphire_sync::atomic::SingleThreadAtomics;
+    /// # use sapphire_sync::mutex::raw::SingleThreadMutex;
+    /// # struct Cfg;
+    /// # impl PoolCfg for Cfg {
+    /// #     type Storage = ArrayStorage<2>;
+    /// #     type Mutex = SingleThreadMutex;
+    /// # }
+    /// # impl RcPoolCfg for Cfg {
+    /// #     type Atomics = SingleThreadAtomics;
+    /// # }
+    ///
+    /// let pool = Pool::<[u8; 64], Cfg>::new_with(2, || [0u8; 64]).unwrap();
+    /// let mut rw = pool.try_claim().unwrap();
+    /// rw[0] = 0xCD;
+    /// let ro = rw.share();
+    /// assert_eq!(ro[0], 0xCD);
+    /// ```
+    pub fn new_with(count: usize, mut init: impl FnMut() -> T) -> Result<Self, AllocError>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        Ok(Self { inner: UnsafePool::new_with(count, || RcSlot::new(init()))? })
     }
 
     /// Attempts to claim an available slot from the pool synchronously.
@@ -342,6 +390,7 @@ mod tests {
         type Atomics = StdAtomics;
     }
 
+    /// Verifies that a zero-capacity refcounted pool has length 0, reports empty, and rejects claims.
     #[test]
     fn test_rc_zero_capacity() {
         let pool = Pool::<i32, TestCfg>::new(0).expect("zero-capacity rc pool creation succeeds");
@@ -350,6 +399,7 @@ mod tests {
         assert!(pool.is_empty());
     }
 
+    /// Verifies claiming, sharing into `RoSlotGuard`, cloning, reference counts, and reclamation.
     #[test]
     fn test_rc_basic_lifecycle() {
         let pool = Pool::<i32, TestCfg>::new(2).expect("pool creation succeeds");
@@ -396,6 +446,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies concurrent `RoSlotGuard` cloning and dropping across multiple threads.
     #[test]
     fn test_rc_multithreaded_cloning() {
         const CAPACITY: usize = 4;
@@ -433,6 +484,7 @@ mod tests {
         assert!(pool.try_claim().is_none());
     }
 
+    /// Verifies that async `claim` resolves immediately when refcounted slots are available.
     #[test]
     fn test_async_rc_claim_immediate() {
         let pool = Pool::<i32, TestCfg>::new(2).expect("pool creation succeeds");
@@ -450,6 +502,7 @@ mod tests {
         assert!(pool.try_claim().is_some());
     }
 
+    /// Verifies that async `claim` stalls until the last cloned `RoSlotGuard` is dropped.
     #[test]
     fn test_async_rc_claim_blocks_until_ro_clones_drop() {
         let pool = Pool::<i32, TestCfg>::new(1).expect("pool creation succeeds");
@@ -478,6 +531,7 @@ mod tests {
         });
     }
 
+    /// Verifies that multiple async `claim` waiters wake as refcounted guards are dropped.
     #[test]
     fn test_async_rc_multiple_waiters() {
         let pool = Pool::<usize, TestCfg>::new(1).expect("pool creation succeeds");
@@ -511,6 +565,7 @@ mod tests {
         assert!(pool.try_claim().is_some());
     }
 
+    /// Verifies that cancelling a pending async `claim` hands the freed slot to the next waiter.
     #[test]
     fn test_async_rc_cancellation() {
         use futures::future::FutureExt;
@@ -549,6 +604,52 @@ mod tests {
             assert!(h2.is_finished());
             assert_eq!(h2.get(), Some(0));
         });
+    }
+
+    fn build_generic_rc_pool<T: Default, Cfg: RcPoolCfg>(count: usize) -> Pool<T, Cfg>
+    where
+        Cfg::Storage: DefaultStorageFamily,
+    {
+        Pool::new(count).expect("generic rc pool allocation succeeds")
+    }
+
+    /// Verifies `ArrayStorage<N>` `Default`, generic `DefaultStorageFamily` bounds, and `new_with`.
+    #[test]
+    fn test_default_array_storage_and_generic_bounds() {
+        struct ArrayCfg;
+        impl PoolCfg for ArrayCfg {
+            type Storage = ArrayStorage<3>;
+            type Mutex = SingleThreadMutex;
+        }
+        impl RcPoolCfg for ArrayCfg {
+            type Atomics = SingleThreadAtomics;
+        }
+
+        let default_pool = Pool::<u64, ArrayCfg>::default();
+        assert_eq!(default_pool.len(), 3);
+        let d0 = default_pool.try_claim().expect("slot 0 claims");
+        let d1 = default_pool.try_claim().expect("slot 1 claims");
+        let d2 = default_pool.try_claim().expect("slot 2 claims");
+        assert!(default_pool.try_claim().is_none());
+        drop((d0, d1, d2));
+
+        let pool = build_generic_rc_pool::<u64, TestCfg>(2);
+        let mut rw = pool.try_claim().expect("claim succeeds");
+        *rw = 0xabcd;
+        let ro = rw.share();
+        assert_eq!(*ro, 0xabcd);
+
+        let mut next_id = 20u32;
+        let custom = Pool::<(u32, [u8; 64]), TestCfg>::new_with(3, || {
+            let id = next_id;
+            next_id += 1;
+            (id, [0x77; 64])
+        })
+        .expect("new_with succeeds");
+        let c0 = custom.try_claim().unwrap().share();
+        let c1 = custom.try_claim().unwrap().share();
+        let c2 = custom.try_claim().unwrap().share();
+        assert_eq!((c0.0, c1.0, c2.0), (22, 21, 20));
     }
 
     proptest! {
