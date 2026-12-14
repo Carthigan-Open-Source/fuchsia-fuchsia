@@ -6,6 +6,7 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/fdio/fd.h>
+#include <zircon/syscalls.h>
 
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
@@ -75,6 +76,8 @@ TEST(SocketCleanup, SynchronousDatagram) {
   zx::eventpair client_event, server_event;
   ASSERT_OK(zx::eventpair::create(0, &client_event, &server_event));
 
+  const zx_handle_t client_handle = endpoints->client.channel().get();
+
   fidl::Arena alloc;
   ASSERT_NO_FATAL_FAILURE(ServeAndExerciseFileDescriptionTeardown(
       fidl::DiscoverableProtocolName<fuchsia_posix_socket::SynchronousDatagramSocket>,
@@ -85,9 +88,7 @@ TEST(SocketCleanup, SynchronousDatagram) {
       std::move(endpoints.value())));
 
   // Client must have disposed of its channel and eventpair handle on close.
-  EXPECT_STATUS(endpoints->client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                     zx::time::infinite_past(), nullptr),
-                ZX_ERR_BAD_HANDLE);
+  EXPECT_STATUS(zx_handle_check_valid(client_handle), ZX_ERR_NOT_FOUND);
   EXPECT_OK(server_event.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
 }
 
@@ -97,6 +98,8 @@ TEST(SocketCleanup, Stream) {
 
   zx::socket client_socket, server_socket;
   ASSERT_OK(zx::socket::create(0, &client_socket, &server_socket));
+
+  const zx_handle_t client_handle = endpoints->client.channel().get();
 
   fidl::Arena alloc;
   ASSERT_NO_FATAL_FAILURE(ServeAndExerciseFileDescriptionTeardown(
@@ -108,9 +111,7 @@ TEST(SocketCleanup, Stream) {
       std::move(endpoints.value())));
 
   // Client must have disposed of its channel and socket handles on close.
-  EXPECT_STATUS(endpoints->client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                     zx::time::infinite_past(), nullptr),
-                ZX_ERR_BAD_HANDLE);
+  EXPECT_STATUS(zx_handle_check_valid(client_handle), ZX_ERR_NOT_FOUND);
   EXPECT_OK(server_socket.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), nullptr));
 }
 

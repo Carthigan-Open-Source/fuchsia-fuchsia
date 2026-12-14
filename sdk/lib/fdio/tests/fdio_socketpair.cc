@@ -51,32 +51,35 @@ TEST_P(SocketPair, WaitBeginEnd) {
 
   // fdio_unsafe_wait_begin
 
-  zx::handle handle;
   {
+    zx_handle_t handle = ZX_HANDLE_INVALID;
     zx_signals_t signals;
-    fdio_unsafe_wait_begin(io, POLLIN, handle.reset_and_get_address(), &signals);
-    EXPECT_NE(handle.get(), ZX_HANDLE_INVALID);
+    fdio_unsafe_wait_begin(io, POLLIN, &handle, &signals);
+    EXPECT_NE(handle, ZX_HANDLE_INVALID);
     EXPECT_EQ(signals, ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED | ZX_SOCKET_PEER_WRITE_DISABLED);
   }
 
   {
+    zx_handle_t handle = ZX_HANDLE_INVALID;
     zx_signals_t signals;
-    fdio_unsafe_wait_begin(io, POLLOUT, handle.reset_and_get_address(), &signals);
-    EXPECT_NE(handle.get(), ZX_HANDLE_INVALID);
+    fdio_unsafe_wait_begin(io, POLLOUT, &handle, &signals);
+    EXPECT_NE(handle, ZX_HANDLE_INVALID);
     EXPECT_EQ(signals, ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED);
   }
 
   {
+    zx_handle_t handle = ZX_HANDLE_INVALID;
     zx_signals_t signals;
-    fdio_unsafe_wait_begin(io, POLLRDHUP, handle.reset_and_get_address(), &signals);
-    EXPECT_NE(handle.get(), ZX_HANDLE_INVALID);
+    fdio_unsafe_wait_begin(io, POLLRDHUP, &handle, &signals);
+    EXPECT_NE(handle, ZX_HANDLE_INVALID);
     EXPECT_EQ(signals, ZX_SOCKET_PEER_CLOSED | ZX_SOCKET_PEER_WRITE_DISABLED);
   }
 
   {
+    zx_handle_t handle = ZX_HANDLE_INVALID;
     zx_signals_t signals;
-    fdio_unsafe_wait_begin(io, POLLHUP, handle.reset_and_get_address(), &signals);
-    EXPECT_NE(handle.get(), ZX_HANDLE_INVALID);
+    fdio_unsafe_wait_begin(io, POLLHUP, &handle, &signals);
+    EXPECT_NE(handle, ZX_HANDLE_INVALID);
     EXPECT_EQ(signals, ZX_SIGNAL_NONE);
   }
 

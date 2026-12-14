@@ -41,7 +41,7 @@ TEST(HandleFDTest, Close) {
   close(fd);
 
   // close(fd) has closed the wrapped handle
-  EXPECT_STATUS(zx_object_signal(h, 0, ZX_USER_SIGNAL_0), ZX_ERR_BAD_HANDLE);
+  EXPECT_STATUS(zx_handle_check_valid(h), ZX_ERR_NOT_FOUND);
 }
 
 class HandleFD : public zxtest::Test {
