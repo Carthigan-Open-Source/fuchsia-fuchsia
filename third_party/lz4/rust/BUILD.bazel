@@ -13,7 +13,7 @@ rustc_library(
     visibility = [
         "//src/devices/bin/driver-index:__pkg__",
         "//src/diagnostics/archivist:__pkg__",
-        "//src/storage/erofs:__pkg__",
+        "//src/storage/erofs:__subpackages__",
         "//src/storage/lib/delivery_blob:__pkg__",
     ],
     # TODO(https://b/566963647): Use `with_unit_tests = "both"`.
