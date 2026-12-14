@@ -6,6 +6,7 @@
 #define SRC_DEVICES_USB_DRIVERS_USB_PERIPHERAL_USB_FUNCTION_H_
 
 #include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.function/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
@@ -13,9 +14,11 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
+#include <lib/fit/function.h>
 #include <lib/trace/event.h>
 
 #include <format>
+#include <optional>
 
 #include <fbl/array.h>
 #include <usb-inspect/usb-inspect.h>
@@ -137,9 +140,12 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
                        DisableEndpointCompleter::Sync& completer) override;
   void Deconfigure(DeconfigureCompleter::Sync& completer) override;
 
-  zx::result<> AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework::Node> parent,
-                        const std::shared_ptr<fdf::Namespace>& incoming,
-                        const std::shared_ptr<fdf::OutgoingDirectory>& outgoing);
+  void AddChild(
+      fidl::Client<fuchsia_driver_framework::Node>& parent,
+      const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
+      const std::optional<fuchsia_boot_metadata::MacAddressMetadata>& mac_address_metadata,
+      const std::optional<fuchsia_boot_metadata::SerialNumberMetadata>& serial_number_metadata,
+      fit::callback<void(zx::result<>)> callback);
   bool registered() const { return function_intf_.is_valid(); }
   bool is_registered_for_inspect() const { return function_intf_.is_valid(); }
   uint8_t num_interfaces() const { return num_interfaces_; }
@@ -249,7 +255,9 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   async_dispatcher_t* dispatcher_;
   fidl::ServerBindingGroup<fuchsia_hardware_usb_function::UsbFunction> bindings_;
   fidl::WireSharedClient<fuchsia_driver_framework::NodeController> child_;
-  compat::SyncInitializedDeviceServer compat_server_;
+  bool add_child_in_progress_ = false;
+  bool usb_function_service_added_ = false;
+  std::optional<compat::DeviceServer> compat_server_;
   std::optional<fdf_metadata::MetadataServer<fuchsia_boot_metadata::MacAddressMetadata>>
       mac_address_metadata_server_;
   std::optional<fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>>

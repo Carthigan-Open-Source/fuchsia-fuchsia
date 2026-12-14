@@ -22,40 +22,53 @@ namespace usb_peripheral {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace ffunction = fuchsia_hardware_usb_function;
 
-zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framework::Node> parent,
-                                   const std::shared_ptr<fdf::Namespace>& incoming,
-                                   const std::shared_ptr<fdf::OutgoingDirectory>& outgoing) {
+void UsbFunction::AddChild(
+    fidl::Client<fuchsia_driver_framework::Node>& parent,
+    const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
+    const std::optional<fuchsia_boot_metadata::MacAddressMetadata>& mac_address_metadata,
+    const std::optional<fuchsia_boot_metadata::SerialNumberMetadata>& serial_number_metadata,
+    fit::callback<void(zx::result<>)> callback) {
   TRACE_DURATION("usb-peripheral", __func__);
   outgoing_ = outgoing;
   inspect_.Init(peripheral_->inspect_node(), name_, static_cast<uint8_t>(index_));
-  if (child_.is_valid()) {
-    return zx::error(ZX_ERR_ALREADY_BOUND);
+  if (child_.is_valid() || add_child_in_progress_) {
+    callback(zx::error(ZX_ERR_ALREADY_BOUND));
+    return;
   }
 
   {
-    zx::result result =
-        compat_server_.Initialize(incoming, outgoing, std::string{UsbPeripheral::kChildNodeName},
-                                  name_, compat::ForwardMetadata::None(), {});
-    if (result.is_error()) {
-      fdf::error("Failed to initialize compat server: {}", result);
-      return result.take_error();
+    auto& compat_server = compat_server_.emplace();
+    compat_server.Initialize(name_);
+    if (zx_status_t status = compat_server.Serve(dispatcher_, outgoing.get()); status != ZX_OK) {
+      fdf::error("Failed to serve compat server: {}", zx_status_get_string(status));
+      compat_server_.reset();
+      callback(zx::error(status));
+      return;
     }
   }
 
-  auto& mac_address_metadata_server = mac_address_metadata_server_.emplace(name_);
-  if (zx::result result =
-          mac_address_metadata_server.ForwardAndServe(*outgoing, dispatcher_, incoming);
-      result.is_error()) {
-    fdf::error("Failed to forward mac address metadata: {}", result);
-    return result.take_error();
+  if (mac_address_metadata.has_value()) {
+    auto& mac_address_metadata_server = mac_address_metadata_server_.emplace(name_);
+    if (zx::result result =
+            mac_address_metadata_server.Serve(*outgoing, dispatcher_, *mac_address_metadata);
+        result.is_error()) {
+      fdf::error("Failed to serve mac address metadata: {}", result);
+      mac_address_metadata_server_.reset();
+      callback(result.take_error());
+      return;
+    }
   }
 
-  auto& serial_number_metadata_server = serial_number_metadata_server_.emplace(name_);
-  if (zx::result result =
-          serial_number_metadata_server.ForwardAndServe(*outgoing, dispatcher_, incoming);
-      result.is_error()) {
-    fdf::error("Failed to forward serial number metadata: {}", result);
-    return result.take_error();
+  if (serial_number_metadata.has_value()) {
+    auto& serial_number_metadata_server = serial_number_metadata_server_.emplace(name_);
+    if (zx::result result =
+            serial_number_metadata_server.Serve(*outgoing, dispatcher_, *serial_number_metadata);
+        result.is_error()) {
+      fdf::error("Failed to serve serial number metadata: {}", result);
+      serial_number_metadata_server_.reset();
+      callback(result.take_error());
+      return;
+    }
   }
 
   bindings_.set_empty_set_handler([weak_this = weak_from_this()]() {
@@ -82,8 +95,10 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
       name_);
   if (result.is_error()) {
     fdf::error("Failed to add usb-function service: {}", result);
-    return result.take_error();
+    callback(result.take_error());
+    return;
   }
+  usb_function_service_added_ = true;
 
   auto& desc = GetFunctionDescriptor();
 
@@ -100,13 +115,17 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
                          static_cast<uint32_t>(peripheral_->device_desc().id_product)),
   };
 
-  std::vector offers = compat_server_.CreateOffers2();
+  std::vector offers = compat_server_->CreateOffers2();
   offers.push_back(fdf::MakeOffer2<ffunction::UsbFunctionService>(name_));
-  if (std::optional offer = mac_address_metadata_server.CreateOffer(); offer.has_value()) {
-    offers.push_back(std::move(offer.value()));
+  if (mac_address_metadata_server_.has_value()) {
+    if (std::optional offer = mac_address_metadata_server_->CreateOffer(); offer.has_value()) {
+      offers.push_back(std::move(offer.value()));
+    }
   }
-  if (std::optional offer = serial_number_metadata_server.CreateOffer(); offer.has_value()) {
-    offers.push_back(std::move(offer.value()));
+  if (serial_number_metadata_server_.has_value()) {
+    if (std::optional offer = serial_number_metadata_server_->CreateOffer(); offer.has_value()) {
+      offers.push_back(std::move(offer.value()));
+    }
   }
 
   auto bus_info = fuchsia_driver_framework::BusInfo{{
@@ -127,20 +146,34 @@ zx::result<> UsbFunction::AddChild(fidl::UnownedClientEnd<fuchsia_driver_framewo
   auto [node_controller_client_end, node_controller_server_end] =
       fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
 
-  fidl::Result add_child_result =
-      fidl::Call(parent)->AddChild({std::move(args), std::move(node_controller_server_end), {}});
+  add_child_in_progress_ = true;
+  parent->AddChild({std::move(args), std::move(node_controller_server_end), {}})
+      .Then([weak_this = weak_from_this(),
+             node_controller_client_end = std::move(node_controller_client_end),
+             callback = std::move(callback)](
+                fidl::Result<fuchsia_driver_framework::Node::AddChild>& add_child_result) mutable {
+        std::shared_ptr self = weak_this.lock();
+        if (!self) {
+          if (add_child_result.is_ok()) {
+            (void)fidl::WireCall(node_controller_client_end)->Remove();
+          }
+          callback(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
 
-  if (add_child_result.is_error()) {
-    fdf::error("Failed to add child: {}", add_child_result.error_value().FormatDescription());
-    return zx::error(add_child_result.error_value().is_framework_error()
-                         ? add_child_result.error_value().framework_error().status()
-                         : ZX_ERR_INTERNAL);
-  }
+        self->add_child_in_progress_ = false;
+        if (add_child_result.is_error()) {
+          fdf::error("Failed to add child: {}", add_child_result.error_value().FormatDescription());
+          callback(zx::error(add_child_result.error_value().is_framework_error()
+                                 ? add_child_result.error_value().framework_error().status()
+                                 : ZX_ERR_INTERNAL));
+          return;
+        }
 
-  child_.Bind(std::move(node_controller_client_end), dispatcher_,
-              std::make_unique<NodeControllerEventHandler>(this));
-
-  return zx::ok();
+        self->child_.Bind(std::move(node_controller_client_end), self->dispatcher_,
+                          std::make_unique<NodeControllerEventHandler>(self.get()));
+        callback(zx::ok());
+      });
 }
 
 UsbFunction::~UsbFunction() {
@@ -158,9 +191,11 @@ UsbFunction::~UsbFunction() {
     // This also ensures teardown synchronization in the parent, keeping the system
     // clean by the time the parent's completion callbacks execute.
     fdf::debug("UsbFunction destructor: cleaning up child {}", name_);
-    if (zx::result result = outgoing_->RemoveService<ffunction::UsbFunctionService>(name_);
-        result.is_error()) {
-      fdf::warn("Failed to remove usb-function service for {}: {}", name_, result);
+    if (usb_function_service_added_) {
+      if (zx::result result = outgoing_->RemoveService<ffunction::UsbFunctionService>(name_);
+          result.is_error()) {
+        fdf::warn("Failed to remove usb-function service for {}: {}", name_, result);
+      }
     }
     if (mac_address_metadata_server_) {
       if (zx::result result = outgoing_->RemoveService(

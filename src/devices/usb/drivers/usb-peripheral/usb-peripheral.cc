@@ -21,6 +21,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <usb/cdc.h>
@@ -144,6 +145,8 @@ namespace usb_peripheral {
 UsbPeripheral::~UsbPeripheral() {
   intf_srv_.Stop();
   bindings_.RemoveAll();
+  pending_add_functions_completer_ = nullptr;
+  pending_clear_after_add_.reset();
   CompleteStart(zx::error(ZX_ERR_CANCELED));
   CompleteStop(zx::ok());
 }
@@ -564,30 +567,50 @@ void UsbPeripheral::Start(fdf::DriverContext context, fdf::StartCompleter comple
 
 void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
   TRACE_DURATION("usb-peripheral", __func__);
+  parent_node_.Bind(take_node(), dispatcher());
+
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  auto [node_client, node_server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+
+  fuchsia_driver_framework::NodeAddArgs args{{
+      .name = {std::string(kChildNodeName)},
+  }};
+
+  parent_node_->AddChild({std::move(args), std::move(controller_server), std::move(node_server)})
+      .Then([this, config = std::move(config), controller_client = std::move(controller_client),
+             node_client = std::move(node_client)](
+                fidl::Result<fuchsia_driver_framework::Node::AddChild>& result) mutable {
+        if (result.is_error()) {
+          fdf::error("Failed to add owned child {}: {}", kChildNodeName,
+                     result.error_value().FormatDescription());
+          intf_srv_.Stop();
+          CompleteStart(zx::error(result.error_value().is_framework_error()
+                                      ? result.error_value().framework_error().status()
+                                      : ZX_ERR_INTERNAL));
+          return;
+        }
+        child_controller_ = std::move(controller_client);
+        child_node_.Bind(std::move(node_client), dispatcher());
+
+        FetchBootMetadataAsync(
+            [this, config = std::move(config)](zx::result<> metadata_result) mutable {
+              if (metadata_result.is_error()) {
+                intf_srv_.Stop();
+                CompleteStart(metadata_result.take_error());
+                return;
+              }
+              FinishInit(config);
+            });
+      });
+}
+
+void UsbPeripheral::FinishInit(const usb_peripheral_config::Config& config) {
+  TRACE_DURATION("usb-peripheral", __func__);
   auto fail = [this](zx_status_t status) {
     intf_srv_.Stop();
     CompleteStart(zx::error(status));
   };
-
-  // Create child.
-  zx::result child = AddOwnedChild(kChildNodeName);
-  if (child.is_error()) {
-    fdf::error("Failed to add child: {}", child);
-    fail(child.error_value());
-    return;
-  }
-  child_ = std::move(child.value());
-
-  // Advertise a service:
-  fperipheral::Service::InstanceHandler handler({
-      .device = bindings_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
-  });
-  zx::result add_result = outgoing()->AddService<fperipheral::Service>(std::move(handler));
-  if (add_result.is_error()) {
-    fdf::error("Failed to add service: {}", add_result);
-    fail(add_result.error_value());
-    return;
-  }
 
   PeripheralConfigParser peripheral_config = {};
   zx_status_t status;
@@ -624,7 +647,7 @@ void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
     return;
   }
 
-  zx::result serial = GetSerialNumber();
+  zx::result serial = ResolveSerialNumber();
   if (serial.is_error()) {
     fdf::error("Failed to get serial number: {}", serial);
     fail(serial.error_value());
@@ -637,52 +660,141 @@ void UsbPeripheral::CompleteInit(usb_peripheral_config::Config config) {
     return;
   }
 
-  if (!peripheral_config.functions().empty()) {
-    status = SetDefaultConfig(peripheral_config.functions());
-    if (status != ZX_OK) {
-      fdf::error("Failed to set default config: {}", zx_status_get_string(status));
-      fail(status);
+  auto publish_and_complete = [this, fail]() {
+    fperipheral::Service::InstanceHandler handler({
+        .device = bindings_.CreateHandler(this, dispatcher(), fidl::kIgnoreBindingClosure),
+    });
+    zx::result add_result = outgoing()->AddService<fperipheral::Service>(std::move(handler));
+    if (add_result.is_error()) {
+      fdf::error("Failed to add service: {}", add_result);
+      fail(add_result.error_value());
       return;
     }
-  } else {
-    fdf::warn("No functions found in config");
+    CompleteStart(zx::ok());
+  };
+
+  if (!peripheral_config.functions().empty()) {
+    SetDefaultConfig(peripheral_config.functions(), [fail, publish_and_complete =
+                                                               std::move(publish_and_complete)](
+                                                        zx_status_t default_status) mutable {
+      if (default_status != ZX_OK) {
+        fdf::error("Failed to set default config: {}", zx_status_get_string(default_status));
+        fail(default_status);
+        return;
+      }
+      publish_and_complete();
+    });
+    return;
   }
 
-  CompleteStart(zx::ok());
+  fdf::warn("No functions found in config");
+  publish_and_complete();
 }
 
-zx::result<std::string> UsbPeripheral::GetSerialNumber() {
-  TRACE_DURATION("usb-peripheral", __func__);
-  zx::result serial_number_result =
-      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::SerialNumberMetadata>(incoming_);
-  if (serial_number_result.is_error()) {
-    fdf::error("Failed to get serial number metadata: {}", serial_number_result);
-    return serial_number_result.take_error();
+template <typename FidlType>
+void UsbPeripheral::FetchMetadataIfExistsAsync(
+    fidl::WireClient<fuchsia_driver_metadata::Metadata>& client,
+    fit::callback<void(zx::result<std::optional<FidlType>>)> cb) {
+  zx::result client_end =
+      fdf_metadata::ConnectToMetadataProtocol(incoming_->svc_dir(), FidlType::kSerializableName);
+  if (client_end.is_error()) {
+    fdf::debug("Failed to connect to metadata server: {}", client_end);
+    cb(zx::ok(std::nullopt));
+    return;
   }
-  // Return serial number from metadata if present.
-  if (serial_number_result.value().has_value()) {
-    auto& metadata = serial_number_result.value().value();
-    if (!metadata.serial_number().has_value()) {
+
+  client.Bind(std::move(client_end.value()), dispatcher());
+  client->GetPersistedMetadata().Then(
+      [&client, cb = std::move(cb)](
+          fidl::WireUnownedResult<fuchsia_driver_metadata::Metadata::GetPersistedMetadata>&
+              result) mutable {
+        zx::result<std::optional<FidlType>> parsed = zx::ok(std::nullopt);
+        if (!result.ok()) {
+          if (result.status() == ZX_ERR_PEER_CLOSED || result.status() == ZX_ERR_NOT_FOUND) {
+            // Async FIDL clients surface VFS open-failure epitaphs as ZX_ERR_NOT_FOUND (whereas
+            // WireSyncClient surfaces them as ZX_ERR_PEER_CLOSED). Both indicate the metadata
+            // service is not present in the incoming namespace.
+            fdf::debug("Failed to send GetPersistedMetadata request: {}", result.status_string());
+          } else {
+            fdf::error("Failed to send GetPersistedMetadata request: {}", result.status_string());
+            parsed = zx::error(result.status());
+          }
+        } else if (result->is_error()) {
+          if (result->error_value() == ZX_ERR_NOT_FOUND) {
+            fdf::debug("Failed to get persisted metadata: {}",
+                       zx_status_get_string(result->error_value()));
+          } else {
+            fdf::error("Failed to get persisted metadata: {}",
+                       zx_status_get_string(result->error_value()));
+            parsed = zx::error(result->error_value());
+          }
+        } else {
+          fit::result metadata =
+              fidl::Unpersist<FidlType>(result.value()->persisted_metadata.get());
+          if (metadata.is_error()) {
+            fdf::debug("Failed to unpersist metadata: {}",
+                       metadata.error_value().FormatDescription());
+            parsed = zx::error(metadata.error_value().status());
+          } else {
+            parsed = zx::ok(std::optional<FidlType>{std::move(metadata.value())});
+          }
+        }
+        client = {};
+        cb(std::move(parsed));
+      });
+}
+
+void UsbPeripheral::FetchBootMetadataAsync(fit::callback<void(zx::result<>)> callback) {
+  TRACE_DURATION("usb-peripheral", __func__);
+  FetchMetadataIfExistsAsync<fuchsia_boot_metadata::SerialNumberMetadata>(
+      serial_metadata_client_,
+      [this, callback = std::move(callback)](
+          zx::result<std::optional<fuchsia_boot_metadata::SerialNumberMetadata>>
+              serial_result) mutable {
+        if (serial_result.is_error()) {
+          fdf::error("Failed to get serial number metadata: {}", serial_result);
+          callback(serial_result.take_error());
+          return;
+        }
+        serial_number_metadata_ = std::move(serial_result.value());
+
+        FetchMetadataIfExistsAsync<fuchsia_boot_metadata::MacAddressMetadata>(
+            mac_metadata_client_,
+            [this, callback = std::move(callback)](
+                zx::result<std::optional<fuchsia_boot_metadata::MacAddressMetadata>>
+                    mac_result) mutable {
+              if (mac_result.is_error()) {
+                if (!serial_number_metadata_.has_value()) {
+                  fdf::error("Failed to get MAC address metadata: {}", mac_result);
+                  callback(mac_result.take_error());
+                  return;
+                }
+                fdf::debug("Failed to get optional MAC address metadata: {}", mac_result);
+                mac_address_metadata_.reset();
+              } else {
+                mac_address_metadata_ = std::move(mac_result.value());
+              }
+              callback(zx::ok());
+            });
+      });
+}
+
+zx::result<std::string> UsbPeripheral::ResolveSerialNumber() const {
+  TRACE_DURATION("usb-peripheral", __func__);
+  if (serial_number_metadata_.has_value()) {
+    if (!serial_number_metadata_->serial_number().has_value()) {
       fdf::error("Serial number metadata missing serial_number field");
       return zx::error(ZX_ERR_INTERNAL);
     }
-    return zx::ok(std::move(metadata.serial_number().value()));
+    return zx::ok(serial_number_metadata_->serial_number().value());
   }
 
-  // Use MAC address as the next option.
-  zx::result mac_address_result =
-      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::MacAddressMetadata>(incoming_);
-  if (mac_address_result.is_error()) {
-    fdf::error("Failed to get MAC address metadata: {}", mac_address_result);
-    return mac_address_result.take_error();
-  }
-  if (mac_address_result.value().has_value()) {
-    const auto& metadata = mac_address_result.value().value();
-    if (!metadata.mac_address().has_value()) {
+  if (mac_address_metadata_.has_value()) {
+    if (!mac_address_metadata_->mac_address().has_value()) {
       fdf::error("MAC address metadata missing mac_address field");
       return zx::error(ZX_ERR_INTERNAL);
     }
-    const auto& octets = metadata.mac_address().value().octets();
+    const auto& octets = mac_address_metadata_->mac_address().value().octets();
     char buffer[13];
     snprintf(buffer, sizeof(buffer), "%02X%02X%02X%02X%02X%02X", octets[0], octets[1], octets[2],
              octets[3], octets[4], octets[5]);
@@ -690,7 +802,6 @@ zx::result<std::string> UsbPeripheral::GetSerialNumber() {
   }
 
   fdf::info("Serial number/MAC address not found. Using generic (non-unique) serial number.\n");
-
   return zx::ok(std::string{kDefaultSerialNumber});
 }
 
@@ -900,7 +1011,7 @@ void UsbPeripheral::FunctionRegistered(fit::callback<void(zx_status_t)> callback
 }
 
 void UsbPeripheral::CheckAndStartController(fit::callback<void(zx_status_t)> callback) {
-  if (state_ != DeviceState::kWaitForFunctionBind) {
+  if (state_ != DeviceState::kWaitForFunctionBind || adding_functions_) {
     callback(ZX_OK);
     return;
   }
@@ -2604,6 +2715,23 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
   TRACE_DURATION("usb-peripheral", __func__);
   fdf::debug("{}", __func__);
 
+  if (adding_functions_) {
+    fdf::info(
+        "UsbPeripheral::ClearFunctions: deferring until in-flight AddFunctionDevices completes "
+        "(stopping={})",
+        stopping_driver);
+    if (!pending_clear_after_add_.has_value()) {
+      pending_clear_after_add_.emplace();
+    }
+    if (stopping_driver) {
+      pending_clear_after_add_->stopping_driver = true;
+    }
+    if (callback) {
+      pending_clear_after_add_->callbacks.push_back(std::move(*callback));
+    }
+    return;
+  }
+
   DeviceState prev_state = state_;
   if (stopping_driver) {
     SetState(DeviceState::kStoppingDriver);
@@ -2744,6 +2872,11 @@ void UsbPeripheral::CheckAllFunctionsCleared() {
   if (HasActiveFunctions() || clear_in_progress_) {
     return;
   }
+  if (adding_functions_) {
+    check_functions_cleared_after_add_ = true;
+    return;
+  }
+  check_functions_cleared_after_add_ = false;
   functions_.clear();
   resource_release_generations_.clear();
   config_generation_++;  // Increment configuration generation fence.
@@ -2801,25 +2934,82 @@ void UsbPeripheral::FunctionCleared(size_t function_index, uint64_t config_gener
   CheckAllFunctionsCleared();
 }
 
-zx_status_t UsbPeripheral::AddFunctionDevices() {
+void UsbPeripheral::AddFunctionDevices(fit::callback<void(zx_status_t)> on_complete) {
   TRACE_DURATION("usb-peripheral", __func__);
   fdf::debug("{}", __func__);
+  ZX_ASSERT(!adding_functions_);
+
+  std::vector<size_t> function_indices;
   for (const auto& configuration : configurations_) {
     for (auto function_index : configuration.functions) {
       if (function_index >= functions_.size() || functions_[function_index] == nullptr) {
         continue;
       }
-      auto& function = GetFunction(function_index);
-      zx::result result = function.AddChild(child_.node_, incoming_, outgoing());
-      if (result.is_ok()) {
-        IncrementActiveFunctions();
-      } else if (result.status_value() != ZX_ERR_ALREADY_BOUND) {
-        fdf::error("Failed to add child {}: {}; Continuing on to next.", function.name(), result);
-      }
+      function_indices.push_back(function_index);
     }
   }
 
-  return ZX_OK;
+  if (function_indices.empty()) {
+    on_complete(ZX_OK);
+    return;
+  }
+
+  adding_functions_ = true;
+  pending_add_children_ = function_indices.size();
+  pending_add_functions_completer_ = std::move(on_complete);
+
+  for (size_t function_index : function_indices) {
+    auto& function = GetFunction(function_index);
+    function.AddChild(
+        child_node_, outgoing(), mac_address_metadata_, serial_number_metadata_,
+        [this, function_index](zx::result<> result) {
+          if (result.is_ok()) {
+            IncrementActiveFunctions();
+          } else if (result.status_value() != ZX_ERR_ALREADY_BOUND) {
+            const std::string name =
+                (function_index < functions_.size() && functions_[function_index] != nullptr)
+                    ? functions_[function_index]->name()
+                    : "<removed>";
+            fdf::error("Failed to add child {}: {}; Continuing on to next.", name, result);
+          }
+          ZX_ASSERT(pending_add_children_ > 0);
+          if (--pending_add_children_ == 0) {
+            FinishAddFunctionDevices();
+          }
+        });
+  }
+}
+
+void UsbPeripheral::FinishAddFunctionDevices() {
+  adding_functions_ = false;
+  auto completer = std::exchange(pending_add_functions_completer_, nullptr);
+
+  if (pending_clear_after_add_.has_value()) {
+    check_functions_cleared_after_add_ = false;
+    PendingClearFunctions pending = std::move(*pending_clear_after_add_);
+    pending_clear_after_add_.reset();
+
+    if (completer) {
+      completer(ZX_ERR_CANCELED);
+    }
+
+    fit::callback<void()> combined_cb = [callbacks = std::move(pending.callbacks)]() mutable {
+      for (auto& cb : callbacks) {
+        if (cb) {
+          cb();
+        }
+      }
+    };
+    ClearFunctions(std::move(combined_cb), pending.stopping_driver);
+    return;
+  }
+
+  if (completer) {
+    completer(ZX_OK);
+  }
+  if (std::exchange(check_functions_cleared_after_add_, false)) {
+    CheckAllFunctionsCleared();
+  }
 }
 
 void UsbPeripheral::DispatchControlToFunctions(
@@ -3317,20 +3507,22 @@ void UsbPeripheral::SetConfiguration(SetConfigurationRequestView request,
     index++;
   }
 
-  if (zx_status_t status = AddFunctionDevices(); status != ZX_OK) {
-    completer.ReplyError(status);
-    return;
-  }
   SetState(DeviceState::kWaitForFunctionBind);
-
-  completer.ReplySuccess();
-
-  // This can trigger a synchronous fidl call to the listener (which can be the same client who
-  // invoked SetConfiguration). So we do this after the reply.
-  CheckAndStartController([](zx_status_t status) {
+  AddFunctionDevices([this, completer = completer.ToAsync()](zx_status_t status) mutable {
     if (status != ZX_OK) {
-      fdf::error("CheckAndStartController failed: {}", zx_status_get_string(status));
+      completer.ReplyError(status);
+      return;
     }
+
+    completer.ReplySuccess();
+
+    // This can trigger a synchronous fidl call to the listener (which can be the same client who
+    // invoked SetConfiguration). So we do this after the reply.
+    CheckAndStartController([](zx_status_t start_status) {
+      if (start_status != ZX_OK) {
+        fdf::error("CheckAndStartController failed: {}", zx_status_get_string(start_status));
+      }
+    });
   });
 }
 
@@ -3468,14 +3660,17 @@ void UsbPeripheral::Stop(fdf::StopCompleter completer) {
   ClearFunctions(std::move(on_complete), /*stopping_driver=*/true);
 }
 
-zx_status_t UsbPeripheral::SetDefaultConfig(std::vector<FunctionDescriptor>& functions) {
+void UsbPeripheral::SetDefaultConfig(const std::vector<FunctionDescriptor>& functions,
+                                     fit::callback<void(zx_status_t)> on_complete) {
   TRACE_DURATION("usb-peripheral", __func__);
 
   if (IsStoppingOrClearing()) {
-    return ZX_ERR_BAD_STATE;
+    on_complete(ZX_ERR_BAD_STATE);
+    return;
   }
   if (state_ != DeviceState::kNoConfiguration) {
-    return ZX_ERR_ALREADY_BOUND;
+    on_complete(ZX_ERR_ALREADY_BOUND);
+    return;
   }
 
   auto& descriptor = configurations_.emplace_back(static_cast<uint8_t>(0));
@@ -3489,27 +3684,36 @@ zx_status_t UsbPeripheral::SetDefaultConfig(std::vector<FunctionDescriptor>& fun
   device_desc_.bcd_device = htole16(0x0100);
   device_desc_.b_num_configurations = 1;
 
-  for (auto function : functions) {
+  for (const auto& function : functions) {
     auto result = AddFunction(descriptor, function);
     if (result.is_error()) {
       fdf::error("Failed to add function: ({}:{}:{}) status: {}", function.interface_class,
                  function.interface_subclass, function.interface_protocol, result);
-      return result.status_value();
+      on_complete(result.status_value());
+      return;
     }
   }
 
-  if (zx_status_t status = AddFunctionDevices(); status != ZX_OK) {
-    return status;
-  }
-  if (HasActiveFunctions()) {
-    SetState(DeviceState::kWaitForFunctionBind);
-  }
-  CheckAndStartController([](zx_status_t status) {
+  SetState(DeviceState::kWaitForFunctionBind);
+  AddFunctionDevices([this, on_complete = std::move(on_complete)](zx_status_t status) mutable {
     if (status != ZX_OK) {
-      fdf::error("CheckAndStartController failed: {}", zx_status_get_string(status));
+      on_complete(status);
+      return;
     }
+    if (active_functions_count_ == 0 && state_ == DeviceState::kWaitForFunctionBind) {
+      fit::callback<void()> clear_cb = [on_complete = std::move(on_complete)]() mutable {
+        on_complete(ZX_OK);
+      };
+      ClearFunctions(std::move(clear_cb));
+      return;
+    }
+    CheckAndStartController([](zx_status_t start_status) {
+      if (start_status != ZX_OK) {
+        fdf::error("CheckAndStartController failed: {}", zx_status_get_string(start_status));
+      }
+    });
+    on_complete(ZX_OK);
   });
-  return ZX_OK;
 }
 
 UsbFunction& UsbPeripheral::GetFunction(size_t index) {

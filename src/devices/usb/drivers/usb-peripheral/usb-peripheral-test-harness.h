@@ -96,6 +96,10 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
                                            fidl::kIgnoreBindingClosure)});
   }
 
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<fdci::UsbDci> server_end) {
+    bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
   enum class EpType {
     kBulk,
     kInterrupt,
@@ -941,11 +945,27 @@ class UsbPeripheralTestEnvironment : public fdf_testing::Environment {
     serial_number_ = fuchsia_boot_metadata::SerialNumberMetadata{{.serial_number{serial_number}}};
   }
 
+  void ClearSerialNumber() { serial_number_.reset(); }
+
+  void SetMacAddress(std::array<uint8_t, 6> octets) {
+    mac_address_ = fuchsia_boot_metadata::MacAddressMetadata{
+        {.mac_address = fuchsia_net::MacAddress{{.octets = octets}}}};
+  }
+
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     if (serial_number_.has_value()) {
       if (zx::result result = serial_number_metadata_server_.Serve(
               to_driver_vfs, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
               serial_number_.value());
+          result.is_error()) {
+        return result.take_error();
+      }
+    }
+
+    if (mac_address_.has_value()) {
+      if (zx::result result = mac_address_metadata_server_.Serve(
+              to_driver_vfs, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+              mac_address_.value());
           result.is_error()) {
         return result.take_error();
       }
@@ -968,6 +988,9 @@ class UsbPeripheralTestEnvironment : public fdf_testing::Environment {
   fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>
       serial_number_metadata_server_;
   std::optional<fuchsia_boot_metadata::SerialNumberMetadata> serial_number_;
+  fdf_metadata::MetadataServer<fuchsia_boot_metadata::MacAddressMetadata>
+      mac_address_metadata_server_;
+  std::optional<fuchsia_boot_metadata::MacAddressMetadata> mac_address_;
 };
 
 class UsbPeripheralTestConfig {

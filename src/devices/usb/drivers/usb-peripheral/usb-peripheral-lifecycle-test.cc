@@ -4,6 +4,7 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/service.h>
+#include <lib/driver/metadata/cpp/metadata.h>
 #include <lib/fdio/directory.h>
 #include <lib/fit/defer.h>
 
@@ -28,6 +29,28 @@ class UsbPeripheralTestHelper {
     peripheral.FunctionCleared(function_index, config_generation);
   }
 };
+
+void ExpectUsbSerialDescriptor(fidl::WireSyncClient<fdci::UsbDciInterface>& dci,
+                               std::string_view expected) {
+  fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+      .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, 3),
+      .w_index = 0,
+      .w_length = 256,
+  };
+  fidl::Arena arena;
+  auto result = dci.buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(result.ok()) << result.FormatDescription();
+  ASSERT_TRUE(result->is_ok());
+
+  std::string decoded;
+  const auto& raw = result.value()->read;
+  for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+    decoded.push_back(static_cast<char>(raw[i]));
+  }
+  EXPECT_EQ(decoded, expected);
+}
 
 TEST_F(ManagedUsbPeripheralTest, AddsCorrectSerialNumberMetadata) {
   fdescriptor::wire::UsbSetup setup;
@@ -830,7 +853,7 @@ TEST_F(ManagedUsbPeripheralTest, DeviceQualifierFieldsClampingAndTruncation) {
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsWhenNoneAdded) {
-  StartDriverWithConfig(usb_peripheral_config::Config{});
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
 
   auto client = this->Client();
 
@@ -855,7 +878,7 @@ TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsWhenNoneAdded) {
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, GetConfiguration) {
-  StartDriverWithConfig(usb_peripheral_config::Config{});
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
 
   auto client = this->Client();
 
@@ -915,7 +938,7 @@ TEST_F(UnmanagedUsbPeripheralTest, GetConfiguration) {
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsDoubleCallIsNoOp) {
-  StartDriverWithConfig(usb_peripheral_config::Config{});
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
 
   auto client = this->Client();
 
@@ -1183,7 +1206,7 @@ TEST_F(UnmanagedUsbPeripheralTest, PrepareStopTransitionFromWaitForFunctionBind)
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsFromNoConfiguration) {
-  StartDriverWithConfig(usb_peripheral_config::Config{});
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
   auto client = Client();
   auto clear_res = client->ClearFunctions();
   ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
@@ -1501,7 +1524,7 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, CheckAndStartControllerGuard) {
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, UnconfiguredRequestTests) {
-  StartDriverWithConfig(usb_peripheral_config::Config{});
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
 
   // 1. Test Control request with fdescriptor::RequestRecipient::kInterface before configuration.
   {
@@ -6076,6 +6099,661 @@ TEST_F(UsbPeripheralReadyTest,
   uint16_t status_word = static_cast<uint16_t>(
       status_res->value()->read[0] | (static_cast<uint16_t>(status_res->value()->read[1]) << 8));
   EXPECT_EQ(status_word, 0u);
+}
+
+// Verifies that when SerialNumberMetadata is absent and MacAddressMetadata is present,
+// usb-peripheral asynchronously derives the USB serial descriptor from the MAC address and
+// forwards only MacAddressMetadata to child functions.
+TEST_F(UnmanagedUsbPeripheralTest, MacAddressMetadataFallbackAndForwarding) {
+  constexpr std::array<uint8_t, 6> kMac = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.ClearSerialNumber();
+    env.SetMacAddress(kMac);
+  });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(config));
+  WaitForChildNode("function-000");
+
+  ASSERT_NO_FATAL_FAILURE(ExpectUsbSerialDescriptor(dci(), "010203040506"));
+
+  auto svc_dir = dut().ConnectToDriverSvcDir();
+  zx::result<std::optional<fuchsia_boot_metadata::MacAddressMetadata>> mac_result =
+      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::MacAddressMetadata>(svc_dir,
+                                                                                   "function-000");
+  ASSERT_OK(mac_result);
+  ASSERT_TRUE(mac_result.value().has_value());
+  ASSERT_TRUE(mac_result.value()->mac_address().has_value());
+  EXPECT_EQ(mac_result.value()->mac_address()->octets(), kMac);
+
+  zx::result<std::optional<fuchsia_boot_metadata::SerialNumberMetadata>> serial_result =
+      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::SerialNumberMetadata>(
+          svc_dir, "function-000");
+  ASSERT_OK(serial_result);
+  EXPECT_FALSE(serial_result.value().has_value());
+}
+
+// Verifies that when both SerialNumberMetadata and MacAddressMetadata are present,
+// usb-peripheral prefers SerialNumberMetadata for the USB serial descriptor and forwards both
+// metadata types to child functions.
+TEST_F(UnmanagedUsbPeripheralTest, ForwardsBothSerialNumberAndMacAddressMetadata) {
+  constexpr std::array<uint8_t, 6> kMac = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  dut().RunInEnvironmentTypeContext(
+      [&](UsbPeripheralTestEnvironment& env) { env.SetMacAddress(kMac); });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(config));
+  WaitForChildNode("function-000");
+
+  ASSERT_NO_FATAL_FAILURE(ExpectUsbSerialDescriptor(dci(), kSerialNumber));
+
+  auto svc_dir = dut().ConnectToDriverSvcDir();
+  zx::result<std::optional<fuchsia_boot_metadata::SerialNumberMetadata>> serial_result =
+      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::SerialNumberMetadata>(
+          svc_dir, "function-000");
+  ASSERT_OK(serial_result);
+  ASSERT_TRUE(serial_result.value().has_value());
+  ASSERT_TRUE(serial_result.value()->serial_number().has_value());
+  EXPECT_EQ(serial_result.value()->serial_number().value(), kSerialNumber);
+
+  zx::result<std::optional<fuchsia_boot_metadata::MacAddressMetadata>> mac_result =
+      fdf_metadata::GetMetadataIfExists<fuchsia_boot_metadata::MacAddressMetadata>(svc_dir,
+                                                                                   "function-000");
+  ASSERT_OK(mac_result);
+  ASSERT_TRUE(mac_result.value().has_value());
+  ASSERT_TRUE(mac_result.value()->mac_address().has_value());
+  EXPECT_EQ(mac_result.value()->mac_address()->octets(), kMac);
+}
+
+// Verifies that when neither SerialNumberMetadata nor MacAddressMetadata is available,
+// usb-peripheral falls back to the default serial number string descriptor.
+TEST_F(UnmanagedUsbPeripheralTest, DefaultSerialNumberFallbackWhenNoBootMetadata) {
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.ClearSerialNumber(); });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithConfig(usb_peripheral_config::Config{}));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectUsbSerialDescriptor(dci(), "0123456789ABCDEF"));
+}
+
+class FakeBlockingNodeController
+    : public fidl::WireServer<fuchsia_driver_framework::NodeController> {
+ public:
+  void Bind(async_dispatcher_t* dispatcher,
+            fidl::ServerEnd<fuchsia_driver_framework::NodeController> server_end,
+            fit::callback<void()> on_remove = nullptr) {
+    on_remove_ = std::move(on_remove);
+    binding_.emplace(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
+  void Close() { binding_.reset(); }
+  bool remove_called() const { return remove_called_; }
+
+  void Remove(RemoveCompleter::Sync& completer) override {
+    remove_called_ = true;
+    if (on_remove_) {
+      auto cb = std::move(on_remove_);
+      cb();
+    }
+  }
+  void RequestBind(RequestBindRequestView request, RequestBindCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+  void WaitForDriver(WaitForDriverCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_driver_framework::NodeController> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  bool remove_called_ = false;
+  fit::callback<void()> on_remove_;
+  std::optional<fidl::ServerBinding<fuchsia_driver_framework::NodeController>> binding_;
+};
+
+class FakeBlockingNode : public fidl::WireServer<fuchsia_driver_framework::Node> {
+ public:
+  explicit FakeBlockingNode(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+  fidl::ClientEnd<fuchsia_driver_framework::Node> CreateClient() {
+    auto [client, server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+    bindings_.AddBinding(dispatcher_, std::move(server), this, fidl::kIgnoreBindingClosure);
+    return std::move(client);
+  }
+
+  void set_hold_function_add_child(bool hold) { hold_function_add_child_ = hold; }
+  void set_fail_function_add_child(bool fail) { fail_function_add_child_ = fail; }
+  void set_auto_close_on_remove(bool auto_close) { auto_close_on_remove_ = auto_close; }
+  bool has_held_add_child() const { return held_add_child_.has_value(); }
+  FakeBlockingNodeController* function_controller() { return function_controller_.get(); }
+
+  void ReplyHeldAddChild(fit::result<fuchsia_driver_framework::NodeError> result) {
+    ASSERT_TRUE(held_add_child_.has_value());
+    auto completer = std::move(*held_add_child_);
+    held_add_child_.reset();
+    if (result.is_ok()) {
+      completer.ReplySuccess();
+    } else {
+      completer.ReplyError(result.error_value());
+    }
+  }
+
+  void AddChild(AddChildRequestView request, AddChildCompleter::Sync& completer) override {
+    std::string_view name = request->args.has_name() ? request->args.name().get() : "";
+    if (request->node.is_valid()) {
+      // Owned child ("usb-peripheral"): bind controller and node on the same dispatcher.
+      owned_controller_ = std::make_unique<FakeBlockingNodeController>();
+      owned_controller_->Bind(dispatcher_, std::move(request->controller));
+      bindings_.AddBinding(dispatcher_, std::move(request->node), this,
+                           fidl::kIgnoreBindingClosure);
+      completer.ReplySuccess();
+      return;
+    }
+
+    if (fail_function_add_child_) {
+      completer.ReplyError(fuchsia_driver_framework::NodeError::kInternal);
+      return;
+    }
+
+    function_controller_ = std::make_unique<FakeBlockingNodeController>();
+    FakeBlockingNodeController* ctrl = function_controller_.get();
+    fit::callback<void()> on_remove;
+    if (auto_close_on_remove_) {
+      on_remove = [ctrl]() { ctrl->Close(); };
+    }
+    function_controller_->Bind(dispatcher_, std::move(request->controller), std::move(on_remove));
+    if (hold_function_add_child_ && name == "function-000") {
+      held_add_child_.emplace(completer.ToAsync());
+      return;
+    }
+    completer.ReplySuccess();
+  }
+
+  void ProvideResource(ProvideResourceRequestView request,
+                       ProvideResourceCompleter::Sync& completer) override {
+    completer.ReplyError(fuchsia_driver_framework::NodeError::kInternal);
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_driver_framework::Node> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  async_dispatcher_t* dispatcher_;
+  bool hold_function_add_child_ = false;
+  bool fail_function_add_child_ = false;
+  bool auto_close_on_remove_ = false;
+  fidl::ServerBindingGroup<fuchsia_driver_framework::Node> bindings_;
+  std::unique_ptr<FakeBlockingNodeController> owned_controller_;
+  std::unique_ptr<FakeBlockingNodeController> function_controller_;
+  std::optional<AddChildCompleter::Async> held_add_child_;
+};
+
+template <typename FidlType>
+class SameThreadMetadataServer : public fidl::WireServer<fuchsia_driver_metadata::Metadata> {
+ public:
+  explicit SameThreadMetadataServer(const FidlType& metadata) {
+    fit::result persisted = fidl::Persist(metadata);
+    ZX_ASSERT_MSG(persisted.is_ok(), "Failed to persist metadata");
+    persisted_metadata_ = std::move(persisted.value());
+  }
+
+  explicit SameThreadMetadataServer(zx_status_t error) : error_(error) {}
+
+  void Bind(async_dispatcher_t* dispatcher,
+            fidl::ServerEnd<fuchsia_driver_metadata::Metadata> server_end) {
+    bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
+  void GetPersistedMetadata(GetPersistedMetadataCompleter::Sync& completer) override {
+    if (error_ != ZX_OK) {
+      completer.ReplyError(error_);
+      return;
+    }
+    completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(persisted_metadata_));
+  }
+
+ private:
+  zx_status_t error_ = ZX_OK;
+  std::vector<uint8_t> persisted_metadata_;
+  fidl::ServerBindingGroup<fuchsia_driver_metadata::Metadata> bindings_;
+};
+
+class SameThreadPeersEnvironment : public fdf_testing::Environment {
+ public:
+  void Init(async_dispatcher_t* peer_dispatcher, FakeDevice* dci,
+            SameThreadMetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>* serial_srv,
+            SameThreadMetadataServer<fuchsia_boot_metadata::MacAddressMetadata>* mac_srv) {
+    peer_dispatcher_ = peer_dispatcher;
+    dci_ = dci;
+    serial_srv_ = serial_srv;
+    mac_srv_ = mac_srv;
+  }
+
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    auto add_metadata = [&](const char* service_name, auto* server) -> zx::result<> {
+      if (server == nullptr) {
+        return zx::ok();
+      }
+      fuchsia_driver_metadata::Service::InstanceHandler handler(
+          {.metadata = [dispatcher = peer_dispatcher_,
+                        server](fidl::ServerEnd<fuchsia_driver_metadata::Metadata> server_end) {
+            async::PostTask(dispatcher,
+                            [dispatcher, server, server_end = std::move(server_end)]() mutable {
+                              server->Bind(dispatcher, std::move(server_end));
+                            });
+          }});
+      return to_driver_vfs.component().AddService(std::move(handler), service_name);
+    };
+    if (zx::result res = add_metadata(
+            fuchsia_boot_metadata::SerialNumberMetadata::kSerializableName, serial_srv_);
+        res.is_error()) {
+      return res.take_error();
+    }
+    if (zx::result res =
+            add_metadata(fuchsia_boot_metadata::MacAddressMetadata::kSerializableName, mac_srv_);
+        res.is_error()) {
+      return res.take_error();
+    }
+    fdci::UsbDciService::InstanceHandler dci_handler(
+        {.device = [dispatcher = peer_dispatcher_,
+                    dci = dci_](fidl::ServerEnd<fdci::UsbDci> server_end) {
+          async::PostTask(dispatcher,
+                          [dispatcher, dci, server_end = std::move(server_end)]() mutable {
+                            dci->Bind(dispatcher, std::move(server_end));
+                          });
+        }});
+    return to_driver_vfs.AddService<fdci::UsbDciService>(std::move(dci_handler));
+  }
+
+ private:
+  async_dispatcher_t* peer_dispatcher_ = nullptr;
+  FakeDevice* dci_ = nullptr;
+  SameThreadMetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>* serial_srv_ = nullptr;
+  SameThreadMetadataServer<fuchsia_boot_metadata::MacAddressMetadata>* mac_srv_ = nullptr;
+};
+
+// Hosts UsbPeripheral and all of its FIDL peers (Node, SerialNumberMetadata, MacAddressMetadata,
+// and FakeDevice UsbDci) on the same single foreground dispatcher thread. Only the incoming VFS
+// runs on a background dispatcher for DriverBase2's fdio bootstrap; any synchronous FIDL call from
+// UsbPeripheral during Start, metadata fetch, AddChild, ClearFunctions, SetConfiguration, or Stop
+// would deadlock the foreground thread.
+TEST(UsbPeripheralSameThreadNoSyncCallsTest, LifecycleRunsWithoutBlocking) {
+  fdf_testing::DriverRuntime runtime;
+  auto* fg_dispatcher = runtime.GetForegroundDispatcher()->async_dispatcher();
+
+  FakeDevice dci;
+  SameThreadMetadataServer<fuchsia_boot_metadata::SerialNumberMetadata> serial_srv(
+      fuchsia_boot_metadata::SerialNumberMetadata{{.serial_number = "Same-thread serial"}});
+  SameThreadMetadataServer<fuchsia_boot_metadata::MacAddressMetadata> mac_srv(
+      fuchsia_boot_metadata::MacAddressMetadata{
+          {.mac_address =
+               fuchsia_net::MacAddress{{.octets = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60}}}}});
+  FakeBlockingNode fake_node(fg_dispatcher);
+  fake_node.set_auto_close_on_remove(true);
+
+  auto env_dispatcher = runtime.StartBackgroundDispatcher();
+  std::optional<async_patterns::TestDispatcherBound<
+      fdf_testing::internal::EnvWrapper<SameThreadPeersEnvironment>>>
+      env_wrapper(std::in_place, env_dispatcher->async_dispatcher(), std::in_place);
+  env_wrapper->SyncCall(
+      [&](auto* env) { env->user_env().Init(fg_dispatcher, &dci, &serial_srv, &mac_srv); });
+
+  auto start_args =
+      env_wrapper->SyncCall(&fdf_testing::internal::EnvWrapper<SameThreadPeersEnvironment>::Init);
+  auto outgoing_client = env_wrapper->SyncCall(
+      &fdf_testing::internal::EnvWrapper<SameThreadPeersEnvironment>::TakeOutgoingClient);
+  start_args.node(fake_node.CreateClient());
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  start_args.config().emplace(config.ToVmo());
+
+  std::optional<fdf_testing::internal::DriverUnderTest<UsbPeripheral>> dut(std::in_place);
+  ASSERT_OK(runtime.RunToCompletion(dut->Start(std::move(start_args))));
+  EXPECT_EQ((**dut)->SnapshotState(), UsbPeripheral::DeviceState::kWaitForFunctionBind);
+
+  auto [svc_client, svc_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  ASSERT_OK(fdio_open3_at(
+      outgoing_client.handle()->get(), "/svc",
+      uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
+      svc_server.TakeChannel().release()));
+  zx::result client_end = component::ConnectAtMember<fperipheral::Service::Device>(svc_client);
+  ASSERT_OK(client_end);
+  fidl::WireClient<fperipheral::Device> client(std::move(client_end.value()), fg_dispatcher);
+
+  bool cleared = false;
+  client->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        cleared = true;
+      });
+  runtime.RunUntil([&] { return cleared; }, zx::duration::infinite());
+  EXPECT_EQ((**dut)->SnapshotState(), UsbPeripheral::DeviceState::kNoConfiguration);
+
+  fidl::Arena arena;
+  fperipheral::wire::DeviceDescriptor device_desc =
+      PeripheralReadyTestBase<false>::CreateTestDeviceDescriptor();
+  auto configs = PeripheralReadyTestBase<false>::CreateTestFunctionDescriptors(arena);
+
+  bool configured = false;
+  client->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+        }
+        configured = true;
+      });
+  runtime.RunUntil([&] { return configured; }, zx::duration::infinite());
+  EXPECT_EQ((**dut)->SnapshotState(), UsbPeripheral::DeviceState::kWaitForFunctionBind);
+
+  client = {};
+  ASSERT_OK(runtime.RunToCompletion(dut->PrepareStop()));
+  dut.reset();
+  env_wrapper.reset();
+  runtime.RunUntilIdle();
+}
+
+// Verifies that when ClearFunctions() arrives while async AddFunctionDevices() is in flight on the
+// same foreground dispatcher:
+// 1. Overlapping SetConfiguration() is rejected with ZX_ERR_ALREADY_BOUND.
+// 2. ClearFunctions() is deferred until the in-flight AddChild completes.
+// 3. Once AddChild completes, SetConfiguration() finishes with ZX_ERR_CANCELED, the created child
+//    node receives Remove(), and ClearFunctions() completes after the child unbinds.
+TEST_F(UsbPeripheralLiveDestroyTest, ClearFunctionsDeferredDuringInFlightAsyncAddChild) {
+  auto* fg_dispatcher = runtime_.GetForegroundDispatcher()->async_dispatcher();
+  FakeBlockingNode fake_node(fg_dispatcher);
+
+  auto start_args = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::Init);
+  outgoing_client_ = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::TakeOutgoingClient);
+  start_args.node(fake_node.CreateClient());
+  start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+
+  dut_.emplace();
+  ASSERT_OK(runtime_.RunToCompletion(dut_->Start(std::move(start_args))));
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kNoConfiguration);
+
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireClient<fperipheral::Device> periph(std::move(periph_ep.value()), fg_dispatcher);
+
+  fake_node.set_hold_function_add_child(true);
+
+  fidl::Arena arena;
+  fperipheral::wire::DeviceDescriptor device_desc =
+      PeripheralReadyTestBase<false>::CreateTestDeviceDescriptor();
+  auto configs = PeripheralReadyTestBase<false>::CreateTestFunctionDescriptors(arena);
+
+  bool first_set_done = false;
+  zx_status_t first_set_status = ZX_OK;
+  periph->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          first_set_status = res->is_ok() ? ZX_OK : res->error_value();
+        }
+        first_set_done = true;
+      });
+
+  runtime_.RunUntil([&] { return fake_node.has_held_add_child(); }, zx::duration::infinite());
+  EXPECT_FALSE(first_set_done);
+
+  // Overlapping SetConfiguration() must be rejected immediately.
+  bool dup_set_done = false;
+  zx_status_t dup_set_status = ZX_OK;
+  periph->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          dup_set_status = res->is_ok() ? ZX_OK : res->error_value();
+        }
+        dup_set_done = true;
+      });
+  runtime_.RunUntil([&] { return dup_set_done; }, zx::duration::infinite());
+  EXPECT_STATUS(dup_set_status, ZX_ERR_ALREADY_BOUND);
+
+  // ClearFunctions() must be deferred until the in-flight AddChild finishes.
+  bool clear_done = false;
+  periph->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        clear_done = true;
+      });
+  DrainForegroundDispatcher();
+  EXPECT_FALSE(clear_done);
+  EXPECT_FALSE(first_set_done);
+  ASSERT_NE(fake_node.function_controller(), nullptr);
+  EXPECT_FALSE(fake_node.function_controller()->remove_called());
+
+  // Complete the held AddChild. SetConfiguration should cancel and ClearFunctions should issue
+  // Remove() on the newly added child node.
+  fake_node.ReplyHeldAddChild(fit::ok());
+  runtime_.RunUntil(
+      [&] { return first_set_done && fake_node.function_controller()->remove_called(); },
+      zx::duration::infinite());
+  EXPECT_STATUS(first_set_status, ZX_ERR_CANCELED);
+  EXPECT_FALSE(clear_done);
+
+  // Simulate DriverManager finishing node removal by closing the NodeController server channel.
+  fake_node.function_controller()->Close();
+  runtime_.RunUntil([&] { return clear_done; }, zx::duration::infinite());
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kNoConfiguration);
+
+  periph = {};
+  dut_.reset();
+  DrainForegroundDispatcher();
+  DrainForegroundDispatcher();
+}
+
+// Verifies that destroying UsbPeripheral on a live foreground dispatcher while an async
+// SetConfiguration() / AddChild() call is still in flight cancels cleanly without asserting on an
+// uncompleted SetConfigurationCompleter::Async or hitting UAF when the held AddChild later replies.
+TEST_F(UsbPeripheralLiveDestroyTest, LiveDestroyDuringInFlightAsyncAddChild) {
+  auto* fg_dispatcher = runtime_.GetForegroundDispatcher()->async_dispatcher();
+  FakeBlockingNode fake_node(fg_dispatcher);
+
+  auto start_args = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::Init);
+  outgoing_client_ = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::TakeOutgoingClient);
+  start_args.node(fake_node.CreateClient());
+  start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+
+  dut_.emplace();
+  ASSERT_OK(runtime_.RunToCompletion(dut_->Start(std::move(start_args))));
+
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireClient<fperipheral::Device> periph(std::move(periph_ep.value()), fg_dispatcher);
+
+  fake_node.set_hold_function_add_child(true);
+
+  fidl::Arena arena;
+  fperipheral::wire::DeviceDescriptor device_desc =
+      PeripheralReadyTestBase<false>::CreateTestDeviceDescriptor();
+  auto configs = PeripheralReadyTestBase<false>::CreateTestFunctionDescriptors(arena);
+
+  bool set_done = false;
+  periph->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_FALSE(res.ok());
+        set_done = true;
+      });
+  runtime_.RunUntil([&] { return fake_node.has_held_add_child(); }, zx::duration::infinite());
+
+  // Destroy UsbPeripheral while both SetConfiguration and child_node_->AddChild are in flight.
+  dut_.reset();
+  fake_node.ReplyHeldAddChild(fit::ok());
+  runtime_.RunUntil([&] { return set_done; }, zx::duration::infinite());
+  periph = {};
+  DrainForegroundDispatcher();
+  DrainForegroundDispatcher();
+}
+
+// Verifies that when Stop() arrives while async AddFunctionDevices() is in flight:
+// 1. Stop() is deferred until the in-flight AddChild completes.
+// 2. Once AddChild completes, SetConfiguration() finishes with ZX_ERR_CANCELED, UsbPeripheral
+//    transitions to kStoppingDriver and removes the child node, and PrepareStop() completes only
+//    after the child unbinds while keeping state_ at kStoppingDriver.
+TEST_F(UsbPeripheralLiveDestroyTest, StopDeferredDuringInFlightAsyncAddChild) {
+  auto* fg_dispatcher = runtime_.GetForegroundDispatcher()->async_dispatcher();
+  FakeBlockingNode fake_node(fg_dispatcher);
+
+  auto start_args = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::Init);
+  outgoing_client_ = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::TakeOutgoingClient);
+  start_args.node(fake_node.CreateClient());
+  start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+
+  dut_.emplace();
+  ASSERT_OK(runtime_.RunToCompletion(dut_->Start(std::move(start_args))));
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kNoConfiguration);
+
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireClient<fperipheral::Device> periph(std::move(periph_ep.value()), fg_dispatcher);
+
+  fake_node.set_hold_function_add_child(true);
+
+  fidl::Arena arena;
+  fperipheral::wire::DeviceDescriptor device_desc =
+      PeripheralReadyTestBase<false>::CreateTestDeviceDescriptor();
+  auto configs = PeripheralReadyTestBase<false>::CreateTestFunctionDescriptors(arena);
+
+  bool set_done = false;
+  zx_status_t set_status = ZX_OK;
+  periph->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          set_status = res->is_ok() ? ZX_OK : res->error_value();
+        }
+        set_done = true;
+      });
+  runtime_.RunUntil([&] { return fake_node.has_held_add_child(); }, zx::duration::infinite());
+
+  auto stop_task = dut_->PrepareStop();
+  DrainForegroundDispatcher();
+  EXPECT_FALSE(set_done);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kWaitForFunctionBind);
+  ASSERT_NE(fake_node.function_controller(), nullptr);
+  EXPECT_FALSE(fake_node.function_controller()->remove_called());
+
+  fake_node.ReplyHeldAddChild(fit::ok());
+  runtime_.RunUntil([&] { return set_done && fake_node.function_controller()->remove_called(); },
+                    zx::duration::infinite());
+  EXPECT_STATUS(set_status, ZX_ERR_CANCELED);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kStoppingDriver);
+
+  fake_node.function_controller()->Close();
+  ASSERT_OK(runtime_.RunToCompletion(std::move(stop_task)));
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kStoppingDriver);
+  EXPECT_EQ((**dut_)->functions_count_for_testing(), 0u);
+
+  periph = {};
+  dut_.reset();
+  DrainForegroundDispatcher();
+  DrainForegroundDispatcher();
+}
+
+// Verifies that when all async AddChild calls fail during SetDefaultConfig(), UsbPeripheral rolls
+// back stale function/configuration entries to kNoConfiguration so a subsequent SetConfiguration()
+// succeeds.
+TEST_F(UsbPeripheralLiveDestroyTest, SetDefaultConfigRollsBackWhenAllAddChildFail) {
+  auto* fg_dispatcher = runtime_.GetForegroundDispatcher()->async_dispatcher();
+  FakeBlockingNode fake_node(fg_dispatcher);
+  fake_node.set_fail_function_add_child(true);
+
+  auto start_args = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::Init);
+  outgoing_client_ = env_wrapper_->SyncCall(
+      &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::TakeOutgoingClient);
+  start_args.node(fake_node.CreateClient());
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  start_args.config().emplace(config.ToVmo());
+
+  dut_.emplace();
+  ASSERT_OK(runtime_.RunToCompletion(dut_->Start(std::move(start_args))));
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kNoConfiguration);
+  EXPECT_EQ((**dut_)->active_functions_count(), 0u);
+  EXPECT_EQ((**dut_)->functions_count_for_testing(), 0u);
+  EXPECT_FALSE((**dut_)->HasActiveFunctionsForTesting());
+
+  fake_node.set_fail_function_add_child(false);
+  fake_node.set_auto_close_on_remove(true);
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireClient<fperipheral::Device> periph(std::move(periph_ep.value()), fg_dispatcher);
+
+  fidl::Arena arena;
+  fperipheral::wire::DeviceDescriptor device_desc =
+      PeripheralReadyTestBase<false>::CreateTestDeviceDescriptor();
+  auto configs = PeripheralReadyTestBase<false>::CreateTestFunctionDescriptors(arena);
+
+  bool set_done = false;
+  periph->SetConfiguration(device_desc, configs)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fperipheral::Device::SetConfiguration>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        if (res.ok()) {
+          EXPECT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+        }
+        set_done = true;
+      });
+  runtime_.RunUntil([&] { return set_done; }, zx::duration::infinite());
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kWaitForFunctionBind);
+
+  periph = {};
+  ASSERT_OK(runtime_.RunToCompletion(dut_->PrepareStop()));
+  dut_.reset();
+  DrainForegroundDispatcher();
+  DrainForegroundDispatcher();
+}
+
+// Verifies that a MacAddressMetadata error fails Start() when SerialNumberMetadata is absent, but
+// is treated as optional and ignored when SerialNumberMetadata is present.
+TEST(UsbPeripheralSameThreadNoSyncCallsTest, MacMetadataErrorBehaviorWithAndWithoutSerialMetadata) {
+  auto run_start = [](bool provide_serial) -> zx::result<> {
+    fdf_testing::DriverRuntime runtime;
+    auto* fg_dispatcher = runtime.GetForegroundDispatcher()->async_dispatcher();
+
+    FakeDevice dci;
+    SameThreadMetadataServer<fuchsia_boot_metadata::SerialNumberMetadata> serial_srv(
+        fuchsia_boot_metadata::SerialNumberMetadata{{.serial_number = "Valid serial"}});
+    SameThreadMetadataServer<fuchsia_boot_metadata::MacAddressMetadata> mac_srv(ZX_ERR_IO);
+    FakeBlockingNode fake_node(fg_dispatcher);
+
+    auto env_dispatcher = runtime.StartBackgroundDispatcher();
+    std::optional<async_patterns::TestDispatcherBound<
+        fdf_testing::internal::EnvWrapper<SameThreadPeersEnvironment>>>
+        env_wrapper(std::in_place, env_dispatcher->async_dispatcher(), std::in_place);
+    env_wrapper->SyncCall([&](auto* env) {
+      env->user_env().Init(fg_dispatcher, &dci, provide_serial ? &serial_srv : nullptr, &mac_srv);
+    });
+
+    auto start_args =
+        env_wrapper->SyncCall(&fdf_testing::internal::EnvWrapper<SameThreadPeersEnvironment>::Init);
+    start_args.node(fake_node.CreateClient());
+    start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+
+    std::optional<fdf_testing::internal::DriverUnderTest<UsbPeripheral>> dut(std::in_place);
+    zx::result<> start_res = runtime.RunToCompletion(dut->Start(std::move(start_args)));
+    if (start_res.is_ok()) {
+      EXPECT_OK(runtime.RunToCompletion(dut->PrepareStop()));
+    }
+    dut.reset();
+    env_wrapper.reset();
+    runtime.RunUntilIdle();
+    return start_res;
+  };
+
+  EXPECT_STATUS(run_start(/*provide_serial=*/false).status_value(), ZX_ERR_IO);
+  EXPECT_OK(run_start(/*provide_serial=*/true));
 }
 
 }  // namespace

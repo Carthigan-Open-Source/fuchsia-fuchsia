@@ -5,6 +5,9 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_PERIPHERAL_USB_PERIPHERAL_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_PERIPHERAL_USB_PERIPHERAL_H_
 
+#include <fidl/fuchsia.boot.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.driver.metadata/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.dci/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.function/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/wire.h>
@@ -339,6 +342,7 @@ class UsbPeripheral : public fdf::DriverBase2,
                      fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
   void InitializeDciAsync(usb_peripheral_config::Config config);
   void CompleteInit(usb_peripheral_config::Config config);
+  void FinishInit(const usb_peripheral_config::Config& config);
   void CompleteStart(zx::result<> status);
   void CompleteStop(zx::result<> status);
   void ClearEndpointStalls(std::vector<uint8_t> eps_to_clear,
@@ -371,7 +375,11 @@ class UsbPeripheral : public fdf::DriverBase2,
   // Completes controller stop and child node removal after function teardown.
   void CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunction>> to_teardown);
 
-  zx::result<std::string> GetSerialNumber();
+  template <typename FidlType>
+  void FetchMetadataIfExistsAsync(fidl::WireClient<fuchsia_driver_metadata::Metadata>& client,
+                                  fit::callback<void(zx::result<std::optional<FidlType>>)> cb);
+  void FetchBootMetadataAsync(fit::callback<void(zx::result<>)> callback);
+  zx::result<std::string> ResolveSerialNumber() const;
   void UsbDciEndpointClearStallInternal(uint8_t ep_address, bool record_inspect_event,
                                         fit::callback<void(zx_status_t)> callback);
   void ClearStalledEp(uint8_t ep_address) {
@@ -422,7 +430,8 @@ class UsbPeripheral : public fdf::DriverBase2,
     }
   }
 
-  zx_status_t AddFunctionDevices();
+  void AddFunctionDevices(fit::callback<void(zx_status_t)> on_complete);
+  void FinishAddFunctionDevices();
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
                             size_t length, size_t* out_actual);
   zx_status_t ValidateDualSpeedSupport(std::string_view descriptor_name) const;
@@ -440,7 +449,8 @@ class UsbPeripheral : public fdf::DriverBase2,
   // `dispatcher()`, or synchronously if rejected/canceled) with ZX_OK, ZX_ERR_CANCELED if
   // superseded or interrupted by disconnect/teardown, or the first function error encountered.
   void SetConfiguration(uint8_t configuration, fit::callback<void(zx_status_t)> completer);
-  zx_status_t SetDefaultConfig(std::vector<FunctionDescriptor>& functions);
+  void SetDefaultConfig(const std::vector<FunctionDescriptor>& functions,
+                        fit::callback<void(zx_status_t)> on_complete);
 
   zx_status_t AllocInterface(size_t function_index, uint8_t* out_intf_num);
   struct AllocContext {
@@ -562,7 +572,8 @@ class UsbPeripheral : public fdf::DriverBase2,
   // requests from the host.
   bool IsStoppingOrClearing() const {
     return state_ == DeviceState::kUnregisteringFunction ||
-           state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver;
+           state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver ||
+           pending_clear_after_add_.has_value();
   }
 
   // Registers `on_complete` with the active or newly-started unconfigure batch.
@@ -616,8 +627,10 @@ class UsbPeripheral : public fdf::DriverBase2,
   UsbDciInterfaceServer intf_srv_{this};
 
   fidl::ServerBindingGroup<fuchsia_hardware_usb_peripheral::Device> bindings_;
-  fdf::OwnedChildNode child_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> child_controller_;
   std::shared_ptr<fdf::Namespace> incoming_;
+  std::optional<fuchsia_boot_metadata::SerialNumberMetadata> serial_number_metadata_;
+  std::optional<fuchsia_boot_metadata::MacAddressMetadata> mac_address_metadata_;
 
   uint64_t unconfigure_all_count_ = 0;
   uint64_t unconfigure_all_error_count_ = 0;
@@ -649,6 +662,15 @@ class UsbPeripheral : public fdf::DriverBase2,
   };
   std::optional<PendingSetConfiguration> pending_set_configuration_;
   bool clear_in_progress_ = false;
+  bool adding_functions_ = false;
+  bool check_functions_cleared_after_add_ = false;
+  size_t pending_add_children_ = 0;
+  fit::callback<void(zx_status_t)> pending_add_functions_completer_;
+  struct PendingClearFunctions {
+    std::vector<fit::callback<void()>> callbacks;
+    bool stopping_driver = false;
+  };
+  std::optional<PendingClearFunctions> pending_clear_after_add_;
 
   // Declare Inspect members after all driver state fields so lazy callbacks unregister during
   // destruction before any state member is destroyed.
@@ -671,10 +693,14 @@ class UsbPeripheral : public fdf::DriverBase2,
   // capture owning `std::shared_ptr<UsbFunction>` handles.
   std::vector<std::shared_ptr<UsbFunction>> functions_;
 
-  // Must be declared last so that `scope_`, `executor_`, and `dci_` are destroyed first,
-  // synchronously destroying in-flight `fpromise` continuations and passivating async `dci_`
+  // Must be declared last so that `scope_`, `executor_`, and async FIDL clients are destroyed
+  // first, synchronously destroying in-flight `fpromise` continuations and passivating async
   // `.Then()` callbacks before `functions_`, Inspect, or any driver state is destroyed.
   fidl::WireClient<fuchsia_hardware_usb_dci::UsbDci> dci_;
+  fidl::Client<fuchsia_driver_framework::Node> parent_node_;
+  fidl::Client<fuchsia_driver_framework::Node> child_node_;
+  fidl::WireClient<fuchsia_driver_metadata::Metadata> serial_metadata_client_;
+  fidl::WireClient<fuchsia_driver_metadata::Metadata> mac_metadata_client_;
   std::unique_ptr<async::Executor> executor_;
   fpromise::scope scope_;
 };
