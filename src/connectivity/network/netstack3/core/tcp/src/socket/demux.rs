@@ -395,7 +395,16 @@ fn handle_incoming_packet<WireI, BC, CC, H>(
                         break FoundSocket::Yes(Some(demux_conn_id));
                     }
                     ConnectionIncomingSegmentDisposition::ReuseCandidateForListener => {
+                        let (ip, port) = conn_addr.ip.local;
                         tw_reuse = Some((demux_conn_id, conn_addr));
+                        // Advance directly to listener lookups so a concurrent
+                        // connection insertion on the same 4-tuple cannot yield
+                        // a second Connection result.
+                        addrs_to_search =
+                            AddrVecIter::<WireI, CC::WeakDeviceId, TcpPortSpec>::with_device(
+                                IpAddrVec::new_listener(ip, port),
+                                incoming_device.downgrade(),
+                            );
                     }
                 }
             }

@@ -3130,7 +3130,7 @@ where
                                     core_ctx,
                                     bindings_ctx,
                                 ),
-                                Ok(NewlyClosed::Yes) => NewlyClosed::Yes,
+                                Ok(newly_closed @ NewlyClosed::Yes { .. }) => newly_closed,
                             };
                             // The connection transitions to closed because of
                             // this call, we need to unregister it from the
@@ -3283,7 +3283,7 @@ where
                             ) {
                                 Ok(newly_closed) => {
                                     let newly_closed = match newly_closed {
-                                        NewlyClosed::Yes => NewlyClosed::Yes,
+                                        newly_closed @ NewlyClosed::Yes { .. } => newly_closed,
                                         NewlyClosed::No => do_send_inner(
                                             id,
                                             socket_options,
@@ -3855,7 +3855,6 @@ where
                         + TcpDemuxContext<WireI, CC::WeakDeviceId, BC>
                         + TcpSocketContext<SockI, CC::WeakDeviceId, BC>,
                 {
-                    let time_wait = matches!(conn.state, State::TimeWait(_));
                     let newly_closed = do_send_inner(
                         id,
                         socket_options,
@@ -3866,31 +3865,18 @@ where
                         core_ctx,
                         bindings_ctx,
                     );
-                    match (newly_closed, time_wait) {
+                    match newly_closed {
                         // Moved to closed state, remove from demux and cancel
                         // timers.
-                        (NewlyClosed::Yes, time_wait) => {
-                            let result = core_ctx.with_demux_mut(|DemuxState { socketmap }| {
-                                socketmap.conns_mut().remove(demux_id, addr)
-                            });
-                            // Carve out an exception for time wait demux
-                            // removal, since it could've been removed from the
-                            // demux already as part of reuse.
-                            //
-                            // We can log rather silently because the demux will
-                            // not allow us to remove the wrong connection, the
-                            // panic is here to catch paths that are doing
-                            // cleanup in the wrong way.
-                            result.unwrap_or_else(|e| {
-                                if time_wait {
-                                    debug!(
-                                        "raced with timewait removal for {id:?} {addr:?}: {e:?}"
-                                    );
-                                } else {
-                                    panic!("failed to remove from socketmap: {e:?}");
-                                }
-                            });
-                            let _: Option<_> = bindings_ctx.cancel_timer(timer);
+                        NewlyClosed::Yes { .. } => {
+                            handle_newly_closed(
+                                core_ctx,
+                                bindings_ctx,
+                                newly_closed,
+                                demux_id,
+                                addr,
+                                timer,
+                            );
 
                             let Closed { reason } = assert_matches!(
                                 &conn.state, State::Closed(c) => c
@@ -3913,7 +3899,7 @@ where
                                 conn.defunct = true;
                             }
                         }
-                        (NewlyClosed::No, _) => {}
+                        NewlyClosed::No => {}
                     }
                     conn.defunct && matches!(conn.state, State::Closed(_))
                 }
@@ -5038,12 +5024,25 @@ fn handle_newly_closed<I, D, CC, BC>(
     CC: TcpDemuxContext<I, D, BC>,
     BC: TcpBindingsContext<D::Strong>,
 {
-    if newly_closed == NewlyClosed::Yes {
-        core_ctx.with_demux_mut(|DemuxState { socketmap }| {
-            socketmap.conns_mut().remove(demux_id, addr).expect("failed to remove from demux");
-            let _: Option<_> = bindings_ctx.cancel_timer(timer);
-        });
-    }
+    let NewlyClosed::Yes { from_time_wait } = newly_closed else {
+        return;
+    };
+    let result = core_ctx
+        .with_demux_mut(|DemuxState { socketmap }| socketmap.conns_mut().remove(demux_id, addr));
+    // Carve out an exception for time wait demux removal, since it
+    // could've been removed from the demux already as part of reuse.
+    //
+    // We can log rather silently because the demux will not allow us to
+    // remove the wrong connection, the panic is here to catch paths
+    // that are doing cleanup in the wrong way.
+    result.unwrap_or_else(|e| {
+        if from_time_wait {
+            debug!("raced with timewait removal for {demux_id:?} {addr:?}: {e:?}");
+        } else {
+            panic!("failed to remove from demux: {e:?}");
+        }
+    });
+    let _: Option<_> = bindings_ctx.cancel_timer(timer);
 }
 
 fn do_send_inner<SockI, WireI, CC, BC>(
@@ -6014,7 +6013,7 @@ mod tests {
         FakeAtomicInstant, FakeCoreCtx, FakeCryptoRng, FakeDeviceId, FakeInstant, FakeNetwork,
         FakeNetworkLinks, FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId,
         FakeTxMetadata, FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData,
-        StepResult, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
+        StepResult, TestAddrs, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
         run_with_many_seeds, set_logger_for_test,
     };
     use netstack3_base::{
@@ -6022,7 +6021,7 @@ mod tests {
         Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
         MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
         ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
-        UninstantiableWrapper, WindowSize,
+        UninstantiableWrapper, UnscaledWindowSize, WindowSize,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{
@@ -9839,6 +9838,146 @@ mod tests {
                 Ok(())
             );
         });
+    }
+
+    enum TimeWaitCloseTrigger {
+        Reset,
+        Expired,
+    }
+
+    // Regression test for https://fxbug.dev/587976539: processing an incoming
+    // segment that transitions a defunct TIME-WAIT connection to CLOSED must
+    // not panic if the connection was concurrently removed from the demux
+    // socketmap by TIME-WAIT reuse.
+    #[ip_test(I)]
+    #[test_case(TimeWaitCloseTrigger::Reset; "reset")]
+    #[test_case(TimeWaitCloseTrigger::Expired; "expired")]
+    fn time_wait_reuse_race_incoming_segment<I: TcpTestIpExt>(trigger: TimeWaitCloseTrigger)
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        const CLIENT_PORT: NonZeroU16 = NonZeroU16::new(2).unwrap();
+        const SERVER_PORT: NonZeroU16 = NonZeroU16::new(1).unwrap();
+        let (mut net, local, _local_snd_end, remote) = bind_listen_connect_accept_inner::<I>(
+            I::UNSPECIFIED_ADDRESS,
+            BindConfig {
+                client_port: Some(CLIENT_PORT),
+                server_port: SERVER_PORT,
+                client_reuse_addr: true,
+                send_test_data: false,
+            },
+            0,
+            0.0,
+        );
+
+        let weak_local = local.downgrade();
+        net.with_context(LOCAL, |ctx| {
+            ctx.tcp_api().close(local);
+        });
+        assert!(!net.step().is_idle());
+        assert!(!net.step().is_idle());
+        net.with_context(REMOTE, |ctx| {
+            ctx.tcp_api().close(remote);
+        });
+        assert!(!net.step().is_idle());
+        assert!(!net.step().is_idle());
+
+        let (tw_last_ack, tw_expiry, tw_addr) = assert_matches!(
+            &weak_local.upgrade().unwrap().get().deref().socket_state,
+            TcpSocketStateInner::Connected { conn, .. } => {
+                let (conn, addr) =
+                    assert_this_stack_conn::<I, _, TcpCoreCtx<_, _>>(conn, &I::converter());
+                assert_matches!(
+                    conn,
+                    Connection {
+                        state: State::TimeWait(TimeWait {
+                            last_seq: _,
+                            closed_rcv,
+                            expiry,
+                            snd_info: _,
+                        }),
+                        ..
+                    } => (closed_rcv.ack, *expiry, addr.clone())
+                )
+            }
+        );
+
+        net.with_context(LOCAL, |ctx| {
+            let TcpCtx { core_ctx, bindings_ctx } = ctx;
+            let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+                I::TEST_ADDRS;
+            let segment: Segment<&[u8]> = match trigger {
+                TimeWaitCloseTrigger::Reset => {
+                    Segment::rst_ack(tw_last_ack, tw_last_ack, Default::default()).into_empty()
+                }
+                TimeWaitCloseTrigger::Expired => {
+                    let now = bindings_ctx.now();
+                    bindings_ctx.timers.instant.sleep(tw_expiry.saturating_duration_since(now));
+                    Segment::ack(
+                        tw_last_ack,
+                        tw_last_ack,
+                        UnscaledWindowSize::from(u16::MAX),
+                        Default::default(),
+                    )
+                    .into_empty()
+                }
+            };
+            let (header, data) = segment.into_parts();
+            let buffer = tcp_serialize_segment::<I, _>(
+                &header,
+                data,
+                ConnIpAddr {
+                    local: (SocketIpAddr::try_from(remote_ip).unwrap(), SERVER_PORT),
+                    remote: (SocketIpAddr::try_from(local_ip).unwrap(), CLIENT_PORT),
+                },
+            )
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .unwrap_b();
+
+            // Obtain the early-demux socket handle before TIME-WAIT reuse
+            // removes the entry from the demux socketmap.
+            let early_demux_socket =
+                <TcpIpTransportContext as IpTransportContext<I, _, _>>::early_demux(
+                    core_ctx,
+                    &FakeDeviceId,
+                    *remote_ip,
+                    *local_ip,
+                    buffer.as_ref(),
+                );
+
+            // Simulate concurrent TIME-WAIT reuse removing the connection from
+            // the demux socketmap without transitioning its state out of
+            // TIME-WAIT.
+            TcpDemuxContext::<I, _, _>::with_demux_mut(core_ctx, |DemuxState { socketmap }| {
+                let tw_demux_id =
+                    early_demux_socket.as_ref().expect("TIME-WAIT socket should be in demux");
+                socketmap
+                    .conns_mut()
+                    .remove(tw_demux_id, &tw_addr)
+                    .expect("TIME-WAIT socket should be in demux");
+            });
+
+            <TcpIpTransportContext as IpTransportContext<I, _, _>>::receive_ip_packet(
+                core_ctx,
+                bindings_ctx,
+                &FakeDeviceId,
+                I::recv_src_addr(*remote_ip),
+                local_ip,
+                buffer,
+                &mut LocalDeliveryPacketInfo::default(),
+                early_demux_socket,
+            )
+            .expect("receive_ip_packet should succeed");
+        });
+
+        assert_eq!(weak_local.upgrade(), None);
     }
 
     #[ip_test(I)]

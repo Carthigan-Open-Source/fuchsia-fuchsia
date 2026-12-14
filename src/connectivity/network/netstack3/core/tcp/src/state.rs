@@ -2901,11 +2901,21 @@ impl<'a, T> TakeableRef<'a, T> {
     }
 }
 
+/// Indicates whether a state transition moved a connection into the `Closed`
+/// state.
 #[must_use = "must check to determine if the socket needs to be removed from the demux state"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewlyClosed {
+    /// The connection did not newly enter `Closed` (either it is not in
+    /// `Closed` or it was already `Closed`).
     No,
-    Yes,
+    /// The connection transitioned from a non-`Closed` state into `Closed`.
+    Yes {
+        /// True if the previous state was `TimeWait`. A `TimeWait` connection
+        /// may have already been removed from the demux map by concurrent
+        /// TIME-WAIT reuse.
+        from_time_wait: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -2925,16 +2935,18 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
     ) -> NewlyClosed {
         log::debug!("transition to state {} => {}", self, new_state);
         let newly_closed = if let State::Closed(Closed { reason }) = &new_state {
-            let (was_established, was_closed) = match self {
-                State::Closed(_) => (false, true),
-                State::Listen(_) | State::SynRcvd(_) | State::SynSent(_) => (false, false),
+            let (was_established, newly_closed) = match self {
+                State::Closed(_) => (false, NewlyClosed::No),
+                State::Listen(_) | State::SynRcvd(_) | State::SynSent(_) => {
+                    (false, NewlyClosed::Yes { from_time_wait: false })
+                }
                 State::Established(_)
                 | State::CloseWait(_)
                 | State::LastAck(_)
                 | State::FinWait1(_)
                 | State::FinWait2(_)
-                | State::Closing(_)
-                | State::TimeWait(_) => (true, false),
+                | State::Closing(_) => (true, NewlyClosed::Yes { from_time_wait: false }),
+                State::TimeWait(_) => (true, NewlyClosed::Yes { from_time_wait: true }),
             };
             if was_established {
                 counters.increment(|c| &c.established_closed);
@@ -2949,7 +2961,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     _ => {}
                 }
             }
-            (!was_closed).then_some(NewlyClosed::Yes).unwrap_or(NewlyClosed::No)
+            newly_closed
         } else {
             NewlyClosed::No
         };
@@ -3088,9 +3100,9 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         SynSentOnSegmentDisposition::EnterClosed(closed) => {
                             assert_eq!(
                                 self.transition_to_state(counters, State::Closed(closed)),
-                                NewlyClosed::Yes,
+                                NewlyClosed::Yes { from_time_wait: false },
                             );
-                            (None, NewlyClosed::Yes)
+                            (None, NewlyClosed::Yes { from_time_wait: false })
                         }
                         SynSentOnSegmentDisposition::Ignore => (None, NewlyClosed::No),
                     };
@@ -5310,7 +5322,7 @@ mod test {
         let mut state = State::new_syn_rcvd(clock.now());
         let segment = assert_matches!(
             state.abort(&counters.refs(), clock.now(), ConnectionError::ConnectionReset),
-            (Some(seg), NewlyClosed::Yes) => seg
+            (Some(seg), NewlyClosed::Yes { from_time_wait: false }) => seg
         );
         assert_eq!(segment.header().control, Some(Control::RST));
         assert_eq!(segment.header().seq, TEST_ISS + 1);
@@ -7578,7 +7590,7 @@ mod test {
                     Gso::Disabled,
                 )
                 .map(|tx| tx.segment),
-            Err(NewlyClosed::Yes),
+            Err(NewlyClosed::Yes { from_time_wait: false }),
         );
         assert_eq!(state, State::Closed(Closed { reason: Some(ConnectionError::TimedOut) }));
         CounterExpectations {
@@ -10157,7 +10169,21 @@ mod test {
             rcv_wnd_scale: WindowScale::default(),
             ts_opt: default_ts_opt_negotiation_state(),
         }),
-        State::Closed(Closed { reason: None }) => NewlyClosed::Yes; "non-closed to closed")]
+        State::Closed(Closed { reason: None }) => NewlyClosed::Yes { from_time_wait: false }; "non-closed to closed")]
+    #[test_case(
+        State::TimeWait(TimeWait {
+            last_seq: TEST_ISS + 2,
+            closed_rcv: RecvParams {
+                ack: TEST_IRS + 2,
+                wnd: WindowSize::DEFAULT,
+                wnd_scale: WindowScale::default(),
+                ts_opt: default_ts_opt_state(TEST_IRS + 1),
+                last_ack_recv: None,
+            },
+            expiry: new_time_wait_expiry(FakeInstant::default()),
+            snd_info: SendInfo::default(),
+        }),
+        State::Closed(Closed { reason: None }) => NewlyClosed::Yes { from_time_wait: true }; "time wait to closed")]
     #[test_case(
         State::SynSent(SynSent {
                 iss: TEST_ISS,
