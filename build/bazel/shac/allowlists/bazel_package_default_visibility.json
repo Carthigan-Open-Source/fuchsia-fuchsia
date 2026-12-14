@@ -37,10 +37,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/assembly/scripts/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/assembly/partitions_configurations/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -63,10 +59,6 @@
         {
             "bug": "https://fxbug.dev/570203009",
             "path_prefix": "build/bazel_sdk/tests/"
-        },
-        {
-            "path": "build/python/modules/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
         },
         {
             "path": "build/secondary/third_party/perfetto/protos/third_party/pprof/BUILD.bazel",
@@ -118,27 +110,7 @@
             "path": "products/zedboot/BUILD.bazel"
         },
         {
-            "bug": "https://fxbug.dev/570203009",
-            "path_prefix": "sdk/fidl/"
-        },
-        {
-            "path": "sdk/lib/driver/async-helpers/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "sdk/lib/driver/compat/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "sdk/lib/driver/devicetree/testing/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "sdk/lib/driver/testing/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/camera/drivers/bus/aml_mipicsi/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -166,15 +138,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/bluetooth/hci/transport/uart/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/bluetooth/hci/vendor/broadcom/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/bluetooth/lib/fidl/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -214,10 +178,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/bluetooth/sunstone/sapphire-peer-cache/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/bluetooth/sunstone/sapphire-rpc-macro/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -238,19 +198,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/log/c/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
             "path": "src/connectivity/wlan/drivers/lib-iwlwifi/wlan/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/lib/macaddr/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -294,15 +246,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/wlan/lib/common/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/developer/build_info/testing/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/developer/ffx/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -315,10 +259,6 @@
         },
         {
             "path": "src/developer/ffx/config/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/developer/ffx/config/domain/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -338,10 +278,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/developer/ffx/lib/buildid/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/developer/ffx/lib/buildid/cpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -351,10 +287,6 @@
         },
         {
             "path": "src/developer/ffx/lib/errors/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/developer/ffx/lib/fho/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -382,10 +314,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/developer/ffx/lib/sdk/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/developer/ffx/lib/timeout/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -406,10 +334,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/developer/ffx/lib/version/build/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/developer/ffx/lib/writer/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -418,39 +342,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/developer/ffx/tools/efi/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/developer/lib/writer/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/bind/fuchsia/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/drivers/ahci/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/drivers/ftl/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/drivers/sdhci/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/drivers/ufs/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/lib/sdio/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/block/lib/sdmmc/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -462,27 +354,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/board/drivers/nelson/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/board/drivers/sherlock/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/board/drivers/x86/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/clock/drivers/amlogic-clk/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/cpu/drivers/aml-cpu-legacy/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/cpu/drivers/aml-cpu/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -490,127 +362,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/gpio/testing/fake-gpio/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/i2c/drivers/intel-i2c/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/lib/amlogic/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/lib/broadcom/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/lib/broadcom/fuchsia.wlan.broadcom/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/lib/dma-buffer/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/lib/thermal/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/light-sensor/drivers/ams-light/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/misc/drivers/virtio-pmem/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/misc/drivers/virtio-socket/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/ml/drivers/aml-nna/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/nand/drivers/aml-rawnand/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/nand/drivers/nand/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/nand/drivers/nandpart/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/nand/drivers/skip-block/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/bin/odpm-util/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/bin/power-stats-util/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/bin/vreg-ctl/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/drivers/aml-meson-power/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/drivers/nelson-brownout-protection/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/power/drivers/ti-ina231/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/pwm/drivers/aml-pwm-init/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/pwm/drivers/aml-pwm/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/ram/drivers/aml-ram/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/rtc/drivers/nxp/pcf8563/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/securemem/drivers/aml-securemem/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/serial/drivers/aml-uart/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/serial/drivers/dw-apb-uart/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/serial/drivers/uart16550/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/spi/drivers/aml-spi/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/spi/drivers/dw-spi/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -626,59 +382,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/suspend/drivers/generic-suspend/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/temperature/drivers/shtv3/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/testing/fake-dma-buffer/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/thermal/drivers/aml-thermal-s905d2g-legacy/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/thermal/drivers/aml-thermal/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/thermal/drivers/aml-thermistor/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/usb/drivers/dwc2/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/usb/drivers/dwc3/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/usb/lib/usb-endpoint/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/devices/usb/lib/usb/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/diagnostics/validator/inspect/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/fonts/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/fonts/asset_providers/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/display/drivers/aml-canvas/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -687,22 +395,6 @@
         },
         {
             "path": "src/graphics/display/testing/fake-display-stack-host/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/drivers/misc/goldfish/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/drivers/misc/goldfish_address_space/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/drivers/misc/goldfish_control/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/graphics/drivers/misc/goldfish_sync/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -726,27 +418,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/ddk/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/diagnostics/inspect/contrib/stubs/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/diagnostics/testing/diagnostics-assertions/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/digest/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/fuchsia-async-macro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-async/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -754,27 +426,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/fuchsia-emulated-handle/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-hyper/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/fuchsia-lockfile/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-rcu/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-sync/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fxl/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -783,18 +435,6 @@
         },
         {
             "path": "src/lib/include_str_from_working_dir/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/shared-buffer/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/test_util/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/trace/rust/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -810,10 +450,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/media/audio/drivers/aml-g12-pdm/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/media/codec/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -826,15 +462,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/performance/trace/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/power/testing/fake-battery/tool/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/atomic_bitflags/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -842,19 +470,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/starnix/lib/estimate_timeline/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/features/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/starnix/lib/filter_methods_macro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/linux_uapi/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -862,15 +478,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/starnix/lib/range_map/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/starnix/lib/selinux/src/policy/derive_macros/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/split_enum_storage/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -878,47 +486,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/starnix/lib/third_party/rust_netlink/netlink_packet_core/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/third_party/rust_netlink/netlink_packet_generic/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/third_party/rust_netlink/netlink_packet_route/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/third_party/rust_netlink/netlink_packet_sock_diag/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/third_party/rust_netlink/netlink_packet_utils/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/starnix/lib/virtgralloc/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/storage/lib/block_client/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/storage/lib/buffer/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/storage/lib/operation/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/storage/lib/range/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/sys/instrumentation_data_processor/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -930,27 +498,11 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/ui/backlight/drivers/ti-lp8556/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/ui/bin/terminal/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/ui/bin/tiles-session/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/ui/input/drivers/focaltech/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/ui/input/drivers/goodix-gt6853/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/ui/input/drivers/goodix-gt92xx/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -1018,19 +570,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "tools/cargo-gnaw/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "tools/create/goldens/my-driver-rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "tools/fidl/fidl_ir/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "zircon/third_party/ulib/cksum/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
