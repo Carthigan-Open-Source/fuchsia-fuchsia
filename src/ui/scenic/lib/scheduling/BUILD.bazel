@@ -22,6 +22,45 @@ metrics_registry(
 )
 
 fx_cc_library(
+    name = "frame_scheduler",
+    srcs = [
+        "constant_frame_predictor.cc",
+        "default_frame_scheduler.cc",
+        "frame_predictor.cc",
+        "frame_stats.cc",
+        "windowed_frame_predictor.cc",
+    ],
+    hdrs = [
+        "constant_frame_predictor.h",
+        "default_frame_scheduler.h",
+        "frame_predictor.h",
+        "frame_stats.h",
+        "windowed_frame_predictor.h",
+    ],
+    implementation_deps = [":frame_metrics_registry"],
+    # Unguarded Zircon headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/flatland:__subpackages__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    deps = [
+        ":duration_predictors",
+        ":frame_scheduler_interface",
+        ":id",
+        ":vsync_timing",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+        "@cobalt//:buckets_config",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "frame_scheduler_interface",
     hdrs = ["frame_scheduler.h"],
     target_compatible_with = ["@platforms//os:fuchsia"],
