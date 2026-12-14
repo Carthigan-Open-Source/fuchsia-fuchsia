@@ -69,6 +69,27 @@ static volatile struct {
 } kGlobal = {};
 
 const int TEST_SOCK_OPT = 12345;
+
+struct sk_lookup_input {
+  __u32 is_tcp;
+  __u32 is_ipv6;
+  struct bpf_sock_tuple tuple;
+};
+
+struct sk_lookup_result {
+  __u32 found;
+  __s32 release_ret;
+  __u32 family;
+  __u32 type;
+  __u32 protocol;
+  __u32 state;
+  __u32 src_port;
+  __u32 dst_port;
+  __u32 src_ip4;
+  __u32 dst_ip4;
+  __u32 src_ip6[4];
+  __u32 dst_ip6[4];
+};
 // LINT.ThenChange(//src/starnix/tests/syscalls/rust/src/ebpf.rs)
 
 SECTION("maps")
@@ -76,6 +97,24 @@ struct bpf_map_def test_result = {
     .type = BPF_MAP_TYPE_ARRAY,
     .key_size = 4,
     .value_size = sizeof(struct test_result),
+    .max_entries = 1,
+    .map_flags = 0,
+};
+
+SECTION("maps")
+struct bpf_map_def sk_lookup_input_map = {
+    .type = BPF_MAP_TYPE_ARRAY,
+    .key_size = 4,
+    .value_size = sizeof(struct sk_lookup_input),
+    .max_entries = 1,
+    .map_flags = 0,
+};
+
+SECTION("maps")
+struct bpf_map_def sk_lookup_result_map = {
+    .type = BPF_MAP_TYPE_ARRAY,
+    .key_size = 4,
+    .value_size = sizeof(struct sk_lookup_result),
     .max_entries = 1,
     .map_flags = 0,
 };
@@ -541,3 +580,67 @@ int test_read_only_prog_global_write(struct __sk_buff* skb) {
 }
 
 int test_read_only_prog_global_read(struct __sk_buff* skb) { return ro_global; }
+
+int skb_sk_lookup_test_prog(struct __sk_buff* skb) {
+  int zero = 0;
+  __u64* cookie = bpf_map_lookup_elem(&target_cookie, &zero);
+  if (!cookie || *cookie != bpf_get_socket_cookie(skb)) {
+    return 1;
+  }
+
+  struct sk_lookup_input* input = bpf_map_lookup_elem(&sk_lookup_input_map, &zero);
+  if (!input) {
+    return 1;
+  }
+
+  struct bpf_sock_tuple tuple = input->tuple;
+  struct bpf_sock* sk = 0;
+  if (input->is_tcp) {
+    if (input->is_ipv6) {
+      sk = bpf_sk_lookup_tcp(skb, &tuple, sizeof(tuple.ipv6), BPF_F_CURRENT_NETNS, 0);
+    } else {
+      sk = bpf_sk_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+    }
+  } else {
+    if (input->is_ipv6) {
+      sk = bpf_sk_lookup_udp(skb, &tuple, sizeof(tuple.ipv6), BPF_F_CURRENT_NETNS, 0);
+    } else {
+      sk = bpf_sk_lookup_udp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+    }
+  }
+
+  struct sk_lookup_result result = {};
+  if (sk) {
+    result.found = 1;
+    struct bpf_sock* fullsock = bpf_sk_fullsock(sk);
+    if (fullsock) {
+      result.family = fullsock->family;
+      result.type = fullsock->type;
+      result.protocol = fullsock->protocol;
+      result.state = fullsock->state;
+      result.src_port = fullsock->src_port;
+      result.dst_port = fullsock->dst_port;
+      result.src_ip4 = fullsock->src_ip4;
+      result.dst_ip4 = fullsock->dst_ip4;
+      result.src_ip6[0] = fullsock->src_ip6[0];
+      result.src_ip6[1] = fullsock->src_ip6[1];
+      result.src_ip6[2] = fullsock->src_ip6[2];
+      result.src_ip6[3] = fullsock->src_ip6[3];
+      result.dst_ip6[0] = fullsock->dst_ip6[0];
+      result.dst_ip6[1] = fullsock->dst_ip6[1];
+      result.dst_ip6[2] = fullsock->dst_ip6[2];
+      result.dst_ip6[3] = fullsock->dst_ip6[3];
+    }
+    result.release_ret = bpf_sk_release(sk);
+  }
+
+  bpf_map_update_elem(&sk_lookup_result_map, &zero, &result, 0);
+
+  int* entry = bpf_ringbuf_reserve(&ringbuf, 4, 0);
+  if (entry) {
+    *entry = skb->len;
+    bpf_ringbuf_submit(entry, 0);
+  }
+
+  return 1;
+}

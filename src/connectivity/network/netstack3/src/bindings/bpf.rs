@@ -10,9 +10,10 @@ use ebpf::{
     ProgramArgument, Type,
 };
 use ebpf_api::{
-    __sk_buff, BpfSockContext, CGROUP_SKB_SK_BUF_TYPE, Map, MapError, MapValueRef,
-    PacketWithLoadBytes, PinnedMap, SKF_AD_OFF, SKF_AD_PKTTYPE, SKF_AD_PROTOCOL, SKF_LL_OFF,
-    SKF_NET_OFF, SOCKET_FILTER_CBPF_CONFIG, SOCKET_FILTER_SK_BUF_TYPE, SocketRef, bpf_sock, uaddr,
+    __sk_buff, BPF_TCP_CLOSE, BPF_TCP_ESTABLISHED, BPF_TCP_LISTEN, BpfSockContext,
+    CGROUP_SKB_SK_BUF_TYPE, Map, MapError, MapValueRef, PacketWithLoadBytes, PinnedMap, SKF_AD_OFF,
+    SKF_AD_PKTTYPE, SKF_AD_PROTOCOL, SKF_LL_OFF, SKF_NET_OFF, SOCKET_FILTER_CBPF_CONFIG,
+    SOCKET_FILTER_SK_BUF_TYPE, SocketLookupProto, SocketLookupTuple, SocketRef, bpf_sock, uaddr,
     uid_t,
 };
 use fidl_fuchsia_ebpf as febpf;
@@ -21,12 +22,13 @@ use fidl_fuchsia_net_filter as fnet_filter;
 use fidl_fuchsia_posix as fposix;
 use fidl_table_validation::ValidFidlTable;
 use log::{error, warn};
-use net_types::ip::IpVersion;
+use net_types::ip::{IpAddr, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use netstack3_core::device::DeviceId;
 use netstack3_core::filter::{
     BindingsPacketMatcher, DualStackSocketLookup, EitherIpProto, FilterIpExt, FilterIpPacket,
     FilterPacketMetadata, Interfaces, PacketType, SocketEgressFilterResult, SocketInfo,
-    SocketIngressFilterResult, SocketOpsFilter,
+    SocketIngressFilterResult, SocketLookupInfo, SocketLookupProtocol,
+    SocketLookupTuple as FilterSocketLookupTuple, SocketOpsFilter,
 };
 use netstack3_core::ip::{Mark, Marks};
 use netstack3_core::{GsoInfo, NetworkSerializationContext};
@@ -36,8 +38,10 @@ use packet::{Buf, FragmentedByteSlice, LayoutBufferAlloc, PartialSerializeResult
 use packet_formats::ethernet::EtherType;
 use packet_formats::ip::{IpProto, Ipv4Proto, Ipv6Proto};
 use smallvec::SmallVec;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, hash_map};
-use std::mem::offset_of;
+use std::mem::{MaybeUninit, offset_of};
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use zerocopy::FromBytes;
 
@@ -79,6 +83,10 @@ pub struct BpfSock {
     socket_uid: Option<uid_t>,
 }
 
+fn ipv6_to_u32_words(addr: Ipv6Addr) -> [u32; 4] {
+    zerocopy::transmute!(addr)
+}
+
 impl BpfSock {
     pub fn new(socket_info: SocketInfo, marks: &Marks) -> Option<Self> {
         let type_ = match socket_info.proto {
@@ -101,12 +109,80 @@ impl BpfSock {
             value: bpf_sock {
                 family: family as u32,
                 type_: type_ as u32,
-                protocol: socket_info.proto.u8_value() as u32,
+                protocol: u32::from(socket_info.proto.u8_value()),
                 ..Default::default()
             },
             socket_cookie,
             socket_uid,
         })
+    }
+
+    fn from_lookup_info<D: DeviceIfIndex>(info: SocketLookupInfo<D>) -> Self {
+        let SocketLookupInfo {
+            socket_info,
+            bound_device,
+            local_ip,
+            local_port,
+            remote,
+            is_tcp_listener,
+        } = info;
+        let type_ = match socket_info.proto {
+            EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Udp))
+            | EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)) => libc::SOCK_DGRAM,
+            EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp))
+            | EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)) => libc::SOCK_STREAM,
+            _ => 0,
+        };
+        let family = match socket_info.proto.ip_version() {
+            IpVersion::V4 => libc::AF_INET,
+            IpVersion::V6 => libc::AF_INET6,
+        };
+        let bound_dev_if = bound_device.as_ref().map_or(0, DeviceIfIndex::get_ifindex);
+
+        let (remote_ip, dst_port) = match remote {
+            Some((ip, port)) => (Some(ip), port.to_be()),
+            None => (None, 0),
+        };
+        let ip_to_v4 = |ip: Option<IpAddr>| match ip {
+            Some(IpAddr::V4(v4)) => u32::from_ne_bytes(v4.ipv4_bytes()),
+            Some(IpAddr::V6(_)) | None => 0,
+        };
+        let ip_to_v6 = |ip: Option<IpAddr>| match ip {
+            Some(IpAddr::V4(v4)) if family == libc::AF_INET6 => {
+                ipv6_to_u32_words(*v4.to_ipv6_mapped())
+            }
+            Some(IpAddr::V6(v6)) => ipv6_to_u32_words(v6),
+            Some(IpAddr::V4(_)) | None => [0; 4],
+        };
+
+        let state = if is_tcp_listener {
+            BPF_TCP_LISTEN
+        } else if remote.is_some() {
+            BPF_TCP_ESTABLISHED
+        } else {
+            BPF_TCP_CLOSE
+        };
+
+        Self {
+            value: bpf_sock {
+                bound_dev_if,
+                family: family as u32,
+                type_: type_ as u32,
+                protocol: u32::from(socket_info.proto.u8_value()),
+                src_ip4: ip_to_v4(local_ip),
+                src_ip6: ip_to_v6(local_ip),
+                // `bpf_sock.src_port` is in host byte order; `dst_port` is in network byte order.
+                src_port: u32::from(local_port.get()),
+                dst_port,
+                dst_ip4: ip_to_v4(remote_ip),
+                dst_ip6: ip_to_v6(remote_ip),
+                state,
+                ..Default::default()
+            },
+            socket_cookie: socket_info.cookie.export_value(),
+            // `bpf_get_socket_uid` operates on `__sk_buff`, not `bpf_sock`.
+            socket_uid: None,
+        }
     }
 }
 
@@ -399,10 +475,178 @@ impl<C: SkBuffContext> ProgramArgument for &'_ SkBuff<'_, C> {
     }
 }
 
+trait BpfSockLookup {
+    fn lookup(&mut self, proto: SocketLookupProto, tuple: SocketLookupTuple) -> Option<BpfSock>;
+}
+
+struct CoreSocketLookup<'a, D> {
+    lookup: &'a mut dyn DualStackSocketLookup<D>,
+    device: &'a D,
+}
+
+impl<D: DeviceIfIndex> BpfSockLookup for CoreSocketLookup<'_, D> {
+    fn lookup(&mut self, proto: SocketLookupProto, tuple: SocketLookupTuple) -> Option<BpfSock> {
+        let proto = match proto {
+            SocketLookupProto::Tcp => SocketLookupProtocol::Tcp,
+            SocketLookupProto::Udp => SocketLookupProtocol::Udp,
+        };
+        let info = match tuple {
+            SocketLookupTuple::Ipv4 { saddr, daddr, sport, dport } => self.lookup.lookup_v4(
+                FilterSocketLookupTuple::<Ipv4> {
+                    proto,
+                    src_ip: Ipv4Addr::new(saddr),
+                    src_port: std::num::NonZeroU16::new(sport),
+                    dst_ip: Ipv4Addr::new(daddr),
+                    dst_port: std::num::NonZeroU16::new(dport)?,
+                },
+                self.device,
+            )?,
+            SocketLookupTuple::Ipv6 { saddr, daddr, sport, dport } => self.lookup.lookup_v6(
+                FilterSocketLookupTuple::<Ipv6> {
+                    proto,
+                    src_ip: Ipv6Addr::from_bytes(saddr),
+                    src_port: std::num::NonZeroU16::new(sport),
+                    dst_ip: Ipv6Addr::from_bytes(daddr),
+                    dst_port: std::num::NonZeroU16::new(dport)?,
+                },
+                self.device,
+            )?,
+        };
+        Some(BpfSock::from_lookup_info(info))
+    }
+}
+
+const INLINE_SOCKET_SLOTS: usize = 2;
+
+struct InlineSocketSlot {
+    sock: UnsafeCell<MaybeUninit<BpfSock>>,
+    occupied: Cell<bool>,
+}
+
+impl InlineSocketSlot {
+    const fn new() -> Self {
+        Self { sock: UnsafeCell::new(MaybeUninit::uninit()), occupied: Cell::new(false) }
+    }
+}
+
+/// Stack-allocated inline slots for `BpfSock` instances returned by
+/// `bpf_sk_lookup_tcp` / `bpf_sk_lookup_udp`. Stored outside `EbpfRunContext`
+/// and borrowed via a shared reference so that passing `&mut EbpfRunContext`
+/// across eBPF helper calls does not invalidate pointers into the inline slots.
+struct InlineSocketStorage {
+    slots: [InlineSocketSlot; INLINE_SOCKET_SLOTS],
+}
+
+impl InlineSocketStorage {
+    const fn new() -> Self {
+        Self { slots: [const { InlineSocketSlot::new() }; INLINE_SOCKET_SLOTS] }
+    }
+
+    fn insert(&self, sock: BpfSock) -> Result<*const BpfSock, BpfSock> {
+        let Some(slot) = self.slots.iter().find(|slot| !slot.occupied.get()) else {
+            return Err(sock);
+        };
+        slot.occupied.set(true);
+        // SAFETY: `EbpfRunContext::with_socket_lookup` holds exclusive access to `self`
+        // for `'a`, and this slot is currently unoccupied (no live references exist).
+        Ok(unsafe { (*slot.sock.get()).write(sock) })
+    }
+
+    fn release(&self, ptr: *const BpfSock) -> bool {
+        let Some(slot) = self.slots.iter().find(|slot| {
+            slot.occupied.get() && std::ptr::eq(slot.sock.get().cast::<BpfSock>(), ptr)
+        }) else {
+            return false;
+        };
+        slot.occupied.set(false);
+        // SAFETY: This slot was initialized in `insert`, and the verifier guarantees no
+        // live references to `ptr` remain after `bpf_sk_release`.
+        unsafe { (*slot.sock.get()).assume_init_drop() };
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| !slot.occupied.get())
+    }
+
+    #[cfg(test)]
+    fn occupied(&self) -> [bool; INLINE_SOCKET_SLOTS] {
+        std::array::from_fn(|i| self.slots[i].occupied.get())
+    }
+}
+
 #[derive(Default)]
 pub struct EbpfRunContext<'a> {
     map_refs: Vec<MapValueRef<'a>>,
     ringbuf_reservations: ebpf_api::RingBufferReservations<'a>,
+    socket_lookup: Option<&'a mut dyn BpfSockLookup>,
+    inline_sockets: Option<&'a InlineSocketStorage>,
+    acquired_sockets: Vec<Pin<Box<BpfSock>>>,
+}
+
+impl<'a> EbpfRunContext<'a> {
+    fn with_socket_lookup(
+        socket_lookup: &'a mut dyn BpfSockLookup,
+        inline_sockets: &'a mut InlineSocketStorage,
+    ) -> Self {
+        Self {
+            map_refs: Vec::new(),
+            ringbuf_reservations: ebpf_api::RingBufferReservations::default(),
+            socket_lookup: Some(socket_lookup),
+            // Taking `&'a mut InlineSocketStorage` guarantees exclusive access
+            // to the slots for `'a`; storing `&'a InlineSocketStorage` allows
+            // interior writes via `UnsafeCell` without invalidating previously
+            // handed-out pointers when `&mut EbpfRunContext` is reborrowed.
+            inline_sockets: Some(&*inline_sockets),
+            acquired_sockets: Vec::new(),
+        }
+    }
+}
+
+impl Drop for EbpfRunContext<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(
+                self.inline_sockets.is_none_or(InlineSocketStorage::is_empty)
+                    && self.acquired_sockets.is_empty(),
+                "eBPF program exited with unreleased socket references"
+            );
+        }
+    }
+}
+
+impl ebpf_api::SkLookupContext for EbpfRunContext<'_> {
+    fn sk_lookup(
+        &mut self,
+        proto: SocketLookupProto,
+        tuple: SocketLookupTuple,
+    ) -> Option<BpfValue> {
+        let sock = self.socket_lookup.as_mut()?.lookup(proto, tuple)?;
+        let sock = match self.inline_sockets {
+            Some(storage) => match storage.insert(sock) {
+                Ok(ptr) => return Some(BpfValue::from(ptr)),
+                Err(sock) => sock,
+            },
+            None => sock,
+        };
+        let sock = Box::pin(sock);
+        let ptr: *const BpfSock = &*sock;
+        self.acquired_sockets.push(sock);
+        Some(BpfValue::from(ptr))
+    }
+
+    fn sk_release(&mut self, sk: BpfValue) -> i64 {
+        let ptr = sk.as_ptr::<BpfSock>();
+        if self.inline_sockets.is_some_and(|storage| storage.release(ptr)) {
+            return 0;
+        }
+        if let Some(pos) = self.acquired_sockets.iter().position(|sock| std::ptr::eq(&**sock, ptr))
+        {
+            drop(self.acquired_sockets.swap_remove(pos));
+            return 0;
+        }
+        -i64::from(libc::EINVAL)
+    }
 }
 
 impl<'a> ebpf_api::MapsContext<'a> for EbpfRunContext<'a> {
@@ -705,14 +949,16 @@ impl CgroupSkbProgram {
         Ok(Self { program })
     }
 
-    fn run(&self, mut sk_buff: CgroupSkBuff<'_>) -> u64 {
+    fn run(&self, mut sk_buff: CgroupSkBuff<'_>, socket_lookup: &mut dyn BpfSockLookup) -> u64 {
         trace_duration!(
             c"ebpf::cgroup_skb::run",
             "len" => sk_buff.sk_buff.len,
             "protocol" => sk_buff.sk_buff.protocol
         );
 
-        let mut run_context = EbpfRunContext::default();
+        let mut inline_sockets = InlineSocketStorage::new();
+        let mut run_context =
+            EbpfRunContext::with_socket_lookup(socket_lookup, &mut inline_sockets);
         self.program.run_with_1_argument(&mut run_context, &mut sk_buff)
     }
 }
@@ -914,7 +1160,7 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
         socket_info: SocketInfo,
         marks: &Marks,
         gso_info: Option<GsoInfo>,
-        _socket_lookup: &mut dyn DualStackSocketLookup<D>,
+        socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketEgressFilterResult {
         let state = self.state.read();
         let Some(prog) = state.root_cgroup_egress.as_ref() else {
@@ -935,7 +1181,8 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
             gso_info,
         );
 
-        let result = prog.run(sk_buff);
+        let mut lookup = CoreSocketLookup { lookup: socket_lookup, device };
+        let result = prog.run(sk_buff, &mut lookup);
         if result > CgroupSkbProgram::EGRESS_MAX_RESULT {
             // TODO(https://fxbug.dev/413490751): Change this to panic once
             // result validation is implemented in the verifier.
@@ -961,7 +1208,7 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
         marks: &Marks,
         packet_type: PacketType,
         gso_info: Option<GsoInfo>,
-        _socket_lookup: &mut dyn DualStackSocketLookup<D>,
+        socket_lookup: &mut dyn DualStackSocketLookup<D>,
     ) -> SocketIngressFilterResult {
         let state = self.state.read();
         let Some(prog) = state.root_cgroup_ingress.as_ref() else {
@@ -999,7 +1246,8 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
             gso_info,
         );
 
-        let result = prog.run(skb);
+        let mut lookup = CoreSocketLookup { lookup: socket_lookup, device };
+        let result = prog.run(skb, &mut lookup);
 
         if result > CgroupSkbProgram::INGRESS_MAX_RESULT {
             // TODO(https://fxbug.dev/413490751): Change this to panic once
@@ -1020,12 +1268,14 @@ impl<D: DeviceIfIndex> SocketOpsFilter<D> for &EbpfManager {
 mod tests {
     use super::*;
     use ebpf::{MapFlags, Packet};
-    use ebpf_api::{AttachType, ProgramType, SKF_AD_MAX};
+    use ebpf_api::{AttachType, ProgramType, SKF_AD_MAX, SkLookupContext as _};
     use fidl_fuchsia_posix_socket_packet as fppacket;
     use futures::StreamExt as _;
     use ip_test_macro::ip_test;
     use net_types::Witness;
+    use net_types::ip::Ip;
     use netstack3_core::NetworkSerializationContext;
+    use netstack3_core::filter::SocketLookup;
     use netstack3_core::ip::Mark;
     use netstack3_core::socket::SocketCookie;
     use netstack3_core::sync::ResourceTokenValue;
@@ -1552,5 +1802,365 @@ mod tests {
             assert_eq!(res.err(), Some(EbpfError::LinkFailed));
             server_thread.join().expect("server thread");
         }
+    }
+
+    fn assert_bpf_sock_eq(actual: &BpfSock, expected: &BpfSock) {
+        assert_eq!(actual.value.bound_dev_if, expected.value.bound_dev_if);
+        assert_eq!(actual.value.family, expected.value.family);
+        assert_eq!(actual.value.type_, expected.value.type_);
+        assert_eq!(actual.value.protocol, expected.value.protocol);
+        assert_eq!(actual.value.mark, expected.value.mark);
+        assert_eq!(actual.value.priority, expected.value.priority);
+        assert_eq!(actual.value.src_ip4, expected.value.src_ip4);
+        assert_eq!(actual.value.src_ip6, expected.value.src_ip6);
+        assert_eq!(actual.value.src_port, expected.value.src_port);
+        assert_eq!(actual.value.dst_port, expected.value.dst_port);
+        assert_eq!(actual.value.dst_ip4, expected.value.dst_ip4);
+        assert_eq!(actual.value.dst_ip6, expected.value.dst_ip6);
+        assert_eq!(actual.value.state, expected.value.state);
+        assert_eq!(actual.value.rx_queue_mapping, expected.value.rx_queue_mapping);
+        assert_eq!(actual.socket_cookie, expected.socket_cookie);
+        assert_eq!(actual.socket_uid, expected.socket_uid);
+    }
+
+    #[test]
+    fn bpf_sock_from_lookup_info() {
+        let token = ResourceTokenValue::default();
+        let cookie = SocketCookie::new(token.token());
+        let cookie_val = token.token().export_value();
+
+        // IPv4 TCP listener bound to device.
+        let v4_listener = BpfSock::from_lookup_info(SocketLookupInfo {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+                cookie: cookie.clone(),
+            },
+            bound_device: Some(FakeDeviceId),
+            local_ip: Some(IpAddr::V4(Ipv4Addr::new([127, 0, 0, 1]))),
+            local_port: NonZeroU16::new(8080).unwrap(),
+            remote: None,
+            is_tcp_listener: true,
+        });
+        assert_bpf_sock_eq(
+            &v4_listener,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: TEST_IFINDEX,
+                    family: libc::AF_INET as u32,
+                    type_: libc::SOCK_STREAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Tcp)),
+                    src_ip4: u32::from_ne_bytes([127, 0, 0, 1]),
+                    src_port: 8080,
+                    state: BPF_TCP_LISTEN,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+
+        // IPv4 TCP connected socket.
+        let v4_conn = BpfSock::from_lookup_info(SocketLookupInfo::<FakeDeviceId> {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+                cookie: cookie.clone(),
+            },
+            bound_device: None,
+            local_ip: Some(IpAddr::V4(Ipv4Addr::new([10, 0, 0, 1]))),
+            local_port: NonZeroU16::new(443).unwrap(),
+            remote: Some((IpAddr::V4(Ipv4Addr::new([10, 0, 0, 2])), 54321)),
+            is_tcp_listener: false,
+        });
+        assert_bpf_sock_eq(
+            &v4_conn,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: 0,
+                    family: libc::AF_INET as u32,
+                    type_: libc::SOCK_STREAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Tcp)),
+                    src_ip4: u32::from_ne_bytes([10, 0, 0, 1]),
+                    src_port: 443,
+                    dst_ip4: u32::from_ne_bytes([10, 0, 0, 2]),
+                    dst_port: 54321u16.to_be(),
+                    state: BPF_TCP_ESTABLISHED,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+
+        // IPv6 UDP unconnected socket.
+        let v6_addr =
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let v6_udp = BpfSock::from_lookup_info(SocketLookupInfo::<FakeDeviceId> {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)),
+                cookie: cookie.clone(),
+            },
+            bound_device: None,
+            local_ip: Some(IpAddr::V6(v6_addr)),
+            local_port: NonZeroU16::new(5353).unwrap(),
+            remote: None,
+            is_tcp_listener: false,
+        });
+        assert_bpf_sock_eq(
+            &v6_udp,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: 0,
+                    family: libc::AF_INET6 as u32,
+                    type_: libc::SOCK_DGRAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Udp)),
+                    src_ip6: ipv6_to_u32_words(v6_addr),
+                    src_port: 5353,
+                    state: BPF_TCP_CLOSE,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+
+        // Dual-stack IPv6 TCP socket matched via IPv4 addresses.
+        let v4_local = Ipv4Addr::new([127, 0, 0, 1]);
+        let v4_remote = Ipv4Addr::new([127, 0, 0, 2]);
+        let dual_stack = BpfSock::from_lookup_info(SocketLookupInfo::<FakeDeviceId> {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+                cookie: cookie.clone(),
+            },
+            bound_device: None,
+            local_ip: Some(IpAddr::V4(v4_local)),
+            local_port: NonZeroU16::new(9000).unwrap(),
+            remote: Some((IpAddr::V4(v4_remote), 50000)),
+            is_tcp_listener: false,
+        });
+        assert_bpf_sock_eq(
+            &dual_stack,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: 0,
+                    family: libc::AF_INET6 as u32,
+                    type_: libc::SOCK_STREAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Tcp)),
+                    src_ip4: u32::from_ne_bytes(v4_local.ipv4_bytes()),
+                    src_ip6: ipv6_to_u32_words(*v4_local.to_ipv6_mapped()),
+                    src_port: 9000,
+                    dst_ip4: u32::from_ne_bytes(v4_remote.ipv4_bytes()),
+                    dst_ip6: ipv6_to_u32_words(*v4_remote.to_ipv6_mapped()),
+                    dst_port: 50000u16.to_be(),
+                    state: BPF_TCP_ESTABLISHED,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+
+        // Wildcard local IP (`None`) IPv6 TCP listener.
+        let wildcard_listener = BpfSock::from_lookup_info(SocketLookupInfo::<FakeDeviceId> {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+                cookie: cookie.clone(),
+            },
+            bound_device: None,
+            local_ip: None,
+            local_port: NonZeroU16::new(80).unwrap(),
+            remote: None,
+            is_tcp_listener: true,
+        });
+        assert_bpf_sock_eq(
+            &wildcard_listener,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: 0,
+                    family: libc::AF_INET6 as u32,
+                    type_: libc::SOCK_STREAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Tcp)),
+                    src_port: 80,
+                    state: BPF_TCP_LISTEN,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+
+        // Connected native IPv6 TCP socket.
+        let v6_remote =
+            Ipv6Addr::from_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let v6_conn = BpfSock::from_lookup_info(SocketLookupInfo::<FakeDeviceId> {
+            socket_info: SocketInfo {
+                proto: EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Tcp)),
+                cookie,
+            },
+            bound_device: Some(FakeDeviceId),
+            local_ip: Some(IpAddr::V6(v6_addr)),
+            local_port: NonZeroU16::new(8443).unwrap(),
+            remote: Some((IpAddr::V6(v6_remote), 60000)),
+            is_tcp_listener: false,
+        });
+        assert_bpf_sock_eq(
+            &v6_conn,
+            &BpfSock {
+                value: bpf_sock {
+                    bound_dev_if: TEST_IFINDEX,
+                    family: libc::AF_INET6 as u32,
+                    type_: libc::SOCK_STREAM as u32,
+                    protocol: u32::from(u8::from(IpProto::Tcp)),
+                    src_ip6: ipv6_to_u32_words(v6_addr),
+                    src_port: 8443,
+                    dst_ip6: ipv6_to_u32_words(v6_remote),
+                    dst_port: 60000u16.to_be(),
+                    state: BPF_TCP_ESTABLISHED,
+                    ..Default::default()
+                },
+                socket_cookie: cookie_val,
+                socket_uid: None,
+            },
+        );
+    }
+
+    struct MockSocketLookup<I: Ip> {
+        result: Option<SocketLookupInfo<FakeDeviceId>>,
+        expected_tuple: FilterSocketLookupTuple<I>,
+        calls: usize,
+    }
+
+    impl<I: Ip, LookupI: Ip> SocketLookup<LookupI, FakeDeviceId> for MockSocketLookup<I> {
+        fn lookup(
+            &mut self,
+            tuple: FilterSocketLookupTuple<LookupI>,
+            _device: &FakeDeviceId,
+        ) -> Option<SocketLookupInfo<FakeDeviceId>> {
+            self.calls += 1;
+            assert_eq!(
+                testutil::SocketLookupQuery::new(self.expected_tuple),
+                testutil::SocketLookupQuery::new(tuple)
+            );
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn ebpf_run_context_sk_lookup_and_release() {
+        let token = ResourceTokenValue::default();
+        let cookie = SocketCookie::new(token.token());
+        let v4_addr = Ipv4Addr::new([127, 0, 0, 1]);
+        let dst_ip = IpAddr::V4(v4_addr);
+        let mut mock = MockSocketLookup {
+            result: Some(SocketLookupInfo {
+                socket_info: SocketInfo {
+                    proto: EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+                    cookie,
+                },
+                bound_device: None,
+                local_ip: Some(dst_ip),
+                local_port: NonZeroU16::new(8080).unwrap(),
+                remote: None,
+                is_tcp_listener: true,
+            }),
+            expected_tuple: FilterSocketLookupTuple::<Ipv4> {
+                proto: SocketLookupProtocol::Tcp,
+                src_ip: v4_addr,
+                src_port: NonZeroU16::new(12345),
+                dst_ip: v4_addr,
+                dst_port: NonZeroU16::new(8080).unwrap(),
+            },
+            calls: 0,
+        };
+        let device = FakeDeviceId;
+        let mut lookup = CoreSocketLookup { lookup: &mut mock, device: &device };
+
+        {
+            let mut inline_sockets = InlineSocketStorage::new();
+            let mut run_ctx = EbpfRunContext::with_socket_lookup(&mut lookup, &mut inline_sockets);
+            let tuple = SocketLookupTuple::Ipv4 {
+                saddr: [127, 0, 0, 1],
+                daddr: [127, 0, 0, 1],
+                sport: 12345,
+                dport: 8080,
+            };
+            let sk =
+                run_ctx.sk_lookup(SocketLookupProto::Tcp, tuple).expect("lookup should succeed");
+            assert!(!sk.is_zero());
+            assert_eq!(run_ctx.inline_sockets.unwrap().occupied(), [true, false]);
+            assert!(run_ctx.acquired_sockets.is_empty());
+            // SAFETY: `sk` points to an occupied inline slot until `sk_release`.
+            assert_eq!(unsafe { (*sk.as_ptr::<BpfSock>()).value.src_port }, 8080);
+
+            // Release once succeeds and frees the inline slot immediately.
+            assert_eq!(run_ctx.sk_release(sk), 0);
+            assert_eq!(run_ctx.inline_sockets.unwrap().occupied(), [false, false]);
+
+            // Double release returns -EINVAL.
+            assert_eq!(run_ctx.sk_release(sk), -i64::from(libc::EINVAL));
+            // Unknown pointer returns -EINVAL.
+            assert_eq!(run_ctx.sk_release(BpfValue::from(0xdeadbeefu64)), -i64::from(libc::EINVAL));
+
+            // Acquire three sockets simultaneously: the first two reuse inline slots and
+            // the third spills to `acquired_sockets`.
+            let sk1 = run_ctx.sk_lookup(SocketLookupProto::Tcp, tuple).expect("first lookup");
+            let sk2 = run_ctx.sk_lookup(SocketLookupProto::Tcp, tuple).expect("second lookup");
+            let sk3 = run_ctx.sk_lookup(SocketLookupProto::Tcp, tuple).expect("third lookup");
+            assert!(!sk1.is_zero());
+            assert!(!sk2.is_zero());
+            assert!(!sk3.is_zero());
+            assert_eq!(run_ctx.inline_sockets.unwrap().occupied(), [true, true]);
+            assert_eq!(run_ctx.acquired_sockets.len(), 1);
+            // SAFETY: Inline and pinned-box `BpfSock` slots stay valid until released.
+            assert_eq!(unsafe { (*sk1.as_ptr::<BpfSock>()).value.src_port }, 8080);
+            assert_eq!(unsafe { (*sk2.as_ptr::<BpfSock>()).value.src_port }, 8080);
+            assert_eq!(unsafe { (*sk3.as_ptr::<BpfSock>()).value.src_port }, 8080);
+            assert_eq!(run_ctx.sk_release(sk1), 0);
+            assert_eq!(run_ctx.sk_release(sk2), 0);
+            assert_eq!(run_ctx.sk_release(sk3), 0);
+            assert_eq!(run_ctx.inline_sockets.unwrap().occupied(), [false, false]);
+            assert!(run_ctx.acquired_sockets.is_empty());
+            assert_eq!(run_ctx.sk_release(sk3), -i64::from(libc::EINVAL));
+        }
+        assert_eq!(mock.calls, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "unreleased socket references")]
+    fn ebpf_run_context_panics_on_unreleased_socket() {
+        let token = ResourceTokenValue::default();
+        let cookie = SocketCookie::new(token.token());
+        let v4_addr = Ipv4Addr::new([127, 0, 0, 1]);
+        let mut mock = MockSocketLookup {
+            result: Some(SocketLookupInfo {
+                socket_info: SocketInfo {
+                    proto: EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Tcp)),
+                    cookie,
+                },
+                bound_device: None,
+                local_ip: Some(IpAddr::V4(v4_addr)),
+                local_port: NonZeroU16::new(8080).unwrap(),
+                remote: None,
+                is_tcp_listener: true,
+            }),
+            expected_tuple: FilterSocketLookupTuple::<Ipv4> {
+                proto: SocketLookupProtocol::Tcp,
+                src_ip: v4_addr,
+                src_port: NonZeroU16::new(12345),
+                dst_ip: v4_addr,
+                dst_port: NonZeroU16::new(8080).unwrap(),
+            },
+            calls: 0,
+        };
+        let device = FakeDeviceId;
+        let mut lookup = CoreSocketLookup { lookup: &mut mock, device: &device };
+        let mut inline_sockets = InlineSocketStorage::new();
+        let mut run_ctx = EbpfRunContext::with_socket_lookup(&mut lookup, &mut inline_sockets);
+        let tuple = SocketLookupTuple::Ipv4 {
+            saddr: [127, 0, 0, 1],
+            daddr: [127, 0, 0, 1],
+            sport: 12345,
+            dport: 8080,
+        };
+        let _sk = run_ctx.sk_lookup(SocketLookupProto::Tcp, tuple).expect("lookup should succeed");
     }
 }

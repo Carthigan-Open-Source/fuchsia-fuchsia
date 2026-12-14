@@ -300,6 +300,8 @@ mod ebpf_test {
     const TARGET_COOKIE_MAP_NAME: &str = "target_cookie";
     const COUNT_MAP_NAME: &str = "count";
     const TEST_RESULT_MAP_NAME: &str = "test_result";
+    const SK_LOOKUP_INPUT_MAP_NAME: &str = "sk_lookup_input_map";
+    const SK_LOOKUP_RESULT_MAP_NAME: &str = "sk_lookup_result_map";
     const RO_ARRAY_MAP_NAME: &str = "ro_array_map";
     const RO_HASH_MAP_NAME: &str = "ro_hash_map";
     const RO_MMAP_MAP_NAME: &str = "ro_mmap_map";
@@ -340,6 +342,31 @@ mod ebpf_test {
     }
 
     const TEST_SOCK_OPT: libc::c_int = 12345;
+
+    #[repr(C)]
+    #[derive(Debug, Immutable, IntoBytes, FromBytes)]
+    struct SkLookupInput {
+        is_tcp: u32,
+        is_ipv6: u32,
+        tuple: [u8; 36],
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, PartialEq, Eq, Immutable, FromBytes)]
+    struct SkLookupResult {
+        found: u32,
+        release_ret: i32,
+        family: u32,
+        type_: u32,
+        protocol: u32,
+        state: u32,
+        src_port: u32,
+        dst_port: u32,
+        src_ip4: u32,
+        dst_ip4: u32,
+        src_ip6: [u32; 4],
+        dst_ip6: [u32; 4],
+    }
     // LINT.ThenChange(//src/starnix/tests/syscalls/rust/data/ebpf/ebpf_test_progs.c)
 
     #[derive(Default, Debug)]
@@ -418,6 +445,18 @@ mod ebpf_test {
         fn get_global_variables(&self) -> GlobalVariables {
             let rss_map_fd = self.rss();
             bpf_map_lookup_elem(rss_map_fd, 0u32).expect("Failed to test_result")
+        }
+
+        fn set_sk_lookup_input(&self, input: SkLookupInput) {
+            let fd =
+                self.find(SK_LOOKUP_INPUT_MAP_NAME, linux_uapi::bpf_map_type_BPF_MAP_TYPE_ARRAY);
+            bpf_map_update_elem(fd, 0u32, input).expect("Failed to set sk_lookup_input");
+        }
+
+        fn get_sk_lookup_result(&self) -> SkLookupResult {
+            let fd =
+                self.find(SK_LOOKUP_RESULT_MAP_NAME, linux_uapi::bpf_map_type_BPF_MAP_TYPE_ARRAY);
+            bpf_map_lookup_elem(fd, 0u32).expect("Failed to get sk_lookup_result")
         }
     }
 
@@ -1962,5 +2001,274 @@ mod ebpf_test {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "unprivileged child check failed with status={status:#x}"
         );
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum SkLookupAddressMode {
+        Ipv4,
+        Ipv6,
+        DualStackIpv4Mapped,
+    }
+
+    impl SkLookupAddressMode {
+        fn lookup_family(&self) -> IpFamily {
+            match self {
+                Self::Ipv4 | Self::DualStackIpv4Mapped => IpFamily::V4,
+                Self::Ipv6 => IpFamily::V6,
+            }
+        }
+
+        fn socket_family(&self) -> libc::c_int {
+            match self {
+                Self::Ipv4 => libc::AF_INET,
+                Self::Ipv6 | Self::DualStackIpv4Mapped => libc::AF_INET6,
+            }
+        }
+
+        fn bind_addr(&self) -> std::net::SocketAddr {
+            match self {
+                Self::Ipv4 => "127.0.0.1:0".parse().unwrap(),
+                Self::Ipv6 => "[::1]:0".parse().unwrap(),
+                Self::DualStackIpv4Mapped => "[::ffff:127.0.0.1]:0".parse().unwrap(),
+            }
+        }
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum SkLookupTestKind {
+        TcpListener,
+        TcpConnected,
+        Udp,
+        UdpConnected,
+        Miss,
+    }
+
+    fn ipv6_to_u32_words(ip: std::net::Ipv6Addr) -> [u32; 4] {
+        zerocopy::transmute!(ip.octets())
+    }
+
+    fn encode_sk_lookup_tuple(family: IpFamily, src_port: u16, dst_port: u16) -> [u8; 36] {
+        let mut tuple = [0u8; 36];
+        match family {
+            IpFamily::V4 => {
+                let lo: u32 = zerocopy::transmute!(std::net::Ipv4Addr::LOCALHOST.octets());
+                let v4 = linux_uapi::bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 {
+                    saddr: lo,
+                    daddr: lo,
+                    sport: src_port.to_be(),
+                    dport: dst_port.to_be(),
+                };
+                v4.write_to_prefix(&mut tuple).unwrap();
+            }
+            IpFamily::V6 => {
+                let lo = ipv6_to_u32_words(std::net::Ipv6Addr::LOCALHOST);
+                let v6 = linux_uapi::bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 {
+                    saddr: lo,
+                    daddr: lo,
+                    sport: src_port.to_be(),
+                    dport: dst_port.to_be(),
+                };
+                v6.write_to(&mut tuple).unwrap();
+            }
+        }
+        tuple
+    }
+
+    #[test_case(SkLookupAddressMode::Ipv4, SkLookupTestKind::TcpListener; "tcp_listener_ipv4")]
+    #[test_case(SkLookupAddressMode::Ipv6, SkLookupTestKind::TcpListener; "tcp_listener_ipv6")]
+    #[test_case(SkLookupAddressMode::DualStackIpv4Mapped, SkLookupTestKind::TcpListener; "tcp_listener_dual_stack")]
+    #[test_case(SkLookupAddressMode::Ipv4, SkLookupTestKind::TcpConnected; "tcp_connected_ipv4")]
+    #[test_case(SkLookupAddressMode::Ipv6, SkLookupTestKind::TcpConnected; "tcp_connected_ipv6")]
+    #[test_case(SkLookupAddressMode::DualStackIpv4Mapped, SkLookupTestKind::TcpConnected; "tcp_connected_dual_stack")]
+    #[test_case(SkLookupAddressMode::Ipv4, SkLookupTestKind::Udp; "udp_ipv4")]
+    #[test_case(SkLookupAddressMode::Ipv6, SkLookupTestKind::Udp; "udp_ipv6")]
+    #[test_case(SkLookupAddressMode::DualStackIpv4Mapped, SkLookupTestKind::Udp; "udp_dual_stack")]
+    #[test_case(SkLookupAddressMode::Ipv4, SkLookupTestKind::UdpConnected; "udp_connected_ipv4")]
+    #[test_case(SkLookupAddressMode::Ipv6, SkLookupTestKind::UdpConnected; "udp_connected_ipv6")]
+    #[test_case(SkLookupAddressMode::DualStackIpv4Mapped, SkLookupTestKind::UdpConnected; "udp_connected_dual_stack")]
+    #[test_case(SkLookupAddressMode::Ipv4, SkLookupTestKind::Miss; "miss_ipv4")]
+    #[test_case(SkLookupAddressMode::Ipv6, SkLookupTestKind::Miss; "miss_ipv6")]
+    #[serial]
+    fn ebpf_cgroup_skb_sk_lookup(addr_mode: SkLookupAddressMode, kind: SkLookupTestKind) {
+        root_required!();
+
+        let mut maps = MapSet::new();
+        let program = LoadedProgram::new(
+            "skb_sk_lookup_test_prog",
+            linux_uapi::bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB,
+            linux_uapi::bpf_attach_type_BPF_CGROUP_INET_EGRESS,
+            &mut maps,
+        );
+        let _attached = program.attach();
+
+        let lookup_family = addr_mode.lookup_family();
+        let v4_lo: u32 = zerocopy::transmute!(std::net::Ipv4Addr::LOCALHOST.octets());
+        let (expected_v4_lo, expected_v6_lo) = match addr_mode {
+            SkLookupAddressMode::Ipv4 => (v4_lo, [0; 4]),
+            SkLookupAddressMode::Ipv6 => (0, ipv6_to_u32_words(std::net::Ipv6Addr::LOCALHOST)),
+            SkLookupAddressMode::DualStackIpv4Mapped => {
+                (v4_lo, ipv6_to_u32_words(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()))
+            }
+        };
+
+        let (_sockets, input, expected): (Box<dyn std::any::Any>, SkLookupInput, SkLookupResult) =
+            match kind {
+                SkLookupTestKind::TcpListener => {
+                    let listener = std::net::TcpListener::bind(addr_mode.bind_addr())
+                        .expect("Failed to bind TCP listener");
+                    let port = listener.local_addr().unwrap().port();
+                    let input = SkLookupInput {
+                        is_tcp: 1,
+                        is_ipv6: u32::from(lookup_family == IpFamily::V6),
+                        tuple: encode_sk_lookup_tuple(lookup_family, 40000, port),
+                    };
+                    let expected = SkLookupResult {
+                        found: 1,
+                        release_ret: 0,
+                        family: addr_mode.socket_family() as u32,
+                        type_: SOCK_STREAM as u32,
+                        protocol: IPPROTO_TCP as u32,
+                        state: linux_uapi::BPF_TCP_LISTEN,
+                        src_port: u32::from(port),
+                        dst_port: 0,
+                        src_ip4: expected_v4_lo,
+                        dst_ip4: 0,
+                        src_ip6: expected_v6_lo,
+                        dst_ip6: [0; 4],
+                    };
+                    (Box::new(listener), input, expected)
+                }
+                SkLookupTestKind::TcpConnected => {
+                    let listener = std::net::TcpListener::bind(addr_mode.bind_addr())
+                        .expect("Failed to bind TCP listener");
+                    let server_port = listener.local_addr().unwrap().port();
+                    let connect_addr =
+                        std::net::SocketAddr::new(lookup_family.localhost_addr().ip(), server_port);
+                    let client = std::net::TcpStream::connect(connect_addr)
+                        .expect("Failed to connect TCP stream");
+                    let (accepted, _) = listener.accept().expect("Failed to accept TCP stream");
+                    let client_port = client.local_addr().unwrap().port();
+                    let input = SkLookupInput {
+                        is_tcp: 1,
+                        is_ipv6: u32::from(lookup_family == IpFamily::V6),
+                        tuple: encode_sk_lookup_tuple(lookup_family, client_port, server_port),
+                    };
+                    let expected = SkLookupResult {
+                        found: 1,
+                        release_ret: 0,
+                        family: addr_mode.socket_family() as u32,
+                        type_: SOCK_STREAM as u32,
+                        protocol: IPPROTO_TCP as u32,
+                        state: linux_uapi::BPF_TCP_ESTABLISHED,
+                        src_port: u32::from(server_port),
+                        dst_port: u32::from(client_port.to_be()),
+                        src_ip4: expected_v4_lo,
+                        dst_ip4: expected_v4_lo,
+                        src_ip6: expected_v6_lo,
+                        dst_ip6: expected_v6_lo,
+                    };
+                    (Box::new((listener, client, accepted)), input, expected)
+                }
+                SkLookupTestKind::Udp => {
+                    let socket =
+                        UdpSocket::bind(addr_mode.bind_addr()).expect("Failed to bind UDP socket");
+                    let port = socket.local_addr().unwrap().port();
+                    let input = SkLookupInput {
+                        is_tcp: 0,
+                        is_ipv6: u32::from(lookup_family == IpFamily::V6),
+                        tuple: encode_sk_lookup_tuple(lookup_family, 40001, port),
+                    };
+                    let expected = SkLookupResult {
+                        found: 1,
+                        release_ret: 0,
+                        family: addr_mode.socket_family() as u32,
+                        type_: SOCK_DGRAM as u32,
+                        protocol: IPPROTO_UDP as u32,
+                        state: linux_uapi::BPF_TCP_CLOSE,
+                        src_port: u32::from(port),
+                        dst_port: 0,
+                        src_ip4: expected_v4_lo,
+                        dst_ip4: 0,
+                        src_ip6: expected_v6_lo,
+                        dst_ip6: [0; 4],
+                    };
+                    (Box::new(socket), input, expected)
+                }
+                SkLookupTestKind::UdpConnected => {
+                    let socket =
+                        UdpSocket::bind(addr_mode.bind_addr()).expect("Failed to bind UDP socket");
+                    let server_port = socket.local_addr().unwrap().port();
+                    let peer = UdpSocket::bind(lookup_family.localhost_addr())
+                        .expect("Failed to bind peer UDP socket");
+                    let peer_port = peer.local_addr().unwrap().port();
+                    let connect_addr =
+                        std::net::SocketAddr::new(addr_mode.bind_addr().ip(), peer_port);
+                    socket.connect(connect_addr).expect("Failed to connect UDP socket");
+                    let input = SkLookupInput {
+                        is_tcp: 0,
+                        is_ipv6: u32::from(lookup_family == IpFamily::V6),
+                        tuple: encode_sk_lookup_tuple(lookup_family, peer_port, server_port),
+                    };
+                    let expected = SkLookupResult {
+                        found: 1,
+                        release_ret: 0,
+                        family: addr_mode.socket_family() as u32,
+                        type_: SOCK_DGRAM as u32,
+                        protocol: IPPROTO_UDP as u32,
+                        state: linux_uapi::BPF_TCP_ESTABLISHED,
+                        src_port: u32::from(server_port),
+                        dst_port: u32::from(peer_port.to_be()),
+                        src_ip4: expected_v4_lo,
+                        dst_ip4: expected_v4_lo,
+                        src_ip6: expected_v6_lo,
+                        dst_ip6: expected_v6_lo,
+                    };
+                    (Box::new((socket, peer)), input, expected)
+                }
+                SkLookupTestKind::Miss => {
+                    let input = SkLookupInput {
+                        is_tcp: 1,
+                        is_ipv6: u32::from(lookup_family == IpFamily::V6),
+                        tuple: encode_sk_lookup_tuple(lookup_family, 40002, 1),
+                    };
+                    (Box::new(()), input, SkLookupResult::default())
+                }
+            };
+
+        maps.set_sk_lookup_input(input);
+
+        let trigger = UdpSocket::bind(lookup_family.localhost_addr())
+            .expect("Failed to create trigger UDP socket");
+        let trigger_cookie =
+            get_socket_cookie(trigger.as_fd()).expect("Failed to get trigger SO_COOKIE");
+        maps.set_target_cookie(trigger_cookie);
+        trigger
+            .send_to(&[1, 2, 3], (lookup_family.localhost_addr().ip(), 12345))
+            .expect("Failed to send trigger UDP packet");
+
+        let signaled = pollfd(maps.ringbuf(), libc::POLLIN, Duration::MAX)
+            .expect("Failed to poll ringbuffer FD");
+        assert_eq!(signaled, Some(libc::POLLIN));
+
+        let mut actual = maps.get_sk_lookup_result();
+        if actual.found != 0 {
+            // In Linux, `bpf_sock.{src,dst}_ip4` and `{src,dst}_ip6` read the
+            // underlying `sock_common` fields directly, so the inactive address
+            // family's fields may hold internal Linux values (e.g.
+            // `LOOPBACK4_IPV6` = 127.0.0.6 for AF_INET6 sockets, or
+            // IPv4-mapped IPv6 addresses for connected AF_INET TCP sockets).
+            match addr_mode {
+                SkLookupAddressMode::Ipv4 => {
+                    actual.src_ip6 = [0; 4];
+                    actual.dst_ip6 = [0; 4];
+                }
+                SkLookupAddressMode::Ipv6 => {
+                    actual.src_ip4 = 0;
+                    actual.dst_ip4 = 0;
+                }
+                SkLookupAddressMode::DualStackIpv4Mapped => {}
+            }
+        }
+        assert_eq!(actual, expected);
     }
 }

@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#ifndef SRC_STARNIX_LIB_EBPF_LOADER_INCLUDE_BPF_HELPERS_H_
+#define SRC_STARNIX_LIB_EBPF_LOADER_INCLUDE_BPF_HELPERS_H_
+
 #include <linux/bpf.h>
 
 static void *(*const bpf_map_lookup_elem)(void *map,
@@ -19,6 +22,13 @@ static void *(*const bpf_ringbuf_reserve)(void *ringbuf, __u64 size,
 static void (*const bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)BPF_FUNC_ringbuf_submit;
 static void (*const bpf_ringbuf_discard)(void *data,
                                          __u64 flags) = (void *)BPF_FUNC_ringbuf_discard;
+static struct bpf_sock *(*const bpf_sk_lookup_tcp)(void *ctx, struct bpf_sock_tuple *tuple,
+                                                   __u32 tuple_size, __u64 netns,
+                                                   __u64 flags) = (void *)BPF_FUNC_sk_lookup_tcp;
+static struct bpf_sock *(*const bpf_sk_lookup_udp)(void *ctx, struct bpf_sock_tuple *tuple,
+                                                   __u32 tuple_size, __u64 netns,
+                                                   __u64 flags) = (void *)BPF_FUNC_sk_lookup_udp;
+static long (*const bpf_sk_release)(void *sock) = (void *)BPF_FUNC_sk_release;
 static struct bpf_sock *(*const bpf_sk_fullsock)(struct bpf_sock *sock) = (void *)
     BPF_FUNC_sk_fullsock;
 static __u64 (*const bpf_get_current_uid_gid)() = (void *)BPF_FUNC_get_current_uid_gid;
@@ -41,3 +51,5 @@ struct bpf_map_def {
 #define BPF_F_NO_PREALLOC 1
 
 #define SECTION(name) __attribute__((section(name), used))
+
+#endif  // SRC_STARNIX_LIB_EBPF_LOADER_INCLUDE_BPF_HELPERS_H_

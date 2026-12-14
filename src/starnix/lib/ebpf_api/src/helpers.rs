@@ -9,22 +9,24 @@ use ebpf::{
 };
 use inspect_stubs::track_stub;
 use linux_uapi::{
-    BPF_SK_STORAGE_GET_F_CREATE, bpf_func_id_BPF_FUNC_get_current_pid_tgid,
-    bpf_func_id_BPF_FUNC_get_current_uid_gid, bpf_func_id_BPF_FUNC_get_netns_cookie,
-    bpf_func_id_BPF_FUNC_get_retval, bpf_func_id_BPF_FUNC_get_smp_processor_id,
-    bpf_func_id_BPF_FUNC_get_socket_cookie, bpf_func_id_BPF_FUNC_get_socket_uid,
-    bpf_func_id_BPF_FUNC_ktime_get_boot_ns, bpf_func_id_BPF_FUNC_ktime_get_coarse_ns,
-    bpf_func_id_BPF_FUNC_ktime_get_ns, bpf_func_id_BPF_FUNC_map_delete_elem,
-    bpf_func_id_BPF_FUNC_map_lookup_elem, bpf_func_id_BPF_FUNC_map_update_elem,
-    bpf_func_id_BPF_FUNC_probe_read_str, bpf_func_id_BPF_FUNC_probe_read_user,
-    bpf_func_id_BPF_FUNC_probe_read_user_str, bpf_func_id_BPF_FUNC_ringbuf_discard,
-    bpf_func_id_BPF_FUNC_ringbuf_reserve, bpf_func_id_BPF_FUNC_ringbuf_submit,
-    bpf_func_id_BPF_FUNC_set_retval, bpf_func_id_BPF_FUNC_sk_fullsock,
-    bpf_func_id_BPF_FUNC_sk_lookup_tcp, bpf_func_id_BPF_FUNC_sk_lookup_udp,
-    bpf_func_id_BPF_FUNC_sk_release, bpf_func_id_BPF_FUNC_sk_storage_get,
-    bpf_func_id_BPF_FUNC_skb_load_bytes, bpf_func_id_BPF_FUNC_skb_load_bytes_relative,
-    bpf_func_id_BPF_FUNC_trace_printk, bpf_map_type_BPF_MAP_TYPE_RINGBUF,
-    bpf_map_type_BPF_MAP_TYPE_SK_STORAGE, gid_t, pid_t, uid_t,
+    BPF_F_CURRENT_NETNS, BPF_SK_STORAGE_GET_F_CREATE, EINVAL, IPPROTO_TCP, IPPROTO_UDP,
+    bpf_func_id_BPF_FUNC_get_current_pid_tgid, bpf_func_id_BPF_FUNC_get_current_uid_gid,
+    bpf_func_id_BPF_FUNC_get_netns_cookie, bpf_func_id_BPF_FUNC_get_retval,
+    bpf_func_id_BPF_FUNC_get_smp_processor_id, bpf_func_id_BPF_FUNC_get_socket_cookie,
+    bpf_func_id_BPF_FUNC_get_socket_uid, bpf_func_id_BPF_FUNC_ktime_get_boot_ns,
+    bpf_func_id_BPF_FUNC_ktime_get_coarse_ns, bpf_func_id_BPF_FUNC_ktime_get_ns,
+    bpf_func_id_BPF_FUNC_map_delete_elem, bpf_func_id_BPF_FUNC_map_lookup_elem,
+    bpf_func_id_BPF_FUNC_map_update_elem, bpf_func_id_BPF_FUNC_probe_read_str,
+    bpf_func_id_BPF_FUNC_probe_read_user, bpf_func_id_BPF_FUNC_probe_read_user_str,
+    bpf_func_id_BPF_FUNC_ringbuf_discard, bpf_func_id_BPF_FUNC_ringbuf_reserve,
+    bpf_func_id_BPF_FUNC_ringbuf_submit, bpf_func_id_BPF_FUNC_set_retval,
+    bpf_func_id_BPF_FUNC_sk_fullsock, bpf_func_id_BPF_FUNC_sk_lookup_tcp,
+    bpf_func_id_BPF_FUNC_sk_lookup_udp, bpf_func_id_BPF_FUNC_sk_release,
+    bpf_func_id_BPF_FUNC_sk_storage_get, bpf_func_id_BPF_FUNC_skb_load_bytes,
+    bpf_func_id_BPF_FUNC_skb_load_bytes_relative, bpf_func_id_BPF_FUNC_trace_printk,
+    bpf_map_type_BPF_MAP_TYPE_RINGBUF, bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
+    bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2, gid_t,
+    pid_t, uid_t,
 };
 use smallvec::SmallVec;
 use zerocopy::IntoBytes as _;
@@ -660,40 +662,171 @@ extern "C" fn bpf_get_retval<C: ReturnValueProgramContext>(
     C::get_retval(context).into()
 }
 
-extern "C" fn bpf_sk_lookup_tcp<C: EbpfProgramContext>(
-    _context: &mut C::RunContext<'_>,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-) -> BpfValue {
-    track_stub!(TODO("https://fxbug.dev/534355706"), "bpf_sk_lookup_tcp");
-    0.into()
+/// Transport protocol for socket lookup helpers (`bpf_sk_lookup_tcp` / `bpf_sk_lookup_udp`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SocketLookupProto {
+    Tcp,
+    Udp,
 }
 
-extern "C" fn bpf_sk_lookup_udp<C: EbpfProgramContext>(
-    _context: &mut C::RunContext<'_>,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-    _: BpfValue,
-) -> BpfValue {
-    track_stub!(TODO("https://fxbug.dev/534355185"), "bpf_sk_lookup_udp");
-    0.into()
+impl From<SocketLookupProto> for u64 {
+    fn from(proto: SocketLookupProto) -> Self {
+        match proto {
+            SocketLookupProto::Tcp => u64::from(IPPROTO_TCP),
+            SocketLookupProto::Udp => u64::from(IPPROTO_UDP),
+        }
+    }
 }
 
-extern "C" fn bpf_sk_release<C: EbpfProgramContext>(
-    _context: &mut C::RunContext<'_>,
-    _: BpfValue,
+/// Decoded address tuple passed to `bpf_sk_lookup_tcp` / `bpf_sk_lookup_udp`.
+///
+/// IP addresses are stored in network byte order (big-endian bytes), while
+/// ports are converted to host byte order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SocketLookupTuple {
+    Ipv4 { saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16 },
+    Ipv6 { saddr: [u8; 16], daddr: [u8; 16], sport: u16, dport: u16 },
+}
+
+/// Trait for eBPF run contexts that support `bpf_sk_lookup_tcp`,
+/// `bpf_sk_lookup_udp`, and `bpf_sk_release`.
+pub trait SkLookupContext {
+    /// Looks up a local socket matching `proto` and `tuple`.
+    ///
+    /// Returns a pointer to a `bpf_sock` object (as a `BpfValue`) that remains
+    /// valid until passed to [`Self::sk_release`] or until the program run ends.
+    fn sk_lookup(&mut self, proto: SocketLookupProto, tuple: SocketLookupTuple)
+    -> Option<BpfValue>;
+
+    /// Releases a socket pointer previously returned by [`Self::sk_lookup`].
+    ///
+    /// Returns `0` on success or a negative errno (e.g. `-EINVAL`) on error.
+    fn sk_release(&mut self, sk: BpfValue) -> i64;
+}
+
+pub trait SkLookupProgramContext: EbpfProgramContext {
+    fn sk_lookup(
+        context: &mut Self::RunContext<'_>,
+        proto: SocketLookupProto,
+        tuple: SocketLookupTuple,
+    ) -> Option<BpfValue>;
+    fn sk_release(context: &mut Self::RunContext<'_>, sk: BpfValue) -> i64;
+}
+
+impl<C: EbpfProgramContext> SkLookupProgramContext for C
+where
+    for<'a> C::RunContext<'a>: SkLookupContext,
+{
+    fn sk_lookup(
+        context: &mut Self::RunContext<'_>,
+        proto: SocketLookupProto,
+        tuple: SocketLookupTuple,
+    ) -> Option<BpfValue> {
+        context.sk_lookup(proto, tuple)
+    }
+
+    fn sk_release(context: &mut Self::RunContext<'_>, sk: BpfValue) -> i64 {
+        context.sk_release(sk)
+    }
+}
+
+fn bpf_sk_lookup_common<C: SkLookupProgramContext>(
+    context: &mut C::RunContext<'_>,
+    proto: SocketLookupProto,
+    tuple: BpfValue,
+    tuple_size: BpfValue,
+    netns: BpfValue,
+    flags: BpfValue,
+) -> BpfValue {
+    const IPV4_TUPLE_SIZE: usize =
+        std::mem::size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1>();
+    const IPV6_TUPLE_SIZE: usize =
+        std::mem::size_of::<bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2>();
+
+    // Only `flags == 0` is supported.
+    if flags.as_u64() != 0 {
+        return BpfValue::default();
+    }
+
+    // Only the current network namespace (`BPF_F_CURRENT_NETNS = -1`) is supported.
+    let netns = netns.as_u64();
+    if netns != (BPF_F_CURRENT_NETNS as i64 as u64) {
+        if netns <= i32::MAX as u64 {
+            track_stub!(
+                TODO("https://fxbug.dev/595728298"),
+                "bpf_sk_lookup non-current netns",
+                proto
+            );
+        }
+        return BpfValue::default();
+    }
+
+    let Ok(tuple_size) = usize::try_from(tuple_size.as_u64()) else {
+        return BpfValue::default();
+    };
+
+    if tuple.is_zero() || (tuple_size != IPV4_TUPLE_SIZE && tuple_size != IPV6_TUPLE_SIZE) {
+        return BpfValue::default();
+    }
+
+    // SAFETY: The verifier ensures that `tuple` points to at least `tuple_size`
+    // readable bytes.
+    let buf = unsafe { EbpfBufferPtr::new(tuple.as_ptr::<u8>(), tuple_size) };
+    let bytes = buf.load::<IPV6_TUPLE_SIZE>();
+
+    let parsed_tuple = match tuple_size {
+        IPV4_TUPLE_SIZE => SocketLookupTuple::Ipv4 {
+            saddr: bytes[0..4].try_into().unwrap(),
+            daddr: bytes[4..8].try_into().unwrap(),
+            sport: u16::from_be_bytes([bytes[8], bytes[9]]),
+            dport: u16::from_be_bytes([bytes[10], bytes[11]]),
+        },
+        IPV6_TUPLE_SIZE => SocketLookupTuple::Ipv6 {
+            saddr: bytes[0..16].try_into().unwrap(),
+            daddr: bytes[16..32].try_into().unwrap(),
+            sport: u16::from_be_bytes([bytes[32], bytes[33]]),
+            dport: u16::from_be_bytes([bytes[34], bytes[35]]),
+        },
+        _ => unreachable!(),
+    };
+
+    C::sk_lookup(context, proto, parsed_tuple).unwrap_or_default()
+}
+
+extern "C" fn bpf_sk_lookup_tcp<C: SkLookupProgramContext>(
+    context: &mut C::RunContext<'_>,
+    _ctx: BpfValue,
+    tuple: BpfValue,
+    tuple_size: BpfValue,
+    netns: BpfValue,
+    flags: BpfValue,
+) -> BpfValue {
+    bpf_sk_lookup_common::<C>(context, SocketLookupProto::Tcp, tuple, tuple_size, netns, flags)
+}
+
+extern "C" fn bpf_sk_lookup_udp<C: SkLookupProgramContext>(
+    context: &mut C::RunContext<'_>,
+    _ctx: BpfValue,
+    tuple: BpfValue,
+    tuple_size: BpfValue,
+    netns: BpfValue,
+    flags: BpfValue,
+) -> BpfValue {
+    bpf_sk_lookup_common::<C>(context, SocketLookupProto::Udp, tuple, tuple_size, netns, flags)
+}
+
+extern "C" fn bpf_sk_release<C: SkLookupProgramContext>(
+    context: &mut C::RunContext<'_>,
+    sk: BpfValue,
     _: BpfValue,
     _: BpfValue,
     _: BpfValue,
     _: BpfValue,
 ) -> BpfValue {
-    track_stub!(TODO("https://fxbug.dev/534355132"), "bpf_sk_release");
-    0.into()
+    if sk.is_zero() {
+        return (-i64::from(EINVAL)).into();
+    }
+    C::sk_release(context, sk).into()
 }
 
 extern "C" fn bpf_get_netns_cookie<C: EbpfProgramContext>(
@@ -752,9 +885,6 @@ pub trait CgroupSockProgramContext:
             (bpf_func_id_BPF_FUNC_get_netns_cookie, EbpfHelperImpl(bpf_get_netns_cookie::<Self>)),
             (bpf_func_id_BPF_FUNC_get_socket_cookie, EbpfHelperImpl(bpf_get_socket_cookie::<Self>)),
             (bpf_func_id_BPF_FUNC_sk_storage_get, EbpfHelperImpl(bpf_sk_storage_get::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_lookup_tcp, EbpfHelperImpl(bpf_sk_lookup_tcp::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_lookup_udp, EbpfHelperImpl(bpf_sk_lookup_udp::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_release, EbpfHelperImpl(bpf_sk_release::<Self>)),
         ]
         .into_iter()
         .chain(get_common_helpers())
@@ -770,6 +900,7 @@ pub trait CgroupSockAddrProgramContext:
     + SocketCookieProgramContext
     + CurrentTaskProgramContext
     + SkStorageProgramContext
+    + SkLookupProgramContext
 {
     fn get_helpers() -> HelperSet<Self> {
         [
@@ -798,9 +929,6 @@ pub trait CgroupSockOptProgramContext:
             (bpf_func_id_BPF_FUNC_set_retval, EbpfHelperImpl(bpf_set_retval::<Self>)),
             (bpf_func_id_BPF_FUNC_get_retval, EbpfHelperImpl(bpf_get_retval::<Self>)),
             (bpf_func_id_BPF_FUNC_sk_storage_get, EbpfHelperImpl(bpf_sk_storage_get::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_lookup_tcp, EbpfHelperImpl(bpf_sk_lookup_tcp::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_lookup_udp, EbpfHelperImpl(bpf_sk_lookup_udp::<Self>)),
-            (bpf_func_id_BPF_FUNC_sk_release, EbpfHelperImpl(bpf_sk_release::<Self>)),
         ]
         .into_iter()
         .chain(get_common_helpers())
@@ -850,6 +978,7 @@ pub trait CgroupSkbProgramContext:
     + SocketCookieProgramContext
     + SkbLoadBytesProgramContext
     + SkStorageProgramContext
+    + SkLookupProgramContext
 {
     fn get_helpers() -> HelperSet<Self> {
         vec![
