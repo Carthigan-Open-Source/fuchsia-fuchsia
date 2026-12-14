@@ -79,23 +79,6 @@ class FakeAdbDriver {
                                                 reinterpret_cast<uint8_t*>(&packet) +
                                                     sizeof(packet.msg) + packet.payload.size()));
   }
-  void ExpectDelayedAckOkay(uint32_t local_id, uint32_t remote_id, uint32_t ack_bytes) {
-    ExpectQueueTx(0, {
-                         .msg = {
-                             .command = A_OKAY,
-                             .arg0 = local_id,
-                             .arg1 = remote_id,
-                             .data_length = sizeof(ack_bytes),
-                             .data_check = 0,
-                             .magic = static_cast<uint32_t>(A_OKAY) ^ 0xffffffffu,
-                         },
-                         .payload = {},
-                     });
-    std::vector<uint8_t> payload(sizeof(ack_bytes));
-    memcpy(payload.data(), &ack_bytes, sizeof(ack_bytes));
-    ExpectQueueTx(0, std::move(payload));
-  }
-
   void SendConnect(bool delayed_ack = false) {
     apacket packet{
         .msg = {
@@ -1352,7 +1335,10 @@ TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
   SendConnect();
 }
 
-TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
+// Newer host adb releases advertise delayed_ack. adbd's banner does not, so the host keeps
+// delayed acks off and sends A_OPEN with arg1 == 0. adbd must accept that A_OPEN instead of
+// expecting a delayed-ack send buffer and closing the stream.
+TEST_F(AdbRealmTest, HostDelayedAckFeatureNotNegotiatedTest) {
   SendConnect("device", /*delayed_ack=*/true);
 
   ASSERT_TRUE(realm_.has_value());
@@ -1362,9 +1348,105 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
+  RunLoop();
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  // Expect a legacy A_OKAY without an ack payload, not A_CLSE.
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'});
+  fake_driver_.WaitForExpectations();
+
+  // Expect A_CLSE
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 1,  // local-id
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  service_provider_ptr_->socket().reset();
+  fake_driver_.WaitForExpectations();
+}
+
+// In legacy mode, adbd must reject an A_OPEN whose arg1 carries a delayed-ack send buffer by
+// replying A_CLSE(0, remote-id) without opening a stream.
+TEST_F(AdbRealmTest, OpenWithSendBufferRejectedInLegacyModeTest) {
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
+  RunLoop();
+  // Give adb a valid service socket so that wrongly accepting the A_OPEN would show up as
+  // A_OKAY instead of the A_CLSE adb sends when it can't get a service socket.
+  dev_ptr_->SetServiceSocket(std::move(client));
+
+  // adbd logs an error when it rejects the A_OPEN. Silence it so the test does not fail on it.
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Fatal)
+      .BuildAndInitialize();
+  auto restore_logs = fit::defer([this] {
+    fake_driver_.WaitForExpectations();
+    fuchsia_logging::LogSettingsBuilder()
+        .WithMinLogSeverity(fuchsia_logging::kDefaultLogLevel)
+        .BuildAndInitialize();
+  });
+
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_CLSE,
+                                        .arg0 = 0,  // no local socket was created
+                                        .arg1 = 1,  // remote-id
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_CLSE ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', '\0'},
+                        /*arg1=*/static_cast<uint32_t>(INITIAL_DELAYED_ACK_BYTES));
+  fake_driver_.WaitForExpectations();
+}
+
+// In legacy mode, a remote A_CLSE that arrives while part of an A_WRTE is still queued must not
+// drop the queued bytes: local_socket_close() keeps adb's socket on |local_socket_closing_list|
+// until the tail is flushed to the service, and only then closes it.
+TEST_F(AdbRealmTest, RemoteCloseDrainsQueuedIncomingBytesTest) {
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
+  zx::socket server, client;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
+
   zx_info_socket_t info{};
   ASSERT_EQ(client.get_info(ZX_INFO_SOCKET, &info, sizeof(info), nullptr, nullptr), ZX_OK);
-  ASSERT_GT(info.tx_buf_max, 20u);
+  ASSERT_GT(info.tx_buf_max, 4u);
+  ASSERT_EQ(
+      server.set_property(ZX_PROP_SOCKET_RX_THRESHOLD, &info.tx_buf_max, sizeof(info.tx_buf_max)),
+      ZX_OK);
 
   // Leave 4 bytes of free space in |client| so a 16-byte A_WRTE flushes 4 bytes immediately and
   // leaves 12 bytes queued behind |incoming_wait|.
@@ -1380,41 +1462,31 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
-  constexpr uint32_t kInitialAck = static_cast<uint32_t>(INITIAL_DELAYED_ACK_BYTES);
-  fake_driver_.ExpectDelayedAckOkay(1, 1, kInitialAck);
-  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'}, kInitialAck);
+  fake_driver_.ExpectQueueTx(0, {
+                                    .msg = {
+                                        .command = A_OKAY,
+                                        .arg0 = 1,
+                                        .arg1 = 1,
+                                        .data_length = 0,
+                                        .data_check = 0,
+                                        .magic = A_OKAY ^ 0xffffffff,
+                                    },
+                                    .payload = {},
+                                });
+  fake_driver_.SendOpen({'s', 'h', 'e', 'l', 'l', ':', 'c', 'a', 't', '\0'});
   fake_driver_.WaitForExpectations();
 
-  const std::vector<uint8_t> first_write = {
-      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  const std::vector<uint8_t> second_write = {
-      'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
-  };
-  std::vector<uint8_t> received(prefill.size() + first_write.size() + second_write.size());
+  // In legacy mode adb sends no A_OKAY until the whole A_WRTE is flushed, so wait for the socket
+  // to fill instead.
+  const std::vector<uint8_t> write_data = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                           '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+  fake_driver_.SendWrite(write_data);
+  zx_signals_t signals = 0;
+  ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READ_THRESHOLD, zx::time::infinite(),
+                                                     &signals),
+            ZX_OK);
 
-  // With delayed_ack enabled, flushing the first 4 bytes immediately emits A_OKAY(4) while the
-  // remaining 12 bytes stay queued.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
-  fake_driver_.SendWrite(first_write);
-  fake_driver_.WaitForExpectations();
-
-  // Draining 16 prefill bytes frees room for the 12 queued bytes, emitting A_OKAY(12) and leaving
-  // 4 bytes of free space in the socket buffer again.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 12);
-  size_t total_read = 0;
-  size_t chunk_read = 0;
-  ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data(), 16, &chunk_read), ZX_OK);
-  ASSERT_EQ(chunk_read, 16u);
-  total_read += chunk_read;
-  fake_driver_.WaitForExpectations();
-
-  // Fill the 4 remaining bytes with a second 16-byte A_WRTE (leaving 12 bytes queued), then send
-  // A_CLSE before the service drains the socket.
-  fake_driver_.ExpectDelayedAckOkay(1, 1, 4);
-  fake_driver_.SendWrite(second_write);
-  fake_driver_.WaitForExpectations();
-
+  // The host closes the stream before the service drains the socket.
   fake_driver_.ExpectQueueTx(0, {
                                     .msg = {
                                         .command = A_CLSE,
@@ -1422,16 +1494,18 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
                                         .arg1 = 1,
                                         .data_length = 0,
                                         .data_check = 0,
-                                        .magic = static_cast<uint32_t>(A_CLSE) ^ 0xffffffffu,
+                                        .magic = A_CLSE ^ 0xffffffff,
                                     },
                                     .payload = {},
                                 });
   fake_driver_.SendClose();
   fake_driver_.WaitForExpectations();
 
-  libsync::Completion close_processed;
-  ASSERT_EQ(async::PostTask(fidl_loop_.dispatcher(), [&] { close_processed.Signal(); }), ZX_OK);
-  ASSERT_EQ(close_processed.Wait(zx::sec(5)), ZX_OK);
+  auto close_processed = std::make_shared<libsync::Completion>();
+  ASSERT_EQ(
+      async::PostTask(fidl_loop_.dispatcher(), [close_processed] { close_processed->Signal(); }),
+      ZX_OK);
+  close_processed->Wait();
 
   // local_socket_close() must keep adb's socket open on |local_socket_closing_list| until the
   // queued tail finishes flushing.
@@ -1440,25 +1514,24 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
                                                      zx::time::infinite_past(), &observed),
             ZX_ERR_TIMED_OUT);
 
+  std::vector<uint8_t> received(prefill.size() + write_data.size());
+  size_t total_read = 0;
   while (total_read < received.size()) {
-    zx_signals_t signals = 0;
+    signals = 0;
     ASSERT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED,
-                                                       zx::deadline_after(zx::sec(5)), &signals),
+                                                       zx::time::infinite(), &signals),
               ZX_OK);
     ASSERT_NE(signals & ZX_SOCKET_READABLE, 0u);
-    chunk_read = 0;
+    size_t chunk_read = 0;
     ASSERT_EQ(service_provider_ptr_->socket().read(0, received.data() + total_read,
                                                    received.size() - total_read, &chunk_read),
               ZX_OK);
     total_read += chunk_read;
   }
 
-  EXPECT_TRUE(
-      std::equal(first_write.begin(), first_write.end(), received.begin() + prefill.size()));
-  EXPECT_TRUE(std::equal(second_write.begin(), second_write.end(),
-                         received.begin() + prefill.size() + first_write.size()));
-  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED,
-                                                     zx::deadline_after(zx::sec(5)), &observed),
+  EXPECT_TRUE(std::equal(write_data.begin(), write_data.end(), received.begin() + prefill.size()));
+  EXPECT_EQ(service_provider_ptr_->socket().wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite(),
+                                                     &observed),
             ZX_OK);
 }
 

@@ -817,7 +817,9 @@ const FeatureSet& supported_features() {
         };
     // clang-format on
 
-    result.push_back(kFeatureDelayedAck);
+    // Do not add kFeatureDelayedAck. get_connection_string() advertises no features, so the host
+    // never enables delayed acks and always sends A_OPEN with arg1 == 0. If adbd enabled delayed
+    // acks whenever the host advertised them, it would reject every A_OPEN from such a host.
 
     return result;
   }());
