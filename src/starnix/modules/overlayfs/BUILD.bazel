@@ -20,13 +20,17 @@ package(default_applicable_licenses = ["//:license"])
 
 rustc_library(
     name = "overlayfs",
-    srcs = ["lib.rs"],
+    srcs = [
+        "lib.rs",
+        "posix_acl_tests.rs",
+    ],
     crate_name = "starnix_modules_overlayfs",
     crate_root = "lib.rs",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = ["//src/starnix/modules:__subpackages__"],
     deps = [
+        "//sdk/rust/zx",
         "//src/lib/fuchsia-rcu",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/fs_args",
@@ -49,7 +53,6 @@ rustc_test(
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-        "//sdk/rust/zx",
         "//src/lib/fuchsia",
         "//src/storage/fxfs/platform:fxfs-testing",
         "//src/storage/lib/storage_device",

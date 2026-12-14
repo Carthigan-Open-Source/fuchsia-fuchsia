@@ -20,9 +20,10 @@ use starnix_core::vfs::{
     FileHandle, FileObject, FileOps, FileReleaser, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
     FsNodeInfo, FsNodeOps, FsNodeReleaser, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer,
-    RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, TimestampPolicy, UnlinkKind,
-    ValueOrSize, VecInputBuffer, VecOutputBuffer, WeakFsNodeHandle, XattrOp, default_seek,
-    emit_dotdot, fileops_impl_directory, fileops_impl_seekable,
+    PosixAcl, PosixAclCachePolicy, PosixAclKind, PosixAclOwnerAuth, PosixAclSetOp,
+    PosixAclSgidAuth, RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget,
+    TimestampPolicy, UnlinkKind, ValueOrSize, VecInputBuffer, VecOutputBuffer, WeakFsNodeHandle,
+    XattrOp, default_seek, emit_dotdot, fileops_impl_directory, fileops_impl_seekable,
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
@@ -347,6 +348,23 @@ impl OverlayNode {
                 None
             };
 
+            let _upper_write_guard = self.stack.work.mount().try_add_writer()?;
+            let copy_up_acls = if info.mode.is_lnk()
+                || (lower.entry.node.has_no_access_acl()
+                    && (!info.mode.is_dir() || lower.entry.node.has_no_default_acl()))
+            {
+                CopyUpPosixAcls::default()
+            } else {
+                self.as_mounter(current_task, || {
+                    prepare_copy_up_posix_acls(
+                        current_task,
+                        &lower.entry.node,
+                        &self.stack.upper_fs,
+                        info.mode,
+                    )
+                })?
+            };
+
             let mut copy_up_creds = self.mounter_creds_with_fscred(cred);
             security::fs_node_copy_up(current_task, &lower.entry.node, fs, &mut copy_up_creds);
             let copy_up_creds = Arc::new(copy_up_creds);
@@ -408,6 +426,7 @@ impl OverlayNode {
                             // strictly advance past `lower`'s `ctime`.
                             entry.entry().node.advance_ctime_to(info.time_status_change);
                         }
+                        apply_copy_up_posix_acls(current_task, &entry.entry().node, copy_up_acls)?;
                         if info.mode.is_reg() {
                             match lower.entry.node.get_xattr(
                                 current_task,
@@ -960,16 +979,47 @@ impl FsNodeOps for OverlayNodeOps {
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
         self.node.as_mounter(current_task, || {
-            let underlying_node = &self.node.main_entry().entry().node;
-            // Work-around to ensure that mounter `getattr` access is required when a caller tries
-            // to `stat()` a file.
-            security::check_fs_node_getattr_access(current_task, underlying_node)?;
-            let real_info = clone_overlay_node_info(
-                &*underlying_node.fetch_and_refresh_info_with_flags(current_task, flags)?,
-            );
-            let mut lock = info.write();
-            self.node.stack.store_node_info(&mut lock, real_info);
-            Ok(LockDepWriteGuard::downgrade(lock))
+            loop {
+                let (was_upper, underlying_node) = match self.node.upper.get() {
+                    Some(upper) => (true, &upper.entry().node),
+                    None => (
+                        false,
+                        &self
+                            .node
+                            .lower
+                            .as_ref()
+                            .expect("Expected either upper or lower node")
+                            .entry()
+                            .node,
+                    ),
+                };
+                // Work-around to ensure that mounter `getattr` access is required when a caller tries
+                // to `stat()` a file.
+                security::check_fs_node_getattr_access(current_task, underlying_node)?;
+                let refreshed =
+                    underlying_node.fetch_and_refresh_info_with_flags(current_task, flags)?;
+                let real_info = (!was_upper).then(|| clone_overlay_node_info(&refreshed));
+                drop(refreshed);
+                let mut lock = info.write();
+                let real_info = if let Some(upper) = self.node.upper.get() {
+                    if !was_upper {
+                        // The node copied up concurrently while refreshing `lower`; retry on `upper`
+                        // so mounter `getattr` checks and remote refreshes run against `upper`.
+                        drop(lock);
+                        continue;
+                    }
+                    // `OverlayStack::build_fs` restricts `upper_fs` to `FsLockDepType::Normal`
+                    // (rejecting `Recursive` and `Fuse`), so reading `upper.info()` under
+                    // `info.write()` obeys `FsNodeInfoRecursiveLevel -> FsNodeInfoLevel` and avoids
+                    // regressing `overlay.info` behind concurrent `upper` updates (such as
+                    // `set_posix_acl` or `chmod`).
+                    clone_overlay_node_info(&upper.entry().node.info())
+                } else {
+                    real_info.expect("lower refresh populated real_info")
+                };
+                self.node.stack.store_node_info(&mut lock, real_info);
+                return Ok(LockDepWriteGuard::downgrade(lock));
+            }
         })
     }
 
@@ -998,29 +1048,40 @@ impl FsNodeOps for OverlayNodeOps {
             .union(FsNodeAttrFlags::UID)
             .union(FsNodeAttrFlags::GID)
             .union(FsNodeAttrFlags::RDEV);
-        let forwarded = (has & FORWARDED_ATTRS) | FsNodeAttrFlags::FORCE;
+        let forwarded_attrs = has & FORWARDED_ATTRS;
+        let forwarded = forwarded_attrs | FsNodeAttrFlags::FORCE;
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
-            upper.node.update_attributes(current_task, forwarded, |info| {
-                if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
-                    info.time_modify = new_info.time_modify;
-                }
-                if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
-                    info.time_access = new_info.time_access;
-                }
-                if has.contains(FsNodeAttrFlags::MODE) {
-                    info.mode = new_info.mode;
-                }
-                if has.contains(FsNodeAttrFlags::UID) {
-                    info.uid = new_info.uid;
-                }
-                if has.contains(FsNodeAttrFlags::GID) {
-                    info.gid = new_info.gid;
-                }
-                if has.contains(FsNodeAttrFlags::RDEV) {
-                    info.rdev = new_info.rdev;
-                }
-                Ok(())
+            // When forwarding attributes and `upper`'s `ctime` lags `new_info.time_status_change`
+            // by more than 1ns (for example, copying up a lower node onto a backstop-clock upper
+            // filesystem), seed `upper` to `new_info.time_status_change - 1ns` before forwarding
+            // so `upper.node.update_attributes(...)` advances `upper` (and any backing monotonic
+            // floor) to `new_info.time_status_change` rather than leaving `upper` behind or `1ns`
+            // ahead of `overlay`'s `*info = new_info`, rolling back the pre-seed on error.
+            let seed_nanos = (!forwarded_attrs.is_empty())
+                .then(|| new_info.time_status_change.into_nanos().saturating_sub(1));
+            with_seeded_upper_ctime(&upper.node, seed_nanos, || {
+                upper.node.update_attributes(current_task, forwarded, |info| {
+                    if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
+                        info.time_modify = new_info.time_modify;
+                    }
+                    if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
+                        info.time_access = new_info.time_access;
+                    }
+                    if has.contains(FsNodeAttrFlags::MODE) {
+                        info.mode = new_info.mode;
+                    }
+                    if has.contains(FsNodeAttrFlags::UID) {
+                        info.uid = new_info.uid;
+                    }
+                    if has.contains(FsNodeAttrFlags::GID) {
+                        info.gid = new_info.gid;
+                    }
+                    if has.contains(FsNodeAttrFlags::RDEV) {
+                        info.rdev = new_info.rdev;
+                    }
+                    Ok(())
+                })
             })
         })
     }
@@ -1189,6 +1250,140 @@ impl FsNodeOps for OverlayNodeOps {
                 .expect("expect either lower or upper node");
             entry.entry().node.list_xattrs(current_task, max_size)
         })
+    }
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        PosixAclCachePolicy::Uncached
+    }
+
+    fn get_posix_acl(
+        &self,
+        _node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        let backing = &self.node.main_entry().entry().node;
+        if backing.has_no_posix_acl(kind) {
+            return Ok(None);
+        }
+        self.node.as_mounter(current_task, || backing.get_posix_acl(current_task, kind))
+    }
+
+    fn get_posix_acl_for_xattr(
+        &self,
+        _node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        self.node.as_mounter(current_task, || {
+            let backing = &self.node.main_entry().entry().node;
+            security::check_fs_node_getxattr_access(current_task, backing, kind.xattr_name())?;
+            backing.get_posix_acl_for_xattr(current_task, kind)
+        })
+    }
+
+    fn set_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        // Match Linux 6.6.30 `ovl_set_or_remove_acl`: acquire upper write access (`EROFS`) before
+        // checking upper ACL support (`ENOTSUP`), mounter credentials, or absent lower ACLs
+        // (`ENODATA`).
+        let _upper_write_guard = self.node.stack.work.mount().try_add_writer()?;
+        if !self.node.stack.upper_fs.supports_posix_acl() {
+            return error!(ENOTSUP);
+        }
+        match op {
+            PosixAclSetOp::FromXattr { acl, owner_auth, sgid_auth } => {
+                self.node.as_mounter(current_task, || {
+                    // Verify mounter SELinux access and ownership/`CAP_FOWNER` before triggering
+                    // copy-up, matching `FsNode::{set,remove}_posix_acl_xattr` and
+                    // `OverlayNodeOps::check_setattr_access`.
+                    let target: &FsNode =
+                        self.node.upper.get().map_or(node, |upper| &upper.entry().node);
+                    if acl.is_some() {
+                        security::check_fs_node_setxattr_access(
+                            current_task,
+                            target,
+                            kind.xattr_name(),
+                            &[],
+                            XattrOp::Set,
+                        )?;
+                    } else {
+                        security::check_fs_node_removexattr_access(
+                            current_task,
+                            target,
+                            kind.xattr_name(),
+                        )?;
+                    }
+                    let backing = &self.node.main_entry().entry().node;
+                    let mounter_owner_auth =
+                        PosixAclOwnerAuth::check(current_task, backing.info().uid)?;
+                    let owner_auth = owner_auth.intersect(mounter_owner_auth)?;
+                    if acl.is_none() && self.node.upper.get().is_none() {
+                        // Removing or clearing an absent ACL on a lower-only node returns
+                        // `ENODATA` without triggering copy-up (after the upper write check above,
+                        // matching Linux 6.6.30 `ovl_set_or_remove_acl`).
+                        let has_lower_acl =
+                            self.node.lower.as_ref().map_or(Ok(false), |lower| {
+                                let lower_node = &lower.entry().node;
+                                if lower_node.has_no_posix_acl(kind) {
+                                    return Ok(false);
+                                }
+                                Ok(lower_node.get_posix_acl(current_task, kind)?.is_some())
+                            })?;
+                        if !has_lower_acl && self.node.upper.get().is_none() {
+                            return error!(ENODATA);
+                        }
+                    }
+                    let upper = self.node.ensure_upper(current_task, &node.fs())?;
+                    let upper_node = &upper.entry().node;
+                    let sgid_auth = if kind == PosixAclKind::Access
+                        && acl.is_some()
+                        && sgid_auth != PosixAclSgidAuth::Clear
+                    {
+                        let (upper_gid, has_sgid) = {
+                            let upper_info = upper_node.info();
+                            (upper_info.gid, upper_info.mode.intersects(FileMode::ISGID))
+                        };
+                        sgid_auth.intersect(PosixAclSgidAuth::check(
+                            current_task,
+                            upper_gid,
+                            has_sgid,
+                        ))
+                    } else {
+                        PosixAclSgidAuth::Clear
+                    };
+                    node.update_info(|info| {
+                        with_seeded_upper_ctime(
+                            upper_node,
+                            Some(info.time_status_change.into_nanos()),
+                            || {
+                                upper_node.apply_posix_acl_op(
+                                    current_task,
+                                    kind,
+                                    PosixAclSetOp::FromXattr { acl, owner_auth, sgid_auth },
+                                )
+                            },
+                        )?;
+                        let upper_info = upper_node.info();
+                        info.mode = upper_info.mode;
+                        info.time_status_change =
+                            info.time_status_change.max(upper_info.time_status_change);
+                        Ok(())
+                    })
+                })
+            }
+            on_create @ PosixAclSetOp::OnCreate { .. } => {
+                self.node.as_mounter(current_task, || {
+                    let upper = self.node.ensure_upper(current_task, &node.fs())?;
+                    upper.entry().node.apply_posix_acl_op(current_task, kind, on_create)
+                })
+            }
+        }
     }
 
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
@@ -1416,8 +1611,8 @@ impl FileOps for OverlayFile {
         // 3. Copy updated upper attributes (including size and any upper mode changes) back onto
         //    the overlay node even if the upper `fallocate` returns an error.
         let copy_upper_attr = || {
-            let real_info = clone_overlay_node_info(&upper_file.node().info());
             file.node().update_info(|info| {
+                let real_info = clone_overlay_node_info(&upper_file.node().info());
                 self.node.stack.store_node_info(info, real_info);
             });
             if upper_file.node().has_no_privileges() {
@@ -1605,8 +1800,9 @@ impl OverlayStack {
         let lower_fs = lower.entry().node.fs();
         let upper_fs = upper.entry().node.fs();
 
-        if upper_fs.fs_lockdep_type() == FsLockDepType::Recursive {
-            // Recursive filesystems (like OverlayFS itself) are not supported as upper filesystems.
+        if upper_fs.fs_lockdep_type() != FsLockDepType::Normal {
+            // Non-normal filesystems (such as OverlayFS itself or FUSE) are not supported as upper
+            // filesystems.
             return error!(EINVAL);
         }
 
@@ -1711,6 +1907,15 @@ impl OverlayStack {
                 })
             };
         let upper = create_dir("upper".into(), lower_info.mode, lower_info.cred())?;
+        current_task.override_creds(Credentials::root(), || {
+            let copy_up_acls = prepare_copy_up_posix_acls(
+                current_task,
+                &lower.entry().node,
+                &invisible_tmp,
+                lower_info.mode,
+            )?;
+            apply_copy_up_posix_acls(current_task, &upper.entry().node, copy_up_acls)
+        })?;
 
         Self::build_fs(
             kernel,
@@ -1986,6 +2191,10 @@ impl FileSystemOps for OverlayFs {
         self.stack.lower_fs.is_storage_backed() || self.stack.upper_fs.is_storage_backed()
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        self.stack.lower_fs.supports_posix_acl() || self.stack.upper_fs.supports_posix_acl()
+    }
+
     fn rename(
         &self,
         _fs: &FileSystem,
@@ -2115,6 +2324,119 @@ fn copy_file_content(
 
     to_file.ops().data_sync(&to_file, current_task)?;
 
+    Ok(())
+}
+
+/// Temporarily seeds `upper_node`'s cached `ctime` up to `seed_nanos` before running `f` so
+/// upper mutations advance monotonically past an ahead overlay `ctime`, rolling the pre-seed back
+/// if `f` returns an error and no concurrent update moved `upper_node`'s `ctime` past the seed.
+fn with_seeded_upper_ctime<T>(
+    upper_node: &FsNode,
+    seed_nanos: Option<i64>,
+    f: impl FnOnce() -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let seeded = seed_nanos.and_then(|nanos| {
+        let seed = zx::Instant::from_nanos(nanos);
+        if upper_node.info().time_status_change >= seed {
+            return None;
+        }
+        let mut prev = None;
+        upper_node.update_info(|upper_info| {
+            if upper_info.time_status_change < seed {
+                prev = Some(upper_info.time_status_change);
+                upper_info.time_status_change = seed;
+            }
+        });
+        prev.map(|prev_ctime| (prev_ctime, seed))
+    });
+    let result = f();
+    if result.is_err()
+        && let Some((prev_ctime, seed)) = seeded
+    {
+        upper_node.update_info(|upper_info| {
+            if upper_info.time_status_change == seed {
+                upper_info.time_status_change = prev_ctime;
+            }
+        });
+    }
+    result
+}
+
+#[derive(Default)]
+struct CopyUpPosixAcls {
+    access: Option<Arc<PosixAcl>>,
+    default: Option<Arc<PosixAcl>>,
+}
+
+/// Reads any POSIX.1e access and (for directories) default ACLs from `lower` before copy-up
+/// stages data in `upper_fs`, enforcing mounter `getxattr` checks and failing early with
+/// `ENOTSUP` if a lower ACL cannot be persisted on a non-ACL `upper_fs`.
+///
+/// Must be called under mounter credentials (or root during `wrap_fs_in_writable_layer`).
+fn prepare_copy_up_posix_acls(
+    current_task: &CurrentTask,
+    lower: &FsNode,
+    upper_fs: &FileSystem,
+    mode: FileMode,
+) -> Result<CopyUpPosixAcls, Errno> {
+    if mode.is_lnk() {
+        return Ok(CopyUpPosixAcls::default());
+    }
+    let mut acls = CopyUpPosixAcls::default();
+    let kinds: &[PosixAclKind] = if mode.is_dir() {
+        &[PosixAclKind::Access, PosixAclKind::Default]
+    } else {
+        &[PosixAclKind::Access]
+    };
+    for &kind in kinds {
+        if lower.has_no_posix_acl(kind) {
+            continue;
+        }
+        if lower.get_posix_acl(current_task, kind)?.is_none() {
+            continue;
+        }
+        security::check_fs_node_getxattr_access(current_task, lower, kind.xattr_name())?;
+        // Re-fetch via `get_posix_acl_for_xattr` so stacked `OverlayFs` lowers also enforce
+        // inner-mounter `getattr` checks on directories and special files without adding extra
+        // audits on non-ACL copy-ups.
+        let Some(acl) = lower.get_posix_acl_for_xattr(current_task, kind)? else {
+            continue;
+        };
+        if !upper_fs.supports_posix_acl() {
+            return error!(ENOTSUP);
+        }
+        match kind {
+            PosixAclKind::Access => acls.access = Some(acl),
+            PosixAclKind::Default => acls.default = Some(acl),
+        }
+    }
+    Ok(acls)
+}
+
+/// Applies pre-fetched POSIX.1e ACLs onto a newly staged `upper` node during copy-up without an
+/// xattr wire encode/decode round-trip.
+///
+/// Must be called under mounter credentials (or root during `wrap_fs_in_writable_layer`) after
+/// `upper`'s mode has been initialized from `lower`.
+fn apply_copy_up_posix_acls(
+    current_task: &CurrentTask,
+    upper: &FsNode,
+    acls: CopyUpPosixAcls,
+) -> Result<(), Errno> {
+    for (kind, acl) in [(PosixAclKind::Access, acls.access), (PosixAclKind::Default, acls.default)]
+    {
+        let Some(acl) = acl else {
+            continue;
+        };
+        security::check_fs_node_setxattr_access(
+            current_task,
+            upper,
+            kind.xattr_name(),
+            &[],
+            XattrOp::Set,
+        )?;
+        upper.apply_posix_acl_op(current_task, kind, PosixAclSetOp::OnCreate { acl })?;
+    }
     Ok(())
 }
 
@@ -2600,13 +2922,13 @@ mod test {
             .collect()
     }
 
-    fn new_tmpfs_overlay(
+    pub(super) fn new_custom_overlay(
         current_task: &CurrentTask,
+        lower_fs: FileSystemHandle,
+        upper_fs: FileSystemHandle,
         mounter: Arc<Credentials>,
-    ) -> (NamespaceNode, NamespaceNode, NamespaceNode) {
+    ) -> (NamespaceNode, NamespaceNode, NamespaceNode, NamespaceNode) {
         let kernel = current_task.kernel();
-        let lower_fs = TmpFs::new_fs(kernel);
-        let upper_fs = TmpFs::new_fs(kernel);
         let upper_dir = upper_fs
             .root()
             .create_dir_for_testing(current_task, "upper".into())
@@ -2620,6 +2942,9 @@ mod test {
         let upper_root = upper_ns
             .lookup_child(current_task, &mut LookupContext::default(), "upper".into())
             .expect("lookup upper");
+        let work_root = upper_ns
+            .lookup_child(current_task, &mut LookupContext::default(), "work".into())
+            .expect("lookup work");
         let lower_active =
             ActiveEntry { entry: lower_root.entry.clone(), mount: lower_root.mount.clone() };
         let upper_active = ActiveEntry { entry: upper_dir, mount: upper_ns.mount.clone() };
@@ -2634,6 +2959,16 @@ mod test {
         )
         .expect("build_fs");
         let overlay_root = Namespace::new(overlay_fs).root();
+        (lower_root, upper_root, work_root, overlay_root)
+    }
+
+    pub(super) fn new_tmpfs_overlay(
+        current_task: &CurrentTask,
+        mounter: Arc<Credentials>,
+    ) -> (NamespaceNode, NamespaceNode, NamespaceNode) {
+        let kernel = current_task.kernel();
+        let (lower_root, upper_root, _work_root, overlay_root) =
+            new_custom_overlay(current_task, TmpFs::new_fs(kernel), TmpFs::new_fs(kernel), mounter);
         (lower_root, upper_root, overlay_root)
     }
 
@@ -6986,3 +7321,6 @@ mod test {
         .await;
     }
 }
+
+#[cfg(test)]
+mod posix_acl_tests;
