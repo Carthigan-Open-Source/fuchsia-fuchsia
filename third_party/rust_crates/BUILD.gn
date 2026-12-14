@@ -3166,18 +3166,18 @@ rustc_library("aes-gcm-siv-v0_12_1") {
   applicable_licenses = [ ":aes-gcm-siv-v0_12_1.license" ]
 }
 
-license("ahash-v0_8_13.license") {
+license("ahash-v0_8_14.license") {
   public_package_name = "ahash"
   license_files = [
-    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ahash-0.8.14/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ahash-0.8.14/LICENSE-MIT",
   ]
 }
 
-rustc_library("ahash-v0_8_13") {
+rustc_library("ahash-v0_8_14") {
   crate_name = "ahash"
-  source_root = "//third_party/rust_crates/vendor/ahash-0.8.13/src/lib.rs"
-  output_name = "ahash-67afeb8edb8f1c0"
+  source_root = "//third_party/rust_crates/vendor/ahash-0.8.14/src/lib.rs"
+  output_name = "ahash-7eb712b5b71f05b3"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3199,21 +3199,22 @@ rustc_library("ahash-v0_8_13") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=67afeb8edb8f1c0",
-    "-Cextra-filename=-67afeb8edb8f1c0",
+    "-Cmetadata=7eb712b5b71f05b3",
+    "-Cextra-filename=-7eb712b5b71f05b3",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"getrandom\"",
     "--cfg=feature=\"runtime-rng\"",
     "--cfg=feature=\"std\"",
+    "--cfg=build_hasher_hash_one",
   ]
   if (current_cpu == "x64" || current_cpu == "arm64" || false || false ||
       false || false) {
-    rustflags += [ "--cfg=feature=\"folded_multiply\"" ]
+    rustflags += [ "--cfg=folded_multiply" ]
   }
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ahash-v0_8_13.license" ]
+  applicable_licenses = [ ":ahash-v0_8_14.license" ]
 }
 
 license("aho-corasick-v1_1_5.license") {
@@ -9428,7 +9429,7 @@ rustc_library("flyweights-v0_1_5") {
 
   deps = []
   deps += [ ":byteorder-v1_5_0" ]
-  deps += [ ":ahash-v0_8_13" ]
+  deps += [ ":ahash-v0_8_14" ]
   deps += [ ":bstr-v1_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":static_assertions-v1_1_0" ]

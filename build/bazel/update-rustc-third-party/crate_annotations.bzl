@@ -24,10 +24,11 @@ load("@rules_rust//crate_universe:defs.bzl", "crate")
 CRATE_ANNOTATIONS = {
     "ahash": [
         crate.annotation(
-            version = "0.8.13",
+            version = "0.8.14",
             gen_build_script = False,
             rustc_flags = [
-                '--cfg=feature="folded_multiply"',
+                "--cfg=build_hasher_hash_one",
+                "--cfg=folded_multiply",
             ],
         ),
     ],
