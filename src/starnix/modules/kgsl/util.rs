@@ -66,7 +66,7 @@ macro_rules! kgsl_bitfield {
                 pub $field_name, _: $bit.trailing_zeros().try_into().unwrap();
             )?)*
             $($(
-                pub $field_name, _: ($shift + $mask.count_ones() - 1) as usize, $shift.try_into().unwrap();
+                pub $field_name, _: ($shift + $mask.count_ones() - 1) as usize, $shift as usize;
             )?)*
         }
 
