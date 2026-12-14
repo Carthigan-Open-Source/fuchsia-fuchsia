@@ -31,7 +31,7 @@ use netlink_packet_sock_diag::message::EmptyDeserializeOptions as EmptyDeseriali
 use netlink_packet_utils::{DecodeError, Emitable as _};
 use starnix_sync::{
     AuditNetlinkClientAuditResponseLock, CustomNetlinkListenersLock, LockDepGuard, LockDepMutex,
-    NetlinkProtocolRegistryLock, NetlinkSocketInnerLock, NflogListenersLock,
+    LockLevel, NetlinkProtocolRegistryLock, NetlinkSocketInnerLock, NflogListenersLock,
     UEventNetlinkSocketDeviceListenerKeyLock,
 };
 use std::io::Write;
@@ -313,6 +313,58 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
     }
 }
 
+/// Weak-referenced listener list for broadcast Netlink protocols, snapshotting live listeners
+/// under terminal lock `L` before callers acquire [`NetlinkSocketInnerLock`].
+struct NetlinkListeners<L> {
+    listeners: LockDepMutex<Vec<Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>>, L>,
+}
+
+impl<L: LockLevel> Default for NetlinkListeners<L> {
+    fn default() -> Self {
+        Self { listeners: LockDepMutex::new(Vec::new()) }
+    }
+}
+
+impl<L: LockLevel> NetlinkListeners<L> {
+    fn register(&self, inner: &NetlinkSocketInnerHandle) {
+        let weak = Arc::downgrade(inner);
+        let mut listeners = self.listeners.lock();
+        let mut already_registered = false;
+        listeners.retain(|l| {
+            if l.strong_count() == 0 {
+                return false;
+            }
+            if Weak::ptr_eq(l, &weak) {
+                already_registered = true;
+            }
+            true
+        });
+        if !already_registered {
+            listeners.push(weak);
+        }
+    }
+
+    fn unregister(&self, inner: &NetlinkSocketInnerHandle) {
+        let weak = Arc::downgrade(inner);
+        let mut listeners = self.listeners.lock();
+        listeners.retain(|l| l.strong_count() > 0 && !Weak::ptr_eq(l, &weak));
+    }
+
+    fn snapshot(&self) -> Vec<NetlinkSocketInnerHandle> {
+        let mut listeners = self.listeners.lock();
+        let mut sockets = Vec::with_capacity(listeners.len());
+        listeners.retain(|l| {
+            if let Some(socket) = l.upgrade() {
+                sockets.push(socket);
+                true
+            } else {
+                false
+            }
+        });
+        sockets
+    }
+}
+
 impl NetlinkSocketInner {
     fn new() -> Self {
         Self {
@@ -546,30 +598,23 @@ impl NetlinkSocketInner {
     }
 }
 
-struct NflogListener {
-    inner: std::sync::Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>,
-}
-
-static NFLOG_LISTENERS: std::sync::LazyLock<LockDepMutex<Vec<NflogListener>, NflogListenersLock>> =
-    std::sync::LazyLock::new(|| LockDepMutex::new(Vec::new()));
-
 struct NflogNetlinkSocket {
     inner: NetlinkSocketInnerHandle,
+    listeners: Arc<NetlinkListeners<NflogListenersLock>>,
 }
 
 impl NflogNetlinkSocket {
-    fn new(inner: NetlinkSocketInnerHandle) -> Self {
-        NFLOG_LISTENERS.lock().push(NflogListener { inner: Arc::downgrade(&inner) });
-        Self { inner }
+    fn new(kernel: &Kernel) -> Self {
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
+        let listeners = kernel.expando.get::<NetlinkListeners<NflogListenersLock>>();
+        listeners.register(&inner);
+        Self { inner, listeners }
     }
 }
 
 impl Drop for NflogNetlinkSocket {
     fn drop(&mut self) {
-        let mut listeners = NFLOG_LISTENERS.lock();
-        listeners.retain(|l| {
-            if let Some(arc) = l.inner.upgrade() { !Arc::ptr_eq(&arc, &self.inner) } else { false }
-        });
+        self.listeners.unregister(&self.inner);
     }
 }
 
@@ -594,12 +639,22 @@ fn write_attr(buf: &mut Vec<u8>, attr_type: u16, data: &[u8]) {
     }
 }
 
-pub fn send_fake_nflog_message(uid: u32) {
+pub fn send_fake_nflog_message(kernel: &Kernel, uid: u32) {
     const NFNL_SUBSYS_ULOG: u16 = 4;
     const NFULNL_MSG_PACKET: u8 = 0;
     const LOCAL_NFLOG_PACKET: u16 = (NFNL_SUBSYS_ULOG << 8) | (NFULNL_MSG_PACKET as u16);
     const NFULA_PAYLOAD: u16 = 9;
     const NFULA_UID: u16 = 11;
+
+    // Snapshot live listeners under terminal NflogListenersLock before allocating the packet or
+    // acquiring any socket locks.
+    let Some(listeners) = kernel.expando.peek::<NetlinkListeners<NflogListenersLock>>() else {
+        return;
+    };
+    let sockets = listeners.snapshot();
+    if sockets.is_empty() {
+        return;
+    }
 
     let mut msg_body = vec![0u8; 4]; // 4 bytes of nfgenmsg header
 
@@ -624,17 +679,12 @@ pub fn send_fake_nflog_message(uid: u32) {
     packet.extend_from_slice(&0u32.to_ne_bytes()); // pid
     packet.extend_from_slice(&msg_body);
 
-    // Broadcast to all listeners
-    let listeners = NFLOG_LISTENERS.lock();
-
-    for listener in listeners.iter() {
-        if let Some(socket) = listener.inner.upgrade() {
-            let _ = socket.lock().write_bytes(
-                packet.as_slice(),
-                NetlinkAddress { pid: 0, groups: 1 },
-                Some(Default::default()),
-            );
-        }
+    for socket in sockets {
+        let _ = socket.lock().write_bytes(
+            packet.as_slice(),
+            NetlinkAddress { pid: 0, groups: 1 },
+            Some(Default::default()),
+        );
     }
 }
 
@@ -1606,10 +1656,7 @@ pub trait CustomNetlinkHandler: Send + Sync + 'static {
 pub struct CustomNetlinkProtocol {
     protocol: u32,
     handler: Arc<dyn CustomNetlinkHandler>,
-    listeners: LockDepMutex<
-        Vec<Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>>,
-        CustomNetlinkListenersLock,
-    >,
+    listeners: NetlinkListeners<CustomNetlinkListenersLock>,
 }
 
 impl std::fmt::Debug for CustomNetlinkProtocol {
@@ -1631,23 +1678,7 @@ impl CustomNetlinkProtocol {
     /// message is dropped for that listener without blocking or affecting delivery to other
     /// listeners.
     pub fn broadcast(&self, message: &[u8]) {
-        // Snapshot live listeners and release `CustomNetlinkListenersLock` before acquiring
-        // `NetlinkSocketInnerLock` so the terminal listeners lock is never nested.
-        let sockets: Vec<_> = {
-            let mut listeners = self.listeners.lock();
-            let mut sockets = Vec::with_capacity(listeners.len());
-            listeners.retain(|l| {
-                if let Some(socket) = l.upgrade() {
-                    sockets.push(socket);
-                    true
-                } else {
-                    false
-                }
-            });
-            sockets
-        };
-
-        for socket in sockets {
+        for socket in self.listeners.snapshot() {
             if let Err(e) = socket.lock().write_bytes(message, NetlinkAddress::default(), None) {
                 log_debug!(
                     tag = NETLINK_LOG_TAG;
@@ -1657,30 +1688,6 @@ impl CustomNetlinkProtocol {
                 );
             }
         }
-    }
-
-    fn register_listener(&self, inner: &NetlinkSocketInnerHandle) {
-        let weak = Arc::downgrade(inner);
-        let mut listeners = self.listeners.lock();
-        let mut already_registered = false;
-        listeners.retain(|l| {
-            if l.strong_count() == 0 {
-                return false;
-            }
-            if Weak::ptr_eq(l, &weak) {
-                already_registered = true;
-            }
-            true
-        });
-        if !already_registered {
-            listeners.push(weak);
-        }
-    }
-
-    fn unregister_listener(&self, inner: &NetlinkSocketInnerHandle) {
-        let weak = Arc::downgrade(inner);
-        let mut listeners = self.listeners.lock();
-        listeners.retain(|l| l.strong_count() > 0 && !Weak::ptr_eq(l, &weak));
     }
 }
 
@@ -1698,10 +1705,9 @@ fn builtin_netlink_factory(protocol: u32) -> Option<BuiltinNetlinkFactory> {
                 kernel.network_netlink().new_sock_diag_client(sender, receiver)
             })?)))
         }),
-        NETLINK_NFLOG => Some(|_, _| {
-            let inner = Arc::new(NetlinkSocketInner::new().into());
-            Ok(Box::new(NetlinkSocketAdapter(NflogNetlinkSocket::new(inner))))
-        }),
+        NETLINK_NFLOG => {
+            Some(|kernel, _| Ok(Box::new(NetlinkSocketAdapter(NflogNetlinkSocket::new(kernel)))))
+        }
         NETLINK_AUDIT => Some(|kernel, _| Ok(Box::new(AuditNetlinkSocket::new(kernel)?))),
         NETLINK_KOBJECT_UEVENT => {
             Some(|_, _| Ok(Box::new(NetlinkSocketAdapter(UEventNetlinkSocket::default()))))
@@ -1798,7 +1804,7 @@ impl CustomNetlinkSocket {
 
 impl Drop for CustomNetlinkSocket {
     fn drop(&mut self) {
-        self.protocol.unregister_listener(&self.inner);
+        self.protocol.listeners.unregister(&self.inner);
     }
 }
 
@@ -1814,7 +1820,7 @@ impl NetlinkSocketOps for CustomNetlinkSocket {
             state.address.is_some()
         };
         if is_bound {
-            self.protocol.register_listener(&self.inner);
+            self.protocol.listeners.register(&self.inner);
         }
         Ok(())
     }
@@ -1824,7 +1830,7 @@ impl NetlinkSocketOps for CustomNetlinkSocket {
             let mut state = self.inner.lock();
             state.bind(current_task, socket_address)?;
         }
-        self.protocol.register_listener(&self.inner);
+        self.protocol.listeners.register(&self.inner);
         Ok(())
     }
 
@@ -1857,7 +1863,7 @@ impl NetlinkSocketOps for CustomNetlinkSocket {
     }
 
     fn close(&self, _current_task: &CurrentTask) {
-        self.protocol.unregister_listener(&self.inner);
+        self.protocol.listeners.unregister(&self.inner);
     }
 }
 
@@ -2195,11 +2201,11 @@ mod tests {
             socket2
                 .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(20, 0)))
                 .expect("bind socket2 should succeed");
-            assert_eq!(proto.listeners.lock().len(), 2);
+            assert_eq!(proto.listeners.listeners.lock().len(), 2);
 
             // Dropping socket1 without calling close() cleanly prunes its listener entry.
             drop(socket1);
-            assert_eq!(proto.listeners.lock().len(), 1);
+            assert_eq!(proto.listeners.listeners.lock().len(), 1);
 
             let payload = b"after-drop";
             proto.broadcast(payload);
@@ -2209,11 +2215,11 @@ mod tests {
 
             // Calling close() on socket2 unregisters it immediately; dropping afterwards is safe.
             socket2.close(current_task);
-            assert_eq!(proto.listeners.lock().len(), 0);
+            assert_eq!(proto.listeners.listeners.lock().len(), 0);
             proto.broadcast(b"after-close");
             assert_eq!(read_datagram(current_task, &socket2, 64).unwrap_err(), EAGAIN);
             drop(socket2);
-            assert_eq!(proto.listeners.lock().len(), 0);
+            assert_eq!(proto.listeners.listeners.lock().len(), 0);
         })
         .await;
     }
@@ -2492,6 +2498,36 @@ mod tests {
                     .expect("listener should receive broadcast from on_message");
                 assert_eq!(data, payload);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_nflog_netlink_socket_receives_fake_message() {
+        crate::testing::spawn_kernel_and_run_sync(|current_task| {
+            // Sending with no NFLOG sockets open does not lazily initialize the Expando slot.
+            send_fake_nflog_message(current_task.kernel(), 42);
+            assert!(
+                current_task
+                    .kernel()
+                    .expando
+                    .peek::<NetlinkListeners<NflogListenersLock>>()
+                    .is_none()
+            );
+
+            let socket = Socket::new(
+                current_task,
+                SocketDomain::Netlink,
+                SocketType::Raw,
+                SocketProtocol::from_raw(NETLINK_NFLOG),
+                /* kernel_private = */ false,
+            )
+            .expect("creating NETLINK_NFLOG socket should succeed");
+            send_fake_nflog_message(current_task.kernel(), 42);
+            let (data, addr) = read_datagram(current_task, &socket, 128)
+                .expect("NFLOG listener should receive message");
+            assert!(!data.is_empty());
+            assert_eq!(addr, Some(SocketAddress::Netlink(NetlinkAddress::new(0, 1))));
         })
         .await;
     }
