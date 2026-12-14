@@ -13,69 +13,100 @@ load("//tools/fidl/gidl:gidl.bzl", "gidl")
 package(default_applicable_licenses = ["//:license"])
 
 # LINT.IfChange
-_CONFORMANCE_GOLDEN_ITEMS = [
-    {
-        "extension": "cc",
-        "language": "cpp",
-    },
-    {
-        "extension": "cc",
-        "language": "hlcpp",
-    },
-    {
-        "extension": "cc",
-        "language": "cpp_wire",
-    },
-    {
-        "extension": "py",
-        "language": "python",
-    },
-    {
-        "extension": "rs",
-        "language": "rust",
-    },
-    {
-        "extension": "rs",
-        "language": "dynfidl",
-    },
-    {
-        "extension": "rs",
-        "language": "rust_codec",
-    },
-    {
-        "extension": "rs",
-        "language": "rust_next",
-    },
-]
+gidl(
+    name = "cpp_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "cpp",
+    output = "cpp_golden.cc",
+    type = "conformance",
+)
 
-[
-    gidl(
-        name = "%s_goldens" % item["language"],
-        fidl = CONFORMANCE_SUITE_FIDL_TARGET,
-        inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
-        language = item["language"],
-        output = "%s_golden.%s" % (
-            item["language"],
-            item["extension"],
-        ),
-        type = "conformance",
-    )
-    for item in _CONFORMANCE_GOLDEN_ITEMS
-]
+gidl(
+    name = "hlcpp_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "hlcpp",
+    output = "hlcpp_golden.cc",
+    type = "conformance",
+)
+
+gidl(
+    name = "cpp_wire_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "cpp_wire",
+    output = "cpp_wire_golden.cc",
+    type = "conformance",
+)
+
+gidl(
+    name = "python_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "python",
+    output = "python_golden.py",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust",
+    output = "rust_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "dynfidl_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "dynfidl",
+    output = "dynfidl_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_codec_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust_codec",
+    output = "rust_codec_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_next_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust_next",
+    output = "rust_next_golden.rs",
+    type = "conformance",
+)
 
 verify_golden_files(
     name = "gidl_golden_tests",
     testonly = True,
     candidate_files = [
-        ":%s_goldens" % item["language"]
-        for item in _CONFORMANCE_GOLDEN_ITEMS
+        ":cpp_goldens",
+        ":hlcpp_goldens",
+        ":cpp_wire_goldens",
+        ":python_goldens",
+        ":rust_goldens",
+        ":dynfidl_goldens",
+        ":rust_codec_goldens",
+        ":rust_next_goldens",
     ],
     golden_files = [
-        "goldens/%s_golden.%s.golden" % (
-            item["language"],
-            item["extension"],
-        )
-        for item in _CONFORMANCE_GOLDEN_ITEMS
+        "goldens/cpp_golden.cc.golden",
+        "goldens/hlcpp_golden.cc.golden",
+        "goldens/cpp_wire_golden.cc.golden",
+        "goldens/python_golden.py.golden",
+        "goldens/rust_golden.rs.golden",
+        "goldens/dynfidl_golden.rs.golden",
+        "goldens/rust_codec_golden.rs.golden",
+        "goldens/rust_next_golden.rs.golden",
     ],
     visibility = [
         "//build/bazel/rules/tests:__pkg__",
