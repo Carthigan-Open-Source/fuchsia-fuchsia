@@ -2,72 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-
-# TODO(https://fxbug.dev/571945302): Migrate the unit tests to Bazel once
-# //src/sysmem/bind/fuchsia.sysmem.heap and
-# //src/media/stream_processors/test:stream_processor_test_lib are in Bazel.
-rustc_test("fuchsia-audio-codec_test") {
-  edition = "2024"
-  output_name = "fuchsia_audio_codec_lib_test"
-
-  deps = [
-    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-    "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
-    "//sdk/rust/zx",
-    "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-runtime",
-    "//src/lib/fuchsia-sync",
-    "//src/lib/testing/fixture",
-    "//src/media/stream_processors/fuchsia-stream-processors",
-    "//src/media/stream_processors/test:stream_processor_test_lib",
-    "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:byteorder",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:futures-test",
-    "//third_party/rust_crates:hex",
-    "//third_party/rust_crates:log",
-    "//third_party/rust_crates:sha2",
-  ]
-
-  sources = [
-    "src/buffer_collection_constraints.rs",
-    "src/lib.rs",
-    "src/stream_processor.rs",
-    "src/sysmem_allocator.rs",
-  ]
-
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-}
-
-resource("test-data") {
-  sources = [ rebase_path(
-          "//src/media/stream_processors/test/audio_decoder_test/test_data/s16le44100mono.sbc") ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
-fuchsia_test_component("fuchsia-audio-codec-test-component") {
-  restricted_features = [ "allow_non_hermetic_packages" ]
-  manifest = "meta/fuchsia-audio-codec-lib-test.cml"
-  deps = [ ":fuchsia-audio-codec_test" ]
-  test_type = "system"
-}
-
-fuchsia_test_package("fuchsia-audio-codec-tests") {
-  test_components = [ ":fuchsia-audio-codec-test-component" ]
-  deps = [ ":test-data" ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":fuchsia-audio-codec-tests" ]
+  deps = [ ":fuchsia-audio-codec-tests-package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -125,4 +62,68 @@ if (is_fuchsia) {
       "//third_party/rust_crates:log",
     ]
   }
+}
+if (is_fuchsia) {
+  rustc_test("fuchsia-audio-codec_test") {
+    sources = [
+      "src/buffer_collection_constraints.rs",
+      "src/lib.rs",
+      "src/stream_processor.rs",
+      "src/sysmem_allocator.rs",
+    ]
+    edition = "2024"
+    deps =
+        [
+          "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+          "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
+          "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+          "//sdk/rust/zx",
+          "//src/lib/fidl/rust/fidl",
+          "//src/lib/fuchsia-component",
+          "//src/lib/fuchsia-runtime",
+          "//src/lib/fuchsia-sync",
+          "//src/media/stream_processors/fuchsia-stream-processors",
+          "//third_party/rust_crates:anyhow",
+          "//third_party/rust_crates:futures",
+          "//third_party/rust_crates:log",
+        ] +
+        [
+          "//src/connectivity/bluetooth/lib/async-helpers:async-test-helpers",
+          "//src/lib/fuchsia",
+          "//src/lib/fuchsia-async",
+          "//src/media/stream_processors/test:stream_processor_test_lib",
+          "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+          "//third_party/rust_crates:byteorder",
+          "//third_party/rust_crates:futures-test",
+          "//third_party/rust_crates:hex",
+          "//third_party/rust_crates:sha2",
+        ]
+    configs += [ "//build/config/rust/lints:deny_unused_results" ]
+    output_name = "fuchsia_audio_codec_lib_test"
+    proc_macro_deps = [ "//src/lib/testing/fixture" ]
+  }
+}
+
+resource("test-data") {
+  sources = [ "//src/media/stream_processors/test/audio_decoder_test/test_data/s16le44100mono.sbc" ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_component_manifest("fuchsia-audio-codec-test-component_manifest") {
+  testonly = true
+  component_name = "fuchsia-audio-codec-test-component"
+  manifest = "meta/fuchsia-audio-codec-lib-test.cml"
+  restricted_features = [ "allow_non_hermetic_packages" ]
+}
+
+fuchsia_test_component("fuchsia-audio-codec-test-component") {
+  cm_label = ":fuchsia-audio-codec-test-component_manifest"
+  test_type = "system"
+  deps = [ ":fuchsia-audio-codec_test" ]
+}
+
+fuchsia_test_package("fuchsia-audio-codec-tests-package") {
+  package_name = "fuchsia-audio-codec-tests-gn"
+  test_components = [ ":fuchsia-audio-codec-test-component" ]
+  deps = [ ":test-data" ]
 }

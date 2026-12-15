@@ -38,6 +38,7 @@ cml_shard(
     name = "meta/include_codecfactory.shard",
     shard = "meta/include_codecfactory.shard.cml",
     visibility = [
+        "//src/connectivity/bluetooth/lib/fuchsia-audio-codec:__pkg__",
         "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:__pkg__",
         "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
     ],
