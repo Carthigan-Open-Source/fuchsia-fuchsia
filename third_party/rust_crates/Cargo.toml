@@ -577,10 +577,10 @@ license_files = ["LICENSE-APACHE"]
 [gn.package.aes."0.9.4"]
 license_files = ["LICENSE-APACHE"]
 
-[gn.package.ahash."0.8.14"]
+[gn.package.ahash."0.8.15"]
 rustflags = [ "--cfg=build_hasher_hash_one" ]
 
-[gn.package.ahash."0.8.14".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64\", target_arch = \"s390x\"))"]
+[gn.package.ahash."0.8.15".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64\", target_arch = \"s390x\"))"]
 rustflags = [ "--cfg=folded_multiply" ]
 
 [gn.package.alloca."0.4.0"]
