@@ -6,11 +6,13 @@
 
 #include <fidl/fuchsia.driver.compat/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/c/banjo.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <fuchsia/hardware/usb/request/c/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
@@ -28,17 +30,22 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -46,14 +53,15 @@
 #include <fbl/mutex.h>
 #include <gtest/gtest.h>
 #include <usb/descriptors.h>
-#include <usb/usb-request.h>
-#include <usb/usb.h>
 
+#include "src/devices/usb/lib/usb-endpoint/testing/fake-usb-endpoint-server.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace {
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+namespace fendpoint = fuchsia_hardware_usb_endpoint;
+namespace frequest = fuchsia_hardware_usb_request;
 
 constexpr uint8_t kTestIntrEpAddr = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn) | 0x01;
 constexpr uint8_t kTestBulkInEpAddr =
@@ -199,11 +207,8 @@ void AppendAsixRxFrame(std::vector<uint8_t>& buffer, const std::vector<uint8_t>&
   }
 }
 
-struct QueuedUsbRequest {
-  usb_request_t* req;
-  usb_request_complete_callback_t cb;
-};
-
+// Banjo USB parent fake: serves descriptors, vendor control transfers, and ResetEndpoint only.
+// Legacy Banjo data-path ops (get_request_size, request_queue, cancel_all) must never be called.
 class FakeUsbParentServer {
  public:
   FakeUsbParentServer() : descriptors_(BuildValidAsixDescriptors()) {
@@ -211,10 +216,10 @@ class FakeUsbParentServer {
     usb_ops_.get_descriptors = UsbGetDescriptors;
     usb_ops_.control_in = UsbControlIn;
     usb_ops_.control_out = UsbControlOut;
-    usb_ops_.get_request_size = UsbGetRequestSize;
-    usb_ops_.request_queue = UsbRequestQueue;
-    usb_ops_.cancel_all = UsbCancelAll;
     usb_ops_.reset_endpoint = UsbResetEndpoint;
+    usb_ops_.get_request_size = UsbGetRequestSizeUnexpected;
+    usb_ops_.request_queue = UsbRequestQueueUnexpected;
+    usb_ops_.cancel_all = UsbCancelAllUnexpected;
   }
 
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
@@ -253,11 +258,6 @@ class FakeUsbParentServer {
     phy_read_len_ = len;
   }
 
-  void set_mac_addr(std::array<uint8_t, ETH_MAC_SIZE> mac_addr) {
-    fbl::AutoLock lock(&mutex_);
-    mac_addr_ = mac_addr;
-  }
-
   void set_node_id_read_len(std::optional<size_t> len) {
     fbl::AutoLock lock(&mutex_);
     node_id_read_len_ = len;
@@ -278,29 +278,9 @@ class FakeUsbParentServer {
     control_out_status_ = status;
   }
 
-  void set_inline_completion_status(std::optional<zx_status_t> status) {
-    fbl::AutoLock lock(&mutex_);
-    inline_completion_status_ = status;
-  }
-
-  void set_defer_cancel_completions(bool defer) {
-    fbl::AutoLock lock(&mutex_);
-    defer_cancel_completions_ = defer;
-  }
-
-  void set_on_cancel_all(std::function<void(uint8_t)> cb) {
-    fbl::AutoLock lock(&mutex_);
-    on_cancel_all_ = std::move(cb);
-  }
-
   void set_on_control_in(std::function<void(uint8_t)> cb) {
     fbl::AutoLock lock(&mutex_);
     on_control_in_ = std::move(cb);
-  }
-
-  void set_on_request_queue(std::function<void(uint8_t)> cb) {
-    fbl::AutoLock lock(&mutex_);
-    on_request_queue_ = std::move(cb);
   }
 
   std::vector<ControlTransfer> control_transfers() const {
@@ -318,25 +298,6 @@ class FakeUsbParentServer {
     return rx_control_reg_;
   }
 
-  size_t QueuedCount(uint8_t ep_addr) const {
-    fbl::AutoLock lock(&mutex_);
-    return QueueForLocked(ep_addr).size();
-  }
-
-  size_t CancelAllCount(uint8_t ep_addr) const {
-    fbl::AutoLock lock(&mutex_);
-    if (ep_addr == kTestIntrEpAddr) {
-      return intr_cancel_count_;
-    }
-    if (ep_addr == kTestBulkInEpAddr) {
-      return bulk_in_cancel_count_;
-    }
-    if (ep_addr == kTestBulkOutEpAddr) {
-      return bulk_out_cancel_count_;
-    }
-    return 0;
-  }
-
   size_t ResetEndpointCount(uint8_t ep_addr) const {
     fbl::AutoLock lock(&mutex_);
     if (ep_addr == kTestIntrEpAddr) {
@@ -351,53 +312,7 @@ class FakeUsbParentServer {
     return 0;
   }
 
-  std::optional<QueuedUsbRequest> PopRequest(uint8_t ep_addr) {
-    fbl::AutoLock lock(&mutex_);
-    auto& queue = QueueForLocked(ep_addr);
-    if (queue.empty()) {
-      return std::nullopt;
-    }
-    QueuedUsbRequest item = queue.front();
-    queue.pop_front();
-    return item;
-  }
-
-  size_t DeferredCanceledCount() const {
-    fbl::AutoLock lock(&mutex_);
-    return deferred_canceled_requests_.size();
-  }
-
-  std::optional<QueuedUsbRequest> PopDeferredCanceledRequest() {
-    fbl::AutoLock lock(&mutex_);
-    if (deferred_canceled_requests_.empty()) {
-      return std::nullopt;
-    }
-    QueuedUsbRequest item = deferred_canceled_requests_.front();
-    deferred_canceled_requests_.pop_front();
-    return item;
-  }
-
  private:
-  const std::deque<QueuedUsbRequest>& QueueForLocked(uint8_t ep_addr) const __TA_REQUIRES(mutex_) {
-    if (ep_addr == kTestIntrEpAddr) {
-      return intr_requests_;
-    }
-    if (ep_addr == kTestBulkInEpAddr) {
-      return bulk_in_requests_;
-    }
-    return bulk_out_requests_;
-  }
-
-  std::deque<QueuedUsbRequest>& QueueForLocked(uint8_t ep_addr) __TA_REQUIRES(mutex_) {
-    if (ep_addr == kTestIntrEpAddr) {
-      return intr_requests_;
-    }
-    if (ep_addr == kTestBulkInEpAddr) {
-      return bulk_in_requests_;
-    }
-    return bulk_out_requests_;
-  }
-
   static size_t UsbGetDescriptorsLength(void* ctx) {
     auto* self = static_cast<FakeUsbParentServer*>(ctx);
     fbl::AutoLock lock(&self->mutex_);
@@ -506,63 +421,6 @@ class FakeUsbParentServer {
     return ZX_OK;
   }
 
-  static size_t UsbGetRequestSize(void* ctx) { return sizeof(usb_request_t); }
-
-  static void UsbRequestQueue(void* ctx, usb_request_t* usb_request,
-                              const usb_request_complete_callback_t* complete_cb) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    std::optional<zx_status_t> inline_status;
-    std::function<void(uint8_t)> on_request_queue;
-    {
-      fbl::AutoLock lock(&self->mutex_);
-      inline_status = self->inline_completion_status_;
-      on_request_queue = self->on_request_queue_;
-      if (!inline_status.has_value()) {
-        self->QueueForLocked(usb_request->header.ep_address).push_back({usb_request, *complete_cb});
-      }
-    }
-    if (!inline_status.has_value()) {
-      if (on_request_queue) {
-        on_request_queue(usb_request->header.ep_address);
-      }
-      return;
-    }
-    usb_request_complete(usb_request, *inline_status, 0, complete_cb);
-  }
-
-  static zx_status_t UsbCancelAll(void* ctx, uint8_t ep_address) {
-    auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    std::deque<QueuedUsbRequest> to_cancel;
-    std::function<void(uint8_t)> on_cancel_all;
-    {
-      fbl::AutoLock lock(&self->mutex_);
-      if (ep_address == kTestIntrEpAddr) {
-        self->intr_cancel_count_++;
-      } else if (ep_address == kTestBulkInEpAddr) {
-        self->bulk_in_cancel_count_++;
-      } else if (ep_address == kTestBulkOutEpAddr) {
-        self->bulk_out_cancel_count_++;
-      }
-      auto& queue = self->QueueForLocked(ep_address);
-      if (self->defer_cancel_completions_) {
-        while (!queue.empty()) {
-          self->deferred_canceled_requests_.push_back(queue.front());
-          queue.pop_front();
-        }
-      } else {
-        to_cancel = std::move(queue);
-      }
-      on_cancel_all = self->on_cancel_all_;
-    }
-    for (auto& item : to_cancel) {
-      usb_request_complete(item.req, ZX_ERR_CANCELED, 0, &item.cb);
-    }
-    if (on_cancel_all) {
-      on_cancel_all(ep_address);
-    }
-    return ZX_OK;
-  }
-
   static zx_status_t UsbResetEndpoint(void* ctx, uint8_t ep_address) {
     auto* self = static_cast<FakeUsbParentServer*>(ctx);
     fbl::AutoLock lock(&self->mutex_);
@@ -574,6 +432,21 @@ class FakeUsbParentServer {
       self->bulk_out_reset_count_++;
     }
     return ZX_OK;
+  }
+
+  static size_t UsbGetRequestSizeUnexpected(void* ctx) {
+    ADD_FAILURE() << "Legacy Banjo usb_get_request_size must not be called";
+    return 0;
+  }
+
+  static void UsbRequestQueueUnexpected(void* ctx, usb_request_t* usb_request,
+                                        const usb_request_complete_callback_t* complete_cb) {
+    ADD_FAILURE() << "Legacy Banjo usb_request_queue must not be called";
+  }
+
+  static zx_status_t UsbCancelAllUnexpected(void* ctx, uint8_t ep_address) {
+    ADD_FAILURE() << "Legacy Banjo usb_cancel_all must not be called";
+    return ZX_ERR_NOT_SUPPORTED;
   }
 
   mutable fbl::Mutex mutex_;
@@ -590,20 +463,7 @@ class FakeUsbParentServer {
   std::optional<size_t> rx_control_read_len_ __TA_GUARDED(mutex_);
   zx_status_t control_in_status_ __TA_GUARDED(mutex_) = ZX_OK;
   zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
-  std::optional<zx_status_t> inline_completion_status_ __TA_GUARDED(mutex_);
-  bool defer_cancel_completions_ __TA_GUARDED(mutex_) = false;
-  std::function<void(uint8_t)> on_cancel_all_ __TA_GUARDED(mutex_);
   std::function<void(uint8_t)> on_control_in_ __TA_GUARDED(mutex_);
-  std::function<void(uint8_t)> on_request_queue_ __TA_GUARDED(mutex_);
-
-  std::deque<QueuedUsbRequest> intr_requests_ __TA_GUARDED(mutex_);
-  std::deque<QueuedUsbRequest> bulk_in_requests_ __TA_GUARDED(mutex_);
-  std::deque<QueuedUsbRequest> bulk_out_requests_ __TA_GUARDED(mutex_);
-  std::deque<QueuedUsbRequest> deferred_canceled_requests_ __TA_GUARDED(mutex_);
-
-  size_t intr_cancel_count_ __TA_GUARDED(mutex_) = 0;
-  size_t bulk_in_cancel_count_ __TA_GUARDED(mutex_) = 0;
-  size_t bulk_out_cancel_count_ __TA_GUARDED(mutex_) = 0;
   size_t intr_reset_count_ __TA_GUARDED(mutex_) = 0;
   size_t bulk_in_reset_count_ __TA_GUARDED(mutex_) = 0;
   size_t bulk_out_reset_count_ __TA_GUARDED(mutex_) = 0;
@@ -612,20 +472,353 @@ class FakeUsbParentServer {
   compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_ops_};
 };
 
+enum class RequestDataMutation {
+  kPreserve,
+  kClear,
+  kUnset,
+};
+
+struct BatchCompletionSpec {
+  zx_status_t status = ZX_OK;
+  std::variant<size_t, std::vector<uint8_t>> actual_or_data = size_t{0};
+  std::optional<size_t> override_transfer_size;
+  RequestDataMutation request_data_mutation = RequestDataMutation::kPreserve;
+  std::optional<uint64_t> override_vmo_id;
+};
+
+class CustomFakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
+ public:
+  ~CustomFakeEndpoint() {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      local_binding = std::move(binding_ref_);
+      binding_ref_.reset();
+    }
+    if (local_binding.has_value()) {
+      local_binding->Unbind();
+    }
+  }
+
+  void Connect(async_dispatcher_t* dispatcher,
+               fidl::ServerEnd<fendpoint::Endpoint> server) override {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> old_binding;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      old_binding = std::move(binding_ref_);
+      std::shared_ptr<UnbindState> unbind_state = unbind_state_;
+      binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server), this,
+                                            [unbind_state](CustomFakeEndpoint*, fidl::UnbindInfo,
+                                                           fidl::ServerEnd<fendpoint::Endpoint>) {
+                                              {
+                                                std::lock_guard<std::mutex> lock(
+                                                    unbind_state->mutex);
+                                                unbind_state->unbind_count++;
+                                              }
+                                              unbind_state->cv.notify_all();
+                                            }));
+      connect_count_++;
+    }
+    if (old_binding.has_value()) {
+      old_binding->Unbind();
+    }
+    cv_.notify_all();
+  }
+
+  void QueueRequests(QueueRequestsRequest& request,
+                     QueueRequestsCompleter::Sync& completer) override {
+    const size_t batch_size = request.req().size();
+    FakeEndpoint::QueueRequests(request, completer);
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      total_queued_count_ += batch_size;
+    }
+    cv_.notify_all();
+  }
+
+  void CancelAll(CancelAllCompleter::Sync& completer) override {
+    std::optional<zx_status_t> injected_error;
+    std::function<void()> on_cancel_all;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      cancel_all_count_++;
+      injected_error = cancel_all_error_;
+      on_cancel_all = on_cancel_all_;
+      if (injected_error.has_value()) {
+        // Mirror hardware teardown dropping pending requests so ~FakeEndpoint stays clean.
+        requests_.clear();
+      }
+    }
+    cv_.notify_all();
+    if (on_cancel_all) {
+      on_cancel_all();
+    }
+    if (injected_error.has_value()) {
+      completer.Reply(fit::as_error(*injected_error));
+      return;
+    }
+    FakeEndpoint::CancelAll(completer);
+  }
+
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      if (max_registered_vmos_.has_value() && request.vmo_ids().size() > *max_registered_vmos_) {
+        request.vmo_ids().resize(*max_registered_vmos_);
+      }
+    }
+    FakeEndpoint::RegisterVmos(request, completer);
+  }
+
+  // Sends multiple completions in a single OnCompletion FIDL event.
+  void CompleteBatch(std::vector<BatchCompletionSpec> specs) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    std::vector<fendpoint::Completion> completions;
+    completions.reserve(specs.size());
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      local_binding = binding_ref_;
+      for (BatchCompletionSpec& spec : specs) {
+        std::optional<fendpoint::Completion> completion =
+            RequestCompleteLocked(spec.status, std::move(spec.actual_or_data));
+        if (!completion.has_value()) {
+          continue;
+        }
+        if (spec.override_transfer_size.has_value()) {
+          completion->transfer_size(*spec.override_transfer_size);
+        }
+        if (completion->request().has_value()) {
+          switch (spec.request_data_mutation) {
+            case RequestDataMutation::kPreserve:
+              if (spec.override_vmo_id.has_value() && completion->request()->data().has_value() &&
+                  !completion->request()->data()->empty()) {
+                completion->request()->data()->at(0).vmo_id(*spec.override_vmo_id);
+              }
+              break;
+            case RequestDataMutation::kClear:
+              completion->request()->data(std::vector<frequest::BufferRegion>{});
+              break;
+            case RequestDataMutation::kUnset:
+              completion->request()->data().reset();
+              break;
+          }
+        }
+        completions.emplace_back(std::move(*completion));
+      }
+    }
+    if (!completions.empty() && local_binding.has_value()) {
+      auto _ = fidl::SendEvent(*local_binding)->OnCompletion(std::move(completions));
+    }
+  }
+
+  // Sends a synthetic malformed OnCompletion event carrying no request payload.
+  void SendCompletionWithoutRequest(zx_status_t status = ZX_OK, size_t transfer_size = 16) {
+    std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> local_binding;
+    {
+      std::lock_guard<std::mutex> _(lock_);
+      local_binding = binding_ref_;
+    }
+    if (!local_binding.has_value()) {
+      return;
+    }
+    std::vector<fendpoint::Completion> completions;
+    completions.emplace_back(
+        std::move(fendpoint::Completion().status(status).transfer_size(transfer_size)));
+    auto _ = fidl::SendEvent(*local_binding)->OnCompletion(std::move(completions));
+  }
+
+  zx::result<std::vector<uint8_t>> ReadPendingRequestDataAt(size_t index) {
+    std::lock_guard<std::mutex> _(lock_);
+    if (index >= requests_.size()) {
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
+    std::vector<uint8_t> ret;
+    const frequest::Request& request = requests_[index];
+    if (!request.data().has_value()) {
+      return zx::error(ZX_ERR_IO_INVALID);
+    }
+    for (const auto& region : *request.data()) {
+      if (!region.vmo_id().has_value() || !region.offset().has_value() ||
+          !region.size().has_value()) {
+        return zx::error(ZX_ERR_IO_INVALID);
+      }
+      auto it = vmos_.find(*region.vmo_id());
+      if (it == vmos_.end()) {
+        return zx::error(ZX_ERR_NOT_FOUND);
+      }
+      const size_t size = *region.size();
+      const size_t old_size = ret.size();
+      ret.resize(old_size + size);
+      if (size > 0) {
+        const zx_status_t status = it->second.read(ret.data() + old_size, *region.offset(), size);
+        if (status != ZX_OK) {
+          return zx::error(status);
+        }
+      }
+    }
+    return zx::ok(std::move(ret));
+  }
+
+  zx::result<size_t> PendingRequestBufferSizeAt(size_t index) {
+    std::lock_guard<std::mutex> _(lock_);
+    if (index >= requests_.size()) {
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
+    const frequest::Request& request = requests_[index];
+    if (!request.data().has_value() || request.data()->size() != 1 ||
+        !request.data()->at(0).size().has_value()) {
+      return zx::error(ZX_ERR_IO_INVALID);
+    }
+    return zx::ok(*request.data()->at(0).size());
+  }
+
+  void set_max_registered_vmos(std::optional<size_t> max_vmos) {
+    std::lock_guard<std::mutex> _(lock_);
+    max_registered_vmos_ = max_vmos;
+  }
+
+  void set_cancel_all_error(std::optional<zx_status_t> status) {
+    std::lock_guard<std::mutex> _(lock_);
+    cancel_all_error_ = status;
+  }
+
+  void set_on_cancel_all(std::function<void()> cb) {
+    std::lock_guard<std::mutex> _(lock_);
+    on_cancel_all_ = std::move(cb);
+  }
+
+  size_t TotalQueuedCount() {
+    std::lock_guard<std::mutex> _(lock_);
+    return total_queued_count_;
+  }
+
+  size_t CancelAllCount() {
+    std::lock_guard<std::mutex> _(lock_);
+    return cancel_all_count_;
+  }
+
+  size_t ConnectCount() {
+    std::lock_guard<std::mutex> _(lock_);
+    return connect_count_;
+  }
+
+  size_t UnbindCount() {
+    std::lock_guard<std::mutex> lock(unbind_state_->mutex);
+    return unbind_state_->unbind_count;
+  }
+
+  // Must NOT be called on env_dispatcher_ (call from the main test thread).
+  void WaitForPendingRequests(size_t min_pending) {
+    std::unique_lock<std::mutex> lock(lock_);
+    cv_.wait(lock, [&] __TA_REQUIRES(lock_) { return requests_.size() >= min_pending; });
+  }
+
+  // Must NOT be called on env_dispatcher_ (call from the main test thread).
+  void WaitForTotalQueued(size_t min_total) {
+    std::unique_lock<std::mutex> lock(lock_);
+    cv_.wait(lock, [&] __TA_REQUIRES(lock_) { return total_queued_count_ >= min_total; });
+  }
+
+  // Must NOT be called on env_dispatcher_ (call from the main test thread).
+  void WaitForUnbind(size_t min_unbinds = 1) {
+    std::unique_lock<std::mutex> lock(unbind_state_->mutex);
+    unbind_state_->cv.wait(lock, [&] { return unbind_state_->unbind_count >= min_unbinds; });
+  }
+
+ private:
+  struct UnbindState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t unbind_count = 0;
+  };
+
+  std::shared_ptr<UnbindState> unbind_state_ = std::make_shared<UnbindState>();
+  std::condition_variable cv_;
+  size_t total_queued_count_ __TA_GUARDED(lock_) = 0;
+  size_t cancel_all_count_ __TA_GUARDED(lock_) = 0;
+  size_t connect_count_ __TA_GUARDED(lock_) = 0;
+  std::optional<size_t> max_registered_vmos_ __TA_GUARDED(lock_);
+  std::optional<zx_status_t> cancel_all_error_ __TA_GUARDED(lock_);
+  std::function<void()> on_cancel_all_ __TA_GUARDED(lock_);
+};
+
+class CustomUsbFidlProvider
+    : public fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, CustomFakeEndpoint> {
+ public:
+  using Base =
+      fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, CustomFakeEndpoint>;
+  using Base::Base;
+
+  void ConnectToEndpoint(
+      fidl::Request<fuchsia_hardware_usb::Usb::ConnectToEndpoint>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ConnectToEndpoint>::Sync&
+          completer) override {
+    std::optional<zx_status_t> err;
+    {
+      std::lock_guard<std::mutex> lock(custom_lock_);
+      connect_attempts_.push_back(request.ep_addr());
+      if (auto it = connect_errors_.find(request.ep_addr()); it != connect_errors_.end()) {
+        err = it->second;
+      }
+    }
+    if (err.has_value()) {
+      completer.Reply(fit::as_error(*err));
+      return;
+    }
+    ExpectConnectToEndpoint(request.ep_addr());
+    Base::ConnectToEndpoint(request, completer);
+  }
+
+  void set_connect_error(uint8_t ep_addr, zx_status_t status) {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    connect_errors_[ep_addr] = status;
+  }
+
+  std::vector<uint8_t> connect_attempts() {
+    std::lock_guard<std::mutex> lock(custom_lock_);
+    return connect_attempts_;
+  }
+
+ private:
+  std::mutex custom_lock_;
+  std::vector<uint8_t> connect_attempts_ __TA_GUARDED(custom_lock_);
+  std::map<uint8_t, zx_status_t> connect_errors_ __TA_GUARDED(custom_lock_);
+};
+
 class Ax88772bTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
     device_server_.Initialize("default", std::nullopt, usb_server_.GetBanjoConfig());
-    return zx::make_result(
-        device_server_.Serve(fdf::Dispatcher::GetCurrent()->async_dispatcher(), &to_driver_vfs));
+    const zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    if (serve_usb_service_) {
+      zx::result<> result = to_driver_vfs.AddService<fuchsia_hardware_usb::UsbService>(
+          fuchsia_hardware_usb::UsbService::InstanceHandler({
+              .device = usb_fidl_bindings_.CreateHandler(&usb_fidl_provider_, dispatcher,
+                                                         fidl::kIgnoreBindingClosure),
+          }));
+      if (result.is_error()) {
+        return result.take_error();
+      }
+    }
+    return zx::ok();
   }
 
+  void set_serve_usb_service(bool serve) { serve_usb_service_ = serve; }
+
   FakeUsbParentServer& usb_server() { return usb_server_; }
+  CustomUsbFidlProvider& usb_fidl() { return usb_fidl_provider_; }
 
  private:
-  // Declare usb_server_ before device_server_ so device_server_ tears down its Banjo callbacks
-  // before usb_server_ is destroyed.
+  bool serve_usb_service_ = true;
+  // Declare server implementations before their FIDL bindings and DeviceServer so bindings tear
+  // down first in reverse destruction order.
   FakeUsbParentServer usb_server_;
+  CustomUsbFidlProvider usb_fidl_provider_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
+  fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> usb_fidl_bindings_;
   compat::DeviceServer device_server_;
 };
 
@@ -676,11 +869,29 @@ struct TxOp {
   }
 };
 
+CustomFakeEndpoint* GetFakeEndpoint(
+    fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig>& driver_test, uint8_t ep_addr) {
+  CustomFakeEndpoint* ep = nullptr;
+  driver_test.RunInEnvironmentTypeContext(
+      [&](Ax88772bTestEnvironment& env) { ep = &env.usb_fidl().fake_endpoint(ep_addr); });
+  return ep;
+}
+
+void WaitForClientCloseUnbind(fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig>& driver_test,
+                              uint8_t ep_addr) {
+  // Pump the foreground dispatcher so EndpointClient::Close()'s AsyncTeardown() closes the client
+  // channel before waiting for the server binding on env_dispatcher_ to observe PEER_CLOSED.
+  driver_test.runtime().RunUntilIdle();
+  GetFakeEndpoint(driver_test, ep_addr)->WaitForUnbind();
+}
+
 class Ax88772bDriverTest : public ::testing::Test {
  public:
   void SetUp() override {
     ASSERT_OK(driver_test_.StartDriver().status_value());
     driver_started_ = true;
+    // Wait for all 4 initial interrupt requests to arrive at the fake FIDL endpoint.
+    Endpoint(kTestIntrEpAddr)->WaitForPendingRequests(asix_88772b::kIntrReqCount);
   }
 
   void TearDown() override {
@@ -692,6 +903,8 @@ class Ax88772bDriverTest : public ::testing::Test {
   fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig>& driver_test() { return driver_test_; }
   asix_88772b::Ax88772b* driver() { return driver_test_.driver(); }
 
+  CustomFakeEndpoint* Endpoint(uint8_t ep_addr) { return GetFakeEndpoint(driver_test_, ep_addr); }
+
   size_t QueryNetbufSize() {
     ethernet_info_t info = {};
     EXPECT_OK(driver()->EthernetImplQuery(0, &info));
@@ -699,19 +912,9 @@ class Ax88772bDriverTest : public ::testing::Test {
     return info.netbuf_size;
   }
 
-  size_t QueuedCount(uint8_t ep_addr) {
-    size_t count = 0;
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { count = env.usb_server().QueuedCount(ep_addr); });
-    return count;
-  }
-
-  size_t CancelAllCount(uint8_t ep_addr) {
-    size_t count = 0;
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { count = env.usb_server().CancelAllCount(ep_addr); });
-    return count;
-  }
+  size_t PendingCount(uint8_t ep_addr) { return Endpoint(ep_addr)->pending_request_count(); }
+  size_t TotalQueuedCount(uint8_t ep_addr) { return Endpoint(ep_addr)->TotalQueuedCount(); }
+  size_t CancelAllCount(uint8_t ep_addr) { return Endpoint(ep_addr)->CancelAllCount(); }
 
   size_t ResetEndpointCount(uint8_t ep_addr) {
     size_t count = 0;
@@ -735,28 +938,20 @@ class Ax88772bDriverTest : public ::testing::Test {
     return reg;
   }
 
-  std::optional<QueuedUsbRequest> PopRequest(uint8_t ep_addr) {
-    std::optional<QueuedUsbRequest> req;
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { req = env.usb_server().PopRequest(ep_addr); });
-    return req;
-  }
-
-  void SetInlineCompletionStatus(std::optional<zx_status_t> status) {
+  // Completes one pending request on |ep_addr| via OnCompletion and pumps the foreground
+  // dispatcher so the driver processes the completion before returning.
+  void CompleteRequest(uint8_t ep_addr, zx_status_t status, size_t actual) {
     driver_test_.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      env.usb_server().set_inline_completion_status(status);
+      env.usb_fidl().fake_endpoint(ep_addr).RequestComplete(status, actual);
     });
+    driver_test_.runtime().RunUntilIdle();
   }
 
-  void SetDeferCancelCompletions(bool defer) {
+  void CompleteRequest(uint8_t ep_addr, zx_status_t status, std::vector<uint8_t> data) {
     driver_test_.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      env.usb_server().set_defer_cancel_completions(defer);
+      env.usb_fidl().fake_endpoint(ep_addr).RequestComplete(status, std::move(data));
     });
-  }
-
-  void SetOnCancelAll(std::function<void(uint8_t)> cb) {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Ax88772bTestEnvironment& env) { env.usb_server().set_on_cancel_all(std::move(cb)); });
+    driver_test_.runtime().RunUntilIdle();
   }
 
   void SetOnControlIn(std::function<void(uint8_t)> cb) {
@@ -764,73 +959,58 @@ class Ax88772bDriverTest : public ::testing::Test {
         [&](Ax88772bTestEnvironment& env) { env.usb_server().set_on_control_in(std::move(cb)); });
   }
 
-  void SetOnRequestQueue(std::function<void(uint8_t)> cb) {
+  void CompleteBatch(uint8_t ep_addr, std::vector<BatchCompletionSpec> specs) {
     driver_test_.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      env.usb_server().set_on_request_queue(std::move(cb));
+      env.usb_fidl().fake_endpoint(ep_addr).CompleteBatch(std::move(specs));
     });
-  }
-
-  // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
-  void SendInterruptStatus(const std::array<uint8_t, asix_88772b::kIntrReqSize>& status_bytes) {
-    auto intr_req = PopRequest(kTestIntrEpAddr);
-    ASSERT_TRUE(intr_req.has_value());
-    const ssize_t copied =
-        usb_request_copy_to(intr_req->req, status_bytes.data(), status_bytes.size(), 0);
-    if (copied != static_cast<ssize_t>(status_bytes.size())) {
-      usb_request_complete(intr_req->req, ZX_ERR_CANCELED, 0, &intr_req->cb);
-      FAIL() << "usb_request_copy_to returned " << copied;
-    }
-    usb_request_complete(intr_req->req, ZX_OK, status_bytes.size(), &intr_req->cb);
     driver_test_.runtime().RunUntilIdle();
   }
 
   // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
-  void SendLinkState(bool online) {
+  void SendInterruptStatus(const std::array<uint8_t, asix_88772b::kIntrReqSize>& status_bytes,
+                           bool expect_bulk_in_queue = false) {
+    CustomFakeEndpoint* intr = Endpoint(kTestIntrEpAddr);
+    ASSERT_GE(intr->pending_request_count(), 1u);
+    const size_t intr_total_before = intr->TotalQueuedCount();
+    CompleteRequest(kTestIntrEpAddr, ZX_OK,
+                    std::vector<uint8_t>(status_bytes.begin(), status_bytes.end()));
+    intr->WaitForTotalQueued(intr_total_before + 1);
+    if (expect_bulk_in_queue) {
+      Endpoint(kTestBulkInEpAddr)->WaitForPendingRequests(asix_88772b::kReadReqCount);
+    }
+  }
+
+  // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
+  void SendLinkState(bool online, bool expect_bulk_in_queue = false) {
     std::array<uint8_t, asix_88772b::kIntrReqSize> status = {};
     status[2] = online ? 0x01 : 0x00;
-    SendInterruptStatus(status);
+    SendInterruptStatus(status, expect_bulk_in_queue);
   }
 
   // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
-  void DeliverBulkInBytes(const std::vector<uint8_t>& bytes) {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    if (!bytes.empty()) {
-      const ssize_t copied = usb_request_copy_to(rx_req->req, bytes.data(), bytes.size(), 0);
-      if (copied != static_cast<ssize_t>(bytes.size())) {
-        usb_request_complete(rx_req->req, ZX_ERR_CANCELED, 0, &rx_req->cb);
-        FAIL() << "usb_request_copy_to returned " << copied;
-      }
-    }
-    usb_request_complete(rx_req->req, ZX_OK, bytes.size(), &rx_req->cb);
-    driver_test_.runtime().RunUntilIdle();
+  void DeliverBulkInBytes(std::vector<uint8_t> bytes) {
+    CustomFakeEndpoint* bulk_in = Endpoint(kTestBulkInEpAddr);
+    ASSERT_GE(bulk_in->pending_request_count(), 1u);
+    const size_t total_before = bulk_in->TotalQueuedCount();
+    CompleteRequest(kTestBulkInEpAddr, ZX_OK, std::move(bytes));
+    bulk_in->WaitForTotalQueued(total_before + 1);
   }
 
-  // Reads the raw wire bytes (4-byte ASIX header + payload) from a queued bulk OUT request.
+  // Verifies a queued bulk OUT FIDL request carries the exact ASIX 4-byte header + payload.
   // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
-  static void ReadUsbRequestData(usb_request_t* req, std::vector<uint8_t>* out) {
-    const size_t length = req->header.length;
-    out->assign(length, 0);
-    if (length > 0) {
-      ASSERT_EQ(usb_request_copy_from(req, out->data(), length, 0), static_cast<ssize_t>(length));
-    }
-  }
-
-  // Verifies a queued bulk OUT request carries the exact ASIX 4-byte header + expected payload.
-  // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
-  static void VerifyAsixTxRequest(usb_request_t* req,
-                                  const std::vector<uint8_t>& expected_payload) {
-    ASSERT_EQ(req->header.length, expected_payload.size() + asix_88772b::kEthHeaderSize);
-    std::vector<uint8_t> wire_bytes;
-    ASSERT_NO_FATAL_FAILURE(ReadUsbRequestData(req, &wire_bytes));
+  void VerifyAsixTxRequestAt(size_t index, const std::vector<uint8_t>& expected_payload) {
+    zx::result<std::vector<uint8_t>> wire_bytes =
+        Endpoint(kTestBulkOutEpAddr)->ReadPendingRequestDataAt(index);
+    ASSERT_OK(wire_bytes.status_value());
+    ASSERT_EQ(wire_bytes->size(), expected_payload.size() + asix_88772b::kEthHeaderSize);
     const uint8_t lo = static_cast<uint8_t>(expected_payload.size() & 0xFF);
     const uint8_t hi = static_cast<uint8_t>((expected_payload.size() >> 8) & 0xFF);
-    EXPECT_EQ(wire_bytes[0], lo);
-    EXPECT_EQ(wire_bytes[1], hi);
-    EXPECT_EQ(wire_bytes[2], static_cast<uint8_t>(lo ^ 0xFF));
-    EXPECT_EQ(wire_bytes[3], static_cast<uint8_t>(hi ^ 0xFF));
-    const std::vector<uint8_t> actual_payload(wire_bytes.begin() + asix_88772b::kEthHeaderSize,
-                                              wire_bytes.end());
+    EXPECT_EQ((*wire_bytes)[0], lo);
+    EXPECT_EQ((*wire_bytes)[1], hi);
+    EXPECT_EQ((*wire_bytes)[2], static_cast<uint8_t>(lo ^ 0xFF));
+    EXPECT_EQ((*wire_bytes)[3], static_cast<uint8_t>(hi ^ 0xFF));
+    const std::vector<uint8_t> actual_payload(wire_bytes->begin() + asix_88772b::kEthHeaderSize,
+                                              wire_bytes->end());
     EXPECT_EQ(actual_payload, expected_payload);
   }
 
@@ -847,7 +1027,7 @@ class Ax88772bDriverTest : public ::testing::Test {
 };
 
 // ============================================================================
-// 1. Startup & Hardware Init
+// 1. Startup, FIDL Endpoint Init & Hardware Init
 // ============================================================================
 
 TEST(Ax88772bStartTest, StartEmbeddedPhyInitializesHardwareAndPublishesChild) {
@@ -856,21 +1036,27 @@ TEST(Ax88772bStartTest, StartEmbeddedPhyInitializesHardwareAndPublishesChild) {
   ASSERT_OK(driver_test.StartDriver().status_value());
   auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
 
+  CustomFakeEndpoint* intr_ep = GetFakeEndpoint(driver_test, kTestIntrEpAddr);
+  intr_ep->WaitForPendingRequests(asix_88772b::kIntrReqCount);
+
   std::vector<ControlTransfer> transfers;
-  size_t intr_queued = 0;
-  size_t bulk_in_queued = 0;
-  size_t bulk_out_queued = 0;
+  std::vector<uint8_t> connected_eps;
   driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
     transfers = env.usb_server().control_transfers();
-    intr_queued = env.usb_server().QueuedCount(kTestIntrEpAddr);
-    bulk_in_queued = env.usb_server().QueuedCount(kTestBulkInEpAddr);
-    bulk_out_queued = env.usb_server().QueuedCount(kTestBulkOutEpAddr);
+    connected_eps = env.usb_fidl().connect_attempts();
   });
 
   EXPECT_EQ(transfers, ExpectedInitTransfers(kEmbeddedPhyId));
-  EXPECT_EQ(intr_queued, asix_88772b::kIntrReqCount);
-  EXPECT_EQ(bulk_in_queued, 0u);
-  EXPECT_EQ(bulk_out_queued, 0u);
+  EXPECT_EQ(connected_eps,
+            (std::vector<uint8_t>{kTestBulkInEpAddr, kTestBulkOutEpAddr, kTestIntrEpAddr}));
+  EXPECT_EQ(intr_ep->pending_request_count(), asix_88772b::kIntrReqCount);
+  for (size_t i = 0; i < asix_88772b::kIntrReqCount; ++i) {
+    zx::result<size_t> buf_size = intr_ep->PendingRequestBufferSizeAt(i);
+    ASSERT_OK(buf_size.status_value());
+    EXPECT_EQ(*buf_size, asix_88772b::kIntrReqSize);
+  }
+  EXPECT_EQ(GetFakeEndpoint(driver_test, kTestBulkInEpAddr)->pending_request_count(), 0u);
+  EXPECT_EQ(GetFakeEndpoint(driver_test, kTestBulkOutEpAddr)->pending_request_count(), 0u);
 
   driver_test.RunInNodeContext([](fdf_testing::TestNode& root) {
     const auto it = root.children().find(std::string(asix_88772b::Ax88772b::kChildNodeName));
@@ -894,6 +1080,7 @@ TEST(Ax88772bStartTest, StartExternalPhySelectsExternalPhyAndPrteReset) {
 
   ASSERT_OK(driver_test.StartDriver().status_value());
   auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
+  GetFakeEndpoint(driver_test, kTestIntrEpAddr)->WaitForPendingRequests(asix_88772b::kIntrReqCount);
 
   std::vector<ControlTransfer> transfers;
   driver_test.RunInEnvironmentTypeContext(
@@ -914,6 +1101,7 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollRetriesUntilNonZero) {
 
   ASSERT_OK(driver_test.StartDriver().status_value());
   auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
+  GetFakeEndpoint(driver_test, kTestIntrEpAddr)->WaitForPendingRequests(asix_88772b::kIntrReqCount);
 
   std::vector<ControlTransfer> transfers;
   driver_test.RunInEnvironmentTypeContext(
@@ -937,18 +1125,21 @@ TEST(Ax88772bStartTest, StartMdioBmsrPollTimesOutWhenAlwaysZero) {
   }
   EXPECT_STATUS(start_result.status_value(), ZX_ERR_TIMED_OUT);
 
+  // Rollback must close all 3 previously opened FIDL endpoints cleanly.
+  WaitForClientCloseUnbind(driver_test, kTestBulkInEpAddr);
+  WaitForClientCloseUnbind(driver_test, kTestBulkOutEpAddr);
+  WaitForClientCloseUnbind(driver_test, kTestIntrEpAddr);
+
   size_t phy_reads = 0;
-  size_t intr_queued = 0;
   driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
     for (const auto& xfer : env.usb_server().control_transfers()) {
       if (xfer.is_in && xfer.request == ASIX_REQ_PHY_READ) {
         phy_reads++;
       }
     }
-    intr_queued = env.usb_server().QueuedCount(kTestIntrEpAddr);
   });
   EXPECT_EQ(phy_reads, 100u);
-  EXPECT_EQ(intr_queued, 0u);
+  EXPECT_EQ(GetFakeEndpoint(driver_test, kTestIntrEpAddr)->pending_request_count(), 0u);
 
   driver_test.RunInNodeContext(
       [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
@@ -986,11 +1177,11 @@ TEST(Ax88772bStartTest, StartRejectsShortControlReads) {
     }
     EXPECT_STATUS(start_result.status_value(), ZX_ERR_IO);
 
-    size_t intr_queued = 0;
-    driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-      intr_queued = env.usb_server().QueuedCount(kTestIntrEpAddr);
-    });
-    EXPECT_EQ(intr_queued, 0u);
+    WaitForClientCloseUnbind(driver_test, kTestBulkInEpAddr);
+    WaitForClientCloseUnbind(driver_test, kTestBulkOutEpAddr);
+    WaitForClientCloseUnbind(driver_test, kTestIntrEpAddr);
+    EXPECT_EQ(GetFakeEndpoint(driver_test, kTestIntrEpAddr)->pending_request_count(), 0u);
+
     driver_test.RunInNodeContext(
         [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
   }
@@ -1070,10 +1261,140 @@ TEST(Ax88772bStartTest, StartRejectsInvalidDescriptors) {
     EXPECT_STATUS(start_result.status_value(), ZX_ERR_NOT_SUPPORTED);
 
     size_t control_count = 0;
+    std::vector<uint8_t> connected_eps;
+    driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+      control_count = env.usb_server().ControlTransferCount();
+      connected_eps = env.usb_fidl().connect_attempts();
+    });
+    EXPECT_EQ(control_count, 0u);
+    EXPECT_TRUE(connected_eps.empty());
+  }
+}
+
+TEST(Ax88772bStartTest, StartFailsWhenUsbServiceNotServed) {
+  fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext(
+      [](Ax88772bTestEnvironment& env) { env.set_serve_usb_service(false); });
+
+  const zx::result<> start_result = driver_test.StartDriver();
+  if (start_result.is_ok()) {
+    EXPECT_OK(driver_test.StopDriver().status_value());
+  }
+  EXPECT_TRUE(start_result.is_error());
+
+  size_t control_count = 0;
+  driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+    control_count = env.usb_server().ControlTransferCount();
+  });
+  EXPECT_EQ(control_count, 0u);
+  driver_test.RunInNodeContext(
+      [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
+}
+
+TEST(Ax88772bStartTest, StartFailsWhenConnectToEndpointErrorsAndRollsBack) {
+  struct ConnectFailureCase {
+    const char* name;
+    uint8_t fail_ep;
+    std::vector<uint8_t> expected_attempts;
+    std::vector<uint8_t> expected_rolled_back_eps;
+  };
+  const std::array<ConnectFailureCase, 2> cases = {{
+      {
+          .name = "bulk OUT ConnectToEndpoint fails",
+          .fail_ep = kTestBulkOutEpAddr,
+          .expected_attempts = {kTestBulkInEpAddr, kTestBulkOutEpAddr},
+          .expected_rolled_back_eps = {kTestBulkInEpAddr},
+      },
+      {
+          .name = "interrupt ConnectToEndpoint fails",
+          .fail_ep = kTestIntrEpAddr,
+          .expected_attempts = {kTestBulkInEpAddr, kTestBulkOutEpAddr, kTestIntrEpAddr},
+          .expected_rolled_back_eps = {kTestBulkInEpAddr, kTestBulkOutEpAddr},
+      },
+  }};
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+      env.usb_fidl().set_connect_error(test_case.fail_ep, ZX_ERR_IO);
+    });
+
+    const zx::result<> start_result = driver_test.StartDriver();
+    if (start_result.is_ok()) {
+      EXPECT_OK(driver_test.StopDriver().status_value());
+    }
+    // EndpointClient::Init maps ConnectToEndpoint FIDL domain errors to ZX_ERR_INTERNAL.
+    EXPECT_STATUS(start_result.status_value(), ZX_ERR_INTERNAL);
+
+    for (uint8_t ep_addr : test_case.expected_rolled_back_eps) {
+      WaitForClientCloseUnbind(driver_test, ep_addr);
+      CustomFakeEndpoint* ep = GetFakeEndpoint(driver_test, ep_addr);
+      EXPECT_EQ(ep->ConnectCount(), 1u);
+      EXPECT_EQ(ep->UnbindCount(), 1u);
+    }
+
+    size_t control_count = 0;
+    std::vector<uint8_t> attempts;
+    driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+      control_count = env.usb_server().ControlTransferCount();
+      attempts = env.usb_fidl().connect_attempts();
+    });
+    EXPECT_EQ(attempts, test_case.expected_attempts);
+    EXPECT_EQ(control_count, 0u);
+    driver_test.RunInNodeContext(
+        [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
+  }
+}
+
+TEST(Ax88772bStartTest, StartFailsWhenRegisterVmosReturnsFewerVmosAndRollsBack) {
+  struct RegisterVmoFailureCase {
+    const char* name;
+    uint8_t fail_ep;
+    size_t max_vmos;
+    std::vector<uint8_t> expected_rolled_back_eps;
+  };
+  const std::array<RegisterVmoFailureCase, 2> cases = {{
+      {
+          .name = "bulk OUT partial RegisterVmos (2 of 4)",
+          .fail_ep = kTestBulkOutEpAddr,
+          .max_vmos = 2,
+          .expected_rolled_back_eps = {kTestBulkInEpAddr, kTestBulkOutEpAddr},
+      },
+      {
+          .name = "interrupt empty RegisterVmos (0 of 4)",
+          .fail_ep = kTestIntrEpAddr,
+          .max_vmos = 0,
+          .expected_rolled_back_eps = {kTestBulkInEpAddr, kTestBulkOutEpAddr, kTestIntrEpAddr},
+      },
+  }};
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    fdf_testing::ForegroundDriverTest<Ax88772bFixtureConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
+      env.usb_fidl().fake_endpoint(test_case.fail_ep).set_max_registered_vmos(test_case.max_vmos);
+    });
+
+    const zx::result<> start_result = driver_test.StartDriver();
+    if (start_result.is_ok()) {
+      EXPECT_OK(driver_test.StopDriver().status_value());
+    }
+    EXPECT_STATUS(start_result.status_value(), ZX_ERR_NO_MEMORY);
+
+    for (uint8_t ep_addr : test_case.expected_rolled_back_eps) {
+      WaitForClientCloseUnbind(driver_test, ep_addr);
+      CustomFakeEndpoint* ep = GetFakeEndpoint(driver_test, ep_addr);
+      EXPECT_EQ(ep->UnbindCount(), 1u);
+    }
+
+    size_t control_count = 0;
     driver_test.RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
       control_count = env.usb_server().ControlTransferCount();
     });
     EXPECT_EQ(control_count, 0u);
+    driver_test.RunInNodeContext(
+        [](fdf_testing::TestNode& root) { EXPECT_TRUE(root.children().empty()); });
   }
 }
 
@@ -1092,9 +1413,9 @@ TEST_F(Ax88772bDriverTest, CompatDeviceExportsEthernetImplBanjoProtocol) {
 
   zx::result<ethernet_impl_protocol_t> banjo_result = zx::error(ZX_ERR_INTERNAL);
   ASSERT_OK(driver_test()
-                .RunOnBackgroundDispatcherSync([&banjo_result,
-                                                client_end = std::move(compat_client_end.value()),
-                                                process_koid = process_info.koid]() mutable {
+                .RunOnBackgroundDispatcherSync([client_end = std::move(compat_client_end.value()),
+                                                process_koid = process_info.koid,
+                                                &banjo_result]() mutable {
                   fidl::WireResult result =
                       fidl::WireCall(client_end)
                           ->GetBanjoProtocol(ZX_PROTOCOL_ETHERNET_IMPL, process_koid);
@@ -1107,11 +1428,10 @@ TEST_F(Ax88772bDriverTest, CompatDeviceExportsEthernetImplBanjoProtocol) {
                     return;
                   }
                   using OpsType = decltype(ethernet_impl_protocol_t::ops);
-                  ethernet_impl_protocol_t proto = {
+                  banjo_result = zx::ok(ethernet_impl_protocol_t{
                       .ops = reinterpret_cast<OpsType>(result.value().value()->ops),
                       .ctx = reinterpret_cast<void*>(result.value().value()->context),
-                  };
-                  banjo_result = zx::ok(proto);
+                  });
                 })
                 .status_value());
   ASSERT_OK(banjo_result.status_value());
@@ -1145,7 +1465,7 @@ TEST_F(Ax88772bDriverTest, EthernetImplStartStopLifecycleAndDrainsPendingTx) {
                                   TxOp::Callback, &pre_start_op);
     ASSERT_TRUE(pre_start_op.status.has_value());
     EXPECT_STATUS(pre_start_op.status.value(), ZX_ERR_BAD_STATE);
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
   }
 
   MockEthernetIfc ifc;
@@ -1167,7 +1487,7 @@ TEST_F(Ax88772bDriverTest, EthernetImplStartStopLifecycleAndDrainsPendingTx) {
     ASSERT_TRUE(in_flight_ops[i].status.has_value());
     EXPECT_OK(in_flight_ops[i].status.value());
   }
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
 
   TxOp pending_op1;
   TxOp pending_op2;
@@ -1192,11 +1512,11 @@ TEST_F(Ax88772bDriverTest, EthernetImplStartStopLifecycleAndDrainsPendingTx) {
                                   TxOp::Callback, &post_stop_op);
     ASSERT_TRUE(post_stop_op.status.has_value());
     EXPECT_STATUS(post_stop_op.status.value(), ZX_ERR_BAD_STATE);
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
   }
 
   // Going online while stopped must not invoke the cleared ethernet_ifc.
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
   EXPECT_EQ(ifc.status_history.size(), 1u);
 
   // Re-starting while online succeeds and immediately notifies ETHERNET_STATUS_ONLINE.
@@ -1206,17 +1526,17 @@ TEST_F(Ax88772bDriverTest, EthernetImplStartStopLifecycleAndDrainsPendingTx) {
 
   // QueueTx succeeds again once Ethernet is restarted.
   for (size_t i = 0; i < asix_88772b::kWriteReqCount; ++i) {
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    usb_request_complete(tx_req->req, ZX_OK, tx_req->req->header.length, &tx_req->cb);
+    CompleteRequest(kTestBulkOutEpAddr, ZX_OK, size_t{36});
   }
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
   {
     TxOp restarted_op;
     driver()->EthernetImplQueueTx(0, restarted_op.Init(netbuf_size, MakePayload(32, 0x03)),
                                   TxOp::Callback, &restarted_op);
     ASSERT_TRUE(restarted_op.status.has_value());
     EXPECT_OK(restarted_op.status.value());
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 1u);
+    Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 1u);
   }
 }
 
@@ -1273,57 +1593,53 @@ TEST_F(Ax88772bDriverTest, InterruptStatusOnlineOfflineDuplicatesAndShortPacket)
   ASSERT_OK(driver()->EthernetImplStart(&proto));
   ASSERT_EQ(ifc.status_history.size(), 1u);
   EXPECT_EQ(ifc.status_history[0], 0u);
-  ASSERT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
+  ASSERT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  ASSERT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
 
   // Short interrupt packet (< 8 bytes) is ignored cleanly and the interrupt request is re-queued.
   {
-    auto intr_req = PopRequest(kTestIntrEpAddr);
-    ASSERT_TRUE(intr_req.has_value());
-    const std::array<uint8_t, 4> short_pkt = {0x00, 0x00, 0x01, 0x00};
-    ASSERT_EQ(usb_request_copy_to(intr_req->req, short_pkt.data(), short_pkt.size(), 0),
-              static_cast<ssize_t>(short_pkt.size()));
-    usb_request_complete(intr_req->req, ZX_OK, short_pkt.size(), &intr_req->cb);
-    driver_test().runtime().RunUntilIdle();
+    const size_t intr_total_before = TotalQueuedCount(kTestIntrEpAddr);
+    CompleteRequest(kTestIntrEpAddr, ZX_OK, std::vector<uint8_t>{0x00, 0x00, 0x01, 0x00});
+    Endpoint(kTestIntrEpAddr)->WaitForTotalQueued(intr_total_before + 1);
   }
   EXPECT_EQ(ifc.status_history.size(), 1u);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
-  EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
 
   // Offline -> online notifies ETHERNET_STATUS_ONLINE, queues all 8 bulk IN reads, and re-queues
   // the interrupt request.
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
   ASSERT_EQ(ifc.status_history.size(), 2u);
   EXPECT_EQ(ifc.status_history[1], ETHERNET_STATUS_ONLINE);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
-  EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
 
   // Identical repeated status packet emits no duplicate status notification.
   ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
   EXPECT_EQ(ifc.status_history.size(), 2u);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
-  EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
 
-  // Online -> offline notifies 0; subsequent completing bulk IN requests park in free_read_reqs_
-  // instead of re-queueing.
+  // Online -> offline notifies 0; subsequent completing bulk IN requests park in bulk_in_ep_'s
+  // free pool instead of re-queueing.
   ASSERT_NO_FATAL_FAILURE(SendLinkState(false));
   ASSERT_EQ(ifc.status_history.size(), 3u);
   EXPECT_EQ(ifc.status_history[2], 0u);
-  EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
 
+  const size_t bulk_in_total_before = TotalQueuedCount(kTestBulkInEpAddr);
   for (size_t i = 0; i < asix_88772b::kReadReqCount; ++i) {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, ZX_OK, 0, &rx_req->cb);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1 - i);
+    CompleteRequest(kTestBulkInEpAddr, ZX_OK, size_t{0});
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1 - i);
   }
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), bulk_in_total_before);
 
-  // Returning online re-queues all 8 parked requests from free_read_reqs_.
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  // Returning online re-queues all 8 parked requests.
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
   ASSERT_EQ(ifc.status_history.size(), 4u);
   EXPECT_EQ(ifc.status_history[3], ETHERNET_STATUS_ONLINE);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
 }
 
 TEST_F(Ax88772bDriverTest, InterruptCompleteStallRecoveryResetsEndpointAndRequeues) {
@@ -1331,41 +1647,71 @@ TEST_F(Ax88772bDriverTest, InterruptCompleteStallRecoveryResetsEndpointAndRequeu
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
   ASSERT_EQ(ifc.status_history.size(), 1u);
-  ASSERT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+  ASSERT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
   ASSERT_EQ(ResetEndpointCount(kTestIntrEpAddr), 0u);
 
   for (zx_status_t err : {ZX_ERR_IO_REFUSED, ZX_ERR_IO_INVALID}) {
     SCOPED_TRACE(zx_status_get_string(err));
     const size_t resets_before = ResetEndpointCount(kTestIntrEpAddr);
-    auto intr_req = PopRequest(kTestIntrEpAddr);
-    ASSERT_TRUE(intr_req.has_value());
-    usb_request_complete(intr_req->req, err, 0, &intr_req->cb);
-    driver_test().runtime().RunUntilIdle();
+    const size_t total_before = TotalQueuedCount(kTestIntrEpAddr);
+    CompleteRequest(kTestIntrEpAddr, err, size_t{0});
+    Endpoint(kTestIntrEpAddr)->WaitForTotalQueued(total_before + 1);
 
     EXPECT_EQ(ResetEndpointCount(kTestIntrEpAddr), resets_before + 1);
-    EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+    EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
     EXPECT_EQ(ifc.status_history.size(), 1u);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
   }
 
   // Subsequent normal interrupt status still transitions online cleanly.
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
   ASSERT_EQ(ifc.status_history.size(), 2u);
   EXPECT_EQ(ifc.status_history.back(), ETHERNET_STATUS_ONLINE);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
 
   // Non-retryable errors park interrupt requests without requeueing or calling ResetEndpoint.
   const size_t resets_before_non_retryable = ResetEndpointCount(kTestIntrEpAddr);
-  size_t expected_intr_queued = asix_88772b::kIntrReqCount;
+  size_t expected_intr_pending = asix_88772b::kIntrReqCount;
   for (zx_status_t err : {ZX_ERR_INVALID_ARGS, ZX_ERR_NOT_SUPPORTED, ZX_ERR_INTERNAL}) {
-    auto intr_req = PopRequest(kTestIntrEpAddr);
-    ASSERT_TRUE(intr_req.has_value());
-    usb_request_complete(intr_req->req, err, 0, &intr_req->cb);
-    driver_test().runtime().RunUntilIdle();
-    --expected_intr_queued;
-    EXPECT_EQ(QueuedCount(kTestIntrEpAddr), expected_intr_queued);
+    CompleteRequest(kTestIntrEpAddr, err, size_t{0});
+    --expected_intr_pending;
+    EXPECT_EQ(PendingCount(kTestIntrEpAddr), expected_intr_pending);
     EXPECT_EQ(ResetEndpointCount(kTestIntrEpAddr), resets_before_non_retryable);
   }
+}
+
+TEST_F(Ax88772bDriverTest, InterruptBatchedCompletionsProcessedInOrder) {
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+  ASSERT_EQ(ifc.status_history.size(), 1u);
+  ASSERT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+
+  const std::vector<uint8_t> online_pkt = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+  const std::vector<uint8_t> offline_pkt = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+  const size_t intr_total_before = TotalQueuedCount(kTestIntrEpAddr);
+  CompleteBatch(kTestIntrEpAddr,
+                {
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = online_pkt},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = online_pkt},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = offline_pkt},
+                });
+
+  Endpoint(kTestIntrEpAddr)->WaitForTotalQueued(intr_total_before + 3);
+  Endpoint(kTestBulkInEpAddr)->WaitForPendingRequests(asix_88772b::kReadReqCount);
+
+  EXPECT_EQ(ifc.status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE, 0u}));
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
+
+  // Because the final state in the batch is offline, completing all 8 bulk IN reads parks them.
+  const size_t bulk_in_total_before = TotalQueuedCount(kTestBulkInEpAddr);
+  std::vector<BatchCompletionSpec> park_batch(
+      asix_88772b::kReadReqCount,
+      BatchCompletionSpec{.status = ZX_OK, .actual_or_data = size_t{0}});
+  CompleteBatch(kTestBulkInEpAddr, std::move(park_batch));
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), bulk_in_total_before);
 }
 
 // ============================================================================
@@ -1376,19 +1722,19 @@ TEST_F(Ax88772bDriverTest, RxFramingSingleCoalescedOddBoundaryAndMalformed) {
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
+  ASSERT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
 
   // 1. Single Ethernet frame delivered with exact payload bytes and length.
   {
     const std::vector<uint8_t> frame = MakePayload(60, 0x10);
     std::vector<uint8_t> bulk_in;
     AppendAsixRxFrame(bulk_in, frame);
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bulk_in));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bulk_in)));
 
     ASSERT_EQ(ifc.received_frames.size(), 1u);
     EXPECT_EQ(ifc.received_frames[0], frame);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // 2. Coalesced multi-frame bulk IN transfer including odd-length frames with 16-bit alignment
@@ -1405,14 +1751,14 @@ TEST_F(Ax88772bDriverTest, RxFramingSingleCoalescedOddBoundaryAndMalformed) {
     AppendAsixRxFrame(bulk_in, frame2, /*append_odd_pad=*/true);
     AppendAsixRxFrame(bulk_in, frame3, /*append_odd_pad=*/true, /*pad_byte=*/0xDD);
     AppendAsixRxFrame(bulk_in, frame4, /*append_odd_pad=*/false);
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bulk_in));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bulk_in)));
 
     ASSERT_EQ(ifc.received_frames.size(), 4u);
     EXPECT_EQ(ifc.received_frames[0], frame1);
     EXPECT_EQ(ifc.received_frames[1], frame2);
     EXPECT_EQ(ifc.received_frames[2], frame3);
     EXPECT_EQ(ifc.received_frames[3], frame4);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // 3. Odd-length frame ending at exact buffer end (no trailing alignment byte; exercises len == 0
@@ -1423,11 +1769,11 @@ TEST_F(Ax88772bDriverTest, RxFramingSingleCoalescedOddBoundaryAndMalformed) {
     std::vector<uint8_t> bulk_in;
     AppendAsixRxFrame(bulk_in, odd_frame, /*append_odd_pad=*/false);
     ASSERT_EQ(bulk_in.size(), asix_88772b::kEthHeaderSize + odd_frame.size());
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bulk_in));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bulk_in)));
 
     ASSERT_EQ(ifc.received_frames.size(), 1u);
     EXPECT_EQ(ifc.received_frames[0], odd_frame);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // 4. Malformed framing: mismatched header complement (length1 != length2) drops safely.
@@ -1436,10 +1782,10 @@ TEST_F(Ax88772bDriverTest, RxFramingSingleCoalescedOddBoundaryAndMalformed) {
     std::vector<uint8_t> bad_complement = {0x10, 0x00, 0x00, 0x00};
     const std::vector<uint8_t> payload = MakePayload(16, 0x33);
     bad_complement.insert(bad_complement.end(), payload.begin(), payload.end());
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bad_complement));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bad_complement)));
 
     EXPECT_TRUE(ifc.received_frames.empty());
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // 5. Malformed framing: truncated payload (length1 > remaining len) drops safely.
@@ -1456,118 +1802,197 @@ TEST_F(Ax88772bDriverTest, RxFramingSingleCoalescedOddBoundaryAndMalformed) {
     };
     const std::vector<uint8_t> partial_payload = MakePayload(10, 0x77);
     truncated.insert(truncated.end(), partial_payload.begin(), partial_payload.end());
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(truncated));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(truncated)));
 
     EXPECT_TRUE(ifc.received_frames.empty());
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // 6. Transfer with only header bytes (len <= kEthHeaderSize) drops safely.
   {
     ifc.received_frames.clear();
-    const std::vector<uint8_t> header_only = {0x00, 0x00, 0xFF, 0xFF};
-    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(header_only));
+    ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::vector<uint8_t>{0x00, 0x00, 0xFF, 0xFF}));
 
     EXPECT_TRUE(ifc.received_frames.empty());
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 }
 
-TEST_F(Ax88772bDriverTest, RxDropsTransferWhenActualExceedsRequestBufferSize) {
+TEST_F(Ax88772bDriverTest, RxDropsOversizedAndMalformedFidlCompletions) {
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
+  ASSERT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
 
-  // Stage a valid ASIX frame inside the buffer, but complete the USB request with
-  // response.actual > request->size (kUsbBufInSize + 16). Recv() must reject the over-reported
-  // length before parsing or invoking ethernet_ifc_recv.
+  // 1. Over-reported transfer_size (> kUsbBufInSize) with a valid frame staged in the VMO must be
+  //    rejected before parsing or invoking ethernet_ifc_recv, and the request must be re-queued.
   {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
     std::vector<uint8_t> valid_frame;
     AppendAsixRxFrame(valid_frame, MakePayload(32, 0x55));
-    ASSERT_EQ(usb_request_copy_to(rx_req->req, valid_frame.data(), valid_frame.size(), 0),
-              static_cast<ssize_t>(valid_frame.size()));
-    ASSERT_EQ(rx_req->req->size, asix_88772b::kUsbBufInSize);
-
-    usb_request_complete(rx_req->req, ZX_OK, asix_88772b::kUsbBufInSize + 16, &rx_req->cb);
-    driver_test().runtime().RunUntilIdle();
-
+    const size_t total_before = TotalQueuedCount(kTestBulkInEpAddr);
+    CompleteBatch(kTestBulkInEpAddr, {BatchCompletionSpec{
+                                         .status = ZX_OK,
+                                         .actual_or_data = std::move(valid_frame),
+                                         .override_transfer_size = asix_88772b::kUsbBufInSize + 16,
+                                     }});
+    Endpoint(kTestBulkInEpAddr)->WaitForTotalQueued(total_before + 1);
     EXPECT_TRUE(ifc.received_frames.empty());
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
-  // Verify normal RX delivery continues cleanly after the rejected transfer.
+  // 2. Synthetic completion missing its request field is ignored safely without crashing.
+  {
+    driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+      env.usb_fidl().fake_endpoint(kTestBulkInEpAddr).SendCompletionWithoutRequest(ZX_OK, 32);
+    });
+    driver_test().runtime().RunUntilIdle();
+    EXPECT_TRUE(ifc.received_frames.empty());
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  }
+
+  // 3. Completion with empty request.data drops safely without delivering corrupt frames or
+  //    returning the malformed request to the pool.
+  {
+    CompleteBatch(kTestBulkInEpAddr, {BatchCompletionSpec{
+                                         .status = ZX_OK,
+                                         .actual_or_data = size_t{32},
+                                         .request_data_mutation = RequestDataMutation::kClear,
+                                     }});
+    EXPECT_TRUE(ifc.received_frames.empty());
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1);
+  }
+
+  // 4. Completion with absent request.data (std::nullopt) drops safely without calling PutRequest
+  //    (preventing UB in EndpointClient::Close()).
+  {
+    CompleteBatch(kTestBulkInEpAddr, {BatchCompletionSpec{
+                                         .status = ZX_OK,
+                                         .actual_or_data = size_t{32},
+                                         .request_data_mutation = RequestDataMutation::kUnset,
+                                     }});
+    EXPECT_TRUE(ifc.received_frames.empty());
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 2);
+  }
+
+  // 5. Completion with an unregistered vmo_id drops safely without poisoning the pool.
+  {
+    CompleteBatch(kTestBulkInEpAddr, {BatchCompletionSpec{
+                                         .status = ZX_OK,
+                                         .actual_or_data = size_t{32},
+                                         .override_vmo_id = uint64_t{9999},
+                                     }});
+    EXPECT_TRUE(ifc.received_frames.empty());
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 3);
+  }
+
+  // 6. Normal RX delivery continues cleanly on the remaining bulk IN requests.
   const std::vector<uint8_t> payload = MakePayload(24, 0x99);
   std::vector<uint8_t> bulk_in;
   AppendAsixRxFrame(bulk_in, payload);
-  ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bulk_in));
+  ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bulk_in)));
   ASSERT_EQ(ifc.received_frames.size(), 1u);
   EXPECT_EQ(ifc.received_frames[0], payload);
+
+  // 7. StopDriver() tears down EndpointClient cleanly with no crash or UB.
+  ASSERT_OK(StopDriver().status_value());
+  WaitForClientCloseUnbind(driver_test(), kTestIntrEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkInEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkOutEpAddr);
+}
+
+TEST_F(Ax88772bDriverTest, RxBatchedCompletionsDeliverAllFramesAndRequeue) {
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
+  ASSERT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+
+  const std::vector<uint8_t> frame1 = MakePayload(20, 0x11);
+  const std::vector<uint8_t> frame2 = MakePayload(17, 0x22);  // odd length at buffer end
+  const std::vector<uint8_t> frame3a = MakePayload(15, 0x33);
+  const std::vector<uint8_t> frame3b = MakePayload(18, 0x44);
+
+  std::vector<uint8_t> buf1;
+  AppendAsixRxFrame(buf1, frame1);
+  std::vector<uint8_t> buf2;
+  AppendAsixRxFrame(buf2, frame2, /*append_odd_pad=*/false);
+  std::vector<uint8_t> buf3;
+  AppendAsixRxFrame(buf3, frame3a, /*append_odd_pad=*/true);
+  AppendAsixRxFrame(buf3, frame3b, /*append_odd_pad=*/false);
+
+  const size_t total_before = TotalQueuedCount(kTestBulkInEpAddr);
+  CompleteBatch(kTestBulkInEpAddr,
+                {
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = std::move(buf1)},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = std::move(buf2)},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = std::move(buf3)},
+                });
+  Endpoint(kTestBulkInEpAddr)->WaitForTotalQueued(total_before + 3);
+
+  ASSERT_EQ(ifc.received_frames.size(), 4u);
+  EXPECT_EQ(ifc.received_frames[0], frame1);
+  EXPECT_EQ(ifc.received_frames[1], frame2);
+  EXPECT_EQ(ifc.received_frames[2], frame3a);
+  EXPECT_EQ(ifc.received_frames[3], frame3b);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
 }
 
 TEST_F(Ax88772bDriverTest, RxErrorPathsResetEndpointIncrementDelayCappedAndParkOnTerminal) {
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
+  ASSERT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   EXPECT_EQ(driver()->rx_endpoint_delay(), 0u);
 
   // ZX_ERR_IO_REFUSED resets bulk IN and requeues without changing rx_endpoint_delay.
   {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, ZX_ERR_IO_REFUSED, 0, &rx_req->cb);
+    const size_t total_before = TotalQueuedCount(kTestBulkInEpAddr);
+    CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+    Endpoint(kTestBulkInEpAddr)->WaitForTotalQueued(total_before + 1);
     EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), 1u);
     EXPECT_EQ(driver()->rx_endpoint_delay(), 0u);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
 
   // ZX_ERR_IO_INVALID increments rx_endpoint_delay by kEthernetRecvDelay up to
   // kEthernetMaxRecvDelay and resets bulk IN on every error.
   constexpr size_t kInvalidIterations = 12;
   for (size_t i = 1; i <= kInvalidIterations; ++i) {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, ZX_ERR_IO_INVALID, 0, &rx_req->cb);
+    const size_t total_before = TotalQueuedCount(kTestBulkInEpAddr);
+    CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_INVALID, size_t{0});
+    Endpoint(kTestBulkInEpAddr)->WaitForTotalQueued(total_before + 1);
     const uint64_t expected_delay =
         std::min<uint64_t>(i * asix_88772b::kEthernetRecvDelay, asix_88772b::kEthernetMaxRecvDelay);
     EXPECT_EQ(driver()->rx_endpoint_delay(), expected_delay);
     EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), 1u + i);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
   }
   EXPECT_EQ(driver()->rx_endpoint_delay(), asix_88772b::kEthernetMaxRecvDelay);
 
   // ZX_ERR_IO_NOT_PRESENT and ZX_ERR_CANCELED park the request without requeueing or calling
   // ResetEndpoint.
   const size_t resets_before_terminal = ResetEndpointCount(kTestBulkInEpAddr);
-  {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, ZX_ERR_IO_NOT_PRESENT, 0, &rx_req->cb);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1);
-    EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before_terminal);
-  }
-  {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, ZX_ERR_CANCELED, 0, &rx_req->cb);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 2);
-    EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before_terminal);
-  }
+  const size_t total_before_terminal = TotalQueuedCount(kTestBulkInEpAddr);
+  CompleteRequest(kTestBulkInEpAddr, ZX_ERR_IO_NOT_PRESENT, size_t{0});
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1);
+  EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before_terminal);
+
+  CompleteRequest(kTestBulkInEpAddr, ZX_ERR_CANCELED, size_t{0});
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 2);
+  EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before_terminal);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), total_before_terminal);
+
   // Non-retryable errors also park the request without requeueing or calling ResetEndpoint.
-  size_t expected_rx_queued = asix_88772b::kReadReqCount - 2;
+  size_t expected_rx_pending = asix_88772b::kReadReqCount - 2;
   for (zx_status_t err : {ZX_ERR_INVALID_ARGS, ZX_ERR_NOT_SUPPORTED, ZX_ERR_INTERNAL}) {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    usb_request_complete(rx_req->req, err, 0, &rx_req->cb);
-    --expected_rx_queued;
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), expected_rx_queued);
+    CompleteRequest(kTestBulkInEpAddr, err, size_t{0});
+    --expected_rx_pending;
+    EXPECT_EQ(PendingCount(kTestBulkInEpAddr), expected_rx_pending);
     EXPECT_EQ(ResetEndpointCount(kTestBulkInEpAddr), resets_before_terminal);
   }
+  EXPECT_EQ(TotalQueuedCount(kTestBulkInEpAddr), total_before_terminal);
 }
 
 // ============================================================================
@@ -1589,11 +2014,10 @@ TEST_F(Ax88772bDriverTest, TxFramingHeaderOversizedRejectionAndFifoPendingQueue)
     ASSERT_TRUE(op.status.has_value());
     EXPECT_OK(op.status.value());
 
-    ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), 1u);
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(tx_req->req, payload));
-    usb_request_complete(tx_req->req, ZX_OK, tx_req->req->header.length, &tx_req->cb);
+    Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
+    ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(0, payload));
+    CompleteRequest(kTestBulkOutEpAddr, ZX_OK, payload.size() + asix_88772b::kEthHeaderSize);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
   }
 
   // 2. Oversized TX frame (data_size + 4 > 2048) completes immediately with ZX_ERR_INVALID_ARGS
@@ -1605,7 +2029,7 @@ TEST_F(Ax88772bDriverTest, TxFramingHeaderOversizedRejectionAndFifoPendingQueue)
                                   TxOp::Callback, &oversized);
     ASSERT_TRUE(oversized.status.has_value());
     EXPECT_STATUS(oversized.status.value(), ZX_ERR_INVALID_ARGS);
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
   }
 
   // 3. All 4 write requests are still available (including exact max length 2044 on slot 0).
@@ -1623,7 +2047,7 @@ TEST_F(Ax88772bDriverTest, TxFramingHeaderOversizedRejectionAndFifoPendingQueue)
     ASSERT_TRUE(initial_ops[i].status.has_value());
     EXPECT_OK(initial_ops[i].status.value());
   }
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
 
   // 4. Exhausting all 4 write requests queues the 5th and 6th TX ops in FIFO order.
   const std::vector<uint8_t> payload5 = MakePayload(55, 0x55);
@@ -1634,43 +2058,90 @@ TEST_F(Ax88772bDriverTest, TxFramingHeaderOversizedRejectionAndFifoPendingQueue)
   driver()->EthernetImplQueueTx(0, op6.Init(netbuf_size, payload6), TxOp::Callback, &op6);
   EXPECT_FALSE(op5.status.has_value());
   EXPECT_FALSE(op6.status.has_value());
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
 
   // Completing the 1st USB write request immediately reuses it to transmit op5 (FIFO).
   {
-    auto req1 = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(req1.has_value());
-    usb_request_complete(req1->req, ZX_OK, req1->req->header.length, &req1->cb);
+    const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
+    CompleteRequest(kTestBulkOutEpAddr, ZX_OK, initial_sizes[0] + asix_88772b::kEthHeaderSize);
+    Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 1);
   }
   ASSERT_TRUE(op5.status.has_value());
   EXPECT_OK(op5.status.value());
   EXPECT_FALSE(op6.status.has_value());
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  ASSERT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
 
   // Completing the 2nd USB write request immediately reuses it to transmit op6.
   {
-    auto req2 = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(req2.has_value());
-    usb_request_complete(req2->req, ZX_OK, req2->req->header.length, &req2->cb);
+    const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
+    CompleteRequest(kTestBulkOutEpAddr, ZX_OK, initial_sizes[1] + asix_88772b::kEthHeaderSize);
+    Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 1);
   }
   ASSERT_TRUE(op6.status.has_value());
   EXPECT_OK(op6.status.value());
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  ASSERT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
 
-  // Drain the remaining 4 queued requests (op3, op4, op5, op6) and verify op5 preceded op6.
-  std::vector<QueuedUsbRequest> remaining;
+  // Pending bulk OUT requests now hold [op3, op4, op5, op6] in strict FIFO order.
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(2, payload5));
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(3, payload6));
+
   for (size_t i = 0; i < asix_88772b::kWriteReqCount; ++i) {
-    auto req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(req.has_value());
-    remaining.push_back(*req);
+    CompleteRequest(kTestBulkOutEpAddr, ZX_OK, size_t{0});
   }
-  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(remaining[2].req, payload5));
-  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(remaining[3].req, payload6));
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
+}
 
-  for (auto& item : remaining) {
-    usb_request_complete(item.req, ZX_OK, item.req->header.length, &item.cb);
+TEST_F(Ax88772bDriverTest, TxBatchedCompletionsDrainMultiplePendingOpsInFifoOrder) {
+  const size_t netbuf_size = QueryNetbufSize();
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+
+  std::array<TxOp, asix_88772b::kWriteReqCount> initial_ops;
+  for (size_t i = 0; i < initial_ops.size(); ++i) {
+    driver()->EthernetImplQueueTx(
+        0, initial_ops[i].Init(netbuf_size, MakePayload(32, static_cast<uint8_t>(i))),
+        TxOp::Callback, &initial_ops[i]);
+    ASSERT_TRUE(initial_ops[i].status.has_value());
+    EXPECT_OK(initial_ops[i].status.value());
   }
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
+  const std::vector<uint8_t> payload5 = MakePayload(50, 0x51);
+  const std::vector<uint8_t> payload6 = MakePayload(60, 0x62);
+  const std::vector<uint8_t> payload7 = MakePayload(70, 0x73);
+  TxOp op5;
+  TxOp op6;
+  TxOp op7;
+  driver()->EthernetImplQueueTx(0, op5.Init(netbuf_size, payload5), TxOp::Callback, &op5);
+  driver()->EthernetImplQueueTx(0, op6.Init(netbuf_size, payload6), TxOp::Callback, &op6);
+  driver()->EthernetImplQueueTx(0, op7.Init(netbuf_size, payload7), TxOp::Callback, &op7);
+
+  // Complete 2 bulk OUT requests in a single OnCompletion FIDL batch -> drains op5 and op6 in FIFO
+  // order while leaving op7 queued.
+  const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
+  CompleteBatch(kTestBulkOutEpAddr,
+                {
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = size_t{36}},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = size_t{36}},
+                });
+  Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 2);
+
+  ASSERT_TRUE(op5.status.has_value());
+  EXPECT_OK(op5.status.value());
+  ASSERT_TRUE(op6.status.has_value());
+  EXPECT_OK(op6.status.value());
+  EXPECT_FALSE(op7.status.has_value());
+  ASSERT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(2, payload5));
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(3, payload6));
+
+  // Complete 1 more request -> drains op7.
+  CompleteRequest(kTestBulkOutEpAddr, ZX_OK, size_t{36});
+  Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 3);
+  ASSERT_TRUE(op7.status.has_value());
+  EXPECT_OK(op7.status.value());
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(3, payload7));
 }
 
 TEST_F(Ax88772bDriverTest, TxErrorPathsResetEndpointIncrementDelayCappedAndParkOnDisconnect) {
@@ -1681,31 +2152,27 @@ TEST_F(Ax88772bDriverTest, TxErrorPathsResetEndpointIncrementDelayCappedAndParkO
   EXPECT_EQ(driver()->tx_endpoint_delay(), 0u);
 
   auto queue_single_tx = [&](uint8_t seed) {
+    const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
     TxOp op;
     driver()->EthernetImplQueueTx(0, op.Init(netbuf_size, MakePayload(32, seed)), TxOp::Callback,
                                   &op);
     ASSERT_TRUE(op.status.has_value());
     ASSERT_OK(op.status.value());
+    Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 1);
   };
 
   // ZX_ERR_IO_REFUSED calls ResetEndpoint(bulk_out) without incrementing tx_endpoint_delay.
   ASSERT_NO_FATAL_FAILURE(queue_single_tx(0x01));
-  {
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    usb_request_complete(tx_req->req, ZX_ERR_IO_REFUSED, 0, &tx_req->cb);
-    EXPECT_EQ(ResetEndpointCount(kTestBulkOutEpAddr), 1u);
-    EXPECT_EQ(driver()->tx_endpoint_delay(), 0u);
-  }
+  CompleteRequest(kTestBulkOutEpAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  EXPECT_EQ(ResetEndpointCount(kTestBulkOutEpAddr), 1u);
+  EXPECT_EQ(driver()->tx_endpoint_delay(), 0u);
 
   // ZX_ERR_IO_INVALID increments tx_endpoint_delay capped at kEthernetMaxTransmitDelay and calls
   // ResetEndpoint(bulk_out).
   constexpr size_t kInvalidIterations = 12;
   for (size_t i = 1; i <= kInvalidIterations; ++i) {
     ASSERT_NO_FATAL_FAILURE(queue_single_tx(static_cast<uint8_t>(i)));
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    usb_request_complete(tx_req->req, ZX_ERR_IO_INVALID, 0, &tx_req->cb);
+    CompleteRequest(kTestBulkOutEpAddr, ZX_ERR_IO_INVALID, size_t{0});
     const uint64_t expected_delay = std::min<uint64_t>(i * asix_88772b::kEthernetTransmitDelay,
                                                        asix_88772b::kEthernetMaxTransmitDelay);
     EXPECT_EQ(driver()->tx_endpoint_delay(), expected_delay);
@@ -1723,19 +2190,18 @@ TEST_F(Ax88772bDriverTest, TxErrorPathsResetEndpointIncrementDelayCappedAndParkO
     ASSERT_TRUE(in_flight_ops[i].status.has_value());
     EXPECT_OK(in_flight_ops[i].status.value());
   }
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
   TxOp pending_op;
   driver()->EthernetImplQueueTx(0, pending_op.Init(netbuf_size, MakePayload(48, 0x99)),
                                 TxOp::Callback, &pending_op);
   EXPECT_FALSE(pending_op.status.has_value());
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
 
   const size_t resets_before_disconnect = ResetEndpointCount(kTestBulkOutEpAddr);
-  {
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    usb_request_complete(tx_req->req, ZX_ERR_IO_NOT_PRESENT, 0, &tx_req->cb);
-  }
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount - 1);
+  const size_t total_before_disconnect = TotalQueuedCount(kTestBulkOutEpAddr);
+  CompleteRequest(kTestBulkOutEpAddr, ZX_ERR_IO_NOT_PRESENT, size_t{0});
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount - 1);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkOutEpAddr), total_before_disconnect);
   EXPECT_EQ(ResetEndpointCount(kTestBulkOutEpAddr), resets_before_disconnect);
   EXPECT_FALSE(pending_op.status.has_value());
 
@@ -1745,7 +2211,7 @@ TEST_F(Ax88772bDriverTest, TxErrorPathsResetEndpointIncrementDelayCappedAndParkO
   EXPECT_STATUS(pending_op.status.value(), ZX_ERR_UNAVAILABLE);
 }
 
-TEST_F(Ax88772bDriverTest, TxReentrantFromEthernetIfcRecvDoesNotDeadlock) {
+TEST_F(Ax88772bDriverTest, TxReentrantFromRecvAndTxCompletionDoesNotDeadlock) {
   const size_t netbuf_size = QueryNetbufSize();
 
   const std::vector<uint8_t> rx_payload = MakePayload(42, 0x22);
@@ -1759,25 +2225,142 @@ TEST_F(Ax88772bDriverTest, TxReentrantFromEthernetIfcRecvDoesNotDeadlock) {
   };
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
 
   std::vector<uint8_t> bulk_in;
   AppendAsixRxFrame(bulk_in, rx_payload);
-  ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(bulk_in));
+  ASSERT_NO_FATAL_FAILURE(DeliverBulkInBytes(std::move(bulk_in)));
 
   ASSERT_EQ(ifc.received_frames.size(), 1u);
   EXPECT_EQ(ifc.received_frames[0], rx_payload);
   ASSERT_TRUE(reply_op.status.has_value());
   EXPECT_OK(reply_op.status.value());
 
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), 1u);
-  auto tx_req = PopRequest(kTestBulkOutEpAddr);
-  ASSERT_TRUE(tx_req.has_value());
-  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(tx_req->req, reply_payload));
-  usb_request_complete(tx_req->req, ZX_OK, tx_req->req->header.length, &tx_req->cb);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(0, reply_payload));
+  CompleteRequest(kTestBulkOutEpAddr, ZX_OK, reply_payload.size() + asix_88772b::kEthHeaderSize);
+
+  // Also verify calling EthernetImplQueueTx synchronously from inside a drained pending TX
+  // completion callback (invoked from WriteComplete -> TransmitAndDrain) does not deadlock.
+  std::array<TxOp, asix_88772b::kWriteReqCount> fill_ops;
+  for (size_t i = 0; i < fill_ops.size(); ++i) {
+    driver()->EthernetImplQueueTx(
+        0, fill_ops[i].Init(netbuf_size, MakePayload(32, static_cast<uint8_t>(i))), TxOp::Callback,
+        &fill_ops[i]);
+    ASSERT_TRUE(fill_ops[i].status.has_value());
+    EXPECT_OK(fill_ops[i].status.value());
+  }
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
+  TxOp pending_op;
+  TxOp reentrant_op;
+  struct ReentrantCtx {
+    asix_88772b::Ax88772b* drv;
+    size_t netbuf_size;
+    TxOp* pending_op;
+    TxOp* reentrant_op;
+  } ctx = {
+      .drv = driver(),
+      .netbuf_size = netbuf_size,
+      .pending_op = &pending_op,
+      .reentrant_op = &reentrant_op,
+  };
+  auto reentrant_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t* netbuf) {
+    auto* c = static_cast<ReentrantCtx*>(cookie);
+    c->pending_op->status = status;
+    c->drv->EthernetImplQueueTx(0, c->reentrant_op->Init(c->netbuf_size, MakePayload(28, 0xEE)),
+                                TxOp::Callback, c->reentrant_op);
+  };
+  driver()->EthernetImplQueueTx(0, pending_op.Init(netbuf_size, MakePayload(28, 0xDD)),
+                                reentrant_cb, &ctx);
+  EXPECT_FALSE(pending_op.status.has_value());
+
+  const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
+  CompleteRequest(kTestBulkOutEpAddr, ZX_OK, size_t{36});
+  Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 1);
+
+  ASSERT_TRUE(pending_op.status.has_value());
+  EXPECT_OK(pending_op.status.value());
+  EXPECT_FALSE(reentrant_op.status.has_value());  // Queued in pending_tx_queue_ cleanly.
+  driver()->EthernetImplStop();
+  ASSERT_TRUE(reentrant_op.status.has_value());
+  EXPECT_STATUS(reentrant_op.status.value(), ZX_ERR_UNAVAILABLE);
 }
 
-TEST_F(Ax88772bDriverTest, QueueTxRejectsWraparoundDataSizeWithoutLeakingRequests) {
+TEST_F(Ax88772bDriverTest, TxMalformedCompletionsDropBadRequestsWithoutWipingPendingQueue) {
+  const size_t netbuf_size = QueryNetbufSize();
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+
+  // Exhaust all 4 write requests.
+  std::array<TxOp, asix_88772b::kWriteReqCount> in_flight_ops;
+  for (size_t i = 0; i < in_flight_ops.size(); ++i) {
+    driver()->EthernetImplQueueTx(
+        0, in_flight_ops[i].Init(netbuf_size, MakePayload(32, static_cast<uint8_t>(i))),
+        TxOp::Callback, &in_flight_ops[i]);
+    ASSERT_TRUE(in_flight_ops[i].status.has_value());
+    EXPECT_OK(in_flight_ops[i].status.value());
+  }
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
+  // Queue 2 valid pending TX ops in pending_tx_queue_.
+  const std::vector<uint8_t> payload1 = MakePayload(52, 0xA1);
+  const std::vector<uint8_t> payload2 = MakePayload(60, 0xB2);
+  TxOp pending_op1;
+  TxOp pending_op2;
+  driver()->EthernetImplQueueTx(0, pending_op1.Init(netbuf_size, payload1), TxOp::Callback,
+                                &pending_op1);
+  driver()->EthernetImplQueueTx(0, pending_op2.Init(netbuf_size, payload2), TxOp::Callback,
+                                &pending_op2);
+  EXPECT_FALSE(pending_op1.status.has_value());
+  EXPECT_FALSE(pending_op2.status.has_value());
+
+  // Complete 2 in-flight writes with malformed request buffers (absent request.data and
+  // unregistered vmo_id). HandleWriteCompletion must drop both bad requests without failing or
+  // wiping out pending_tx_queue_.
+  const size_t total_before = TotalQueuedCount(kTestBulkOutEpAddr);
+  CompleteBatch(kTestBulkOutEpAddr, {
+                                        BatchCompletionSpec{
+                                            .status = ZX_OK,
+                                            .actual_or_data = size_t{36},
+                                            .request_data_mutation = RequestDataMutation::kUnset,
+                                        },
+                                        BatchCompletionSpec{
+                                            .status = ZX_OK,
+                                            .actual_or_data = size_t{36},
+                                            .override_vmo_id = uint64_t{9999},
+                                        },
+                                    });
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 2u);
+  EXPECT_EQ(TotalQueuedCount(kTestBulkOutEpAddr), total_before);
+  EXPECT_FALSE(pending_op1.status.has_value());
+  EXPECT_FALSE(pending_op2.status.has_value());
+
+  // Completing the remaining 2 healthy in-flight writes drains both queued TX ops in FIFO order.
+  CompleteBatch(kTestBulkOutEpAddr,
+                {
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = size_t{36}},
+                    BatchCompletionSpec{.status = ZX_OK, .actual_or_data = size_t{36}},
+                });
+  Endpoint(kTestBulkOutEpAddr)->WaitForTotalQueued(total_before + 2);
+
+  ASSERT_TRUE(pending_op1.status.has_value());
+  EXPECT_OK(pending_op1.status.value());
+  ASSERT_TRUE(pending_op2.status.has_value());
+  EXPECT_OK(pending_op2.status.value());
+  ASSERT_EQ(PendingCount(kTestBulkOutEpAddr), 2u);
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(0, payload1));
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(1, payload2));
+
+  // Verify StopDriver() completes cleanly with no UB in EndpointClient::Close().
+  ASSERT_OK(StopDriver().status_value());
+  WaitForClientCloseUnbind(driver_test(), kTestIntrEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkInEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkOutEpAddr);
+}
+
+TEST_F(Ax88772bDriverTest, QueueTxRejectsWraparoundAndNullBufferWithoutLeakingRequests) {
   const size_t netbuf_size = QueryNetbufSize();
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
@@ -1800,7 +2383,22 @@ TEST_F(Ax88772bDriverTest, QueueTxRejectsWraparoundDataSizeWithoutLeakingRequest
     driver()->EthernetImplQueueTx(0, netbuf, TxOp::Callback, &op);
     ASSERT_TRUE(op.status.has_value());
     EXPECT_STATUS(op.status.value(), ZX_ERR_INVALID_ARGS);
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
+  }
+
+  // Non-zero data_size with null data_buffer must also return ZX_ERR_INVALID_ARGS.
+  for (size_t bad_len : {size_t{1}, size_t{64}}) {
+    SCOPED_TRACE(bad_len);
+    TxOp op;
+    op.storage.assign(netbuf_size, 0);
+    auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(op.storage.data());
+    netbuf->data_buffer = nullptr;
+    netbuf->data_size = bad_len;
+
+    driver()->EthernetImplQueueTx(0, netbuf, TxOp::Callback, &op);
+    ASSERT_TRUE(op.status.has_value());
+    EXPECT_STATUS(op.status.value(), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
   }
 
   // Confirm none of the 4 write requests were leaked by queueing 4 valid TX frames immediately.
@@ -1812,234 +2410,208 @@ TEST_F(Ax88772bDriverTest, QueueTxRejectsWraparoundDataSizeWithoutLeakingRequest
     ASSERT_TRUE(valid_ops[i].status.has_value());
     EXPECT_OK(valid_ops[i].status.value());
   }
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
 }
 
 // ============================================================================
-// 6. Teardown & Async Stop
+// 6. Teardown, Unexpected Endpoint Unbind & Async Stop
 // ============================================================================
 
-TEST_F(Ax88772bDriverTest, StopCancelsAllEndpointsAndDefersUntilInFlightRequestsComplete) {
+TEST_F(Ax88772bDriverTest, StopCallsFidlCancelAllOnAllEndpointsAndUnbindsCleanly) {
   const size_t netbuf_size = QueryNetbufSize();
 
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
 
-  // Put requests in flight across all 3 endpoints: 4 intr + 8 bulk IN + 1 bulk OUT = 13 total.
   TxOp tx_op;
   driver()->EthernetImplQueueTx(0, tx_op.Init(netbuf_size, MakePayload(64, 0x42)), TxOp::Callback,
                                 &tx_op);
   ASSERT_TRUE(tx_op.status.has_value());
   EXPECT_OK(tx_op.status.value());
-
-  constexpr size_t kExpectedInFlight = asix_88772b::kIntrReqCount + asix_88772b::kReadReqCount + 1;
-  ASSERT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount);
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), 1u);
-
-  // Defer USB cancel completions so Stop() observes all 13 requests still in flight and must
-  // store StopCompleter until every canceled request completes asynchronously.
-  SetDeferCancelCompletions(true);
-  auto cleanup_hooks = fit::defer([&] {
-    SetOnCancelAll(nullptr);
-    SetDeferCancelCompletions(false);
-  });
-
-  bool task1_ran = false;
-  bool final_request_completing = false;
-  size_t deferred_count_at_task1 = 0;
-  size_t deferred_count_at_task2 = 0;
-
-  SetOnCancelAll([&](uint8_t ep_addr) {
-    if (ep_addr != kTestBulkOutEpAddr) {
-      return;
-    }
-    // Stop() runs on the foreground synchronized dispatcher, so a task posted here cannot run
-    // until Stop() has observed in_flight_requests_ > 0, stored stop_completer_, and returned.
-    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    ASSERT_OK(async::PostTask(dispatcher, [&, dispatcher]() {
-      task1_ran = true;
-      std::vector<QueuedUsbRequest> batch;
-      driver_test().RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-        deferred_count_at_task1 = env.usb_server().DeferredCanceledCount();
-        // Complete all but the final request in task 1; Stop() must remain deferred until task 2.
-        while (env.usb_server().DeferredCanceledCount() > 1) {
-          auto item = env.usb_server().PopDeferredCanceledRequest();
-          if (item.has_value()) {
-            batch.push_back(*item);
-          }
-        }
-      });
-      for (auto& item : batch) {
-        usb_request_complete(item.req, ZX_ERR_CANCELED, 0, &item.cb);
-      }
-
-      ASSERT_OK(async::PostTask(dispatcher, [&]() {
-        std::optional<QueuedUsbRequest> last_item;
-        driver_test().RunInEnvironmentTypeContext([&](Ax88772bTestEnvironment& env) {
-          deferred_count_at_task2 = env.usb_server().DeferredCanceledCount();
-          last_item = env.usb_server().PopDeferredCanceledRequest();
-        });
-        final_request_completing = true;
-        if (last_item.has_value()) {
-          usb_request_complete(last_item->req, ZX_ERR_CANCELED, 0, &last_item->cb);
-        }
-      }));
-    }));
-  });
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
 
   ASSERT_OK(StopDriver().status_value());
-  cleanup_hooks.call();
 
-  EXPECT_TRUE(task1_ran);
-  EXPECT_EQ(deferred_count_at_task1, kExpectedInFlight);
-  EXPECT_TRUE(final_request_completing);
-  EXPECT_EQ(deferred_count_at_task2, 1u);
+  WaitForClientCloseUnbind(driver_test(), kTestIntrEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkInEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkOutEpAddr);
 
   EXPECT_EQ(CancelAllCount(kTestIntrEpAddr), 1u);
   EXPECT_EQ(CancelAllCount(kTestBulkInEpAddr), 1u);
   EXPECT_EQ(CancelAllCount(kTestBulkOutEpAddr), 1u);
-  EXPECT_EQ(QueuedCount(kTestIntrEpAddr), 0u);
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
 }
 
-TEST_F(Ax88772bDriverTest, StopWaitsForInFlightReadCallbackToFinish) {
-  struct BlockingRecvState {
-    libsync::Completion entered;
-    libsync::Completion allow_exit;
-    std::atomic<bool> exited{false};
-  } recv_state;
-
-  ethernet_ifc_protocol_ops_t ifc_ops = {
-      .status = [](void* ctx, uint32_t status) {},
-      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
-        auto* state = static_cast<BlockingRecvState*>(ctx);
-        state->entered.Signal();
-        state->allow_exit.Wait();
-        state->exited.store(true, std::memory_order_release);
-      },
-  };
-  ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = &recv_state};
-  ASSERT_OK(driver()->EthernetImplStart(&ifc));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
-
-  auto rx_req = PopRequest(kTestBulkInEpAddr);
-  ASSERT_TRUE(rx_req.has_value());
-  std::vector<uint8_t> bulk_in;
-  AppendAsixRxFrame(bulk_in, MakePayload(16, 0x5A));
-  ASSERT_EQ(usb_request_copy_to(rx_req->req, bulk_in.data(), bulk_in.size(), 0),
-            static_cast<ssize_t>(bulk_in.size()));
-
-  std::thread rx_thread(
-      [&]() { usb_request_complete(rx_req->req, ZX_OK, bulk_in.size(), &rx_req->cb); });
-  auto join_rx_thread = fit::defer([&]() {
-    SetOnCancelAll(nullptr);
-    recv_state.allow_exit.Signal();
-    if (rx_thread.joinable()) {
-      rx_thread.join();
-    }
-  });
-
-  recv_state.entered.Wait();
-
-  bool posted_allow_exit = false;
-  SetOnCancelAll([&](uint8_t ep_addr) {
-    if (ep_addr == kTestBulkOutEpAddr) {
-      ASSERT_OK(async::PostTask(fdf::Dispatcher::GetCurrent()->async_dispatcher(), [&]() {
-        posted_allow_exit = true;
-        recv_state.allow_exit.Signal();
-      }));
-    }
-  });
-
-  ASSERT_OK(StopDriver().status_value());
-  SetOnCancelAll(nullptr);
-
-  EXPECT_TRUE(posted_allow_exit);
-  EXPECT_TRUE(recv_state.exited.load(std::memory_order_acquire));
-  EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
-
-  rx_thread.join();
-}
-
-TEST_F(Ax88772bDriverTest, InlineSynchronousCompletionInUsbRequestQueueDoesNotDeadlock) {
+TEST_F(Ax88772bDriverTest, StopHandlesCancelAllNotPresentBadStateAndPeerClosedCleanly) {
   const size_t netbuf_size = QueryNetbufSize();
 
   MockEthernetIfc ifc;
   const ethernet_ifc_protocol_t proto = ifc.proto();
   ASSERT_OK(driver()->EthernetImplStart(&proto));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
 
-  // 1. Inline completion during InterruptComplete queueing bulk IN reads and requeueing interrupt.
-  {
-    auto intr_req = PopRequest(kTestIntrEpAddr);
-    ASSERT_TRUE(intr_req.has_value());
-    std::array<uint8_t, asix_88772b::kIntrReqSize> online_status = {};
-    online_status[2] = 0x01;
-    ASSERT_EQ(usb_request_copy_to(intr_req->req, online_status.data(), online_status.size(), 0),
-              static_cast<ssize_t>(online_status.size()));
+  TxOp tx_op;
+  driver()->EthernetImplQueueTx(0, tx_op.Init(netbuf_size, MakePayload(64, 0x10)), TxOp::Callback,
+                                &tx_op);
+  ASSERT_TRUE(tx_op.status.has_value());
+  EXPECT_OK(tx_op.status.value());
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
 
-    SetInlineCompletionStatus(ZX_ERR_IO_NOT_PRESENT);
-    usb_request_complete(intr_req->req, ZX_OK, online_status.size(), &intr_req->cb);
-    SetInlineCompletionStatus(std::nullopt);
+  // Inject ZX_ERR_IO_NOT_PRESENT on intr, ZX_ERR_BAD_STATE on bulk_in (controller stopped), and
+  // close bulk_out peer before Stop.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().fake_endpoint(kTestIntrEpAddr).set_cancel_all_error(ZX_ERR_IO_NOT_PRESENT);
+    env.usb_fidl().fake_endpoint(kTestBulkInEpAddr).set_cancel_all_error(ZX_ERR_BAD_STATE);
+    env.usb_fidl().fake_endpoint(kTestBulkOutEpAddr).Disconnect();
+  });
+  Endpoint(kTestBulkOutEpAddr)->WaitForUnbind();
 
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), 0u);
-    EXPECT_EQ(QueuedCount(kTestIntrEpAddr), asix_88772b::kIntrReqCount - 1);
-  }
+  ASSERT_OK(StopDriver().status_value());
 
-  // 2. Inline completion during ReadComplete requeueing bulk IN request.
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(false));
-  ASSERT_NO_FATAL_FAILURE(SendLinkState(true));
-  ASSERT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount);
-  {
-    auto rx_req = PopRequest(kTestBulkInEpAddr);
-    ASSERT_TRUE(rx_req.has_value());
-    SetInlineCompletionStatus(ZX_ERR_IO_NOT_PRESENT);
-    usb_request_complete(rx_req->req, ZX_OK, 0, &rx_req->cb);
-    SetInlineCompletionStatus(std::nullopt);
-    EXPECT_EQ(QueuedCount(kTestBulkInEpAddr), asix_88772b::kReadReqCount - 1);
-  }
+  WaitForClientCloseUnbind(driver_test(), kTestIntrEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkInEpAddr);
 
-  // 3. Inline completion during direct EthernetImplQueueTx.
-  {
-    SetInlineCompletionStatus(ZX_OK);
-    TxOp op;
-    driver()->EthernetImplQueueTx(0, op.Init(netbuf_size, MakePayload(32, 0x05)), TxOp::Callback,
-                                  &op);
-    SetInlineCompletionStatus(std::nullopt);
-    ASSERT_TRUE(op.status.has_value());
-    EXPECT_OK(op.status.value());
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
-  }
+  EXPECT_EQ(CancelAllCount(kTestIntrEpAddr), 1u);
+  EXPECT_EQ(CancelAllCount(kTestBulkInEpAddr), 1u);
+  EXPECT_EQ(PendingCount(kTestIntrEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkInEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
+}
 
-  // 4. Inline completion during WriteComplete draining pending_tx_queue_.
-  {
-    std::array<TxOp, asix_88772b::kWriteReqCount> fill_ops;
-    for (size_t i = 0; i < fill_ops.size(); ++i) {
-      driver()->EthernetImplQueueTx(
-          0, fill_ops[i].Init(netbuf_size, MakePayload(32, static_cast<uint8_t>(i))),
-          TxOp::Callback, &fill_ops[i]);
-      ASSERT_TRUE(fill_ops[i].status.has_value());
-      EXPECT_OK(fill_ops[i].status.value());
+TEST_F(Ax88772bDriverTest, StopDefersCompleterUntilInFlightTxCompletionExits) {
+  const size_t netbuf_size = QueryNetbufSize();
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+
+  struct BlockingTxState {
+    libsync::Completion entered;
+    libsync::Completion allow_exit;
+    std::atomic<bool> exited{false};
+    std::optional<zx_status_t> status;
+  } tx_state;
+
+  std::vector<uint8_t> storage(netbuf_size, 0);
+  std::vector<uint8_t> payload = MakePayload(64, 0x33);
+  auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(storage.data());
+  netbuf->data_buffer = payload.data();
+  netbuf->data_size = payload.size();
+
+  auto blocking_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t* cb_netbuf) {
+    auto* state = static_cast<BlockingTxState*>(cookie);
+    state->status = status;
+    state->entered.Signal();
+    state->allow_exit.Wait();
+    state->exited.store(true, std::memory_order_release);
+  };
+
+  asix_88772b::Ax88772b* drv = driver();
+  std::thread tx_thread([drv, netbuf, blocking_cb, &tx_state]() {
+    drv->EthernetImplQueueTx(0, netbuf, blocking_cb, &tx_state);
+  });
+  auto join_tx_thread = fit::defer([&]() {
+    Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
+    tx_state.allow_exit.Signal();
+    if (tx_thread.joinable()) {
+      tx_thread.join();
     }
-    TxOp pending_op;
-    driver()->EthernetImplQueueTx(0, pending_op.Init(netbuf_size, MakePayload(32, 0xAA)),
-                                  TxOp::Callback, &pending_op);
-    EXPECT_FALSE(pending_op.status.has_value());
+  });
 
-    auto tx_req = PopRequest(kTestBulkOutEpAddr);
-    ASSERT_TRUE(tx_req.has_value());
-    SetInlineCompletionStatus(ZX_OK);
-    usb_request_complete(tx_req->req, ZX_OK, tx_req->req->header.length, &tx_req->cb);
-    SetInlineCompletionStatus(std::nullopt);
+  // Wait until TransmitAndDrain has already queued the FIDL request, decremented
+  // requeues_in_progress_ to 0, and entered op.Complete() with tx_completions_in_progress_ == 1.
+  tx_state.entered.Wait();
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
 
-    ASSERT_TRUE(pending_op.status.has_value());
-    EXPECT_OK(pending_op.status.value());
-    EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount - 1);
+  bool posted_allow_exit = false;
+  async_dispatcher_t* fg_dispatcher =
+      driver_test().runtime().GetForegroundDispatcher()->async_dispatcher();
+  Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all([&, fg_dispatcher]() {
+    // Stop() is blocked on fg_dispatcher inside bulk_out_ep_.client().wire_sync()->CancelAll(),
+    // so this task cannot execute until Stop() has observed tx_completions_in_progress_ > 0,
+    // stored stop_completer_, and returned.
+    ASSERT_OK(async::PostTask(fg_dispatcher, [&]() {
+      posted_allow_exit = true;
+      tx_state.allow_exit.Signal();
+    }));
+  });
+
+  ASSERT_OK(StopDriver().status_value());
+  Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
+
+  EXPECT_TRUE(posted_allow_exit);
+  EXPECT_TRUE(tx_state.exited.load(std::memory_order_acquire));
+  ASSERT_TRUE(tx_state.status.has_value());
+  EXPECT_OK(tx_state.status.value());
+
+  tx_thread.join();
+}
+
+TEST_F(Ax88772bDriverTest, UnexpectedEndpointUnbindGoesOfflineFailsPendingTxAndStopsCleanly) {
+  const size_t netbuf_size = QueryNetbufSize();
+
+  MockEthernetIfc ifc;
+  const ethernet_ifc_protocol_t proto = ifc.proto();
+  ASSERT_OK(driver()->EthernetImplStart(&proto));
+  ASSERT_NO_FATAL_FAILURE(SendLinkState(true, /*expect_bulk_in_queue=*/true));
+  ASSERT_EQ(ifc.status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE}));
+
+  // Exhaust all 4 write requests and queue 2 pending TX ops in pending_tx_queue_.
+  std::array<TxOp, asix_88772b::kWriteReqCount> in_flight_ops;
+  for (size_t i = 0; i < in_flight_ops.size(); ++i) {
+    driver()->EthernetImplQueueTx(
+        0, in_flight_ops[i].Init(netbuf_size, MakePayload(32, static_cast<uint8_t>(i))),
+        TxOp::Callback, &in_flight_ops[i]);
+    ASSERT_TRUE(in_flight_ops[i].status.has_value());
+    EXPECT_OK(in_flight_ops[i].status.value());
   }
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
+
+  TxOp pending_op1;
+  TxOp pending_op2;
+  driver()->EthernetImplQueueTx(0, pending_op1.Init(netbuf_size, MakePayload(40, 0xD1)),
+                                TxOp::Callback, &pending_op1);
+  driver()->EthernetImplQueueTx(0, pending_op2.Init(netbuf_size, MakePayload(44, 0xD2)),
+                                TxOp::Callback, &pending_op2);
+  EXPECT_FALSE(pending_op1.status.has_value());
+  EXPECT_FALSE(pending_op2.status.has_value());
+
+  // Server abruptly closes the bulk OUT endpoint channel mid-session.
+  driver_test().RunInEnvironmentTypeContext([](Ax88772bTestEnvironment& env) {
+    env.usb_fidl().fake_endpoint(kTestBulkOutEpAddr).Disconnect();
+  });
+  Endpoint(kTestBulkOutEpAddr)->WaitForUnbind();
+
+  // Pump the foreground dispatcher event-driven until OnEndpointUnbind notifies offline and
+  // completes both pending TX ops.
+  driver_test().runtime().RunUntil(
+      [&]() {
+        return ifc.status_history.size() >= 3u && pending_op1.status.has_value() &&
+               pending_op2.status.has_value();
+      },
+      zx::duration::infinite());
+
+  EXPECT_EQ(ifc.status_history, (std::vector<uint32_t>{0u, ETHERNET_STATUS_ONLINE, 0u}));
+  ASSERT_TRUE(pending_op1.status.has_value());
+  EXPECT_STATUS(pending_op1.status.value(), ZX_ERR_PEER_CLOSED);
+  ASSERT_TRUE(pending_op2.status.has_value());
+  EXPECT_STATUS(pending_op2.status.value(), ZX_ERR_PEER_CLOSED);
+
+  // Subsequent QueueTx immediately fails with ZX_ERR_PEER_CLOSED.
+  TxOp after_unbind_op;
+  driver()->EthernetImplQueueTx(0, after_unbind_op.Init(netbuf_size, MakePayload(32, 0xFF)),
+                                TxOp::Callback, &after_unbind_op);
+  ASSERT_TRUE(after_unbind_op.status.has_value());
+  EXPECT_STATUS(after_unbind_op.status.value(), ZX_ERR_PEER_CLOSED);
+
+  // StopDriver() still completes cleanly even with bulk OUT already unbound.
+  ASSERT_OK(StopDriver().status_value());
+  WaitForClientCloseUnbind(driver_test(), kTestIntrEpAddr);
+  WaitForClientCloseUnbind(driver_test(), kTestBulkInEpAddr);
 }
 
 TEST_F(Ax88772bDriverTest, QueueTxAndSetParamAfterStopReturnPeerClosed) {
@@ -2054,7 +2626,7 @@ TEST_F(Ax88772bDriverTest, QueueTxAndSetParamAfterStopReturnPeerClosed) {
                                 &op);
   ASSERT_TRUE(op.status.has_value());
   EXPECT_STATUS(op.status.value(), ZX_ERR_PEER_CLOSED);
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
 
   EXPECT_STATUS(driver()->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0),
                 ZX_ERR_PEER_CLOSED);
@@ -2077,7 +2649,7 @@ TEST_F(Ax88772bDriverTest, StopWithPendingTxReleasesOpsWithoutInvokingCallbacks)
     ASSERT_TRUE(in_flight_ops[i].status.has_value());
     EXPECT_OK(in_flight_ops[i].status.value());
   }
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), asix_88772b::kWriteReqCount);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(asix_88772b::kWriteReqCount);
 
   TxOp pending_op1;
   TxOp pending_op2;
@@ -2096,7 +2668,7 @@ TEST_F(Ax88772bDriverTest, StopWithPendingTxReleasesOpsWithoutInvokingCallbacks)
   EXPECT_FALSE(pending_op1.status.has_value());
   EXPECT_FALSE(pending_op2.status.has_value());
   EXPECT_EQ(CancelAllCount(kTestBulkOutEpAddr), 1u);
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 0u);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 0u);
 }
 
 TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
@@ -2118,7 +2690,7 @@ TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
     param_status = drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0);
   });
   auto cleanup = fit::defer([&]() {
-    SetOnCancelAll(nullptr);
+    Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
     SetOnControlIn(nullptr);
     allow_exit.Signal();
     if (param_thread.joinable()) {
@@ -2129,17 +2701,17 @@ TEST_F(Ax88772bDriverTest, StopDefersUntilInFlightSetParamCompletes) {
   entered.Wait();
 
   bool posted_allow_exit = false;
-  SetOnCancelAll([&](uint8_t ep_addr) {
-    if (ep_addr == kTestBulkOutEpAddr) {
-      ASSERT_OK(async::PostTask(fdf::Dispatcher::GetCurrent()->async_dispatcher(), [&]() {
-        posted_allow_exit = true;
-        allow_exit.Signal();
-      }));
-    }
+  async_dispatcher_t* fg_dispatcher =
+      driver_test().runtime().GetForegroundDispatcher()->async_dispatcher();
+  Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all([&, fg_dispatcher]() {
+    ASSERT_OK(async::PostTask(fg_dispatcher, [&]() {
+      posted_allow_exit = true;
+      allow_exit.Signal();
+    }));
   });
 
   ASSERT_OK(StopDriver().status_value());
-  SetOnCancelAll(nullptr);
+  Endpoint(kTestBulkOutEpAddr)->set_on_cancel_all(nullptr);
   SetOnControlIn(nullptr);
   param_thread.join();
 
@@ -2158,57 +2730,56 @@ TEST_F(Ax88772bDriverTest, QueueTxPreservesSubmissionOrderUnderConcurrency) {
   const std::vector<uint8_t> payload1 = MakePayload(36, 0x11);
   const std::vector<uint8_t> payload2 = MakePayload(48, 0x22);
 
-  libsync::Completion first_in_queue;
-  libsync::Completion allow_first_return;
-  std::atomic<bool> block_first{true};
+  struct BlockingTxState {
+    libsync::Completion entered;
+    libsync::Completion allow_exit;
+    std::optional<zx_status_t> status;
+  } op1_state;
 
-  SetOnRequestQueue([&](uint8_t ep_addr) {
-    if (ep_addr == kTestBulkOutEpAddr && block_first.exchange(false, std::memory_order_acq_rel)) {
-      first_in_queue.Signal();
-      allow_first_return.Wait();
-    }
-  });
+  std::vector<uint8_t> op1_storage(netbuf_size, 0);
+  auto* op1_netbuf = reinterpret_cast<ethernet_netbuf_t*>(op1_storage.data());
+  op1_netbuf->data_buffer = payload1.data();
+  op1_netbuf->data_size = payload1.size();
 
-  TxOp op1;
+  auto op1_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t* netbuf) {
+    auto* state = static_cast<BlockingTxState*>(cookie);
+    state->status = status;
+    state->entered.Signal();
+    state->allow_exit.Wait();
+  };
+
   TxOp op2;
   asix_88772b::Ax88772b* drv = driver();
-  std::thread t1([&]() {
-    drv->EthernetImplQueueTx(0, op1.Init(netbuf_size, payload1), TxOp::Callback, &op1);
-  });
+  std::thread t1([&]() { drv->EthernetImplQueueTx(0, op1_netbuf, op1_cb, &op1_state); });
   auto cleanup = fit::defer([&]() {
-    SetOnRequestQueue(nullptr);
-    allow_first_return.Signal();
+    op1_state.allow_exit.Signal();
     if (t1.joinable()) {
       t1.join();
     }
   });
 
-  first_in_queue.Wait();
+  // Wait until t1 has queued request 1 and is inside op1.Complete() with tx_submitting_ == true.
+  op1_state.entered.Wait();
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(1);
 
-  // Submit op2 concurrently while op1 is still in USB submission; it must queue behind op1
+  // Submit op2 concurrently while t1 is still inside TransmitAndDrain; it must queue behind op1
   // instead of grabbing another free write request and overtaking it.
   drv->EthernetImplQueueTx(0, op2.Init(netbuf_size, payload2), TxOp::Callback, &op2);
   EXPECT_FALSE(op2.status.has_value());
-  EXPECT_EQ(QueuedCount(kTestBulkOutEpAddr), 1u);
+  EXPECT_EQ(PendingCount(kTestBulkOutEpAddr), 1u);
 
-  allow_first_return.Signal();
+  op1_state.allow_exit.Signal();
   t1.join();
-  SetOnRequestQueue(nullptr);
 
-  ASSERT_TRUE(op1.status.has_value());
-  EXPECT_OK(op1.status.value());
+  ASSERT_TRUE(op1_state.status.has_value());
+  EXPECT_OK(op1_state.status.value());
   ASSERT_TRUE(op2.status.has_value());
   EXPECT_OK(op2.status.value());
 
-  ASSERT_EQ(QueuedCount(kTestBulkOutEpAddr), 2u);
-  auto req1 = PopRequest(kTestBulkOutEpAddr);
-  auto req2 = PopRequest(kTestBulkOutEpAddr);
-  ASSERT_TRUE(req1.has_value());
-  ASSERT_TRUE(req2.has_value());
-  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(req1->req, payload1));
-  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequest(req2->req, payload2));
-  usb_request_complete(req1->req, ZX_OK, req1->req->header.length, &req1->cb);
-  usb_request_complete(req2->req, ZX_OK, req2->req->header.length, &req2->cb);
+  Endpoint(kTestBulkOutEpAddr)->WaitForPendingRequests(2);
+  ASSERT_EQ(PendingCount(kTestBulkOutEpAddr), 2u);
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(0, payload1));
+  ASSERT_NO_FATAL_FAILURE(VerifyAsixTxRequestAt(1, payload2));
 }
 
 }  // namespace

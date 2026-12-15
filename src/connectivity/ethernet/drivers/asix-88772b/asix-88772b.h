@@ -6,23 +6,28 @@
 #define SRC_CONNECTIVITY_ETHERNET_DRIVERS_ASIX_88772B_ASIX_88772B_H_
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/operation/ethernet.h>
 #include <lib/zircon-internal/thread_annotations.h>
+#include <lib/zx/result.h>
 #include <zircon/types.h>
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <vector>
 
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
-#include <usb/request-cpp.h>
+#include <usb-endpoint/usb-endpoint-client.h>
+#include <usb/request-fidl.h>
 #include <usb/usb.h>
 
 // clang-format off
@@ -171,25 +176,28 @@ class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax887
   [[nodiscard]] zx_status_t InitHardware();
   [[nodiscard]] zx_status_t SetPromisc(bool on) __TA_REQUIRES(control_mutex_);
 
-  [[nodiscard]] zx_status_t PrepareTxRequest(usb::Request<>& request,
+  zx::result<> PrepareInRequest(usb::FidlRequest& request, usb::EndpointClient<Ax88772b>& ep,
+                                size_t expected_size);
+  [[nodiscard]] zx_status_t PrepareTxRequest(usb::FidlRequest& request,
                                              const ethernet_netbuf_t* netbuf);
-  void Recv(usb::Request<>& request);
+  void TransmitAndDrain(usb::FidlRequest request, eth::BorrowedOperation<> op);
+  void Recv(const usb::FidlRequest& request, size_t transfer_size);
   void QueueInterruptRequests();
+  void OnEndpointUnbind(const char* name, fidl::UnbindInfo info);
 
-  void ReadComplete(usb_request_t* usb_request);
-  void WriteComplete(usb_request_t* usb_request);
-  void InterruptComplete(usb_request_t* usb_request);
+  void HandleReadCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
+  void HandleWriteCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
+  void HandleInterruptCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
 
-  enum class RequestPoolKind { kRead, kWrite, kIntr };
+  void ReadComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  void WriteComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  void InterruptComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 
-  void SubmitAndDrainTx(usb::Request<> request, eth::BorrowedOperation<> op);
   void FinishRequeue(size_t count);
-  void ParkRequestAndMaybeStop(RequestPoolKind pool_kind, usb::Request<> request);
   void TakeStopCompleterIfDrainedLocked(std::optional<fdf::StopCompleter>& out)
       __TA_REQUIRES(mutex_);
 
   usb::UsbDevice usb_;
-  size_t parent_req_size_ = 0;
 
   uint8_t phy_id_ = 0;
   std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ = {};
@@ -219,21 +227,28 @@ class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax887
   bool started_ __TA_GUARDED(mutex_) = false;
   bool unbound_ __TA_GUARDED(mutex_) = false;
   bool tx_submitting_ __TA_GUARDED(mutex_) = false;
+  bool endpoints_unbound_ __TA_GUARDED(mutex_) = false;
 
-  usb::RequestPool<> free_read_reqs_ __TA_GUARDED(mutex_);
-  usb::RequestPool<> free_write_reqs_ __TA_GUARDED(mutex_);
-  usb::RequestPool<> free_intr_reqs_ __TA_GUARDED(mutex_);
   eth::BorrowedOperationQueue<> pending_tx_queue_ __TA_GUARDED(mutex_);
 
-  size_t in_flight_requests_ __TA_GUARDED(mutex_) = 0;
   size_t requeues_in_progress_ __TA_GUARDED(mutex_) = 0;
   fbl::ConditionVariable requeues_done_;
   size_t tx_completions_in_progress_ __TA_GUARDED(mutex_) = 0;
   fbl::ConditionVariable tx_completions_done_;
+  size_t control_ops_in_progress_ __TA_GUARDED(mutex_) = 0;
   std::optional<fdf::StopCompleter> stop_completer_ __TA_GUARDED(mutex_);
 
   std::atomic<uint64_t> rx_endpoint_delay_{kEthernetInitialRecvDelay};
   std::atomic<uint64_t> tx_endpoint_delay_{kEthernetInitialTransmitDelay};
+
+  // Declare EndpointClients last so their destructors disable and drain callbacks before driver
+  // state (mutexes, queues, and counters) is destroyed.
+  usb::EndpointClient<Ax88772b> bulk_in_ep_{usb::EndpointType::BULK, this,
+                                            std::mem_fn(&Ax88772b::ReadComplete)};
+  usb::EndpointClient<Ax88772b> bulk_out_ep_{usb::EndpointType::BULK, this,
+                                             std::mem_fn(&Ax88772b::WriteComplete)};
+  usb::EndpointClient<Ax88772b> intr_ep_{usb::EndpointType::INTERRUPT, this,
+                                         std::mem_fn(&Ax88772b::InterruptComplete)};
 };
 
 }  // namespace asix_88772b
