@@ -378,6 +378,19 @@ unsafe impl Allocator for NoOpAllocator {
     }
 }
 
+/// An allocator whose allocations can back pinned values.
+///
+/// # Safety
+///
+/// A block returned by this allocator must stay valid and not be reused until it is passed back
+/// to `deallocate`, `grow` or `shrink`, even if the allocator handle is dropped or the owning
+/// `Box` is leaked with `core::mem::forget`.
+pub unsafe trait PinSafeAllocator: Allocator {}
+
+// SAFETY: `DefaultAllocator` delegates to the global heap, which reclaims a block only when it
+// is passed to `deallocate`, `grow` or `shrink`.
+unsafe impl PinSafeAllocator for DefaultAllocator {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
