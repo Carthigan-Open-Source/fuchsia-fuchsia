@@ -47,8 +47,8 @@ rustc_library("iouring") {
     "//src/starnix/kernel/syscall_loop:*",
   ]
   deps = [
-    "//sdk/rust/zx",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/kernel_mapped_vmo",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_syscalls",
@@ -69,8 +69,8 @@ rustc_test("iouring_test") {
   source_root = "lib.rs"
   edition = "2024"
   deps = [
-           "//sdk/rust/zx",
            "//src/starnix/kernel/core",
+           "//src/starnix/lib/kernel_mapped_vmo",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_syscalls",

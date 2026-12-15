@@ -7,10 +7,11 @@
 #![allow(clippy::unwrap_in_result)]
 
 use bitflags::bitflags;
+use kernel_mapped_vmo::KernelMappedVmo;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::mm::{
     DesiredAddress, IOVecPtr, MappingName, MappingOptions, MemoryAccessor, MemoryAccessorExt,
-    PAGE_SIZE, ProtectionFlags, read_to_object_as_bytes,
+    PAGE_SIZE, ProtectionFlags,
 };
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::socket::syscalls::{
@@ -24,7 +25,7 @@ use starnix_core::vfs::{
     Anon, FdNumber, FileHandle, FileObject, FileOps, fileops_impl_dataless,
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
-use starnix_logging::{set_zx_name, track_stub};
+use starnix_logging::track_stub;
 use starnix_sync::{IoUringStateLock, LockDepMutex};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::user_buffer::{UserBuffer, UserBuffers};
@@ -349,12 +350,12 @@ struct IoUringMetadata {
 }
 
 impl IoUringMetadata {
-    /// The offset of the compleition queue entry with the given index.
+    /// The offset of the completion queue entry with the given index.
     ///
     /// The offset is from the start of the `ring_buffer` VMO.
-    fn cq_entry_offset(&self, index: u32) -> u64 {
+    fn cq_entry_offset(&self, index: u32) -> usize {
         let index = index % self.cq_entries;
-        (CQES_OFFSET + index as usize * std::mem::size_of::<io_uring_cqe>()) as u64
+        CQES_OFFSET + index as usize * std::mem::size_of::<io_uring_cqe>()
     }
 
     /// The offset of first completion queue entry in the `ring_buffer` VMO.
@@ -370,9 +371,9 @@ impl IoUringMetadata {
 
     /// The offset of submission queue indirection array entry with the given index in the
     /// `ring_buffer` VMO.
-    fn array_entry_offset(&self, index: u32) -> u64 {
+    fn array_entry_offset(&self, index: u32) -> usize {
         let index = index % self.sq_entries;
-        (self.array_offset() + index as usize * std::mem::size_of::<RingIndex>()) as u64
+        self.array_offset() + index as usize * std::mem::size_of::<RingIndex>()
     }
 
     /// The number of bytes in the `ring_buffer` VMO.
@@ -383,10 +384,10 @@ impl IoUringMetadata {
     /// The offset of the submission queue entry with the given index in the `sq_entries` VMO.
     ///
     /// This index is the actual index of the submission queue entry, after indirecting through the
-    /// indirecton array.
-    fn sq_entry_offset(&self, index: u32) -> u64 {
+    /// indirection array.
+    fn sq_entry_offset(&self, index: u32) -> usize {
         let index = index % self.sq_entries;
-        (index as usize * std::mem::size_of::<io_uring_sqe>()) as u64
+        index as usize * std::mem::size_of::<io_uring_sqe>()
     }
 
     /// The number of bytes in the `sq_entries` VMO.
@@ -437,40 +438,13 @@ impl Op {
     }
 }
 
-// Currently, we read and write the memory shared with userspace via the VMOs. In the future, we
-// will likely want to map the memory for these VMOs into the kernel address space so that we can
-// access their contents more efficiently and so that we can perform the appropriate atomic
-// operations.
-
-// TODO(https://fxbug.dev/297431387): Map `ring_buffer` and `sq_entries` into kernel memory so that
-// this operation becomes memcpy.
-fn read_object<T: FromBytes>(memory_object: &MemoryObject, offset: u64) -> Result<T, Errno> {
-    // SAFETY: read_uninit returns an error if not all the bytes were read.
-    unsafe {
-        read_to_object_as_bytes(|buf| {
-            memory_object.read_uninit(buf, offset).map_err(|_| errno!(EFAULT))?;
-            Ok(())
-        })
-    }
-}
-
-// TODO(https://fxbug.dev/297431387): Map `ring_buffer` and `sq_entries` into kernel memory so that
-// this operation becomes memcpy.
-fn write_object<T: IntoBytes + Immutable>(
-    memory_object: &MemoryObject,
-    offset: u64,
-    value: &T,
-) -> Result<(), Errno> {
-    memory_object.write(value.as_bytes(), offset).map_err(|_| errno!(EFAULT))
-}
-
-/// The memory the IoUring shares with userspace.
+/// Memory the IoUring shares with userspace, mapped into kernel memory for direct memory accesses.
 #[derive(Debug)]
 struct IoUringQueue {
     /// Metadata about the layout of this memory.
     metadata: IoUringMetadata,
 
-    /// The primary ring buffer.
+    /// Kernel mapping of the primary ring buffer VMO for direct memory accesses.
     ///
     /// The ring buffer's memory layout is as follows:
     ///
@@ -480,17 +454,17 @@ struct IoUringQueue {
     ///
     /// The ControlHeader is a fixed size, which means the completion queue entries always start
     /// at the same offset in this VMO.
-    ring_buffer: Arc<MemoryObject>,
+    ring_buffer_mapping: KernelMappedVmo,
 
-    /// A separate VMO for the submission queue entries.
+    /// Kernel mapping of the submission queue entries VMO for direct memory accesses.
     ///
-    /// This entries are not necessarily populated in order. Instead, userspace uses the array of
-    /// submission queue indices in the `ring_buffer` in order. That array gives the indices of
+    /// These entries are not necessarily populated in order. Instead, userspace uses the array of
+    /// submission queue indices in the ring buffer in order. That array gives the indices of
     /// the actual submission queue entries.
     ///
     /// IoUring uses this index indirection scheme because submission queue entries do not always
     /// complete in the same order they were submitted.
-    sq_entries: Arc<MemoryObject>,
+    sq_entries_mapping: KernelMappedVmo,
 
     /// Kernel-owned submission queue consumer index, published to `ControlHeader.sq_head`.
     sq_head: u32,
@@ -503,102 +477,112 @@ struct IoUringQueue {
 }
 
 impl IoUringQueue {
-    fn new(metadata: IoUringMetadata) -> Result<Self, Errno> {
-        let ring_buffer =
-            zx::Vmo::create(metadata.ring_buffer_size() as u64).map_err(|_| errno!(ENOMEM))?;
-        set_zx_name(&ring_buffer, b"io_uring:ring");
-        let sq_entries =
-            zx::Vmo::create(metadata.sq_entries_size() as u64).map_err(|_| errno!(ENOMEM))?;
-        set_zx_name(&sq_entries, b"io_uring:sqes");
+    /// Creates the backing ring buffer and SQE VMOs and maps both into kernel memory.
+    ///
+    /// Returns the mapped queue alongside the backing ring buffer and SQE `MemoryObject`s for
+    /// userspace `mmap(2)` requests.
+    fn new(
+        metadata: IoUringMetadata,
+    ) -> Result<(Self, Arc<MemoryObject>, Arc<MemoryObject>), Errno> {
+        let (ring_buffer_mapping, ring_buffer) =
+            KernelMappedVmo::allocate(metadata.ring_buffer_size(), b"io_uring:ring")
+                .map_err(|_| errno!(ENOMEM))?;
+        let (sq_entries_mapping, sq_entries) =
+            KernelMappedVmo::allocate(metadata.sq_entries_size(), b"io_uring:sqes")
+                .map_err(|_| errno!(ENOMEM))?;
 
-        Ok(Self {
-            metadata,
-            ring_buffer: Arc::new(ring_buffer.into()),
-            sq_entries: Arc::new(sq_entries.into()),
-            sq_head: 0,
-            cq_tail: 0,
-            cq_overflow: 0,
-        })
+        Ok((
+            Self {
+                metadata,
+                ring_buffer_mapping,
+                sq_entries_mapping,
+                sq_head: 0,
+                cq_tail: 0,
+                cq_overflow: 0,
+            },
+            Arc::new(ring_buffer.into()),
+            Arc::new(sq_entries.into()),
+        ))
     }
 
-    fn write_header(&mut self, header: ControlHeader) -> Result<(), Errno> {
-        write_object(&self.ring_buffer, 0, &header).map_err(|_| errno!(ENOMEM))?;
+    fn write_header(&mut self, header: ControlHeader) {
+        self.ring_buffer_mapping
+            .write_object_at(0, &header)
+            .expect("ControlHeader fits in ring buffer mapping");
         self.sq_head = header.sq_head;
         self.cq_tail = header.cq_tail;
         self.cq_overflow = header.cq_overflow;
-        Ok(())
     }
 
-    fn write_sq_head(&mut self, value: u32) -> Result<(), Errno> {
-        write_object(
-            &self.ring_buffer,
-            std::mem::offset_of!(ControlHeader, sq_head) as u64,
-            &value,
-        )?;
+    fn write_sq_head(&mut self, value: u32) {
+        self.ring_buffer_mapping
+            .store_u32_release(std::mem::offset_of!(ControlHeader, sq_head), value)
+            .expect("sq_head offset is valid and aligned in ring buffer mapping");
         self.sq_head = value;
-        Ok(())
     }
 
-    fn read_sq_tail(&self) -> Result<u32, Errno> {
-        // TODO(https://fxbug.dev/297431387): Reading the tail field should be atomic with ordering
-        // acquire once we map these buffers into kernel memory.
-        read_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, sq_tail) as u64)
+    fn read_sq_tail(&self) -> u32 {
+        self.ring_buffer_mapping
+            .load_u32_acquire(std::mem::offset_of!(ControlHeader, sq_tail))
+            .expect("sq_tail offset is valid and aligned in ring buffer mapping")
     }
 
-    fn read_cq_head(&self) -> Result<u32, Errno> {
-        // TODO(https://fxbug.dev/297431387): Reading the head field should be atomic with ordering
-        // acquire once we map these buffers into kernel memory.
-        read_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, cq_head) as u64)
+    fn read_cq_head(&self) -> u32 {
+        self.ring_buffer_mapping
+            .load_u32_acquire(std::mem::offset_of!(ControlHeader, cq_head))
+            .expect("cq_head offset is valid and aligned in ring buffer mapping")
     }
 
-    fn write_cq_tail(&mut self, value: u32) -> Result<(), Errno> {
-        // TODO(https://fxbug.dev/297431387): Writing the tail field should be atomic with ordering
-        // release once we map these buffers into kernel memory.
-        write_object(
-            &self.ring_buffer,
-            std::mem::offset_of!(ControlHeader, cq_tail) as u64,
-            &value,
-        )?;
+    fn write_cq_tail(&mut self, value: u32) {
+        self.ring_buffer_mapping
+            .store_u32_release(std::mem::offset_of!(ControlHeader, cq_tail), value)
+            .expect("cq_tail offset is valid and aligned in ring buffer mapping");
         self.cq_tail = value;
-        Ok(())
     }
 
-    fn read_array_entry(&self, index: u32) -> Result<u32, Errno> {
-        read_object(&self.ring_buffer, self.metadata.array_entry_offset(index))
+    fn read_array_entry(&self, index: u32) -> u32 {
+        let offset = self.metadata.array_entry_offset(index);
+        self.ring_buffer_mapping
+            .load_u32_relaxed(offset)
+            .expect("array entry offset is valid and aligned in ring buffer mapping")
     }
 
-    fn read_sq_entry(&self, index: u32) -> Result<SqEntry, Errno> {
-        let sqe_index = self.read_array_entry(index)?;
-        read_object(&self.sq_entries, self.metadata.sq_entry_offset(sqe_index))
+    fn read_sq_entry(&self, index: u32) -> SqEntry {
+        let sqe_index = self.read_array_entry(index);
+        let offset = self.metadata.sq_entry_offset(sqe_index);
+        self.sq_entries_mapping
+            .read_object_at(offset)
+            .expect("SQ entry offset is valid in sq_entries mapping")
     }
 
-    fn write_cq_entry(&mut self, index: u32, entry: &CqEntry) -> Result<(), Errno> {
-        write_object(&self.ring_buffer, self.metadata.cq_entry_offset(index), entry)
+    fn write_cq_entry(&mut self, index: u32, entry: &CqEntry) {
+        let offset = self.metadata.cq_entry_offset(index);
+        self.ring_buffer_mapping
+            .write_object_at(offset, entry)
+            .expect("CQ entry offset is valid in ring buffer mapping");
     }
 
-    fn increment_overflow(&mut self) -> Result<(), Errno> {
-        // TODO(https://fxbug.dev/297431387): Publishing the overflow count should use release
-        // ordering once we map these buffers into kernel memory.
+    fn increment_overflow(&mut self) {
         let next = self.cq_overflow.saturating_add(1);
-        let offset = std::mem::offset_of!(ControlHeader, cq_overflow) as u64;
-        write_object(&self.ring_buffer, offset, &next)?;
+        self.ring_buffer_mapping
+            .store_u32_release(std::mem::offset_of!(ControlHeader, cq_overflow), next)
+            .expect("cq_overflow offset is valid and aligned in ring buffer mapping");
         self.cq_overflow = next;
-        Ok(())
     }
 
     /// Pop an entry off the submission queue and update the head to let userspace queue more
     /// entries.
     ///
     /// Returns `None` if the submission queue is empty.
-    fn pop_sq_entry(&mut self) -> Result<Option<SqEntry>, Errno> {
-        let tail = self.read_sq_tail()?;
+    fn pop_sq_entry(&mut self) -> Option<SqEntry> {
+        let tail = self.read_sq_tail();
         let head = self.sq_head;
         if head != tail {
-            let sq_entry = self.read_sq_entry(head)?;
-            self.write_sq_head(head.wrapping_add(1))?;
-            Ok(Some(sq_entry))
+            let sq_entry = self.read_sq_entry(head);
+            self.write_sq_head(head.wrapping_add(1));
+            Some(sq_entry)
         } else {
-            Ok(None)
+            None
         }
     }
 
@@ -607,16 +591,15 @@ impl IoUringQueue {
     ///
     /// If there is no room in the completion queue, this function will increment the overflow
     /// counter.
-    fn push_cq_entry(&mut self, entry: &CqEntry) -> Result<(), Errno> {
-        let head = self.read_cq_head()?;
+    fn push_cq_entry(&mut self, entry: &CqEntry) {
+        let head = self.read_cq_head();
         let tail = self.cq_tail;
         if tail.wrapping_sub(head) >= self.metadata.cq_entries {
-            self.increment_overflow()?;
+            self.increment_overflow();
         } else {
-            self.write_cq_entry(tail, entry)?;
-            self.write_cq_tail(tail.wrapping_add(1))?;
+            self.write_cq_entry(tail, entry);
+            self.write_cq_tail(tail.wrapping_add(1));
         }
-        Ok(())
     }
 }
 
@@ -656,8 +639,8 @@ impl IoUringFileObject {
             sq_entries * 2
         };
 
-        let mut queue =
-            IoUringQueue::new(IoUringMetadata { sq_entries: sq_entries, cq_entries: cq_entries })?;
+        let (mut queue, ring_buffer, sq_entries_memory) =
+            IoUringQueue::new(IoUringMetadata { sq_entries, cq_entries })?;
 
         queue.write_header(ControlHeader {
             sq_ring_mask: sq_entries - 1,
@@ -665,7 +648,7 @@ impl IoUringFileObject {
             sq_ring_entries: sq_entries,
             cq_ring_entries: cq_entries,
             ..Default::default()
-        })?;
+        });
 
         params.sq_entries = sq_entries;
         params.cq_entries = cq_entries;
@@ -691,14 +674,12 @@ impl IoUringFileObject {
             ..Default::default()
         };
 
-        let ring_buffer = queue.ring_buffer.clone();
         let ring_buffer_size = queue.metadata.ring_buffer_size();
-        let sq_entries = queue.sq_entries.clone();
         let sq_entries_size = queue.metadata.sq_entries_size();
         let object = Box::new(IoUringFileObject {
             ring_buffer,
             ring_buffer_size,
-            sq_entries,
+            sq_entries: sq_entries_memory,
             sq_entries_size,
             state: LockDepMutex::new(IoUringFileMutableState {
                 queue,
@@ -792,7 +773,7 @@ impl IoUringFileObject {
             // `self.execute(...)` because I/O syscalls acquire `FileObjectOffset` and
             // `UninterruptibleLock` (which precede `IoUringStateLock` in LockDep) and re-enter
             // `self.state` for registered buffers.
-            let Some(sq_entry) = self.state.lock().queue.pop_sq_entry()? else {
+            let Some(sq_entry) = self.state.lock().queue.pop_sq_entry() else {
                 break;
             };
             submitted += 1;
@@ -802,7 +783,7 @@ impl IoUringFileObject {
             let mut complete_flags: u32 = 0;
             let result = self.execute(current_task, &sq_entry, &mut complete_flags);
             let cq_entry = sq_entry.complete(result, complete_flags);
-            self.state.lock().queue.push_cq_entry(&cq_entry)?;
+            self.state.lock().queue.push_cq_entry(&cq_entry);
         }
         Ok(submitted)
     }
@@ -1205,139 +1186,87 @@ mod tests {
 
     #[::fuchsia::test]
     fn test_queue_u32_wraparound_indirection_and_cq_overflow() {
-        let mut queue = IoUringQueue::new(IoUringMetadata { sq_entries: 4, cq_entries: 4 })
-            .expect("create IoUringQueue");
+        let (mut queue, ring_buffer, sq_entries) =
+            IoUringQueue::new(IoUringMetadata { sq_entries: 4, cq_entries: 4 })
+                .expect("create IoUringQueue");
+        let write_ring_u32 = |offset: usize, value: u32| {
+            ring_buffer.write(value.as_bytes(), offset as u64).expect("write ring u32");
+        };
+        let read_ring_u32 = |offset: usize| -> u32 {
+            ring_buffer.read_to_array::<u32, 1>(offset as u64).expect("read ring u32")[0]
+        };
+        let read_ring_cqe = |offset: usize| -> CqEntry {
+            ring_buffer.read_to_array::<CqEntry, 1>(offset as u64).expect("read ring cqe")[0]
+        };
+
         let start_idx = u32::MAX - 1;
-        queue
-            .write_header(ControlHeader {
-                sq_head: start_idx,
-                sq_tail: start_idx,
-                cq_head: start_idx,
-                cq_tail: start_idx,
-                sq_ring_mask: 3,
-                cq_ring_mask: 3,
-                sq_ring_entries: 4,
-                cq_ring_entries: 4,
-                ..Default::default()
-            })
-            .expect("write_header");
+        queue.write_header(ControlHeader {
+            sq_head: start_idx,
+            sq_tail: start_idx,
+            cq_head: start_idx,
+            cq_tail: start_idx,
+            sq_ring_mask: 3,
+            cq_ring_mask: 3,
+            sq_ring_entries: 4,
+            cq_ring_entries: 4,
+            ..Default::default()
+        });
 
         // Populate 3 SQEs using permutated `sq_array` indirection slots across `u32::MAX` -> `0`.
         let sqe_slots = [3u32, 1, 2];
         for (step, &sqe_slot) in sqe_slots.iter().enumerate() {
             let ring_idx = start_idx.wrapping_add(step as u32);
-            write_object(
-                &queue.ring_buffer,
-                queue.metadata.array_entry_offset(ring_idx),
-                &sqe_slot,
-            )
-            .unwrap();
+            let array_offset = queue.metadata.array_entry_offset(ring_idx);
+            write_ring_u32(array_offset, sqe_slot);
+            let sqe_offset = queue.metadata.sq_entry_offset(sqe_slot);
             let sqe = SqEntry { user_data: 100 + step as u64, ..Default::default() };
-            write_object(&queue.sq_entries, queue.metadata.sq_entry_offset(sqe_slot), &sqe)
-                .unwrap();
+            sq_entries.write(sqe.as_bytes(), sqe_offset as u64).expect("write sqe");
         }
-        write_object(
-            &queue.ring_buffer,
-            std::mem::offset_of!(ControlHeader, sq_tail) as u64,
-            &start_idx.wrapping_add(3),
-        )
-        .unwrap();
+        write_ring_u32(std::mem::offset_of!(ControlHeader, sq_tail), start_idx.wrapping_add(3));
 
         // Scribble untrusted values into the shared `ControlHeader` kernel-written fields to verify
         // the kernel tracks its own `sq_head`, `cq_tail`, and `cq_overflow` counters.
-        write_object(
-            &queue.ring_buffer,
-            std::mem::offset_of!(ControlHeader, sq_head) as u64,
-            &0xdead_beefu32,
-        )
-        .unwrap();
-        write_object(
-            &queue.ring_buffer,
-            std::mem::offset_of!(ControlHeader, cq_tail) as u64,
-            &0xdead_beefu32,
-        )
-        .unwrap();
-        write_object(
-            &queue.ring_buffer,
-            std::mem::offset_of!(ControlHeader, cq_overflow) as u64,
-            &0xdead_beefu32,
-        )
-        .unwrap();
+        write_ring_u32(std::mem::offset_of!(ControlHeader, sq_head), 0xdead_beef);
+        write_ring_u32(std::mem::offset_of!(ControlHeader, cq_tail), 0xdead_beef);
+        write_ring_u32(std::mem::offset_of!(ControlHeader, cq_overflow), 0xdead_beef);
 
         for expected_step in 0..3u64 {
-            let popped = queue.pop_sq_entry().expect("pop_sq_entry").expect("entry available");
+            let popped = queue.pop_sq_entry().expect("entry available");
             assert_eq!(popped.user_data, 100 + expected_step);
         }
-        assert!(queue.pop_sq_entry().expect("empty pop").is_none());
+        assert!(queue.pop_sq_entry().is_none());
         assert_eq!(
-            read_object::<u32>(
-                &queue.ring_buffer,
-                std::mem::offset_of!(ControlHeader, sq_head) as u64
-            )
-            .unwrap(),
+            read_ring_u32(std::mem::offset_of!(ControlHeader, sq_head)),
             start_idx.wrapping_add(3)
         );
 
         // Push 5 CQEs without advancing `cq_head`: 4 fit across `u32::MAX` wraparound, and the
         // 5th increments `cq_overflow`.
         for i in 0..5u64 {
-            queue
-                .push_cq_entry(&CqEntry { user_data: 200 + i, res: i as i32, flags: 0 })
-                .expect("push_cq_entry");
+            queue.push_cq_entry(&CqEntry { user_data: 200 + i, res: i as i32, flags: 0 });
         }
         assert_eq!(
-            read_object::<u32>(
-                &queue.ring_buffer,
-                std::mem::offset_of!(ControlHeader, cq_tail) as u64
-            )
-            .unwrap(),
+            read_ring_u32(std::mem::offset_of!(ControlHeader, cq_tail)),
             start_idx.wrapping_add(4)
         );
-        assert_eq!(
-            read_object::<u32>(
-                &queue.ring_buffer,
-                std::mem::offset_of!(ControlHeader, cq_overflow) as u64
-            )
-            .unwrap(),
-            1
-        );
+        assert_eq!(read_ring_u32(std::mem::offset_of!(ControlHeader, cq_overflow)), 1);
         for i in 0..4u64 {
             let cq_idx = start_idx.wrapping_add(i as u32);
-            let cqe: CqEntry =
-                read_object(&queue.ring_buffer, queue.metadata.cq_entry_offset(cq_idx)).unwrap();
+            let cqe = read_ring_cqe(queue.metadata.cq_entry_offset(cq_idx));
             assert_eq!(cqe.user_data, 200 + i);
             assert_eq!(cqe.res, i as i32);
         }
 
         // Tampering with shared `cq_head` to move it backwards beyond `cq_entries` must still be
         // treated as full rather than overwriting slots.
-        write_object(
-            &queue.ring_buffer,
-            std::mem::offset_of!(ControlHeader, cq_head) as u64,
-            &0xdead_beefu32,
-        )
-        .unwrap();
-        queue
-            .push_cq_entry(&CqEntry { user_data: 999, res: -1, flags: 0 })
-            .expect("push_cq_entry with tampered cq_head");
+        write_ring_u32(std::mem::offset_of!(ControlHeader, cq_head), 0xdead_beef);
+        queue.push_cq_entry(&CqEntry { user_data: 999, res: -1, flags: 0 });
         assert_eq!(
-            read_object::<u32>(
-                &queue.ring_buffer,
-                std::mem::offset_of!(ControlHeader, cq_tail) as u64
-            )
-            .unwrap(),
+            read_ring_u32(std::mem::offset_of!(ControlHeader, cq_tail)),
             start_idx.wrapping_add(4)
         );
-        assert_eq!(
-            read_object::<u32>(
-                &queue.ring_buffer,
-                std::mem::offset_of!(ControlHeader, cq_overflow) as u64
-            )
-            .unwrap(),
-            2
-        );
-        let first_cqe: CqEntry =
-            read_object(&queue.ring_buffer, queue.metadata.cq_entry_offset(start_idx)).unwrap();
+        assert_eq!(read_ring_u32(std::mem::offset_of!(ControlHeader, cq_overflow)), 2);
+        let first_cqe = read_ring_cqe(queue.metadata.cq_entry_offset(start_idx));
         assert_eq!(first_cqe.user_data, 200);
     }
 }

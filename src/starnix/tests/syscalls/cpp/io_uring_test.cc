@@ -643,4 +643,113 @@ TEST(IoUringTest, ScribbledKernelRingIndicesIgnored) {
   ring->cq_head_ptr()->store(3U, std::memory_order_release);
 }
 
+struct RingWraparoundParam {
+  const char* name;
+  uint32_t entries;
+  uint32_t batch_size;
+  int batches;
+};
+
+class IoUringWraparoundTest : public testing::TestWithParam<RingWraparoundParam> {};
+
+TEST_P(IoUringWraparoundTest, RingWraparoundAndIndirection) {
+  const auto& [name, entries, batch_size, batches] = GetParam();
+  auto io_uring_res = io_uring_helper::IoUring::Create(entries);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+  const auto& params = ring->params();
+  ASSERT_EQ(params.sq_entries, entries);
+  ASSERT_GE(params.cq_entries, entries * 2);
+
+  uint64_t next_id = 0x1000'0000'0000ULL;
+  const uint32_t sqe_stride = entries / 2;
+  for (int batch = 0; batch < batches; ++batch) {
+    SCOPED_TRACE(testing::Message() << "batch=" << batch);
+    uint32_t tail = ring->sq_tail_ptr()->load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < batch_size; ++i) {
+      uint32_t ring_slot = (tail + i) & (params.sq_entries - 1);
+      // Use a rotated SQE index so `sq_array` indirection is non-identity.
+      uint32_t sqe_index = (ring_slot + sqe_stride) & (params.sq_entries - 1);
+      io_uring_sqe* sqe = &ring->sqes()[sqe_index];
+      memset(sqe, 0, sizeof(*sqe));
+      sqe->opcode = IORING_OP_NOP;
+      sqe->user_data = next_id + i;
+      ring->sq_array()[ring_slot] = sqe_index;
+    }
+    ring->sq_tail_ptr()->store(tail + batch_size, std::memory_order_release);
+
+    ASSERT_THAT(io_uring_enter(ring->fd(), batch_size, batch_size, IORING_ENTER_GETEVENTS, nullptr),
+                SyscallSucceedsWithValue(static_cast<int>(batch_size)));
+    EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), tail + batch_size);
+
+    uint32_t cq_head = ring->cq_head_ptr()->load(std::memory_order_relaxed);
+    uint32_t cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+    ASSERT_EQ(cq_tail - cq_head, batch_size);
+    for (uint32_t i = 0; i < batch_size; ++i) {
+      SCOPED_TRACE(testing::Message() << "cqe=" << i);
+      const io_uring_cqe& cqe = ring->cqes()[(cq_head + i) & (params.cq_entries - 1)];
+      EXPECT_EQ(cqe.user_data, next_id + i);
+      EXPECT_EQ(cqe.res, 0);
+    }
+    ring->cq_head_ptr()->store(cq_head + batch_size, std::memory_order_release);
+    next_id += batch_size;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    IoUringTest, IoUringWraparoundTest,
+    testing::Values(
+        RingWraparoundParam{.name = "SinglePage", .entries = 4, .batch_size = 3, .batches = 16},
+        RingWraparoundParam{.name = "MultiPage", .entries = 1024, .batch_size = 700, .batches = 4}),
+    [](const testing::TestParamInfo<RingWraparoundParam>& info) { return info.param.name; });
+
+TEST(IoUringTest, CompletionQueueOverflow) {
+  auto io_uring_res = io_uring_helper::IoUring::Create(2);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+  const auto& params = ring->params();
+  ASSERT_EQ(params.sq_entries, 2U);
+  ASSERT_EQ(params.cq_entries, 4U);
+
+  auto submit_two_nops = [&](uint64_t base_user_data) {
+    for (uint64_t i = 0; i < 2; ++i) {
+      ring->SubmitSqe([user_data = base_user_data + i](io_uring_helper::Sqe* sqe) {
+        sqe->opcode = IORING_OP_NOP;
+        sqe->user_data = user_data;
+      });
+    }
+    ASSERT_THAT(io_uring_enter(ring->fd(), 2, 0, 0, nullptr), SyscallSucceedsWithValue(2));
+  };
+
+  // Fill all 4 CQ slots without advancing `cq_head`, then submit 2 more SQEs to trigger overflow.
+  ASSERT_NO_FATAL_FAILURE(submit_two_nops(10));
+  ASSERT_NO_FATAL_FAILURE(submit_two_nops(20));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire) -
+                ring->cq_head_ptr()->load(std::memory_order_relaxed),
+            4U);
+  EXPECT_EQ(ring->cq_overflow_ptr()->load(std::memory_order_acquire), 0U);
+
+  ASSERT_NO_FATAL_FAILURE(submit_two_nops(30));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 4U);
+
+  // Verify the original 4 CQEs were not overwritten.
+  EXPECT_EQ(ring->cqes()[0].user_data, 10U);
+  EXPECT_EQ(ring->cqes()[1].user_data, 11U);
+  EXPECT_EQ(ring->cqes()[2].user_data, 20U);
+  EXPECT_EQ(ring->cqes()[3].user_data, 21U);
+
+  if ((params.features & static_cast<uint32_t>(IORING_FEAT_NODROP)) == 0) {
+    EXPECT_EQ(ring->cq_overflow_ptr()->load(std::memory_order_acquire), 2U);
+  } else {
+    // Under `IORING_FEAT_NODROP`, overflowed completions are buffered internally until CQ space
+    // frees up and `IORING_ENTER_GETEVENTS` flushes them.
+    ring->cq_head_ptr()->store(4U, std::memory_order_release);
+    ASSERT_THAT(io_uring_enter(ring->fd(), 0, 2, IORING_ENTER_GETEVENTS, nullptr),
+                SyscallSucceeds());
+    EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 6U);
+    EXPECT_EQ(ring->cqes()[0].user_data, 30U);
+    EXPECT_EQ(ring->cqes()[1].user_data, 31U);
+  }
+}
+
 }  // namespace
