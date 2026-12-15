@@ -274,7 +274,7 @@ realm, set the source of the capability route to `parent`. This includes the
 capabilities provided to tests by the [Realm Builder shard][realm-builder-shard]:
 
 ```json5
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="sdk/lib/sys/component/realm_builder_base.shard.cml" region_tag="collection_offers" adjust_indentation="auto" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="sdk/lib/sys/component/realm_builder_base_no_diagnostics.shard.cml" region_tag="collection_offers" adjust_indentation="auto" %}
 ```
 
 Consider the following example to route the `fuchsia.logger.LogSink` protocol
