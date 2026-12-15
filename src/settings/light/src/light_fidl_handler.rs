@@ -278,6 +278,8 @@ mod tests {
             lights: vec![LightState { value: Some(LightValue::Simple(true)) }],
             hardware_index: vec![],
             disable_conditions: vec![],
+            min_brightness: None,
+            max_brightness: None,
         };
         let light_group_2 = LightGroup {
             name: "test2".to_string(),
@@ -286,6 +288,8 @@ mod tests {
             lights: vec![LightState { value: Some(LightValue::Brightness(0.42)) }],
             hardware_index: vec![],
             disable_conditions: vec![],
+            min_brightness: None,
+            max_brightness: None,
         };
 
         let light_groups: HashMap<_, _> = IntoIterator::into_iter([

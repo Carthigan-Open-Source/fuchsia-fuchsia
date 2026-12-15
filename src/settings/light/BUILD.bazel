@@ -58,6 +58,7 @@ rustc_test(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/settings/test_common:settings_test_common",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
 

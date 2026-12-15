@@ -107,6 +107,7 @@ if (is_fuchsia) {
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia",
              "//src/settings/test_common:settings_test_common",
+             "//third_party/rust_crates:serde_json",
            ]
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
     lint_config = "//build/config/rust/lints:clippy_warn_all"
