@@ -11,6 +11,7 @@ use ffx_ssh::SshKeyFiles;
 use fuchsia_async::{MonotonicInstant, TimeoutExt, Timer};
 use futures::StreamExt;
 use futures::channel::mpsc;
+use std::io::Seek;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -93,6 +94,10 @@ impl<'a> ActiveTunnelGuard<'a> {
             .write(ctx, data)
             .io_context(|| format!("Failed to write GCE instance state for {}", instance.name))?;
         Ok(Self { ctx, instance, child: Some(child) })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, |c| c.id())
     }
 
     fn has_exited(&mut self) -> bool {
@@ -196,6 +201,143 @@ fn read_tunnel_log(log_path: &std::path::Path) -> Result<String> {
         return Err(GceError::SshUnrecoverable { remediation });
     }
     Ok(log_content)
+}
+
+/// Probes `127.0.0.1:<port>` while rejecting Linux TCP simultaneous-open self-connections where
+/// the ephemeral client port matches `<port>`.
+fn is_local_port_listening(port: u16) -> bool {
+    let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(local), Ok(peer)) => local != peer,
+        _ => true,
+    }
+}
+
+/// Returns `true` if a `/proc/net/tcp` or `/proc/net/tcp6` hex IP address can accept connections
+/// to `127.0.0.1` (`127.0.0.1`, `0.0.0.0`, dual-stack `::`, or IPv4-mapped `::ffff:127.0.0.1`).
+#[cfg(target_os = "linux")]
+fn proc_hex_addr_serves_ipv4_loopback(ip_hex: &str) -> bool {
+    match ip_hex.len() {
+        8 => {
+            let Ok(word) = u32::from_str_radix(ip_hex, 16) else { return false };
+            let ip = std::net::Ipv4Addr::from(word.to_ne_bytes());
+            ip == std::net::Ipv4Addr::LOCALHOST || ip == std::net::Ipv4Addr::UNSPECIFIED
+        }
+        32 => {
+            let mut octets = [0u8; 16];
+            for (i, chunk) in ip_hex.as_bytes().chunks_exact(8).enumerate() {
+                let Ok(s) = std::str::from_utf8(chunk) else { return false };
+                let Ok(word) = u32::from_str_radix(s, 16) else { return false };
+                octets[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            let ip = std::net::Ipv6Addr::from(octets);
+            ip == std::net::Ipv6Addr::UNSPECIFIED
+                || ip.to_ipv4_mapped() == Some(std::net::Ipv4Addr::LOCALHOST)
+        }
+        _ => false,
+    }
+}
+
+/// Parses `/proc/net/tcp` or `/proc/net/tcp6` contents and returns socket inodes in `TCP_LISTEN`
+/// (`0A`) state bound to an address capable of serving `127.0.0.1:<port>`.
+#[cfg(target_os = "linux")]
+fn parse_listening_socket_inodes(proc_net_tcp: &str, port: u16) -> Vec<String> {
+    let mut inodes = Vec::new();
+    for line in proc_net_tcp.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local_addr) = fields.next() else { continue };
+        let Some(_rem_addr) = fields.next() else { continue };
+        let Some(state) = fields.next() else { continue };
+        if state != "0A" {
+            continue;
+        }
+        let Some((ip_hex, port_hex)) = local_addr.rsplit_once(':') else { continue };
+        if u16::from_str_radix(port_hex, 16).ok() != Some(port)
+            || !proc_hex_addr_serves_ipv4_loopback(ip_hex)
+        {
+            continue;
+        }
+        // Columns after `st` (index 3): tx_queue:rx_queue (4), tr:tm->when (5), retrnsmt (6),
+        // uid (7), timeout (8), inode (9).
+        if let Some(inode) = fields.nth(5) {
+            if inode != "0" {
+                inodes.push(format!("socket:[{inode}]"));
+            }
+        }
+    }
+    inodes
+}
+
+/// Returns `Some(true)` if any process in process group `pgid` owns a listening TCP socket on
+/// `port`, `Some(false)` if `/proc` is readable and no process in `pgid` owns one, or `None` if
+/// `/proc/net/tcp*` cannot be inspected.
+#[cfg(target_os = "linux")]
+fn proc_pgid_owns_listening_port(pgid: u32, port: u16) -> Option<bool> {
+    if pgid == 0 {
+        return Some(false);
+    }
+    let mut read_any_table = false;
+    let mut target_sockets = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(contents) = std::fs::read_to_string(table) {
+            read_any_table = true;
+            target_sockets.extend(parse_listening_socket_inodes(&contents, port));
+        }
+    }
+    if !read_any_table {
+        return None;
+    }
+    if target_sockets.is_empty() {
+        return Some(false);
+    }
+
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else { continue };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else { continue };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else { continue };
+        // Fields after `)`: state (0), ppid (1), pgrp (2).
+        let Some(pgrp) = after_comm.split_whitespace().nth(2).and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pgrp != pgid {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(proc_dir.join("fd")) else { continue };
+        for fd_entry in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd_entry.path()) {
+                if let Some(target_str) = target.to_str() {
+                    if target_sockets.iter().any(|sock| sock == target_str) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Checks whether the tunnel process group `pgid` is actively listening on `127.0.0.1:<port>`.
+///
+/// Verifying socket ownership before connecting prevents races where an unrelated process reuses
+/// the ephemeral port between `pick_unused_port()` and `ssh` binding it.
+fn is_tunnel_port_ready(pgid: u32, port: u16) -> bool {
+    #[cfg(target_os = "linux")]
+    if proc_pgid_owns_listening_port(pgid, port) == Some(false) {
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pgid;
+    is_local_port_listening(port)
 }
 
 /// Maximum number of SSH connection attempts before giving up.
@@ -454,7 +596,7 @@ impl GceTunnel {
                             || data.serial_number == config.serial_number);
                 if config_satisfied
                     && data.is_running()
-                    && std::net::TcpStream::connect(("127.0.0.1", data.ssh_port)).is_ok()
+                    && is_tunnel_port_ready(data.pid, data.ssh_port)
                     && is_discovered_by_watcher(ctx, &instance.name)
                 {
                     log::info!(
@@ -491,7 +633,7 @@ impl GceTunnel {
         };
 
         let log_filename = PathBuf::from(format!("gce_{}.log", instance.to_file_stem()));
-        let (log_file, log_file_path) = ffx_config::logging::log_file_with_info(
+        let (mut log_file, log_file_path) = ffx_config::logging::log_file_with_info(
             ctx,
             &log_filename,
             LogDirHandling::WithDirWithRotate,
@@ -503,8 +645,12 @@ impl GceTunnel {
         for attempt in 0..MAX_TUNNEL_ATTEMPTS {
             if attempt > 0 {
                 Timer::new(RETRY_DELAY).await;
-                let _ = log_file.set_len(0);
             }
+            // Truncate any stale error text from a prior run or failed attempt before spawning so
+            // the fail-fast `read_tunnel_log` check in the poll loop only inspects the current
+            // attempt.
+            let _ = log_file.set_len(0);
+            let _ = log_file.seek(std::io::SeekFrom::Start(0));
 
             let (tx, mut rx) = mpsc::unbounded();
             let _watcher = GceWatcher::from_context(ctx, tx)
@@ -569,10 +715,13 @@ impl GceTunnel {
                     break;
                 }
 
-                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                if is_tunnel_port_ready(child.id(), port) {
                     port_open = true;
                     break;
                 }
+                // Fail fast on unrecoverable SSH errors instead of polling an unbound port
+                // across all supervisor retries.
+                read_tunnel_log(&log_file_path)?;
                 Timer::new(PORT_CHECK_INTERVAL).await;
             }
 
@@ -630,7 +779,7 @@ impl GceTunnel {
 
             if !confirmed
                 || tunnel_guard.has_exited()
-                || std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+                || !is_tunnel_port_ready(tunnel_guard.pid(), port)
             {
                 drop(tunnel_guard);
                 let log_err = read_tunnel_log(&log_file_path)?;
@@ -838,6 +987,10 @@ fn build_ssh_args(
         "-i".to_string(),
         private_key.to_string_lossy().into_owned(),
         "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "ControlPath=none".to_string(),
+        "-o".to_string(),
         "StrictHostKeyChecking=no".to_string(),
         "-o".to_string(),
         "UserKnownHostsFile=/dev/null".to_string(),
@@ -961,7 +1114,36 @@ pub fn read_gce_ssh_pubkey(ctx: &EnvironmentContext) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use ffx_process::is_pid_running;
-    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Writes an executable mock script from a short-lived child process so the multithreaded test
+    /// runner never opens `path` for writing. Otherwise a sibling test thread calling `fork()` can
+    /// briefly inherit the writable FD and cause `execve()` to fail with `ETXTBSY`.
+    fn write_mock_executable(path: &std::path::Path, script: &str) {
+        use std::io::Write as _;
+
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import os, pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_bytes(sys.stdin.buffer.read()); os.chmod(p, 0o755)",
+            ])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn helper to write mock executable");
+        {
+            let mut stdin = child.stdin.take().expect("helper stdin");
+            stdin.write_all(script.as_bytes()).expect("write mock script bytes to helper stdin");
+        }
+        let output = child.wait_with_output().expect("wait for mock script writer");
+        assert!(
+            output.status.success(),
+            "failed to write mock executable {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[fuchsia::test]
     async fn test_tunnel_config_uses_repository_listen_addr() {
@@ -1032,10 +1214,47 @@ mod tests {
             .build()
             .expect("test env");
 
-        let mut child = Command::new("/bin/sleep").arg("60").spawn().expect("spawn sleep");
+        let port_file = temp.path().join("reuse_port.txt");
+        let script = format!(
+            r#"import os, socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+port = s.getsockname()[1]
+tmp = "{0}.tmp"
+with open(tmp, "w") as f:
+    f.write(str(port))
+os.replace(tmp, "{0}")
+while True:
+    time.sleep(1)
+"#,
+            port_file.display()
+        );
+
+        let child = ChildGuard::new(
+            Command::new("/usr/bin/python3")
+                .arg("-c")
+                .arg(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("spawn mock listener"),
+        );
         let pid = child.id();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock ssh port");
-        let port = listener.local_addr().unwrap().port();
+
+        let mut port = None;
+        for _ in 0..100 {
+            if let Ok(contents) = std::fs::read_to_string(&port_file) {
+                if let Ok(parsed) = contents.trim().parse::<u16>() {
+                    port = Some(parsed);
+                    break;
+                }
+            }
+            Timer::new(Duration::from_millis(50)).await;
+        }
+        let port = port.expect("mock listener should report bound port");
 
         let instance =
             gce_watcher::Instance::new("my-project", "us-central1-a", "running-vm").unwrap();
@@ -1058,10 +1277,9 @@ mod tests {
                 .expect("reuse running tunnel");
         assert_eq!(reused, data);
 
-        drop(listener);
         GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "running-vm")
             .expect("stop tunnel");
-        let _ = child.wait();
+        drop(child);
     }
 
     #[fuchsia::test]
@@ -1093,9 +1311,7 @@ if port is not None:
     while True:
         time.sleep(1)
 "#;
-        std::fs::write(&mock_ssh_path, script).expect("write mock ssh script");
-        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock ssh script");
+        write_mock_executable(&mock_ssh_path, script);
 
         let env = ffx_config::test_env()
             .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
@@ -1177,9 +1393,7 @@ if port is not None:
 "#,
             counter_path.display()
         );
-        std::fs::write(&mock_ssh_path, script).expect("write flaky mock ssh script");
-        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod flaky mock ssh script");
+        write_mock_executable(&mock_ssh_path, &script);
 
         let env = ffx_config::test_env()
             .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
@@ -1222,9 +1436,7 @@ import sys
 sys.stderr.write("ERROR: try running gcert\n")
 sys.exit(255)
 "#;
-        std::fs::write(&mock_ssh_path, script).expect("write failing mock ssh script");
-        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod failing mock ssh script");
+        write_mock_executable(&mock_ssh_path, script);
 
         let env = ffx_config::test_env()
             .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
@@ -1321,9 +1533,7 @@ sys.stdout.write("[00000.000] Welcome to Zircon!\n")
 sys.stdout.flush()
 time.sleep(60)
 "#;
-        std::fs::write(&mock_ssh_path, script).expect("write mock ssh script");
-        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock ssh script");
+        write_mock_executable(&mock_ssh_path, script);
 
         let env = ffx_config::test_env()
             .runtime_config(ffx_config::keys::SSH_PUB_KEY, auth_keys_path.to_str().unwrap())
@@ -1389,6 +1599,8 @@ time.sleep(60)
         let direct_args = build_ssh_args(&direct_cfg, &instance, 22222, key);
         assert!(direct_args.contains(&"22222:localhost:22".to_string()));
         assert!(direct_args.contains(&"8083:localhost:8083".to_string()));
+        assert!(direct_args.contains(&"ControlMaster=no".to_string()));
+        assert!(direct_args.contains(&"ControlPath=none".to_string()));
         assert!(direct_args.contains(&"ConnectTimeout=5".to_string()));
         assert!(!direct_args.iter().any(|a| a.starts_with("ProxyCommand=")));
         assert_eq!(
@@ -1462,9 +1674,7 @@ if port is not None:
 "#,
             args_record_path.display()
         );
-        std::fs::write(&mock_ssh_path, script).expect("write mock ssh script");
-        std::fs::set_permissions(&mock_ssh_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod mock ssh script");
+        write_mock_executable(&mock_ssh_path, &script);
 
         let env = ffx_config::test_env()
             .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
@@ -1544,5 +1754,124 @@ if port is not None:
                 "mode {mode:?}: poll budget {poll_budget:?} must exceed retry cycle {retry_cycle:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[fuchsia::test]
+    fn test_is_tunnel_port_ready_checks_process_group_ownership() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        // Spawn a separate process group that does NOT own `listener`.
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn dummy process group");
+        let other_pgid = child.id();
+        let _guard = ChildGuard::new(child);
+
+        assert!(
+            !is_tunnel_port_ready(other_pgid, port),
+            "port bound by another process group must not be reported ready"
+        );
+
+        let self_pgid = nix::unistd::getpgrp().as_raw() as u32;
+        assert!(
+            is_tunnel_port_ready(self_pgid, port),
+            "port bound by the target process group must be reported ready"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[fuchsia::test]
+    fn test_parse_listening_socket_inodes_filters_ipv4_loopback_addrs() {
+        let ipv4_hex = |ip: std::net::Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+        let ipv6_hex = |ip: std::net::Ipv6Addr| {
+            ip.octets()
+                .chunks_exact(4)
+                .map(|c| format!("{:08X}", u32::from_ne_bytes([c[0], c[1], c[2], c[3]])))
+                .collect::<String>()
+        };
+        let port_hex = "1F90"; // 8080
+        let sample = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {lo4}:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 111\n\
+             1: {any4}:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 222\n\
+             2: {other4}:{port_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 333\n\
+             3: {any6}:{port_hex} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 444\n\
+             4: {v4mapped}:{port_hex} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 555\n\
+             5: {lo6}:{port_hex} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 666\n",
+            lo4 = ipv4_hex(std::net::Ipv4Addr::LOCALHOST),
+            any4 = ipv4_hex(std::net::Ipv4Addr::UNSPECIFIED),
+            other4 = ipv4_hex(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            any6 = ipv6_hex(std::net::Ipv6Addr::UNSPECIFIED),
+            v4mapped = ipv6_hex(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            lo6 = ipv6_hex(std::net::Ipv6Addr::LOCALHOST),
+        );
+        let inodes = parse_listening_socket_inodes(&sample, 8080);
+        assert_eq!(inodes, vec!["socket:[111]", "socket:[222]", "socket:[444]", "socket:[555]"]);
+    }
+
+    #[fuchsia::test]
+    async fn test_start_tunnel_truncates_stale_log_before_first_attempt() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let log_dir = temp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let auth_keys_path = temp.path().join("authorized_keys");
+        let priv_key_path = temp.path().join("private_key");
+
+        let instance =
+            gce_watcher::Instance::new("my-project", "us-central1-a", "stale-log-vm").unwrap();
+        let stale_log = log_dir.join(format!("gce_{}.log", instance.to_file_stem()));
+        std::fs::write(&stale_log, "ERROR: try running gcert\n").expect("write stale error log");
+
+        let mock_ssh_path = temp.path().join("mock_ssh_slow_ok.py");
+        let script = r#"#!/usr/bin/python3
+import socket
+import sys
+import time
+
+time.sleep(0.25)
+port = None
+args = sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg == "-L" and i + 1 < len(args):
+        port = int(args[i + 1].split(":")[0])
+        break
+
+if port is not None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(5)
+    while True:
+        time.sleep(1)
+"#;
+        write_mock_executable(&mock_ssh_path, script);
+
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
+            .runtime_config("log.dir", log_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PUB_KEY, auth_keys_path.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PRIVATE_KEY, priv_key_path.to_str().unwrap())
+            .build()
+            .expect("test env");
+
+        let config =
+            GceTunnelConfig::new(&env.context, "my-project", "us-central1-a", "stale-log-vm")
+                .expect("tunnel config")
+                .with_ssh_binary(&mock_ssh_path);
+
+        let started = GceTunnel::start_tunnel_with_config(&env.context, config)
+            .await
+            .expect("stale error in prior log must not fail new tunnel attempt");
+        assert!(started.is_running());
+
+        GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "stale-log-vm")
+            .expect("stop tunnel");
     }
 }
