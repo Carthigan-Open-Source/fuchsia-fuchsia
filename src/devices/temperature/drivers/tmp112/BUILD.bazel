@@ -1,0 +1,89 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "tmp112-dml",
+    dml = "meta/tmp112.dml",
+    driver_name = "tmp112",
+)
+
+driver_bind_bytecode(
+    name = "tmp112-bind",
+    bind_output = "tmp112.bindbc",
+    dml = ":tmp112-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "tmp112-driver",
+    srcs = [
+        "tmp112.cc",
+        "tmp112.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "tmp112",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "tmp112",
+    component_name = "tmp112",
+    dml = ":tmp112-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/temperature:__pkg__",
+    ],
+    deps = [
+        ":tmp112-bind",
+        ":tmp112-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "tmp112-test-bin",
+    srcs = [
+        "tmp112.cc",
+        "tmp112.h",
+        "tmp112-test.cc",
+    ],
+    gn_output_name = "tmp112-test",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/i2c/testing/mock-i2c",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "tmp112-test",
+    unit_tests = [":tmp112-test-bin"],
+)
