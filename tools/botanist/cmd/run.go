@@ -5,12 +5,14 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -438,6 +440,122 @@ func (r *RunCommand) configureAndRegisterTarget(ctx context.Context, t targets.F
 	return true, cleanupUSBDriver, nil
 }
 
+const (
+	// registryWatchReadyTimeout bounds how long botanist waits for
+	// `ffx target registry watch` to start watching before going on without it.
+	registryWatchReadyTimeout = 10 * time.Second
+	// registryWatchMaxRestartDelay caps the delay between restarts of
+	// `ffx target registry watch` after it exits early.
+	registryWatchMaxRestartDelay = 30 * time.Second
+	// emulatorInterface is the host network interface that emulators are
+	// reached through.
+	emulatorInterface = "qemu"
+)
+
+// startEmulatorRegistryWatch keeps $SHARED_DATA/targets.json current for the
+// emulators that are targeted by `id:<serial>`, whose link-local addresses
+// change when a test reboots or updates them, and returns a function that
+// stops it. Other targets keep the address registered at setup; in Infra,
+// hardware uses a static address.
+func startEmulatorRegistryWatch(ctx context.Context, fuchsiaTargets []targets.FuchsiaTarget) func() {
+	var watchFFX *ffxutil.FFXInstance
+	var queries []string
+	for _, t := range fuchsiaTargets {
+		spec := t.GetFFX().GetTarget()
+		if _, ok := t.(*targets.Emulator); !ok || !strings.HasPrefix(spec, "id:") {
+			continue
+		}
+		if watchFFX == nil {
+			watchFFX = ffxutil.FFXWithTarget(t.GetFFX().FFXInstance, "")
+		}
+		// An emulator can lose its serial number after an OTA (b/586536805),
+		// but keeps its nodename, so watch for either.
+		queries = append(queries, spec, t.Nodename())
+	}
+	if watchFFX == nil {
+		return func() {}
+	}
+	// The watch runs alongside other ffx processes, so it needs writers of its
+	// own: the ones it would share aren't safe for concurrent use.
+	stdout, stderr, flush := botanist.NewStdioWriters(ctx, "ffx-registry-watch")
+	watchFFX.SetStdoutStderr(stdout, stderr)
+	// Emulators are only discoverable over mDNS, so listen only on their
+	// interface rather than to every device on the host's networks.
+	if err := watchFFX.ConfigSet(ctx, "discovery.mdns.interfaces", emulatorInterface); err != nil {
+		logger.Warningf(ctx, "failed to limit ffx target registry watch to %s: %s", emulatorInterface, err)
+	}
+	stop := startRegistryWatch(ctx, watchFFX, queries)
+	return func() {
+		stop()
+		flush()
+	}
+}
+
+// startRegistryWatch runs `ffx target registry watch` for queries in the
+// background and returns a function that stops it. It restarts the watch if
+// it exits early, since strict-mode ffx commands would otherwise keep using
+// stale addresses, and waits up to registryWatchReadyTimeout for it to start
+// watching.
+func startRegistryWatch(ctx context.Context, ffx *ffxutil.FFXInstance, queries []string) func() {
+	watching := make(chan struct{})
+	var once sync.Once
+	started := func() { once.Do(func() { close(watching) }) }
+	process := func(ctx context.Context) error {
+		delay := time.Second
+		for {
+			pr, pw := io.Pipe()
+			logged := make(chan struct{})
+			go func() {
+				defer close(logged)
+				logRegistryWatchOutput(ctx, pr, started)
+			}()
+			err := ffx.RegistryWatch(ctx, pw, queries...)
+			pw.Close()
+			<-logged
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			logger.Errorf(ctx, "ffx target registry watch exited (%v); restarting in %s", err, delay)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			delay = min(2*delay, registryWatchMaxRestartDelay)
+		}
+	}
+	stop := botanist.WaitForProcess(ctx, process, "ffx target registry watch")
+	select {
+	case <-watching:
+	case <-ctx.Done():
+	case <-time.After(registryWatchReadyTimeout):
+		logger.Warningf(ctx, "ffx target registry watch did not start watching within %s", registryWatchReadyTimeout)
+	}
+	return stop
+}
+
+// logRegistryWatchOutput logs each line that `ffx target registry watch`
+// prints and calls started when it reports that it is watching.
+func logRegistryWatchOutput(ctx context.Context, r io.Reader, started func()) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := scanner.Text()
+		logger.Infof(ctx, "ffx target registry watch: %s", line)
+		var output struct {
+			Watching json.RawMessage `json:"watching"`
+		}
+		if json.Unmarshal([]byte(line), &output) == nil && output.Watching != nil {
+			started()
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		logger.Warningf(ctx, "stopped reading ffx target registry watch output: %s", err)
+	}
+	// scanner.Scan stops on errors such as bufio.ErrTooLong (lines over 64 KiB)
+	// as well as EOF; keep draining so the watch never blocks on a full pipe.
+	io.Copy(io.Discard, r)
+}
+
 // runSession holds per-run state shared across RunCommand lifecycle stages.
 type runSession struct {
 	session         *botanist.Session
@@ -707,6 +825,8 @@ func (r *RunCommand) connectTargets(ctx context.Context, s *runSession) error {
 		}
 	}
 
+	// Keep changing addresses current before ffx monitor and the tests start.
+	s.session.Cleanup(startEmulatorRegistryWatch(ctx, s.fuchsiaTargets))
 	s.session.Cleanup(r.startFFXMonitor(ctx, s.primaryTarget.GetFFX()))
 	return nil
 }

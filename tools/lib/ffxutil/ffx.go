@@ -1317,6 +1317,16 @@ func (f *FFXInstance) StopFFXMonitor(ctx context.Context) error {
 	return f.invoker([]string{"monitor", "stop"}).run(ctx)
 }
 
+// RegistryWatch runs `ffx target registry watch` for the given queries until
+// ctx is canceled or the command exits. It keeps the strict-mode registry
+// ($SHARED_DATA/targets.json) current for the matching targets and writes one
+// JSON line to stdout when it starts watching and one each time it changes
+// the registry.
+func (f *FFXInstance) RegistryWatch(ctx context.Context, stdout io.Writer, queries ...string) error {
+	args := append([]string{"target", "registry", "watch"}, queries...)
+	return f.invoker(args).setMachineFormat(MachineJson).setTimeout(0).setStdout(stdout).run(ctx)
+}
+
 // GetConfig shows the ffx config.
 func (f *FFXInstance) GetConfig(ctx context.Context) error {
 	if f.isStrict() {

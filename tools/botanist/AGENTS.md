@@ -2,7 +2,8 @@
 
 `botanist` sets up the Swarming bot environment, provisions and boots Fuchsia
 targets (devices, emulators, GCE), manages background host services (package
-server, serial/syslog streaming, SSH ControlMaster, `ffx monitor`), and runs
+server, serial/syslog streaming, SSH ControlMaster, `ffx monitor`,
+`ffx target registry watch`), and runs
 `testrunner` (`//tools/testing/testrunner`) in-process.
 
 Update this guide in the same change if you modify an invariant or workflow

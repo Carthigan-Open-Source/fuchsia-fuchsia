@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -929,8 +930,23 @@ func reconnect(t *FFXTester, ctx context.Context) error {
 }
 
 func (t *FFXTester) Reconnect(ctx context.Context) error {
-	if err := ffxTesterReconnect(t, ctx); err == nil || againstDevice() {
+	err := ffxTesterReconnect(t, ctx)
+	if againstDevice() {
 		return err
+	}
+	if registryTarget := t.registryTarget(); registryTarget != "" {
+		if err != nil {
+			return err
+		}
+		// Botanist keeps the registry entry of a target addressed as
+		// `id:<serial>` current with `ffx target registry watch`, so ffx can
+		// reach the target even though its address changed. Tests read the
+		// address from the environment and the testbed config, so keep those
+		// in sync with the registry.
+		return t.syncAddressWithRegistry(ctx, registryTarget)
+	}
+	if err == nil {
+		return nil
 	}
 	if err := t.target.ResolveIP(); err != nil {
 		return fmt.Errorf("failed to resolve IP: %w", err)
@@ -947,7 +963,73 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to get device addr: %w", err)
 	}
+	if err := t.setAddress(ctx, addr, ipv4, ipv6); err != nil {
+		return err
+	}
+	// Botanist runs testrunner in-process, so also point the target's own
+	// FFXInstance at the new address; later ffx calls made through it would
+	// otherwise still use the stale one.
+	if targetFFX := t.target.GetFFX(); targetFFX != nil {
+		targetFFX.SetTarget(addr.String())
+	}
+	t.ffx.SetTarget(addr.String())
+	return ffxTesterReconnect(t, ctx)
+}
 
+// registryTarget returns the target's `id:<serial>` address if, with
+// use_serial_target_id, ffx finds the target through the registry, or "".
+func (t *FFXTester) registryTarget() string {
+	targetFFX := t.target.GetFFX()
+	if targetFFX == nil || !targetFFX.Experiments.Contains(botanist.UseSerialTargetID) {
+		return ""
+	}
+	if spec := targetFFX.GetTarget(); strings.HasPrefix(spec, "id:") {
+		return spec
+	}
+	return ""
+}
+
+// syncAddressWithRegistry updates the address in the environment and the
+// testbed config to the target's IP address in the registry, if it changed.
+func (t *FFXTester) syncAddressWithRegistry(ctx context.Context, registryTarget string) error {
+	entries, err := t.target.GetFFX().LoadRegisteredTargets()
+	if err != nil {
+		return fmt.Errorf("failed to load registered targets: %w", err)
+	}
+	serial := strings.TrimPrefix(registryTarget, "id:")
+	for _, entry := range entries {
+		if entry.ID != serial {
+			continue
+		}
+		ip, ok := parseRegisteredIP(entry.Address)
+		if !ok || ip.String() == os.Getenv(botanistconstants.DeviceAddrEnvKey) {
+			return nil
+		}
+		logger.Infof(ctx, "registered address of %s changed to %s", registryTarget, ip.String())
+		// Emulators, the only targets whose address changes, are reached only
+		// over IPv6.
+		return t.setAddress(ctx, *ip, nil, ip)
+	}
+	return nil
+}
+
+// parseRegisteredIP parses a registry entry's address, which ffx writes as
+// `<ip>` or `[<ip>]:<port>`, into an IP address. It returns false for other
+// addresses, such as `usb:cid:<n>`.
+func parseRegisteredIP(address string) (*net.IPAddr, bool) {
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		address = host
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return nil, false
+	}
+	return &net.IPAddr{IP: net.IP(ip.WithZone("").AsSlice()), Zone: ip.Zone()}, true
+}
+
+// setAddress points the environment and the testbed config at the target's
+// new address.
+func (t *FFXTester) setAddress(ctx context.Context, addr net.IPAddr, ipv4 net.IP, ipv6 *net.IPAddr) error {
 	env := map[string]string{
 		botanistconstants.DeviceAddrEnvKey: addr.String(),
 		botanistconstants.IPv4AddrEnvKey:   ipv4.String(),
@@ -987,26 +1069,7 @@ func (t *FFXTester) Reconnect(ctx context.Context) error {
 			break
 		}
 	}
-	// Botanist runs testrunner in-process, so also point the target's own
-	// FFXInstance at the new address; later ffx calls made through it would
-	// otherwise still use the stale one. With use_serial_target_id, update the
-	// target's registry entry instead for a target addressed as `id:<serial>`,
-	// since ffx finds its new address there. t.ffx is a copy of the target's
-	// FFXInstance, so it is addressed the same way.
-	if targetFFX := t.target.GetFFX(); targetFFX != nil {
-		if targetFFX.Experiments.Contains(botanist.UseSerialTargetID) {
-			if err := targets.RegisterTargetAddress(t.target, addr.String()); err != nil {
-				return fmt.Errorf("updating registered target: %w", err)
-			}
-			if strings.HasPrefix(targetFFX.GetTarget(), "id:") {
-				logger.Infof(ctx, "updated the registered address of %s to %s", targetFFX.GetTarget(), addr.String())
-				return ffxTesterReconnect(t, ctx)
-			}
-		}
-		targetFFX.SetTarget(addr.String())
-	}
-	t.ffx.SetTarget(addr.String())
-	return ffxTesterReconnect(t, ctx)
+	return nil
 }
 
 // testWithFile runs `ffx test` with -test-file and returns the test result.

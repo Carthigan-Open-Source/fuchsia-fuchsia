@@ -2414,3 +2414,173 @@ func TestSetupEnvironmentCancelsTargetCtxOnWatcherCrash(t *testing.T) {
 	env.stageCancel()
 	env.rs.session.Teardown()
 }
+
+func TestStartRegistryWatch(t *testing.T) {
+	// The first watch exits at once; botanist restarts it, and the second one
+	// reports that it is watching and runs until it is stopped.
+	script := `if [[ "$*" == *"target registry watch"* ]]; then
+  calls="$(dirname "$0")/watch_calls"
+  echo "$*" >> "$calls"
+  if [[ "$(wc -l < "$calls")" -eq 1 ]]; then
+    exit 1
+  fi
+  echo '{"watching":{"path":"targets.json","queries":["id:EM-1","fuchsia-emulator"]}}'
+  exec sleep 60
+fi
+exit 1
+`
+	tmpDir := t.TempDir()
+	target := newFFXTarget(t, tmpDir, mockFFXPrelude+script, ffxutil.UseFFXStrict)
+	var logBuf syncBuffer
+	ctx := logger.WithLogger(t.Context(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""))
+
+	stop := startRegistryWatch(ctx, target.ffx.FFXInstance, []string{"id:EM-1", "fuchsia-emulator"})
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopping the registry watch did not return")
+	}
+
+	calls, err := os.ReadFile(filepath.Join(tmpDir, "watch_calls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 2 {
+		t.Errorf("ffx target registry watch ran %d times, want 2:\n%s", len(lines), calls)
+	}
+	for _, line := range lines {
+		if !strings.HasSuffix(line, "target registry watch id:EM-1 fuchsia-emulator") {
+			t.Errorf("ffx ran with %q, want it to end with the watch command and queries", line)
+		}
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, `ffx target registry watch: {"watching"`) {
+		t.Errorf("logs don't include the watch output:\n%s", logs)
+	}
+	if strings.Contains(logs, "did not start watching") {
+		t.Errorf("startRegistryWatch returned after timing out instead of once the watch started:\n%s", logs)
+	}
+
+	t.Run("cancels_readiness_wait", func(t *testing.T) {
+		neverReady := `if [[ "$*" == *"target registry watch"* ]]; then
+  exec sleep 60
+fi
+exit 1
+`
+		tmpDir := t.TempDir()
+		target := newFFXTarget(t, tmpDir, mockFFXPrelude+neverReady, ffxutil.UseFFXStrict)
+		var cancelLogBuf syncBuffer
+		ctx, cancel := context.WithCancel(logger.WithLogger(t.Context(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &cancelLogBuf, &cancelLogBuf, "")))
+		cancel()
+
+		done := make(chan func(), 1)
+		go func() {
+			done <- startRegistryWatch(ctx, target.ffx.FFXInstance, []string{"id:EM-1"})
+		}()
+		select {
+		case stop := <-done:
+			stop()
+		case <-time.After(2 * time.Second):
+			t.Fatal("startRegistryWatch did not return promptly after context cancellation")
+		}
+		if logs := cancelLogBuf.String(); strings.Contains(logs, "did not start watching") {
+			t.Errorf("startRegistryWatch logged readiness timeout after cancellation:\n%s", logs)
+		}
+	})
+}
+
+func TestStartEmulatorRegistryWatch(t *testing.T) {
+	// The mock ffx records each watch command line, reports that it is
+	// watching, and runs until it is stopped.
+	script := `if [[ "$*" == *"target registry watch"* ]]; then
+  echo "$*" >> "$(dirname "$0")/watch_calls"
+  echo '{"watching":{"path":"targets.json","queries":[]}}'
+  exec sleep 60
+fi
+exit 1
+`
+	newEmulator := func(t *testing.T, base *ffxutil.FFXInstance, ffxTarget string) *targets.Emulator {
+		t.Helper()
+		emu, err := targets.NewEmulator(t.Context(), targets.EmulatorConfig{Target: targets.TargetX64}, targets.Options{}, "qemu")
+		if err != nil {
+			t.Fatalf("NewEmulator() failed: %s", err)
+		}
+		emu.SetFFX(&targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, ffxTarget)}, nil)
+		return emu
+	}
+
+	for _, tc := range []struct {
+		name string
+		// targets returns the run's targets, whose FFXInstances are copies of base.
+		targets func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget
+		// wantQueries is the queries the watch runs with, or empty if botanist
+		// shouldn't start a watch.
+		wantQueries string
+	}{
+		{
+			// Only emulators addressed by `id:<serial>` have registry entries whose
+			// addresses change, and each is watched by serial number and nodename.
+			name: "watches_id_emulators",
+			targets: func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget {
+				return []targets.FuchsiaTarget{
+					newEmulator(t, base, "fe80::1%qemu"),
+					&MockTarget{ffx: &targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, "id:SER-1")}},
+					newEmulator(t, base, "id:EM-1"),
+				}
+			},
+			wantQueries: "id:EM-1 " + targets.DefaultEmulatorNodename,
+		},
+		{
+			name: "no_id_emulators",
+			targets: func(t *testing.T, base *ffxutil.FFXInstance) []targets.FuchsiaTarget {
+				return []targets.FuchsiaTarget{
+					newEmulator(t, base, "fe80::1%qemu"),
+					&MockTarget{ffx: &targets.FFXInstance{FFXInstance: ffxutil.FFXWithTarget(base, "id:SER-1")}},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			base := newFFXTarget(t, tmpDir, mockFFXPrelude+script, ffxutil.UseFFXStrict).ffx.FFXInstance
+			fuchsiaTargets := tc.targets(t, base)
+
+			startEmulatorRegistryWatch(t.Context(), fuchsiaTargets)()
+
+			calls, err := os.ReadFile(filepath.Join(tmpDir, "watch_calls"))
+			if tc.wantQueries == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("ffx target registry watch ran (%q, %v), want no watch", calls, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("ffx target registry watch ran %d times, want 1:\n%s", len(lines), calls)
+			}
+			if want := "target registry watch " + tc.wantQueries; !strings.HasSuffix(lines[0], want) {
+				t.Errorf("ffx ran with %q, want it to end with %q", lines[0], want)
+			}
+			const mdnsInterfaces = "discovery.mdns.interfaces=qemu"
+			if !strings.Contains(lines[0], mdnsInterfaces) {
+				t.Errorf("ffx ran with %q, want it to set %s", lines[0], mdnsInterfaces)
+			}
+			// The interface limit applies only to the watch, not to the targets'
+			// own ffx commands.
+			for _, target := range fuchsiaTargets {
+				if args := strings.Join(target.GetFFX().Command("target", "echo").Args, " "); strings.Contains(args, mdnsInterfaces) {
+					t.Errorf("%s's ffx commands set %s: %q", target.GetFFX().GetTarget(), mdnsInterfaces, args)
+				}
+			}
+		})
+	}
+}
