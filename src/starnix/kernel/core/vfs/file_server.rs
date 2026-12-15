@@ -1145,7 +1145,19 @@ impl directory::entry_container::MutableDirectory for StarnixNodeConnection {
         Ok(())
     }
     async fn sync(&self) -> Result<(), zx::Status> {
-        Ok(())
+        Ok(self
+            .spawn_task_async(async move |current_task, file| {
+                // Connections without `PERM_ENUMERATE` are backed by an `O_PATH` `FileObject`
+                // whose `FileOps::sync` is a no-op, while `fuchsia.io/Node.Sync` requires no
+                // rights, so sync the node directly. Otherwise forward through `FileOps::sync`
+                // so per-open-file directory sync (e.g. remote directories, FUSE fsyncdir) runs.
+                if file.flags().contains(OpenFlags::PATH) {
+                    file.node().ops().sync(file.node(), current_task)
+                } else {
+                    file.sync(current_task)
+                }
+            })
+            .await?)
     }
     fn rename(
         self: Arc<Self>,
@@ -1354,11 +1366,12 @@ mod tests {
     use crate::vfs::{
         CheckAccessReason, DirEntry, FileOps, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo,
         FsNodeOps, FsString, MemoryDirectoryFile, MountInfo, Namespace, StatxFlags, WdNumber,
-        WhatToMount, XattrOp, fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, new_memfd,
+        WhatToMount, XattrOp, fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops,
+        fs_node_impl_not_dir, new_memfd,
     };
     use crate::{
-        fileops_impl_dataless, fileops_impl_nonseekable, fileops_impl_noop_sync,
-        fileops_impl_seekable,
+        fileops_impl_dataless, fileops_impl_directory, fileops_impl_nonseekable,
+        fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_unbounded_seek,
     };
     use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy as _};
     use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, WriteProofToken};
@@ -8599,6 +8612,173 @@ mod tests {
             .await;
 
             std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn directory_sync_forwards_to_backing_ops() {
+        spawn_kernel_and_run(async |current_task| {
+            struct SyncRecordingDirectory {
+                file_sync_count: Arc<AtomicUsize>,
+                fail_sync: Arc<AtomicBool>,
+            }
+            impl FileOps for SyncRecordingDirectory {
+                fileops_impl_directory!();
+                fileops_impl_unbounded_seek!();
+
+                fn readdir(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _sink: &mut dyn DirentSink,
+                ) -> Result<(), Errno> {
+                    Ok(())
+                }
+
+                fn sync(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                ) -> Result<(), Errno> {
+                    self.file_sync_count.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_sync.load(Ordering::SeqCst) { error!(EIO) } else { Ok(()) }
+                }
+            }
+
+            struct SyncRecordingDirectoryNode {
+                file_sync_count: Arc<AtomicUsize>,
+                node_sync_count: Arc<AtomicUsize>,
+                fail_sync: Arc<AtomicBool>,
+            }
+            impl FsNodeOps for SyncRecordingDirectoryNode {
+                fs_node_impl_dir_readonly!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(SyncRecordingDirectory {
+                        file_sync_count: Arc::clone(&self.file_sync_count),
+                        fail_sync: Arc::clone(&self.fail_sync),
+                    }))
+                }
+
+                fn sync(&self, _node: &FsNode, _current_task: &CurrentTask) -> Result<(), Errno> {
+                    self.node_sync_count.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_sync.load(Ordering::SeqCst) { error!(EIO) } else { Ok(()) }
+                }
+
+                fn lookup(
+                    &self,
+                    _entry: &DirEntry,
+                    _current_task: &CurrentTask,
+                    _name: &FsStr,
+                ) -> Result<FsNodeHandle, Errno> {
+                    error!(ENOENT)
+                }
+            }
+
+            let file_sync_count = Arc::new(AtomicUsize::new(0));
+            let node_sync_count = Arc::new(AtomicUsize::new(0));
+            let fail_sync = Arc::new(AtomicBool::new(false));
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+
+            let ino = fs.allocate_ino();
+            let info = FsNodeInfo::new(
+                FileMode::from_bits(0o777) | FileMode::IFDIR,
+                current_task.current_fscred(),
+            );
+            let node = fs.create_node(
+                ino,
+                SyncRecordingDirectoryNode {
+                    file_sync_count: Arc::clone(&file_sync_count),
+                    node_sync_count: Arc::clone(&node_sync_count),
+                    fail_sync: Arc::clone(&fail_sync),
+                },
+                info,
+            );
+            let dir_entry = DirEntry::new(node, None, "sync_dir".into());
+            let name = NamespaceNode::new_anonymous(dir_entry);
+            let file = FileObject::new(
+                current_task,
+                Box::new(SyncRecordingDirectory {
+                    file_sync_count: Arc::clone(&file_sync_count),
+                    fail_sync: Arc::clone(&fail_sync),
+                }),
+                name,
+                OpenFlags::DIRECTORY | OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new failed");
+
+            let (root_handle, scope) =
+                serve_file(current_task, &file, Credentials::root()).expect("serve_file failed");
+            let dir_proxy =
+                ClientEnd::<fio::DirectoryMarker>::new(root_handle.into_channel()).into_proxy();
+
+            // Enumerable connection forwards to FileOps::sync and propagates errors.
+            dir_proxy
+                .sync()
+                .await
+                .expect("dir sync fidl")
+                .map_err(zx::Status::err_from_raw)
+                .expect("dir sync should succeed");
+            assert_eq!(file_sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(node_sync_count.load(Ordering::SeqCst), 0);
+
+            fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(
+                dir_proxy
+                    .sync()
+                    .await
+                    .expect("dir sync error fidl")
+                    .map_err(zx::Status::err_from_raw),
+                Err(zx::Status::IO)
+            );
+            assert_eq!(file_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(node_sync_count.load(Ordering::SeqCst), 0);
+
+            // Non-enumerable connection is backed by an O_PATH FileObject whose FileOps::sync
+            // is a no-op; MutableDirectory::sync must fall back to FsNodeOps::sync.
+            fail_sync.store(false, Ordering::SeqCst);
+            let (opath_proxy, opath_server) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            dir_proxy
+                .open(
+                    ".",
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_GET_ATTRIBUTES,
+                    &fio::Options::default(),
+                    opath_server.into_channel(),
+                )
+                .expect("open non-enumerable dir fidl");
+            opath_proxy
+                .sync()
+                .await
+                .expect("opath sync fidl")
+                .map_err(zx::Status::err_from_raw)
+                .expect("opath sync should succeed");
+            assert_eq!(file_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(node_sync_count.load(Ordering::SeqCst), 1);
+
+            fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(
+                opath_proxy
+                    .sync()
+                    .await
+                    .expect("opath sync error fidl")
+                    .map_err(zx::Status::err_from_raw),
+                Err(zx::Status::IO)
+            );
+            assert_eq!(file_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(node_sync_count.load(Ordering::SeqCst), 2);
+
+            drop(opath_proxy);
+            drop(dir_proxy);
+            scope.shutdown();
+            scope.wait().await;
         })
         .await;
     }
