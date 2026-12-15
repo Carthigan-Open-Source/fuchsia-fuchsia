@@ -11,7 +11,7 @@ use syn::visit::{self, Visit};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigValue {
     Boolean(bool),
-    Integer(i64),
+    Integer(i128),
     String(String),
     Vector(Vec<ConfigValue>),
 }
@@ -91,38 +91,46 @@ fn parse_mock_attribute(attr: &syn::Attribute) -> syn::Result<String> {
     })
 }
 
+fn parse_negated_int_config_expr(
+    outer_expr: &syn::Expr,
+    inner_expr: &syn::Expr,
+) -> syn::Result<ConfigValue> {
+    if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal_int), .. }) = inner_expr {
+        let parsed_int = literal_int.base10_parse::<i128>()?;
+        let negated_int = parsed_int.checked_neg().ok_or_else(|| {
+            syn::Error::new_spanned(outer_expr, "integer literal overflow in config override")
+        })?;
+        Ok(ConfigValue::Integer(negated_int))
+    } else {
+        Err(syn::Error::new_spanned(
+            outer_expr,
+            "unary negation in config override is only supported for integer literals",
+        ))
+    }
+}
+
 /// Parse `syn::Expr` into a `ConfigValue`.
 fn parse_config_value_expr(expr: &syn::Expr) -> syn::Result<ConfigValue> {
     match expr {
         syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
-            syn::Lit::Bool(lit_bool) => Ok(ConfigValue::Boolean(lit_bool.value)),
-            syn::Lit::Int(lit_int) => {
-                let parsed_int = lit_int.base10_parse::<i64>()?;
+            syn::Lit::Bool(literal_bool) => Ok(ConfigValue::Boolean(literal_bool.value)),
+            syn::Lit::Int(literal_int) => {
+                let parsed_int = literal_int.base10_parse::<i128>()?;
                 Ok(ConfigValue::Integer(parsed_int))
             }
-            syn::Lit::Str(lit_str) => Ok(ConfigValue::String(lit_str.value())),
+            syn::Lit::Str(literal_str) => Ok(ConfigValue::String(literal_str.value())),
             _ => Err(syn::Error::new_spanned(
                 lit,
                 "unsupported literal type for config override value",
             )),
         },
         syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr: inner_expr, .. }) => {
-            if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(lit_int), .. }) =
-                inner_expr.as_ref()
-            {
-                let parsed_int = lit_int.base10_parse::<i64>()?;
-                Ok(ConfigValue::Integer(-parsed_int))
-            } else {
-                Err(syn::Error::new_spanned(
-                    expr,
-                    "unary negation in config override is only supported for integer literals",
-                ))
-            }
+            parse_negated_int_config_expr(expr, inner_expr)
         }
-        syn::Expr::Array(syn::ExprArray { elems, .. }) => {
-            let mut vector_elements = Vec::with_capacity(elems.len());
-            for elem in elems {
-                vector_elements.push(parse_config_value_expr(elem)?);
+        syn::Expr::Array(syn::ExprArray { elems: array_elements, .. }) => {
+            let mut vector_elements = Vec::with_capacity(array_elements.len());
+            for element_expr in array_elements {
+                vector_elements.push(parse_config_value_expr(element_expr)?);
             }
             Ok(ConfigValue::Vector(vector_elements))
         }
@@ -130,37 +138,51 @@ fn parse_config_value_expr(expr: &syn::Expr) -> syn::Result<ConfigValue> {
     }
 }
 
+fn parse_nested_config_overrides(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    config_overrides: &mut Vec<ConfigOverride>,
+) -> syn::Result<()> {
+    meta.parse_nested_meta(|config_meta| {
+        let key_ident = config_meta.path.get_ident().ok_or_else(|| {
+            syn::Error::new_spanned(&config_meta.path, "expected identifier for config key")
+        })?;
+        let key = key_ident.to_string();
+        let value_expr: syn::Expr = config_meta.value()?.parse()?;
+        let config_value = parse_config_value_expr(&value_expr)?;
+        config_overrides.push(ConfigOverride { key, value: config_value });
+        Ok(())
+    })
+}
+
+fn parse_nested_selected_mocks(
+    meta: &syn::meta::ParseNestedMeta<'_>,
+    selected_mocks: &mut Vec<String>,
+) -> syn::Result<()> {
+    meta.parse_nested_meta(|mock_meta| {
+        let mock_ident = mock_meta.path.get_ident().ok_or_else(|| {
+            syn::Error::new_spanned(&mock_meta.path, "expected identifier for mock name")
+        })?;
+        selected_mocks.push(mock_ident.to_string());
+        Ok(())
+    })
+}
+
 /// Parse `#[trf::test(config(...))]` attribute arguments.
-fn parse_test_attribute(attr: &syn::Attribute) -> syn::Result<(Vec<ConfigOverride>, Vec<String>)> {
-    if matches!(attr.meta, syn::Meta::Path(_)) {
+fn parse_test_attribute(
+    attribute: &syn::Attribute,
+) -> syn::Result<(Vec<ConfigOverride>, Vec<String>)> {
+    if matches!(attribute.meta, syn::Meta::Path(_)) {
         return Ok((Vec::new(), Vec::new()));
     }
 
     let mut config_overrides = Vec::new();
     let mut selected_mocks = Vec::new();
 
-    attr.parse_nested_meta(|meta| {
+    attribute.parse_nested_meta(|meta| {
         if meta.path.is_ident("config") {
-            meta.parse_nested_meta(|config_meta| {
-                let key_ident = config_meta.path.get_ident().ok_or_else(|| {
-                    syn::Error::new_spanned(&config_meta.path, "expected identifier for config key")
-                })?;
-                let key = key_ident.to_string();
-                let value_expr: syn::Expr = config_meta.value()?.parse()?;
-                let config_value = parse_config_value_expr(&value_expr)?;
-                config_overrides.push(ConfigOverride { key, value: config_value });
-                Ok(())
-            })?;
-            Ok(())
+            parse_nested_config_overrides(&meta, &mut config_overrides)
         } else if meta.path.is_ident("mocks") {
-            meta.parse_nested_meta(|mock_meta| {
-                let mock_ident = mock_meta.path.get_ident().ok_or_else(|| {
-                    syn::Error::new_spanned(&mock_meta.path, "expected identifier for mock name")
-                })?;
-                selected_mocks.push(mock_ident.to_string());
-                Ok(())
-            })?;
-            Ok(())
+            parse_nested_selected_mocks(&meta, &mut selected_mocks)
         } else {
             Err(meta.error("unsupported key in trf::test attribute (expected 'config' or 'mocks')"))
         }
@@ -550,6 +572,23 @@ mod tests {
             config[3].value,
             ConfigValue::Vector(vec![ConfigValue::Integer(1), ConfigValue::Integer(2)])
         );
+    }
+
+    #[test]
+    fn test_parse_u64_max_and_i64_min_config_values() {
+        let code = r#"
+            #[trf::test(config(
+                max_u64 = 18446744073709551615,
+                min_i64 = -9223372036854775808
+            ))]
+            pub async fn test_extreme_ints() {}
+        "#;
+
+        let result = parse_source(code, &[]).expect("should parse u64::MAX and i64::MIN");
+        let config = &result.test_functions[0].config_overrides;
+        assert_eq!(config.len(), 2);
+        assert_eq!(config[0].value, ConfigValue::Integer(u64::MAX as i128));
+        assert_eq!(config[1].value, ConfigValue::Integer(i64::MIN as i128));
     }
 
     #[test]
