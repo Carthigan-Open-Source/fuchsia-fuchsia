@@ -45,6 +45,7 @@ rustc_library("seq_lock") {
   deps = [
     "//sdk/rust/zx",
     "//src/lib/fuchsia-runtime",
+    "//src/starnix/lib/raw_memio",
     "//src/starnix/lib/starnix_logging",
     "//third_party/rust_crates:zerocopy",
   ]

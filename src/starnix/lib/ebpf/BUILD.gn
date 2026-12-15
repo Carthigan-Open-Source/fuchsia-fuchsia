@@ -72,17 +72,9 @@ rustc_library("ebpf") {
     sources += [ "src/jit/fuchsia.rs" ]
   }
   if (current_cpu == "x64") {
-    sources += [
-      "src/jit/x86_64.rs",
-      "src/memio/x64.rs",
-    ]
+    sources += [ "src/jit/x86_64.rs" ]
   } else if (current_cpu == "arm64") {
-    sources += [
-      "src/jit/arm64.rs",
-      "src/memio/arm64.rs",
-    ]
-  } else if (current_cpu == "riscv64") {
-    sources += [ "src/memio/riscv64.rs" ]
+    sources += [ "src/jit/arm64.rs" ]
   }
   crate_name = "ebpf"
   edition = "2024"
@@ -99,6 +91,7 @@ rustc_library("ebpf") {
   deps += [
     ":ebpf_core",
     "//src/starnix/lib/linux_uapi",
+    "//src/starnix/lib/raw_memio",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
@@ -132,17 +125,9 @@ rustc_test("ebpf_test") {
     sources += [ "src/jit/fuchsia.rs" ]
   }
   if (current_cpu == "x64") {
-    sources += [
-      "src/jit/x86_64.rs",
-      "src/memio/x64.rs",
-    ]
+    sources += [ "src/jit/x86_64.rs" ]
   } else if (current_cpu == "arm64") {
-    sources += [
-      "src/jit/arm64.rs",
-      "src/memio/arm64.rs",
-    ]
-  } else if (current_cpu == "riscv64") {
-    sources += [ "src/memio/riscv64.rs" ]
+    sources += [ "src/jit/arm64.rs" ]
   }
   edition = "2024"
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ] +
@@ -151,6 +136,7 @@ rustc_test("ebpf_test") {
   deps += [
     ":ebpf_core",
     "//src/starnix/lib/linux_uapi",
+    "//src/starnix/lib/raw_memio",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",

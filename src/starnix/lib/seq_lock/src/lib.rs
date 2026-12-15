@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use starnix_logging::with_zx_name;
-use std::arch::asm;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
@@ -192,7 +191,7 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
         loop {
             // Read sequence (lock) value.
             // SAFETY: We know sequence is u32 hardcoded to sequence_addr.
-            let sequence = unsafe { atomic_load_u32_acquire(sequence_addr as *mut u32) };
+            let sequence = unsafe { raw_memio::load_u32_acquire(sequence_addr as *const u32) };
             if sequence % 2 != 0 {
                 std::hint::spin_loop();
                 continue;
@@ -203,7 +202,7 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
                 for i in 0..(size_of::<T>() / size_of::<u32>()) {
                     let addr = starting_addr + i * size_of::<u32>();
                     // SAFETY: User stated via WriteSize that T is made of u32s.
-                    let val = unsafe { atomic_load_u32_acquire(addr as *mut u32) };
+                    let val = unsafe { raw_memio::load_u32_acquire(addr as *const u32) };
                     // SAFETY: We know value_ptr points to a T struct param.
                     unsafe { (value_ptr as *mut u32).add(i).write(val) };
                 }
@@ -211,7 +210,7 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
                 for i in 0..(size_of::<T>() / size_of::<u64>()) {
                     let addr = starting_addr + i * size_of::<u64>();
                     // SAFETY: User stated via WriteSize that T is made of u64s.
-                    let val = unsafe { atomic_load_u64_acquire(addr as *mut u64) };
+                    let val = unsafe { raw_memio::load_u64_acquire(addr as *const u64) };
                     // SAFETY: We know value_ptr points to a T struct param.
                     unsafe { (value_ptr as *mut u64).add(i).write(val) };
                 }
@@ -219,7 +218,8 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
 
             // Read sequence again to compare with earlier sequence value.
             // SAFETY: We know sequence is u32 hardcoded to sequence_addr.
-            let current_sequence = unsafe { atomic_load_u32_acquire(sequence_addr as *mut u32) };
+            let current_sequence =
+                unsafe { raw_memio::load_u32_acquire(sequence_addr as *const u32) };
             if sequence != current_sequence {
                 continue;
             }
@@ -257,7 +257,7 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
         // access across mutually distrusting address spaces, which happens for the seq lock.
         // SAFETY: sequence_addr is a valid pointer because `map_addr` is sized to fit
         // `H` and `T` and unmapped when `self` is dropped.
-        let old_sequence = unsafe { atomic_fetch_add_u32_acq_rel(sequence_addr, 1) };
+        let old_sequence = unsafe { raw_memio::fetch_add_u32_acq_rel(sequence_addr, 1) };
         // Old `sequence` value must always be even (i.e. unlocked) before writing.
         assert!((old_sequence % 2) == 0, "expected sequence to be unlocked");
 
@@ -278,12 +278,14 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
                 // the valid current u32 value.
                 let current_value = unsafe { *value_ptr_in_u32.add(i) };
 
-                // Use asm to write u32 chunk so that the values are being written
-                // atomically between address spaces. Don't use std::sync::atomic because that
-                // only syncs writes within the Rust abstract machine.
+                // Use raw_memio to write u32 chunk so that the values are written atomically across
+                // address spaces without relying on std::sync::atomic within the Rust abstract
+                // machine.
                 // SAFETY: Caller has verified that no one else is writing to this exact memory, and
-                // that both currrent_value_addr and value_as_u64 are valid.
-                unsafe { atomic_store_u32_release(current_value_addr as *mut u32, current_value) };
+                // that current_value_addr is valid.
+                unsafe {
+                    raw_memio::store_u32_release(current_value_addr as *mut u32, current_value)
+                };
             }
         } else if T::WRITE_SIZE == WriteSize::Eight {
             assert!(align_of::<T>() == 8 && size_of::<T>() % 8 == 0);
@@ -302,8 +304,8 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
                 // getting the next u32 value (to sum up to a complete u64) is safe.
                 let value = unsafe { *value_ptr_in_u32.add(start_index) };
                 // SAFETY: Caller has verified that no one else is writing to this exact memory, and
-                // that both addr and value are valid.
-                unsafe { atomic_store_u32_release(addr as *mut u32, value) };
+                // that addr is valid.
+                unsafe { raw_memio::store_u32_release(addr as *mut u32, value) };
 
                 offset_index += 1;
             }
@@ -316,18 +318,18 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
                 // the valid current u64 value.
                 let value = unsafe { *value_ptr_in_u64.add(i) };
 
-                // Use asm to write u64 chunk so that the values are being written
-                // atomically between address spaces. Don't use std::sync::atomic because that
-                // only syncs writes within the Rust abstract machine.
+                // Use raw_memio to write u64 chunk so that the values are written atomically across
+                // address spaces without relying on std::sync::atomic within the Rust abstract
+                // machine.
                 // SAFETY: Caller has verified that no one else is writing to this exact memory, and
-                // that both addr and value are valid.
-                unsafe { atomic_store_u64_release(addr as *mut u64, value) };
+                // that addr is valid.
+                unsafe { raw_memio::store_u64_release(addr as *mut u64, value) };
             }
         }
 
         // Unlock after all writing is done.
         // SAFETY: sequence_addr is a valid pointer as per above SAFETY comment.
-        let _ = unsafe { atomic_fetch_add_u32_acq_rel(sequence_addr, 1) };
+        let _ = unsafe { raw_memio::fetch_add_u32_acq_rel(sequence_addr, 1) };
     }
 
     /// Retrieves the memory address of the beginning of the handle part of the VMO.
@@ -336,277 +338,6 @@ impl<H: IntoBytes + Immutable, T: SeqLockable> SeqLock<H, T> {
         let address = self.map_addr;
         return std::ptr::with_exposed_provenance::<T>(address);
     }
-}
-
-/// This performs an atomic store-release of a 32-bit value to `addr`.
-/// Use this if you have a u32 or your struct is align(4).
-///
-/// Rust's memory model defines how atomics work across threads, but
-/// doesn't account for the way Starnix handles access across mutually distrusting
-/// address spaces.
-/// This Seqlock is intended to be mapped and read by different address spaces. Rust's
-/// guarantees do not apply and reading across these address spaces is undefined behavior.
-/// Theoretically the Rust compiler could determine that the atomic is never read
-/// from within the process and optimize out the store. We work around this by directly
-/// including the assembly an atomic would generate to prevent the compiler from
-/// "helpfully" optimizing it away.
-///
-/// # Safety
-///
-/// 1. The caller must ensure `addr` points to an address ptr that is valid and 4-byte
-///    aligned. The `addr` must be writable by the current process.
-/// 2. The caller must ensure that no other non-atomic operations are
-///    occurring on this memory address simultaneously.
-pub unsafe fn atomic_store_u32_release(addr: *mut u32, value: u32) {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    compile_error!("This architecture is not supported");
-
-    // SAFETY: Caller must provide a valid `addr` and `value` as defined in the # Safety
-    // section above. The asm directly stores the value to that ptr. The original value
-    // may not have been a u32 (e.g. it's a SeLinuxStatusValue struct); caller is
-    // responsible to break struct into valid u32 chunks.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            asm!(
-                "mov [{addr}], {val:e}",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            asm!(
-                "stlr {val:w}, [{addr}]",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            asm!(
-                "fence rw, w",
-                "sw {val}, 0({addr})",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-    }
-}
-
-/// This performs an atomic fetch-add with Acquire and Release ordering of `val`
-/// to a 32-bit value at `addr`. Use this to update the u32 lock.
-///
-/// Rust's memory model defines how atomics work across threads, but
-/// doesn't account for the way Starnix handles access across mutually distrusting
-/// address spaces.
-/// This Seqlock is intended to be mapped and read by different address spaces. Rust's
-/// guarantees do not apply and reading across these address spaces is undefined behavior.
-/// Theoretically the Rust compiler could determine that the atomic is never read
-/// from within the process and optimize out the store. We work around this by directly
-/// including the assembly an atomic would generate to prevent the compiler from
-/// "helpfully" optimizing it away.
-///
-/// # Safety
-/// The caller must ensure `addr` is valid. The `addr` must be writable by the current process.
-pub unsafe fn atomic_fetch_add_u32_acq_rel(addr: *mut u32, value: u32) -> u32 {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    compile_error!("This architecture is not supported");
-
-    let old_value: u32;
-    // SAFETY: Caller must provide a valid `addr` and `value`. The asm directly
-    // updates the value at that ptr.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            asm!(
-                "lock xadd [{addr}], {val:e}",
-                addr = in(reg) addr,
-                val = inout(reg) value => old_value,
-                options(nostack),
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            asm!(
-                "1:",
-                "ldaxr {old:w}, [{addr}]",
-                "add {tmp:w}, {old:w}, {val:w}",
-                "stlxr {status:w}, {tmp:w}, [{addr}]",
-                "cbnz {status:w}, 1b",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                old = out(reg) old_value,
-                tmp = out(reg) _,
-                status = out(reg) _,
-                options(nostack),
-            );
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            asm!(
-                "amoadd.w.aqrl {old}, {val}, ({addr})",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                old = out(reg) old_value,
-                options(nostack),
-            );
-        }
-    }
-    old_value
-}
-
-/// This performs an atomic store-release of a 64-bit value to `addr`.
-/// Use this if you have a u64 or your struct is align(8).
-///
-/// Rust's memory model defines how atomics work across threads, but
-/// doesn't account for the way Starnix handles access across mutually distrusting
-/// address spaces.
-/// This Seqlock is intended to be mapped and read by different address spaces. Rust's
-/// guarantees do not apply and reading across these address spaces is undefined behavior.
-/// Theoretically the Rust compiler could determine that the atomic is never read
-/// from within the process and optimize out the store. We work around this by directly
-/// including the assembly an atomic would generate to prevent the compiler from
-/// "helpfully" optimizing it away.
-///
-/// # Safety
-///
-/// 1. The caller must ensure `addr` points to an address ptr that is valid and 8-byte
-///    aligned. The `addr` must be writable by the current process.
-/// 2. The caller must ensure that no other non-atomic operations are
-///    occurring on this memory address simultaneously.
-pub unsafe fn atomic_store_u64_release(addr: *mut u64, value: u64) {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    compile_error!("This architecture is not supported");
-
-    // SAFETY: Caller must provide a valid `addr` and `value` as defined in the # Safety
-    // section above. The asm directly stores the value to that ptr. The original value
-    // may not have been a u64 (e.g. it's a PerfMetadataValue struct); caller is
-    // responsible to break struct into valid u64 chunks.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            asm!(
-                "mov [{addr}], {val}",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            asm!(
-                // Add memory barrier.
-                "dmb ishst",
-                // Use str instead of stlr to explicitly write only.
-                // Otherwise stlr attempts to read first and we don't have permissions.
-                "str {val}, [{addr}]",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            asm!(
-                "fence rw, w",
-                "sd {val}, 0({addr})",
-                addr = in(reg) addr,
-                val = in(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-    }
-}
-
-/// Performs an atomic acquire (load, or read) of a u32 from `addr`.
-/// You can use this to read the `sequence` or `lock` value.
-///
-/// # Safety
-/// `addr` must point to a valid address and be 4-byte aligned.
-pub unsafe fn atomic_load_u32_acquire(addr: *mut u32) -> u32 {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    compile_error!("This architecture is not supported");
-
-    let value: u32;
-    // SAFETY: addr must be a valid pointer and 4-byte aligned.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            asm!(
-                "mov {val:e}, [{ptr}]",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            asm!(
-                "ldar {val:w}, [{ptr}]",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            asm!(
-                "lw {val}, 0({ptr})",
-                "fence r, rw",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-    }
-    value
-}
-
-/// Performs an atomic acquire (load, or read) of a u64 from `addr`.
-///
-/// # Safety
-/// `addr` must point to a valid address and be 8-byte aligned.
-pub unsafe fn atomic_load_u64_acquire(addr: *mut u64) -> u64 {
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    compile_error!("This architecture is not supported");
-
-    let value: u64;
-    // SAFETY: addr must be a valid pointer and 8-byte aligned.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            asm!(
-                "mov {val}, [{ptr}]",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            asm!(
-                "ldar {val}, [{ptr}]",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            asm!(
-                "ld {val}, 0({ptr})",
-                "fence r, rw",
-                ptr = in(reg) addr,
-                val = out(reg) value,
-                options(nostack, preserves_flags)
-            );
-        }
-    }
-    value
 }
 
 impl<H: IntoBytes + Immutable, T: SeqLockable> Drop for SeqLock<H, T> {

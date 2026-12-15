@@ -75,15 +75,9 @@ rustc_library(
         "@platforms//os:fuchsia": ["src/jit/fuchsia.rs"],
         "//conditions:default": [],
     }) + select({
-        "@platforms//cpu:x86_64": [
-            "src/jit/x86_64.rs",
-            "src/memio/x64.rs",
-        ],
-        "@platforms//cpu:arm64": [
-            "src/jit/arm64.rs",
-            "src/memio/arm64.rs",
-        ],
-        "@platforms//cpu:riscv64": ["src/memio/riscv64.rs"],
+        "@platforms//cpu:x86_64": ["src/jit/x86_64.rs"],
+        "@platforms//cpu:arm64": ["src/jit/arm64.rs"],
+        "//conditions:default": [],
     }),
     crate_name = "ebpf",
     edition = "2024",
@@ -100,6 +94,7 @@ rustc_library(
     deps = [
         ":ebpf_core",
         "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/raw_memio",
         "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",

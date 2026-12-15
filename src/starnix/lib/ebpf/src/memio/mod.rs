@@ -9,24 +9,6 @@ use std::mem::MaybeUninit;
 use std::ops::RangeBounds;
 use zerocopy::{FromBytes, IntoBytes};
 
-#[cfg(target_arch = "aarch64")]
-mod arm64;
-
-#[cfg(target_arch = "aarch64")]
-use arm64 as arch;
-
-#[cfg(target_arch = "x86_64")]
-mod x64;
-
-#[cfg(target_arch = "x86_64")]
-use x64 as arch;
-
-#[cfg(target_arch = "riscv64")]
-mod riscv64;
-
-#[cfg(target_arch = "riscv64")]
-use riscv64 as arch;
-
 /// Pointer to a buffer that may be shared between eBPF programs. It allows to
 /// safely pass around pointers to the data stored in eBPF maps and access the
 /// data referenced by the pointer.
@@ -49,8 +31,9 @@ where
     /// Creates a new `EbpfPtr` from the specified pointer.
     ///
     /// # Safety
-    /// Caller must ensure that the buffer referenced by `ptr` is valid for
-    /// lifetime `'a` and there are no other mutable references to the same memory.
+    /// Caller must ensure that the buffer referenced by `ptr` is valid normal
+    /// (non-device) memory for lifetime `'a` and there are no other mutable
+    /// references to the same memory.
     pub unsafe fn new(ptr: *mut T) -> Self {
         Self { ptr, phantom: PhantomData }
     }
@@ -95,15 +78,17 @@ impl EbpfPtr<'_, u64> {
     /// Loads the value referenced by the pointer. Atomicity is guaranteed
     /// if and only if the pointer is 8-byte aligned.
     pub fn load_relaxed(&self) -> u64 {
-        // SAFETY: Atomic load of the value referenced by the pointer.
-        unsafe { arch::load_u64(self.ptr) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `load_u64_unaligned_relaxed` with atomicity iff 8-byte aligned.
+        unsafe { raw_memio::load_u64_unaligned_relaxed(self.ptr) }
     }
 
     /// Stores the `value` at the memory referenced by the pointer. Atomicity
     /// is guaranteed if and only if the pointer is 8-byte aligned.
     pub fn store_relaxed(&self, value: u64) {
-        // SAFETY: Atomic store of the value referenced by the pointer.
-        unsafe { arch::store_u64(self.ptr, value) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `store_u64_unaligned_relaxed` with atomicity iff 8-byte aligned.
+        unsafe { raw_memio::store_u64_unaligned_relaxed(self.ptr, value) }
     }
 }
 
@@ -111,15 +96,17 @@ impl EbpfPtr<'_, u32> {
     /// Loads the value referenced by the pointer. Atomicity is guaranteed
     /// if and only if the pointer is 4-byte aligned.
     pub fn load_relaxed(&self) -> u32 {
-        // SAFETY: Atomic load of the value referenced by the pointer.
-        unsafe { arch::load_u32(self.ptr) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `load_u32_unaligned_relaxed` with atomicity iff 4-byte aligned.
+        unsafe { raw_memio::load_u32_unaligned_relaxed(self.ptr) }
     }
 
     /// Stores the `value` at the memory referenced by the pointer. Atomicity
     /// is guaranteed if and only if the pointer is 4-byte aligned.
     pub fn store_relaxed(&self, value: u32) {
-        // SAFETY: Atomic store of the value referenced by the pointer.
-        unsafe { arch::store_u32(self.ptr, value) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `store_u32_unaligned_relaxed` with atomicity iff 4-byte aligned.
+        unsafe { raw_memio::store_u32_unaligned_relaxed(self.ptr, value) }
     }
 }
 
@@ -127,15 +114,17 @@ impl EbpfPtr<'_, i32> {
     /// Loads the value referenced by the pointer. Atomicity is guaranteed
     /// if and only if the pointer is 4-byte aligned.
     pub fn load_relaxed(&self) -> i32 {
-        // SAFETY: Atomic load of the value referenced by the pointer.
-        unsafe { arch::load_u32(self.ptr as *mut u32) as i32 }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `load_u32_unaligned_relaxed` with atomicity iff 4-byte aligned.
+        unsafe { raw_memio::load_u32_unaligned_relaxed(self.ptr as *const u32) as i32 }
     }
 
     /// Stores the `value` at the memory referenced by the pointer. Atomicity
     /// is guaranteed if and only if the pointer is 4-byte aligned.
     pub fn store_relaxed(&self, value: i32) {
-        // SAFETY: Atomic store of the value referenced by the pointer.
-        unsafe { arch::store_u32(self.ptr as *mut u32, value as u32) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `store_u32_unaligned_relaxed` with atomicity iff 4-byte aligned.
+        unsafe { raw_memio::store_u32_unaligned_relaxed(self.ptr as *mut u32, value as u32) }
     }
 }
 
@@ -143,29 +132,31 @@ impl EbpfPtr<'_, u16> {
     /// Loads the value referenced by the pointer. Atomicity is guaranteed
     /// if and only if the pointer is 2-byte aligned.
     pub fn load_relaxed(&self) -> u16 {
-        // SAFETY: Atomic load of the value referenced by the pointer.
-        unsafe { arch::load_u16(self.ptr) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `load_u16_unaligned_relaxed` with atomicity iff 2-byte aligned.
+        unsafe { raw_memio::load_u16_unaligned_relaxed(self.ptr) }
     }
 
     /// Stores the `value` at the memory referenced by the pointer. Atomicity
     /// is guaranteed if and only if the pointer is 2-byte aligned.
     pub fn store_relaxed(&self, value: u16) {
-        // SAFETY: Atomic store of the value referenced by the pointer.
-        unsafe { arch::store_u16(self.ptr, value) }
+        // SAFETY: `EbpfPtr` invariants guarantee valid normal memory for `'a`; unaligned access is
+        // permitted by `store_u16_unaligned_relaxed` with atomicity iff 2-byte aligned.
+        unsafe { raw_memio::store_u16_unaligned_relaxed(self.ptr, value) }
     }
 }
 
 impl EbpfPtr<'_, u8> {
     /// Loads the value referenced by the pointer.
     pub fn load_relaxed(&self) -> u8 {
-        // SAFETY: Atomic load of the value referenced by the pointer.
-        unsafe { arch::load_u8(self.ptr) }
+        // SAFETY: `EbpfPtr` invariants guarantee `self.ptr` is valid for reads for `'a`.
+        unsafe { raw_memio::load_u8_relaxed(self.ptr) }
     }
 
     /// Stores the `value` at the memory referenced by the pointer.
     pub fn store_relaxed(&self, value: u8) {
-        // SAFETY: Atomic store of the value referenced by the pointer.
-        unsafe { arch::store_u8(self.ptr, value) }
+        // SAFETY: `EbpfPtr` invariants guarantee `self.ptr` is valid for writes for `'a`.
+        unsafe { raw_memio::store_u8_relaxed(self.ptr, value) }
     }
 }
 
@@ -183,108 +174,14 @@ pub struct EbpfBufferPtr<'a> {
     phantom: PhantomData<&'a u8>,
 }
 
-/// Walks over aligned elements of an `EbpfBufferPtr`.
-///
-/// Handles unaligned prefix as u8, u16, and u32 until 8-byte aligned,
-/// processes the main body as u64 sequences, and finishes any trailing
-/// bytes as u32, u16 and u8.
-///
-/// For each element, `$body` is executed with:
-/// - `$offset`: `usize` containing the current byte offset within the buffer.
-/// - `$ebpf_ptr`: `EbpfPtr<$T>` pointing to the current chunk.
-/// - `$T`: the chunk's primitive integer type (`u8`, `u16`, `u32`, or `u64`).
-macro_rules! for_each_element {
-    ($buffer:expr, $offset:ident, $ebpf_ptr:ident, $T:ident, $body:block) => {
-        let buffer = $buffer;
-        let mut $offset: usize = 0;
-        let mut cur_ptr = buffer.raw_ptr();
-        let len = buffer.len();
-        // SAFETY: `cur_ptr` and `len` come from `buffer` which is a valid `EbpfBufferPtr`.
-        let end_ptr = unsafe { cur_ptr.add(len) };
-
-        if (cur_ptr as usize) % 8 > 0 {
-            if cur_ptr < end_ptr && (cur_ptr as usize) % 2 > 0 {
-                type $T = u8;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 1 byte within bounds.
-                cur_ptr = unsafe { cur_ptr.add(1) };
-                $offset += 1;
-            }
-            if (cur_ptr as usize) + 2 <= (end_ptr as usize) && (cur_ptr as usize) % 4 > 0 {
-                type $T = u16;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 2 bytes within bounds.
-                cur_ptr = unsafe { cur_ptr.add(2) };
-                $offset += 2;
-            }
-            if (cur_ptr as usize) + 4 <= (end_ptr as usize) && (cur_ptr as usize) % 8 > 0 {
-                type $T = u32;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 4 bytes within bounds.
-                cur_ptr = unsafe { cur_ptr.add(4) };
-                $offset += 4;
-            }
-        }
-
-        while (cur_ptr as usize) + 8 <= (end_ptr as usize) {
-            type $T = u64;
-            // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-            let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-            $body
-            // SAFETY: Advancing by 8 bytes within bounds.
-            cur_ptr = unsafe { cur_ptr.add(8) };
-            $offset += 8;
-        }
-
-        if cur_ptr < end_ptr {
-            if (cur_ptr as usize) + 4 <= (end_ptr as usize) {
-                type $T = u32;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 4 bytes within bounds.
-                cur_ptr = unsafe { cur_ptr.add(4) };
-                $offset += 4;
-            }
-            if (cur_ptr as usize) + 2 <= (end_ptr as usize) {
-                type $T = u16;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 2 bytes within bounds.
-                cur_ptr = unsafe { cur_ptr.add(2) };
-                $offset += 2;
-            }
-            if cur_ptr < end_ptr {
-                type $T = u8;
-                // SAFETY: `cur_ptr` is verified to be within buffer bounds.
-                let $ebpf_ptr = unsafe { EbpfPtr::new(cur_ptr as *mut $T) };
-                $body
-                // SAFETY: Advancing by 1 byte within bounds.
-                cur_ptr = unsafe { cur_ptr.add(1) };
-                $offset += 1;
-            }
-        }
-
-        debug_assert_eq!(cur_ptr, end_ptr);
-        debug_assert_eq!($offset, len);
-    };
-}
-
 impl<'a> EbpfBufferPtr<'a> {
     pub const ALIGNMENT: usize = size_of::<u64>();
 
     /// Creates a new `EbpfBufferPtr` from the specified pointer.
     ///
     /// # Safety
-    /// Caller must ensure that the buffer referenced by `ptr` is valid for
-    /// lifetime `'a`.
+    /// Caller must ensure that the buffer referenced by `ptr` is valid normal
+    /// (non-device) memory of `size` bytes for lifetime `'a`.
     pub unsafe fn new(ptr: *mut u8, size: usize) -> Self {
         Self { ptr, size, phantom: PhantomData }
     }
@@ -349,20 +246,8 @@ impl<'a> EbpfBufferPtr<'a> {
     /// of the same size as `self`.
     pub fn load_to_slice(&self, dst: &mut [MaybeUninit<u8>]) {
         assert_eq!(dst.len(), self.size);
-
-        for_each_element!(self, offset, ptr, T, {
-            let value = ptr.load_relaxed();
-            let value_bytes = value.as_bytes();
-
-            // SAFETY: `dst` has the same size as `self`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    value_bytes.as_ptr(),
-                    dst[offset].as_mut_ptr(),
-                    std::mem::size_of::<T>(),
-                )
-            }
-        });
+        // SAFETY: `self` guarantees the buffer is valid for reads of `self.size == dst.len()` bytes.
+        unsafe { raw_memio::read_bytes_relaxed(self.ptr, dst) };
     }
 
     /// Loads all buffer contents into a `SmallVec`.
@@ -384,80 +269,19 @@ impl<'a> EbpfBufferPtr<'a> {
     /// Stores `data` in the buffer. `data` must not be larger than the buffer.
     pub fn store(&self, data: &[u8]) {
         assert!(data.len() <= self.size);
-
-        let buffer = self.slice(..data.len()).unwrap();
-        for_each_element!(buffer, offset, ptr, T, {
-            let value =
-                T::read_from_bytes(&data[offset..offset + std::mem::size_of::<T>()]).unwrap();
-            ptr.store_relaxed(value);
-        });
+        // SAFETY: `self` guarantees the buffer is valid for writes of `data.len() <= self.size` bytes.
+        unsafe { raw_memio::write_bytes_relaxed(self.ptr, data) };
     }
 
     /// Copies the data from another `EbpfBufferPtr`. `src` may be smaller than
     /// `self`. In this case it's copied to the beginning of `self`.
+    ///
+    /// If `self` and `src` overlap, the resulting contents of `self` are unspecified.
     pub fn copy(&self, src: &EbpfBufferPtr<'_>) {
         assert!(src.len() <= self.size);
-
-        let mut dst_ptr = self.ptr;
-        // SAFETY: src.len() <= self.size is asserted above.
-        let dst_end = unsafe { dst_ptr.add(src.len()) };
-
-        let mut src_ptr = src.ptr;
-        // SAFETY: Calculate ptr to the end of the source buffer.
-        let src_end = unsafe { src_ptr.add(src.len()) };
-
-        // Fast path when both buffers are 8-byte aligned.
-        if (src_ptr as usize) % 8 == 0 && (dst_ptr as usize) % 8 == 0 {
-            while (src_ptr as usize) + 8 <= src_end as usize {
-                // SAFETY: Pointers are verified to be within the bounds of valid buffers.
-                unsafe {
-                    let value: u64 = arch::load_u64(src_ptr as *const u64);
-                    arch::store_u64(dst_ptr as *mut u64, value);
-                    src_ptr = src_ptr.add(8);
-                    dst_ptr = dst_ptr.add(8);
-                }
-            }
-
-            if src_ptr < src_end {
-                if (src_ptr as usize) + 4 <= src_end as usize {
-                    // SAFETY: Pointers are verified to be within the bounds of valid buffers.
-                    unsafe {
-                        let value: u32 = arch::load_u32(src_ptr as *const u32);
-                        arch::store_u32(dst_ptr as *mut u32, value);
-                        src_ptr = src_ptr.add(4);
-                        dst_ptr = dst_ptr.add(4);
-                    }
-                }
-
-                if (src_ptr as usize) + 2 <= src_end as usize {
-                    // SAFETY: Pointers are verified to be within the bounds of valid buffers.
-                    unsafe {
-                        let value: u16 = arch::load_u16(src_ptr as *const u16);
-                        arch::store_u16(dst_ptr as *mut u16, value);
-                        src_ptr = src_ptr.add(2);
-                        dst_ptr = dst_ptr.add(2);
-                    }
-                }
-
-                if src_ptr < src_end {
-                    // SAFETY: Pointers are verified to be within the bounds of valid buffers.
-                    unsafe {
-                        let value: u8 = arch::load_u8(src_ptr as *const u8);
-                        arch::store_u8(dst_ptr as *mut u8, value);
-                        src_ptr = src_ptr.add(1);
-                        dst_ptr = dst_ptr.add(1);
-                    }
-                }
-            }
-
-            debug_assert_eq!(src_ptr, src_end);
-            debug_assert_eq!(dst_ptr, dst_end);
-        } else {
-            // Slow path fallback for unaligned buffers: Load the source values
-            // into a temporary buffer and then store them into the destination
-            // buffer.
-            self.store(&src.load::<128>());
-        }
+        // SAFETY: `src` is valid for reads of `src.len()` bytes and `self` is valid for writes of
+        // `src.len() <= self.size` bytes.
+        unsafe { raw_memio::copy_bytes_relaxed(self.ptr, src.ptr, src.len()) };
     }
 
     /// Compares the buffer contents with the specified slice. Returns true if
@@ -467,16 +291,8 @@ impl<'a> EbpfBufferPtr<'a> {
             return false;
         }
 
-        for_each_element!(self, offset, ptr, T, {
-            let val = ptr.load_relaxed();
-            let slice_val =
-                T::read_from_bytes(&slice[offset..offset + std::mem::size_of::<T>()]).unwrap();
-            if val != slice_val {
-                return false;
-            }
-        });
-
-        true
+        // SAFETY: `self` guarantees the buffer is valid for reads of `self.size == slice.len()` bytes.
+        unsafe { raw_memio::eq_slice_relaxed(self.ptr, slice) }
     }
 }
 
