@@ -197,7 +197,7 @@ pub unsafe extern "C" fn restricted_exit_callback_c(
     reason_code: zx::sys::zx_restricted_reason_t,
     extended_pstate_ptr_ptr: *mut ExtendedPstatePointer,
 ) -> bool {
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
     if let Some(hook) = test_exit_hook::TEST_EXIT_CALLBACK_HOOK.with(|slot| slot.get()) {
         // SAFETY: Only installed by unit tests in `tests` on the current thread with a context
         // pointer matching the installed hook.
@@ -609,11 +609,13 @@ mod core_dump_tests {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
+    use super::test_exit_hook::ScopedExitCallbackHook;
     use super::*;
     use core::arch::asm;
     use extended_pstate::{
         ExtendedPstatePointer, ExtendedPstateState, restore_extended_pstate, save_extended_pstate,
     };
+    use starnix_registers::{HeapRegs, RegisterState, RegisterStorageEnum};
 
     /// Seeds the hardware extended processor state from `seed_pstate_ptr`, invokes
     /// `restricted_enter_loop` with `options = u32::MAX` (so `.restricted_enter_loop_top`
@@ -641,8 +643,8 @@ mod tests {
         //   `save_extended_pstate`.
         // * `x20`..`x24` are callee-saved in AAPCS64 and preserved across all three calls.
         // * All caller-saved registers (`clobber_abi("C")`) and callee-saved SIMD registers
-        //   (`v8`..`v15`) are declared clobbered, and `fpcr`/`fpsr` are reset to zero before
-        //   returning.
+        //   (`v8`..`v15`, seeded by `restore_extended_pstate`) are declared clobbered, and
+        //   `fpcr`/`fpsr` are reset to zero before returning.
         unsafe {
             asm!(
                 "mov x0, x20",
@@ -714,17 +716,308 @@ mod tests {
             )
         };
         assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
-        assert_eq!(saved_after_64.get_arm64_qregs(), &qregs64);
-        assert_eq!(saved_after_64.get_arm64_fpcr(), fpcr64);
-        assert_eq!(saved_after_64.get_arm64_fpsr(), fpsr64);
+        let saved_q = saved_after_64.get_arm64_qregs();
+        // Caller-saved Q0-Q7 and Q16-Q31 reflect the restored restricted-mode state.
+        assert_eq!(&saved_q[..8], &qregs64[..8]);
+        assert_eq!(&saved_q[16..], &qregs64[16..]);
+        // Under AAPCS64, the low 64 bits (D8-D15) are callee-saved and must be restored from
+        // `zero_seed` (0); bits [127:64] are caller-saved and unspecified.
+        for i in 8..16 {
+            assert_eq!(saved_q[i] as u64, 0, "d{i} was not preserved across restricted_enter_loop");
+        }
+        // Caller's FPCR is restored (0) and FPSR is reset to 0 so user flags cannot leak.
+        assert_eq!(saved_after_64.get_arm64_fpcr(), 0);
+        assert_eq!(saved_after_64.get_arm64_fpsr(), 0);
         if state64.has_arm64_sve() {
             assert_eq!(saved_after_64.get_arm64_p_regs(), &pregs64);
             assert_eq!(saved_after_64.get_arm64_ffr(), ffr64);
         }
     }
+
+    #[test]
+    fn test_restricted_enter_loop_preserves_aarch64_callee_saved_fp_state() {
+        let mut caller_qregs = [0u128; 32];
+        let mut user_qregs = [0u128; 32];
+        for i in 0..32 {
+            caller_qregs[i] =
+                ((0x1000_u128 + i as u128) << 64) | (0x1122_3344_5566_7700_u128 + i as u128);
+            user_qregs[i] =
+                ((0x2000_u128 + i as u128) << 64) | (0x8899_aabb_ccdd_ee00_u128 + i as u128);
+        }
+
+        // Exercise both equal and unequal branches of check-before-write FPCR restoration.
+        let fpcr_cases: [(u32, u32); 4] = [
+            (0, 1 << 24),       // default caller FPCR vs user FZ
+            (3 << 22, 0),       // caller RMode=RZ vs user default
+            (1 << 24, 3 << 22), // distinct non-zero FPCR values
+            (3 << 22, 3 << 22), // matching non-zero FPCR values
+        ];
+
+        for (caller_fpcr, user_fpcr) in fpcr_cases {
+            let mut caller_seed = ExtendedPstateState::default();
+            caller_seed.set_arm64_state(&caller_qregs, 0x08, caller_fpcr);
+            let mut caller_seed_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut caller_seed };
+
+            let mut user_state = ExtendedPstateState::default();
+            user_state.set_arm64_state(&user_qregs, 0x15, user_fpcr);
+            let mut user_pstate_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+
+            let mut saved_after = ExtendedPstateState::default();
+            let mut saved_after_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut saved_after };
+
+            let mut restricted_state = zx::sys::zx_restricted_state_t::default();
+            restricted_state.cpsr = 0;
+
+            // SAFETY: All pointers reference valid stack-allocated state.
+            let status = unsafe {
+                call_restricted_enter_loop_and_save_pstate(
+                    &raw mut caller_seed_ptr,
+                    &raw mut restricted_state,
+                    &raw mut user_pstate_ptr,
+                    &raw mut saved_after_ptr,
+                )
+            };
+            assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
+
+            let saved_q = saved_after.get_arm64_qregs();
+            assert_eq!(&saved_q[..8], &user_qregs[..8]);
+            assert_eq!(&saved_q[16..], &user_qregs[16..]);
+            // Under AAPCS64, only the low 64 bits (D8-D15) are callee-saved; bits [127:64] are
+            // caller-saved and intentionally left unconstrained.
+            for i in 8..16 {
+                assert_eq!(
+                    saved_q[i] as u64, caller_qregs[i] as u64,
+                    "d{i} was not preserved across restricted_enter_loop"
+                );
+            }
+            assert_eq!(
+                saved_after.get_arm64_fpcr(),
+                caller_fpcr,
+                "caller FPCR mismatch for case ({caller_fpcr:#x}, {user_fpcr:#x})"
+            );
+            assert_eq!(saved_after.get_arm64_fpsr(), 0, "user FPSR flags leaked to caller");
+        }
+    }
+
+    #[test]
+    fn test_restricted_enter_loop_aarch64_direct_call_obeys_aapcs64() {
+        let mut user_qregs = [0u128; 32];
+        for (i, q) in user_qregs.iter_mut().enumerate() {
+            *q = 0xdead_beef_cafe_babe_u128 ^ (i as u128);
+        }
+        let mut user_state = ExtendedPstateState::default();
+        user_state.set_arm64_state(&user_qregs, 0x15, (1 << 24) | (3 << 22));
+        let mut user_pstate_ptr = ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+        let mut restricted_state = zx::sys::zx_restricted_state_t::default();
+
+        // `test_restricted_enter_loop_preserves_aarch64_callee_saved_fp_state` tests `d8`-`d15`
+        // deterministically via assembly; this test verifies `FPCR`/`FPSR` preservation and reset
+        // across a regular Rust `extern "C"` call to `restricted_enter_loop`.
+        //
+        // SAFETY: `options = u32::MAX` causes `zx_restricted_enter` to return
+        // `ZX_ERR_INVALID_ARGS` immediately after `restore_extended_pstate`, without dereferencing
+        // the null callback context.
+        let status = unsafe {
+            restricted_enter_loop(
+                u32::MAX,
+                std::ptr::null_mut(),
+                &raw mut restricted_state,
+                &raw mut user_pstate_ptr,
+            )
+        };
+        assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
+
+        let observed_fpcr: u64;
+        let observed_fpsr: u64;
+        // SAFETY: Reading FPCR and FPSR has no side effects.
+        unsafe {
+            asm!(
+                "mrs {fpcr}, fpcr",
+                "mrs {fpsr}, fpsr",
+                fpcr = out(reg) observed_fpcr,
+                fpsr = out(reg) observed_fpsr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        assert_eq!(observed_fpcr, 0);
+        assert_eq!(observed_fpsr, 0);
+    }
+
+    /// Exercises `restricted_return_loop`'s `FPCR`/`FPSR` reset and `.restricted_enter_loop_ret`'s
+    /// caller `d8`-`d15`/`FPCR` restoration across a real restricted-mode entry/exit cycle.
+    #[test]
+    fn test_restricted_return_loop_resets_fpcr_and_fpsr() {
+        #[repr(C)]
+        struct CallbackObserved {
+            called: bool,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            fpcr: u64,
+            fpsr: u64,
+        }
+
+        unsafe fn capture_hw_fp_state(
+            context: *mut RestrictedEnterContext<'_>,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            _extended_pstate_ptr: *mut ExtendedPstatePointer,
+        ) -> bool {
+            // SAFETY: The test passes `&raw mut callback_observed` as the opaque `context` pointer.
+            let observed = unsafe { &mut *context.cast::<CallbackObserved>() };
+            observed.called = true;
+            observed.reason_code = reason_code;
+            // SAFETY: Reading FPCR and FPSR has no side effects. Clearing both afterwards ensures
+            // clean AAPCS64 state before returning to `.restricted_enter_loop_ret` even if a
+            // regression left either non-zero.
+            unsafe {
+                asm!(
+                    "mrs {fpcr}, fpcr",
+                    "mrs {fpsr}, fpsr",
+                    "msr fpcr, xzr",
+                    "msr fpsr, xzr",
+                    fpcr = out(reg) observed.fpcr,
+                    fpsr = out(reg) observed.fpsr,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            false
+        }
+
+        let _hook = ScopedExitCallbackHook::install(capture_hw_fp_state);
+
+        let mut exception_report = zx::sys::zx_exception_report_t::new_zeroed();
+        let mut registers = RegisterState {
+            real_registers: RegisterStorageEnum::Heap(HeapRegs::default()),
+            orig_x0: 0,
+        };
+        // A canonical unmapped user address passes Zircon's pre-entry validation and immediately
+        // faults back to `restricted_return_loop` with `ZX_RESTRICTED_REASON_EXCEPTION`, preserving
+        // the exact FP/SIMD state loaded by `restore_extended_pstate`.
+        registers.pc = 0x1000;
+        registers.cpsr = 0;
+        let restricted_state = RestrictedState::bind_and_map(&mut registers, &mut exception_report)
+            .expect("RestrictedState::bind_and_map");
+
+        let mut caller_qregs = [0u128; 32];
+        let mut user_qregs = [0u128; 32];
+        for i in 0..32 {
+            caller_qregs[i] =
+                ((0x1000_u128 + i as u128) << 64) | (0x1122_3344_5566_7700_u128 + i as u128);
+            user_qregs[i] =
+                ((0x2000_u128 + i as u128) << 64) | (0x8899_aabb_ccdd_ee00_u128 + i as u128);
+        }
+
+        let cases: [(&str, u32, u32, u32); 4] = [
+            ("default caller and default user FPCR/FPSR", 0, 0, 0),
+            ("default caller vs user FZ and sticky FPSR", 0, 1 << 24, 0x15),
+            (
+                "caller RMode=RZ vs distinct user FPCR and sticky FPSR",
+                3 << 22,
+                (1 << 24) | (3 << 22),
+                0x15,
+            ),
+            ("caller RMode=RZ vs default user FPCR and sticky FPSR", 3 << 22, 0, 0x08),
+        ];
+
+        for (label, caller_fpcr, user_fpcr, user_fpsr) in cases {
+            registers.pc = 0x1000;
+            registers.cpsr = 0;
+
+            let mut caller_seed = ExtendedPstateState::default();
+            caller_seed.set_arm64_state(&caller_qregs, 0x08, caller_fpcr);
+            let mut caller_seed_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut caller_seed };
+
+            let mut user_state = ExtendedPstateState::default();
+            user_state.set_arm64_state(&user_qregs, user_fpsr, user_fpcr);
+            let mut user_pstate_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+
+            let mut saved_after = ExtendedPstateState::default();
+            let mut saved_after_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut saved_after };
+
+            let mut callback_observed = CallbackObserved {
+                called: false,
+                reason_code: u64::MAX,
+                fpcr: u64::MAX,
+                fpsr: u64::MAX,
+            };
+            let status_raw: usize;
+
+            // SAFETY:
+            // * `restore_extended_pstate`, `restricted_enter_loop`, and `save_extended_pstate` run
+            //   back-to-back in one assembly block so compiler-generated code cannot clobber
+            //   `d8`-`d15` or `fpcr`/`fpsr` between calls.
+            // * `x20`..`x24` are callee-saved in AAPCS64 and preserved across all three calls.
+            // * `restricted_state` is bound and mapped for this thread; `ScopedExitCallbackHook`
+            //   intercepts `restricted_exit_callback_c` with `callback_observed` and returns
+            //   `false` on the first restricted exit.
+            // * Callee-saved SIMD registers (`v8`..`v15`, seeded by `restore_extended_pstate`) are
+            //   declared clobbered, and `fpcr`/`fpsr` are reset to zero before leaving the block.
+            unsafe {
+                asm!(
+                    "mov x0, x20",
+                    "bl {restore_fn}",
+                    "mov w0, #{enter_options}",
+                    "mov x1, x24",
+                    "mov x2, x21",
+                    "mov x3, x22",
+                    "bl {enter_loop_fn}",
+                    "mov w24, w0",
+                    "mov x0, x23",
+                    "bl {save_fn}",
+                    "msr fpcr, xzr",
+                    "msr fpsr, xzr",
+                    restore_fn = sym restore_extended_pstate,
+                    enter_loop_fn = sym restricted_enter_loop,
+                    save_fn = sym save_extended_pstate,
+                    enter_options = const RESTRICTED_ENTER_OPTIONS,
+                    in("x20") &raw mut caller_seed_ptr,
+                    in("x21") restricted_state.bound_state.as_ptr(),
+                    in("x22") &raw mut user_pstate_ptr,
+                    in("x23") &raw mut saved_after_ptr,
+                    inout("x24") (&raw mut callback_observed as usize) => status_raw,
+                    clobber_abi("C"),
+                    out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                    out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                );
+            }
+
+            let status = status_raw as zx::sys::zx_status_t;
+            assert_eq!(status, zx::sys::ZX_OK, "{label}: restricted_enter_loop failed");
+            assert!(
+                callback_observed.called,
+                "{label}: restricted_exit_callback_c was not invoked"
+            );
+            assert_eq!(
+                callback_observed.reason_code,
+                zx::sys::ZX_RESTRICTED_REASON_EXCEPTION,
+                "{label}: unexpected restricted exit reason"
+            );
+            assert_eq!(callback_observed.fpcr, 0, "{label}: FPCR was not reset before callback");
+            assert_eq!(callback_observed.fpsr, 0, "{label}: FPSR was not reset before callback");
+
+            // Confirm `save_extended_pstate` captured the user's FPCR/FPSR before resets ran.
+            assert_eq!(user_state.get_arm64_fpcr(), user_fpcr, "{label}: saved user FPCR mismatch");
+            assert_eq!(user_state.get_arm64_fpsr(), user_fpsr, "{label}: saved user FPSR mismatch");
+
+            // Confirm caller's callee-saved d8-d15 and FPCR were restored and FPSR was cleared.
+            let saved_q = saved_after.get_arm64_qregs();
+            for i in 8..16 {
+                assert_eq!(
+                    saved_q[i] as u64, caller_qregs[i] as u64,
+                    "{label}: d{i} was not preserved across restricted_return_loop"
+                );
+            }
+            assert_eq!(saved_after.get_arm64_fpcr(), caller_fpcr, "{label}: caller FPCR mismatch");
+            assert_eq!(saved_after.get_arm64_fpsr(), 0, "{label}: FPSR leaked to caller");
+        }
+    }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod test_exit_hook {
     use super::*;
     use std::cell::Cell;

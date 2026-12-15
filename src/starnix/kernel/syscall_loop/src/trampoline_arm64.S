@@ -17,7 +17,7 @@ FUNCTION(restricted_enter_loop)
   //   - Calls zx_restricted_enter().
   //   - Returns any failures (this will not return at all on success).
 
-  // Save the callee saved registers (including the link register).
+  // Save the callee-saved integer registers (including the link register).
   stp x20, x19, [sp, #-16]!
   stp x22, x21, [sp, #-16]!
   stp x24, x23, [sp, #-16]!
@@ -25,14 +25,21 @@ FUNCTION(restricted_enter_loop)
   stp x28, x27, [sp, #-16]!
   stp x30, x29, [sp, #-16]!
 
-  // Save shadow call stack pointer and original options
-  stp x0, x18, [sp, #-16]!   // Will be at [sp], #32
+  // Save the AAPCS64 callee-saved FP registers (low 64 bits of v8-v15).
+  stp d8, d9, [sp, #-16]!
+  stp d10, d11, [sp, #-16]!
+  stp d12, d13, [sp, #-16]!
+  stp d14, d15, [sp, #-16]!
 
-  // Save restricted exit callback context
-  str x1, [sp, #-16]!        // Will be at [sp], #16
+  // Save shadow call stack pointer and original options
+  stp x0, x18, [sp, #-16]!   // Will be at [sp, #32]
+
+  // Save restricted exit callback context and caller's FPCR
+  mrs x9, fpcr
+  stp x1, x9, [sp, #-16]!    // Will be at [sp, #16] (x1 at #16, fpcr at #24)
 
   // Save address of restricted state and extended processor state mappings
-  stp x2,  x3, [sp, #-16]!   // Will be at [sp], #0
+  stp x2,  x3, [sp, #-16]!   // Will be at [sp, #0]
 
 .restricted_enter_loop_top:
   // Restore extended processor state.
@@ -59,10 +66,26 @@ FUNCTION(restricted_enter_loop)
   // stack and return the error in x0 to the caller.
 
 .restricted_enter_loop_ret:
+  // Reset FPSR so restricted-mode sticky exception flags never leak back to the caller, and
+  // restore the caller's FPCR (checking first to avoid an unnecessary pipeline flush).
+  msr fpsr, xzr
+  ldr x9, [sp, #24]
+  mrs x10, fpcr
+  cmp x10, x9
+  b.eq .Lskip_fpcr_restore
+  msr fpcr, x9
+.Lskip_fpcr_restore:
+
   // Pop temporaries
   add sp, sp, #(6 * 8)
 
-  // Restore callee saved registers
+  // Restore callee-saved FP registers
+  ldp d14, d15, [sp], #16
+  ldp d12, d13, [sp], #16
+  ldp d10, d11, [sp], #16
+  ldp d8, d9, [sp], #16
+
+  // Restore callee-saved integer registers
   ldp x30, x29, [sp], #16
   ldp x28, x27, [sp], #16
   ldp x26, x25, [sp], #16
@@ -97,6 +120,14 @@ FUNCTION(restricted_return_loop)
   // Save extended processor state
   ldr x0, [sp, #8]
   bl save_extended_pstate
+
+  // Reset FP control and status registers to AAPCS64 defaults (0) before calling into
+  // normal-mode Rust code. Check FPCR before writing to avoid unnecessary pipeline flushes.
+  mrs x9, fpcr
+  cbz x9, .Lskip_fpcr_reset
+  msr fpcr, xzr
+.Lskip_fpcr_reset:
+  msr fpsr, xzr
 
   // Load the address of the mapped restricted mode register state to x27
   ldr x27, [sp]
