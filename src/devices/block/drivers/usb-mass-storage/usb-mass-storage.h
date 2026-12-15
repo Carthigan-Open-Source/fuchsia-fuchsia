@@ -5,12 +5,12 @@
 #ifndef SRC_DEVICES_BLOCK_DRIVERS_USB_MASS_STORAGE_USB_MASS_STORAGE_H_
 #define SRC_DEVICES_BLOCK_DRIVERS_USB_MASS_STORAGE_USB_MASS_STORAGE_H_
 
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
 #include <inttypes.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/fit/function.h>
-#include <lib/fzl/vmo-mapper.h>
 #include <lib/scsi/block-device.h>
 #include <lib/scsi/controller.h>
 #include <lib/sync/completion.h>
@@ -18,18 +18,20 @@
 #include <lib/zircon-internal/thread_annotations.h>
 #include <zircon/assert.h>
 
-#include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <vector>
 
 #include <fbl/array.h>
 #include <fbl/condition_variable.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
+#include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/ums.h>
-#include <usb/usb-request.h>
 #include <usb/usb.h>
 
 namespace ums {
@@ -47,10 +49,6 @@ class WaiterInterface : public fbl::RefCounted<WaiterInterface> {
 struct Transaction {
   scsi::ScsiRequest request;
   uint8_t lun;
-};
-
-struct UsbRequestContext {
-  usb_request_complete_callback_t completion;
 };
 
 class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
@@ -106,8 +104,27 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
     std::lock_guard<std::mutex> l(queue_lock_);
     sync_completion_signal(&txn_completion_);
   }
+  size_t bulk_out_in_flight_count() { return bulk_out_.client.GetInFlightCount(); }
 
  private:
+  static constexpr size_t kBulkBufferSize = size_t{64} * 1024;
+
+  struct EndpointState {
+    EndpointState(UsbMassStorageDevice* device,
+                  usb::EndpointClient<UsbMassStorageDevice>::OnCompletionFuncType on_completion)
+        : client(usb::EndpointType::BULK, device, on_completion) {}
+
+    usb::EndpointClient<UsbMassStorageDevice> client;
+    std::mutex lock;
+    bool stopping TA_GUARDED(lock) = false;
+    bool active TA_GUARDED(lock) = false;
+    bool unbound TA_GUARDED(lock) = false;
+    zx_status_t status TA_GUARDED(lock) = ZX_OK;
+    size_t actual TA_GUARDED(lock) = 0;
+    std::optional<usb::FidlRequest> completed_req TA_GUARDED(lock);
+    sync_completion_t completion;
+  };
+
   zx_status_t Reset();
 
   // Sends a Command Block Wrapper (command portion of request)
@@ -121,57 +138,65 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
   zx_status_t ReadCsw(uint32_t* out_residue, bool retry = false);
 
   // Validates the command index and signature of a command status wrapper.
-  csw_status_t VerifyCsw(usb_request_t* csw_request, uint32_t* out_residue);
+  csw_status_t VerifyCsw(const ums_csw_t& csw, uint32_t* out_residue);
 
-  zx_status_t ReadSync(size_t transfer_length);
+  zx_status_t ReadSync(void* out_data, size_t transfer_length, size_t* out_actual = nullptr);
 
   zx_status_t DataTransfer(zx_handle_t vmo_handle, zx_off_t offset, size_t length,
                            uint8_t ep_address);
+  zx_status_t DataTransferImmediate(std::span<const uint8_t> data);
 
   zx_status_t DoTransaction(scsi::ScsiRequest& req, uint8_t lun, std::string_view action);
 
   void WorkerLoop();
 
-  void RequestQueue(usb_request_t* request, const usb_request_complete_callback_t* completion);
-
-  zx::result<> AllocatePages(zx::vmo& vmo, fzl::VmoMapper& mapper, size_t size);
+  zx_status_t SyncTransfer(
+      EndpointState& ep, fit::inline_function<zx::result<>(usb::FidlRequest&), 64> prepare,
+      fit::inline_function<zx_status_t(usb::FidlRequest&, size_t), 64> on_complete);
+  void BulkInComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  void BulkOutComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  static void HandleEndpointComplete(
+      EndpointState& ep, std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  static void HandleEndpointUnbind(EndpointState& ep);
+  void CancelEndpoints();
+  void CloseEndpoints();
+  void ShutdownDevicesAndEndpoints();
 
   usb::UsbDevice usb_;
 
-  uint32_t tag_send_;  // next tag to send in CBW
+  uint32_t tag_send_ = 0;  // next tag to send in CBW
 
-  uint32_t tag_receive_;  // next tag we expect to receive in CSW
+  uint32_t tag_receive_ = 0;  // next tag we expect to receive in CSW
 
-  uint8_t max_lun_;  // index of last logical unit
+  uint8_t max_lun_ = 0;  // index of last logical unit
 
-  uint32_t max_transfer_bytes_;  // maximum transfer size reported by usb_get_max_transfer_size()
+  uint32_t max_transfer_bytes_ =
+      0;  // maximum transfer size reported by usb_get_max_transfer_size()
 
-  uint8_t interface_number_;
+  uint8_t interface_number_ = 0;
 
   // Dispatcher for processing queued block requests.
   fdf::Dispatcher worker_dispatcher_;
   // Signaled when worker_dispatcher_ is shut down.
   libsync::Completion worker_shutdown_completion_;
 
-  uint8_t bulk_in_addr_;
+  // Dedicated dispatcher for USB EndpointClient callbacks so synchronous transfers on the
+  // default dispatcher (Init / CheckLunsReady) and worker_dispatcher_ never deadlock.
+  fdf::Dispatcher ep_dispatcher_;
+  libsync::Completion ep_shutdown_completion_;
 
-  uint8_t bulk_out_addr_;
+  uint8_t bulk_in_addr_ = 0;
 
-  size_t bulk_in_max_packet_;
+  uint8_t bulk_out_addr_ = 0;
 
-  size_t bulk_out_max_packet_;
+  size_t bulk_in_max_packet_ = 0;
 
-  usb_request_t* cbw_req_;
+  size_t bulk_out_max_packet_ = 0;
 
-  usb_request_t* data_req_;
+  size_t bulk_buf_size_ = 0;
 
-  usb_request_t* csw_req_;
-
-  usb_request_t* data_transfer_req_;  // for use in DataTransfer
-
-  size_t parent_req_size_;
-
-  std::atomic_size_t pending_requests_ = 0;
+  EndpointState bulk_in_{this, std::mem_fn(&UsbMassStorageDevice::BulkInComplete)};
+  EndpointState bulk_out_{this, std::mem_fn(&UsbMassStorageDevice::BulkOutComplete)};
 
   fbl::RefPtr<WaiterInterface> waiter_;
 
@@ -187,7 +212,6 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
   sync_completion_t txn_completion_;  // signals WorkerLoop when new txns are available
                                       // and when device is dead
   std::mutex queue_lock_;
-  std::mutex txn_lock_;   // Synchronizes RequestQueue completion.
   std::mutex luns_lock_;  // Synchronizes LUN lifecycle and guards block_devs_ against WorkerLoop.
 
   fit::function<void(uint8_t lun)> on_pre_shutdown_;
