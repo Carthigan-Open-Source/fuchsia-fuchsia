@@ -240,27 +240,60 @@ impl LogcatConfig {
         self.stream_mode
     }
 
-    pub(crate) fn into_formatter(self) -> LogcatFormatter<BufWriter<Stdout>> {
-        self.into_formatter_with_writer(BufWriter::new(std::io::stdout()))
+    /// Builds a formatter bound to an inspect-only handle of the Archivist log socket so streaming
+    /// mode skips per-entry flushes while more input is already queued in the kernel socket buffer.
+    pub(crate) fn into_formatter(
+        self,
+        input_socket: zx::Socket,
+    ) -> LogcatFormatter<BufWriter<Stdout>> {
+        self.into_formatter_with_writer(BufWriter::new(std::io::stdout()), input_socket)
     }
 
-    fn into_formatter_with_writer<W: Write>(self, writer: W) -> LogcatFormatter<W> {
+    fn into_formatter_with_writer<W: Write>(
+        self,
+        writer: W,
+        input_socket: zx::Socket,
+    ) -> LogcatFormatter<W> {
+        let flush_mode = match self.stream_mode {
+            StreamMode::SnapshotThenSubscribe => {
+                FlushMode::WhenIdle { input_socket, has_unflushed: false }
+            }
+            _ => FlushMode::OnFinish,
+        };
         LogcatFormatter {
             writer,
             boot_ts: Timestamp::from_nanos(0),
             filters: self.filters,
-            flush_per_entry: self.stream_mode == StreamMode::SnapshotThenSubscribe,
+            flush_mode,
             tail: self.tail.map(|limit| (limit, VecDeque::new())),
         }
     }
+}
+
+enum FlushMode {
+    OnFinish,
+    WhenIdle { input_socket: zx::Socket, has_unflushed: bool },
 }
 
 pub(crate) struct LogcatFormatter<W> {
     writer: W,
     boot_ts: Timestamp,
     filters: FilterSpecs,
-    flush_per_entry: bool,
+    flush_mode: FlushMode,
     tail: Option<(usize, VecDeque<String>)>,
+}
+
+impl<W: Write> LogcatFormatter<W> {
+    fn flush_if_idle(&mut self) -> Result<(), std::io::Error> {
+        if let FlushMode::WhenIdle { input_socket, has_unflushed } = &mut self.flush_mode
+            && *has_unflushed
+            && input_socket.outstanding_read_bytes().unwrap_or(0) == 0
+        {
+            self.writer.flush()?;
+            *has_unflushed = false;
+        }
+        Ok(())
+    }
 }
 
 impl<W> BootTimeAccessor for LogcatFormatter<W> {
@@ -277,6 +310,7 @@ impl<W: Write> LogFormatter for LogcatFormatter<W> {
     async fn push_log(&mut self, log_entry: LogEntry) -> Result<LogProcessingResult, LogError> {
         let LogEntry { data: LogData::TargetLog(data) } = log_entry;
         if !self.filters.matches(&data) {
+            self.flush_if_idle()?;
             return Ok(LogProcessingResult::Continue);
         }
         let tag = tag_for_entry(&data);
@@ -290,9 +324,10 @@ impl<W: Write> LogFormatter for LogcatFormatter<W> {
             }
         } else {
             self.writer.write_all(formatted.as_bytes())?;
-            if self.flush_per_entry {
-                self.writer.flush()?;
+            if let FlushMode::WhenIdle { has_unflushed, .. } = &mut self.flush_mode {
+                *has_unflushed = true;
             }
+            self.flush_if_idle()?;
         }
         Ok(LogProcessingResult::Continue)
     }
@@ -309,6 +344,9 @@ impl<W: Write> LogFormatter for LogcatFormatter<W> {
             }
         }
         self.writer.flush()?;
+        if let FlushMode::WhenIdle { has_unflushed, .. } = &mut self.flush_mode {
+            *has_unflushed = false;
+        }
         Ok(())
     }
 }
@@ -358,7 +396,10 @@ mod tests {
         env_log_tags: Option<&str>,
     ) -> LogcatFormatter<W> {
         let cmd = LogcatCommand::from_args(&["logcat"], args).unwrap();
-        LogcatConfig::from_command(cmd, env_log_tags).unwrap().into_formatter_with_writer(writer)
+        let (_, rx) = zx::Socket::create_stream();
+        LogcatConfig::from_command(cmd, env_log_tags)
+            .unwrap()
+            .into_formatter_with_writer(writer, rx)
     }
 
     #[fuchsia::test]
@@ -480,5 +521,52 @@ mod tests {
              01-01 00:00:00.006   123   456 I adb,muted: min then silent\n\
              01-01 00:00:00.007   123   456 W klog,warn: most permissive\n"
         );
+    }
+
+    #[fuchsia::test]
+    async fn streaming_batches_while_input_queued_then_flushes() {
+        let (tx, rx) = zx::Socket::create_stream();
+        let cmd = LogcatCommand::from_args(&["logcat"], &["-s", "adb:I"]).unwrap();
+        let mut formatter =
+            LogcatConfig::from_command(cmd, None).unwrap().into_formatter_with_writer(
+                BufWriter::new(Vec::<u8>::new()),
+                rx.duplicate_handle(zx::Rights::INSPECT).unwrap(),
+            );
+        let mut buf = [0u8; 16];
+
+        // A filtered-out trailing entry must still flush buffered matches once the socket drains.
+        tx.write(b"queued").unwrap();
+        formatter
+            .push_log(make_log("core/adb", &["adb"], Severity::Info, 1_000_000, "backlog"))
+            .await
+            .unwrap();
+        assert!(formatter.writer.get_ref().is_empty());
+
+        rx.read(&mut buf).unwrap();
+        formatter
+            .push_log(make_log("klog", &[], Severity::Info, 2_000_000, "filtered"))
+            .await
+            .unwrap();
+        let flushed = String::from_utf8(formatter.writer.get_ref().clone()).unwrap();
+        assert!(flushed.contains("backlog"));
+        assert!(!flushed.contains("filtered"));
+
+        // Matching entries also stay batched while more input is queued, then flush when idle.
+        tx.write(b"queued").unwrap();
+        formatter
+            .push_log(make_log("core/adb", &["adb"], Severity::Info, 3_000_000, "queued"))
+            .await
+            .unwrap();
+        let flushed = String::from_utf8(formatter.writer.get_ref().clone()).unwrap();
+        assert!(!flushed.contains("queued"));
+
+        rx.read(&mut buf).unwrap();
+        formatter
+            .push_log(make_log("core/adb", &["adb"], Severity::Info, 4_000_000, "live"))
+            .await
+            .unwrap();
+        let flushed = String::from_utf8(formatter.writer.get_ref().clone()).unwrap();
+        assert!(flushed.contains("queued"));
+        assert!(flushed.contains("live"));
     }
 }
