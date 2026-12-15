@@ -101,5 +101,6 @@ fx_package(
     visibility = [
         "//examples/components/routing:__subpackages__",
         "//examples/components/routing_failed:__pkg__",
+        "//examples/testing/realm_proxy/testing/realm-factory:__pkg__",
     ],
 )
