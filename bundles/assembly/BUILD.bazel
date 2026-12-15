@@ -532,7 +532,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
+            "package_target": "//src/devices/serial/drivers/usb-cdc-acm:package",
             "driver_components": ["meta/usb-cdc-acm.cm"],
         },
         {

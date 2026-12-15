@@ -203,7 +203,6 @@ group("usb_host_drivers") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-ecm:package",
     "//bundles/assembly/bazel_inputs/src/devices/block/drivers/usb-mass-storage:package",
-    "//bundles/assembly/bazel_inputs/src/devices/serial/drivers/usb-cdc-acm:package",
   ]
 }
 
