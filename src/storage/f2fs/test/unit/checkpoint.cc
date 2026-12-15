@@ -708,7 +708,7 @@ TEST_F(CheckpointTest, SitJournal) TA_NO_THREAD_SAFETY_ANALYSIS {
       // 3. Check recovered journal
       CursegInfo *curseg = segment_manager.CURSEG_I(CursegType::kCursegColdData);
 
-      SummaryBlock *sum = &curseg->sum_blk;
+      SummaryBlock *sum = curseg->sum_blk.get();
       for (int i = 0; i < SitsInCursum(*sum); ++i) {
         uint32_t segno = SegnoInJournal(*sum, i);
         ASSERT_EQ(segno, segnos[i]);
@@ -793,7 +793,7 @@ TEST_F(CheckpointTest, NatJournal) TA_NO_THREAD_SAFETY_ANALYSIS {
       ASSERT_EQ(segment_manager.ReadCompactedSummaries(), ZX_OK);
 
       // 3. Check recovered journal
-      SummaryBlock *sum = &curseg->sum_blk;
+      SummaryBlock *sum = curseg->sum_blk.get();
       for (int i = 0; i < NatsInCursum(*sum); ++i) {
         ASSERT_EQ(NidInJournal(*sum, i), nids[i]);
         ASSERT_EQ(NatInJournal(*sum, i).version, cp->checkpoint_ver - kMkfsCheckpointVersion);

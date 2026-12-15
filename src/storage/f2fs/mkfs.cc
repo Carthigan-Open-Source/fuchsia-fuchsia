@@ -441,8 +441,9 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
 
   checkpoint->checksum_offset = kChecksumOffset;
 
-  uint32_t crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
-  *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
+  if (zx_status_t ret = SetCheckpointCrc(checkpoint); ret != ZX_OK) {
+    return ret;
+  }
 
   block_t cp_segment_block_num = super_block_.segment0_blkaddr;
 
@@ -557,8 +558,9 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
   // Initiatialize other checkpoint pack with version zero
   checkpoint->checkpoint_ver = 0;
 
-  crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
-  *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
+  if (zx_status_t ret = SetCheckpointCrc(checkpoint); ret != ZX_OK) {
+    return ret;
+  }
 
   cp_segment_block_num = super_block_.segment0_blkaddr + params_.blks_per_seg;
   if (zx_status_t ret = WriteToDisk(checkpoint.get(), cp_segment_block_num); ret != ZX_OK) {
@@ -587,7 +589,8 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
 
 zx_status_t MkfsWorker::WriteSuperblock() {
   BlockBuffer super_block;
-  memcpy(super_block.get<uint8_t>() + kSuperOffset, &super_block_, sizeof(super_block_));
+  memcpy(super_block.bytes().subspan<kSuperOffset, sizeof(super_block_)>().data(), &super_block_,
+         sizeof(super_block_));
 
   for (block_t index = 0; index < 2; ++index) {
     if (zx_status_t ret = WriteToDisk(super_block.get(), index); ret != ZX_OK) {

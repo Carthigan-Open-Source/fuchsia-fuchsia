@@ -121,7 +121,8 @@ zx::result<std::unique_ptr<Superblock>> LoadSuperblock(BcacheMapper& bc) {
       continue;
     }
     auto superblock = std::make_unique<Superblock>();
-    std::memcpy(superblock.get(), block.get<uint8_t>() + kSuperOffset, sizeof(Superblock));
+    std::memcpy(superblock.get(), block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(),
+                sizeof(Superblock));
     if (status = CheckBlockSize(*superblock); status != ZX_OK) {
       continue;
     }

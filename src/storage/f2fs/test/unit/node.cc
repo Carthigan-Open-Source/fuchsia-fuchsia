@@ -184,7 +184,7 @@ TEST_F(NodeManagerTest, NatCache) {
 
   CursegInfo *curseg =
       fs().GetSegmentManager().CURSEG_I(CursegType::kCursegHotData);  // NAT Journal
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
   ASSERT_EQ(GetSumType(&sum->footer), kSumTypeData);
 
   MapTester::GetNatCacheEntryCount(node_manager, num_tree, num_clean, num_dirty);

@@ -417,8 +417,9 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   GetSegmentManager().GetSitBitmap(superblock_info.GetSitBitmap());
   GetNodeManager().GetNatBitmap(superblock_info.GetNatBitmap());
 
-  const Le32 crc32 = F2fsCrc32(&ckpt_block, ckpt_block->checksum_offset);
-  std::memcpy(ckpt_block.get<uint8_t>() + ckpt_block->checksum_offset, &crc32, sizeof(uint32_t));
+  if (zx_status_t status = SetCheckpointCrc(ckpt_block); status != ZX_OK) {
+    return status;
+  }
 
   block_t start_blk = superblock_info.StartCpAddr();
 
@@ -426,7 +427,7 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   {
     LockedPage cp_page;
     GrabMetaPage(start_blk++, &cp_page);
-    cp_page->Write(&ckpt_block, 0, superblock_info.GetBlocksize());
+    cp_page->Write(ckpt_block.get(), 0, superblock_info.GetBlocksize());
     cp_page.SetDirty();
   }
 
@@ -458,7 +459,7 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   {
     LockedPage cp_page;
     GrabMetaPage(start_blk, &cp_page);
-    cp_page->Write(&ckpt_block, 0, superblock_info.GetBlocksize());
+    cp_page->Write(ckpt_block.get(), 0, superblock_info.GetBlocksize());
     cp_page.SetDirty();
   }
 

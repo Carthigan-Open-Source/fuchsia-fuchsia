@@ -620,7 +620,7 @@ TEST(FsyncRecoveryTest, AtomicFsync) {
   block_t last_dnode_blkaddr =
       env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode) - 1;
   BlockBuffer<Node> node_block;
-  env.fs().GetBc().Readblk(last_dnode_blkaddr, &node_block);
+  env.fs().GetBc().Readblk(last_dnode_blkaddr, node_block.get());
   ASSERT_EQ(env.fs().GetSuperblockInfo().GetCheckpointVer(true), node_block->footer.cp_ver);
   ASSERT_EQ(node_block->footer.ino, invalid_file->Ino());
   uint32_t mask = 1 << static_cast<uint32_t>(BitShift::kFsyncBitShift);
@@ -763,10 +763,10 @@ TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
   // 4. Corrupt block 0's address pointer with an out-of-bounds block address, leaving block 1
   // valid.
   BlockBuffer block;
-  env.device().Readblk(fsync_node_blkaddr, &block);
+  env.device().Readblk(fsync_node_blkaddr, block.get());
   Node *corrupt_node = block.get<Node>();
   corrupt_node->i.i_addr[0] = 0xFFFFFFFEu;  // Out of bounds block address
-  env.device().Writeblk(fsync_node_blkaddr, &block);
+  env.device().Writeblk(fsync_node_blkaddr, block.get());
 
   // 5. Remount with roll-forward recovery enabled. Must not crash or OOB access.
   env.Mount();
@@ -809,12 +809,12 @@ TEST_P(LoopedNodeChainTest, SkipRecovery) {
   // 3. Every node block points to the next one. Make the last node block point to the first one.
   BlockBuffer<Node> node_block;
   for (size_t i = 0; i + 1 < node_blkaddrs.size(); ++i) {
-    ASSERT_EQ(env.device().Readblk(node_blkaddrs[i], &node_block), ZX_OK);
+    ASSERT_EQ(env.device().Readblk(node_blkaddrs[i], node_block.get()), ZX_OK);
     ASSERT_EQ(node_block->footer.next_blkaddr, node_blkaddrs[i + 1]);
   }
-  ASSERT_EQ(env.device().Readblk(node_blkaddrs.back(), &node_block), ZX_OK);
+  ASSERT_EQ(env.device().Readblk(node_blkaddrs.back(), node_block.get()), ZX_OK);
   node_block->footer.next_blkaddr = node_blkaddrs.front();
-  ASSERT_EQ(env.device().Writeblk(node_blkaddrs.back(), &node_block), ZX_OK);
+  ASSERT_EQ(env.device().Writeblk(node_blkaddrs.back(), node_block.get()), ZX_OK);
 
   // 4. Remount with roll-forward recovery enabled. It finds the loop and recovers no files.
   env.Mount();

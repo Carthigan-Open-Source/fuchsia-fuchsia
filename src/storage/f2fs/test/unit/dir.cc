@@ -360,16 +360,16 @@ class DentryTest : public testing::TestWithParam<bool> {
     if (IsInlineDir()) {
       // Inline entries stay in the inode block.
       ASSERT_NO_FATAL_FAILURE(SetNameLength(node_block.get<uint8_t>(), image, name_len));
-      ASSERT_EQ(fsck.WriteBlock(&node_block, node_info->blk_addr), ZX_OK);
+      ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info->blk_addr), ZX_OK);
     } else {
       const Inode &inode = node_block->i;
       const size_t extra_isize =
           (inode.i_inline & kExtraAttr) ? inode.i_extra_isize / sizeof(uint32_t) : 0;
       const block_t dentry_block_addr = inode.i_addr[extra_isize];
       BlockBuffer<DentryBlock> dentry_block;
-      ASSERT_EQ(fsck.ReadBlock(&dentry_block, dentry_block_addr), ZX_OK);
+      ASSERT_EQ(fsck.ReadBlock(dentry_block.get(), dentry_block_addr), ZX_OK);
       ASSERT_NO_FATAL_FAILURE(SetNameLength(dentry_block.get<uint8_t>(), image, name_len));
-      ASSERT_EQ(fsck.WriteBlock(&dentry_block, dentry_block_addr), ZX_OK);
+      ASSERT_EQ(fsck.WriteBlock(dentry_block.get(), dentry_block_addr), ZX_OK);
     }
 
     *fsck_status = fsck.Run();

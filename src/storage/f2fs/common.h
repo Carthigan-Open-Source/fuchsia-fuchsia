@@ -16,7 +16,9 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <cstring>
 #include <limits>
+#include <span>
 
 #include <fbl/macros.h>
 #include <fbl/no_destructor.h>
@@ -113,38 +115,35 @@ enum class PageType {
   kMetaFlush,
 };
 
+// A buffer for a block, which it gives as T.
 template <typename T = uint8_t>
 class BlockBuffer {
+  static_assert(sizeof(T) <= kBlockSize);
+
  public:
   BlockBuffer(BlockBuffer &&block) = delete;
   BlockBuffer &operator=(BlockBuffer &&block) = delete;
 
-  BlockBuffer() {
-    Allocate();
-    std::memset(data_, 0, kBlockSize);
-  }
+  BlockBuffer() : data_(Allocate()) { std::memset(data_, 0, kBlockSize); }
 
-  BlockBuffer(const BlockBuffer &block) {
-    Allocate();
+  BlockBuffer(const BlockBuffer &block) : data_(Allocate()) {
     std::memcpy(data_, block.get(), kBlockSize);
   }
 
   BlockBuffer &operator=(const BlockBuffer &block) {
-    std::memcpy(data_, block.get(), kBlockSize);
+    if (this != &block) {
+      std::memcpy(data_, block.get(), kBlockSize);
+    }
     return *this;
   }
 
-  ~BlockBuffer() {
-    if (!data_)
-      return;
-    std::free(data_);
-  }
+  ~BlockBuffer() { std::free(data_); }
 
-  template <typename U = void>
+  template <typename U = T>
   U *get() {
     return static_cast<U *>(data_);
   }
-  template <typename U = void>
+  template <typename U = T>
   const U *get() const {
     return static_cast<U *>(data_);
   }
@@ -152,20 +151,46 @@ class BlockBuffer {
   T *operator->() { return get<T>(); }
   const T *operator->() const { return get<T>(); }
 
-  T *operator&() { return get<T>(); }
-  const T *operator&() const { return get<T>(); }
-
   T &operator*() { return *get<T>(); }
   const T &operator*() const { return *get<T>(); }
 
- private:
-  void Allocate() {
-    if (data_)
-      return;
-    data_ = std::aligned_alloc(kBlockSize, kBlockSize);
+  // The bytes of the block.
+  std::span<uint8_t, kBlockSize> bytes() {
+    return std::span<uint8_t, kBlockSize>(get<uint8_t>(), kBlockSize);
   }
-  void *data_ = nullptr;
+  std::span<const uint8_t, kBlockSize> bytes() const {
+    return std::span<const uint8_t, kBlockSize>(get<uint8_t>(), kBlockSize);
+  }
+  // |len| bytes from |offset| of the block. It fails unless the block has all of them.
+  zx::result<std::span<uint8_t>> bytes(size_t offset, size_t len) {
+    if (offset > kBlockSize || len > kBlockSize - offset) {
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
+    return zx::ok(bytes().subspan(offset, len));
+  }
+
+ private:
+  static void *Allocate() {
+    void *data = std::aligned_alloc(kBlockSize, kBlockSize);
+    ZX_ASSERT(data);
+    return data;
+  }
+
+  void *const data_;
 };
+
+// It sets the CRC of |checkpoint| at its |checksum_offset|. It fails when the block does not have
+// the bytes for the CRC at the offset.
+inline zx_status_t SetCheckpointCrc(BlockBuffer<Checkpoint> &checkpoint) {
+  const uint32_t offset = checkpoint->checksum_offset;
+  zx::result crc_bytes = checkpoint.bytes(offset, sizeof(Le32));
+  if (crc_bytes.is_error()) {
+    return crc_bytes.status_value();
+  }
+  const Le32 crc = F2fsCrc32(checkpoint.get(), offset);
+  std::memcpy(crc_bytes->data(), &crc, sizeof(crc));
+  return ZX_OK;
+}
 
 // It should be acquired in shared mode before any operations modifying data and metadata (i.e.,
 // data, node and meta blocks). GC and checkpoint acquire it exclusively.

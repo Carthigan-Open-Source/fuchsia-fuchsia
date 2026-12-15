@@ -14,20 +14,13 @@
 namespace f2fs {
 namespace {
 
-// It sets the CRC of |block| according to its |checksum_offset|.
-void SetCheckpointCrc(BlockBuffer<Checkpoint> &block) {
-  const uint32_t offset = block->checksum_offset;
-  const Le32 crc = F2fsCrc32(block.get(), offset);
-  std::memcpy(block.get<uint8_t>() + offset, &crc, sizeof(crc));
-}
-
 // It sets the CRC of |checkpoint|, and writes it to the first and last blocks of the checkpoint
 // pack at |header_addr|.
 void WriteCheckpoint(FsckWorker &fsck, BlockBuffer<Checkpoint> &checkpoint, block_t header_addr) {
-  SetCheckpointCrc(checkpoint);
+  ASSERT_EQ(SetCheckpointCrc(checkpoint), ZX_OK);
   const block_t footer_addr = header_addr + checkpoint->cp_pack_total_block_count - 1;
-  ASSERT_EQ(fsck.WriteBlock(&checkpoint, header_addr), ZX_OK);
-  ASSERT_EQ(fsck.WriteBlock(&checkpoint, footer_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(checkpoint.get(), header_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(checkpoint.get(), footer_addr), ZX_OK);
 }
 
 // It creates the file |name| in the root directory, unmounts f2fs, and returns the inode number
@@ -52,15 +45,16 @@ TEST(FsckTest, InvalidSuperblockMagic) {
   superblock->magic = 0xdeadbeef;
 
   BlockBuffer block;
-  memcpy(block.get<uint8_t>() + kSuperOffset, superblock.value().get(), sizeof(Superblock));
-  ASSERT_EQ(fsck.WriteBlock(&block, kSuperblockStart), ZX_OK);
+  memcpy(block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(), superblock.value().get(),
+         sizeof(Superblock));
+  ASSERT_EQ(fsck.WriteBlock(block.get(), kSuperblockStart), ZX_OK);
 
   // 2nd superblock should be ok.
   ASSERT_EQ(fsck.GetValidSuperblock(), ZX_OK);
   ASSERT_EQ(fsck.Run(), ZX_OK);
 
   // Pollute the second superblock, fsck won't proceed.
-  ASSERT_EQ(fsck.WriteBlock(&block, kSuperblockStart + 1), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(block.get(), kSuperblockStart + 1), ZX_OK);
   ASSERT_EQ(fsck.Run(), ZX_ERR_NOT_FOUND);
 }
 
@@ -77,12 +71,12 @@ TEST(FsckTest, InvalidCheckpointCrc) {
   const block_t first_checkpoint_header_addr = superblock->cp_blkaddr;
   ASSERT_TRUE(fsck.ValidateCheckpoint(first_checkpoint_header_addr).is_ok());
   BlockBuffer<Checkpoint> first_checkpoint_block;
-  ASSERT_EQ(fsck.ReadBlock(&first_checkpoint_block, first_checkpoint_header_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(first_checkpoint_block.get(), first_checkpoint_header_addr), ZX_OK);
 
   // Pollute the 1st checkpoint pack header and see validation fails.
   auto elapsed_time_saved = first_checkpoint_block->elapsed_time;
   first_checkpoint_block->elapsed_time = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&first_checkpoint_block, first_checkpoint_header_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(first_checkpoint_block.get(), first_checkpoint_header_addr), ZX_OK);
   ASSERT_FALSE(fsck.ValidateCheckpoint(first_checkpoint_header_addr).is_ok());
 
   // Checkpoint load does not fail, since f2fs keeps 2 checkpoint packs.
@@ -93,14 +87,14 @@ TEST(FsckTest, InvalidCheckpointCrc) {
       first_checkpoint_header_addr + (1U << superblock->log_blocks_per_seg);
   ASSERT_TRUE(fsck.ValidateCheckpoint(second_checkpoint_header_addr).is_ok());
   BlockBuffer<Checkpoint> second_checkpoint_block;
-  ASSERT_EQ(fsck.ReadBlock(&second_checkpoint_block, second_checkpoint_header_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(second_checkpoint_block.get(), second_checkpoint_header_addr), ZX_OK);
 
   // This time pollute the checkpoint pack footer and see validation fails.
   const block_t second_checkpoint_footer_addr =
       second_checkpoint_header_addr + second_checkpoint_block->cp_pack_total_block_count - 1;
-  ASSERT_EQ(fsck.ReadBlock(&second_checkpoint_block, second_checkpoint_footer_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(second_checkpoint_block.get(), second_checkpoint_footer_addr), ZX_OK);
   second_checkpoint_block->next_free_nid = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&second_checkpoint_block, second_checkpoint_footer_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(second_checkpoint_block.get(), second_checkpoint_footer_addr), ZX_OK);
   ASSERT_FALSE(fsck.ValidateCheckpoint(second_checkpoint_header_addr).is_ok());
 
   // Both checkpoint packs are polluted, checkpoint load fails.
@@ -109,7 +103,7 @@ TEST(FsckTest, InvalidCheckpointCrc) {
 
   // This time roll back the 1st checkpoint header, leaving 2nd one polluted.
   first_checkpoint_block->elapsed_time = elapsed_time_saved;
-  ASSERT_EQ(fsck.WriteBlock(&first_checkpoint_block, first_checkpoint_header_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(first_checkpoint_block.get(), first_checkpoint_header_addr), ZX_OK);
   ASSERT_EQ(fsck.GetValidCheckpoint(), ZX_OK);
   ASSERT_EQ(fsck.Run(), ZX_OK);
 }
@@ -127,12 +121,12 @@ TEST(FsckTest, UnreachableNatEntry) {
 
   // Read the NAT block.
   BlockBuffer<NatBlock> nat_block;
-  ASSERT_EQ(fsck.ReadBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   ASSERT_EQ(nat_block->entries[fake_nid].ino, 0u);
   ASSERT_EQ(nat_block->entries[fake_nid].block_addr, 0u);
   nat_block->entries[fake_nid] = {.ino = fake_ino, .block_addr = fake_block_addr};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Check that the entry is correctly injected.
   ASSERT_EQ(fsck.DoMount(), ZX_OK);
@@ -149,13 +143,13 @@ TEST(FsckTest, UnreachableNatEntry) {
   ASSERT_EQ(fsck.RepairNat(), ZX_OK);
 
   // Re-read the nat to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(nat_block.get(), nat_blkaddr), ZX_OK);
   ASSERT_EQ(nat_block->entries[fake_nid].ino, 0u);
   ASSERT_EQ(nat_block->entries[fake_nid].block_addr, 0u);
 
   // Re-insert the unreachable entry.
   nat_block->entries[fake_nid] = {.ino = fake_ino, .block_addr = fake_block_addr};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Check that the repair option works. |env| runs fsck again when it goes out of scope.
   env.PutDevice(fsck.Destroy());
@@ -176,13 +170,13 @@ TEST(FsckTest, UnreachableNatEntryCountedInCheckpoint) {
 
   // Insert an unreachable entry.
   BlockBuffer<NatBlock> nat_block;
-  ASSERT_EQ(fsck.ReadBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(nat_block.get(), nat_blkaddr), ZX_OK);
   nat_block->entries[fake_nid] = {.ino = fake_ino, .block_addr = fake_block_addr};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Make the checkpoint count the entry, so that its node count is that of the NAT entries.
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_EQ(checkpoint->valid_node_count, 1u);
   checkpoint->valid_node_count = 2u;
   ASSERT_NO_FATAL_FAILURE(WriteCheckpoint(fsck, checkpoint, cp_blkaddr));
@@ -205,13 +199,13 @@ TEST(FsckTest, UnreachableNatEntryInJournal) {
 
   // Read the checkpoint to locate hot data summary (which holds Nat journal).
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_FALSE(checkpoint->ckpt_flags & static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
   const block_t summary_addr = cp_blkaddr + checkpoint->cp_pack_start_sum;
 
   // Read the hot data summary.
   BlockBuffer<SummaryBlock> hot_data_summary;
-  ASSERT_EQ(fsck.ReadBlock(&hot_data_summary, summary_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(hot_data_summary.get(), summary_addr), ZX_OK);
   ASSERT_EQ(hot_data_summary->n_nats, 0);
 
   // Insert an unreachable entry.
@@ -220,7 +214,7 @@ TEST(FsckTest, UnreachableNatEntryInJournal) {
       .ne = {.ino = fake_ino, .block_addr = fake_block_addr},
   };
   hot_data_summary->n_nats += 1;
-  ASSERT_EQ(fsck.WriteBlock(&hot_data_summary, summary_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(hot_data_summary.get(), summary_addr), ZX_OK);
 
   // Check that the entry is correctly injected.
   ASSERT_EQ(fsck.DoMount(), ZX_OK);
@@ -237,7 +231,7 @@ TEST(FsckTest, UnreachableNatEntryInJournal) {
   ASSERT_EQ(fsck.RepairNat(), ZX_OK);
 
   // Re-read the summary to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&hot_data_summary, summary_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(hot_data_summary.get(), summary_addr), ZX_OK);
   ASSERT_EQ(hot_data_summary->n_nats, 0);
 
   // Re-insert the unreachable entry.
@@ -246,7 +240,7 @@ TEST(FsckTest, UnreachableNatEntryInJournal) {
       .ne = {.ino = fake_ino, .block_addr = fake_block_addr},
   };
   hot_data_summary->n_nats += 1;
-  ASSERT_EQ(fsck.WriteBlock(&hot_data_summary, summary_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(hot_data_summary.get(), summary_addr), ZX_OK);
 
   // Check that the repair option works. |env| runs fsck again when it goes out of scope.
   env.PutDevice(fsck.Destroy());
@@ -265,7 +259,7 @@ TEST(FsckTest, UnreachableSitEntry) {
 
   // Read the SIT block.
   BlockBuffer<SitBlock> sit_block;
-  ASSERT_EQ(fsck.ReadBlock(&sit_block, sit_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(sit_block.get(), sit_blkaddr), ZX_OK);
 
   // Insert an unreachable entry and update counter.
   // SIT is consistent itself but the entry is unreachable from the directory tree.
@@ -275,7 +269,7 @@ TEST(FsckTest, UnreachableSitEntry) {
   sit_block->entries[target_segment].vblocks =
       static_cast<uint16_t>(sit_block->entries[target_segment].vblocks + 1);
 
-  ASSERT_EQ(fsck.WriteBlock(&sit_block, sit_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(sit_block.get(), sit_blkaddr), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoMount(), ZX_OK);
@@ -285,13 +279,13 @@ TEST(FsckTest, UnreachableSitEntry) {
   ASSERT_EQ(fsck.RepairSit(), ZX_OK);
 
   // Re-read the SIT block to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&sit_block, sit_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(sit_block.get(), sit_blkaddr), ZX_OK);
   ASSERT_EQ(bits.Set(ToMsbFirst(target_offset)), false);
 
   // Re-insert the unreachable entry.
   sit_block->entries[target_segment].vblocks =
       static_cast<uint16_t>(sit_block->entries[target_segment].vblocks + 1);
-  ASSERT_EQ(fsck.WriteBlock(&sit_block, sit_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(sit_block.get(), sit_blkaddr), ZX_OK);
 
   // Check that the repair option works. |env| runs fsck again when it goes out of scope.
   env.PutDevice(fsck.Destroy());
@@ -310,13 +304,13 @@ TEST(FsckTest, UnreachableSitEntryInJournal) {
 
   // Read the checkpoint to locate cold data summary (which holds Sit journal).
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_FALSE(checkpoint->ckpt_flags & static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
   auto offset = cp_blkaddr + checkpoint->cp_pack_start_sum + 2;
 
   // Read the cold data summary.
   BlockBuffer<SummaryBlock> cold_data_summary;
-  ASSERT_EQ(fsck.ReadBlock(&cold_data_summary, offset), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(cold_data_summary.get(), offset), ZX_OK);
 
   // Sit journal holds 6 summaries for open segments.
   // Set an address bit that is unreachable.
@@ -325,7 +319,7 @@ TEST(FsckTest, UnreachableSitEntryInJournal) {
   ASSERT_EQ(bits.Set(ToMsbFirst(target_offset)), false);
   target_sit_entry.vblocks = static_cast<uint16_t>(target_sit_entry.vblocks + 1);
 
-  ASSERT_EQ(fsck.WriteBlock(&cold_data_summary, offset), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(cold_data_summary.get(), offset), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoMount(), ZX_OK);
@@ -335,7 +329,7 @@ TEST(FsckTest, UnreachableSitEntryInJournal) {
   ASSERT_EQ(fsck.RepairSit(), ZX_OK);
 
   // Re-read the summary to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&cold_data_summary, offset), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(cold_data_summary.get(), offset), ZX_OK);
   ASSERT_EQ(bits.Test(ToMsbFirst(target_offset)), false);
 
   // Re-insert the unreachable entry.
@@ -343,7 +337,7 @@ TEST(FsckTest, UnreachableSitEntryInJournal) {
   PageBitmap reinsert_bits(reinsert_sit_entry.valid_map, kSitVBlockMapSizeInBit);
   ASSERT_EQ(reinsert_bits.Set(ToMsbFirst(target_offset)), false);
   reinsert_sit_entry.vblocks = static_cast<uint16_t>(reinsert_sit_entry.vblocks + 1);
-  ASSERT_EQ(fsck.WriteBlock(&cold_data_summary, offset), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(cold_data_summary.get(), offset), ZX_OK);
 
   // Check that the repair option works. |env| runs fsck again when it goes out of scope.
   env.PutDevice(fsck.Destroy());
@@ -420,28 +414,28 @@ TEST(FsckTest, InvalidNatEntry) {
   }
 
   BlockBuffer<NatBlock> nat_block;
-  ASSERT_EQ(fsck.ReadBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Corrupt root_ino block address.
   ASSERT_EQ(nat_block->entries[entry_off].ino, kTestIno);
   ASSERT_NE(nat_block->entries[entry_off].block_addr, data_blkaddr);
   nat_block->entries[entry_off] = {.ino = kTestIno,
                                    .block_addr = nat_block->entries[entry_off].block_addr + 1};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 
   // Corrupt root_ino block address.
   nat_block->entries[entry_off] = {.ino = kTestIno, .block_addr = data_blkaddr};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 
   // Corrupt root_ino block address.
   nat_block->entries[entry_off] = {.ino = kTestIno, .block_addr = kNewAddr};
-  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
@@ -479,12 +473,12 @@ TEST(FsckTest, InvalidSsaEntry) {
   {
     BlockBuffer<SummaryBlock> ssa_block;
     block_t ssa_blkaddr = fsck.GetSegmentManager().GetSumBlock(segno);
-    ASSERT_EQ(fsck.ReadBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+    ASSERT_EQ(fsck.ReadBlock(ssa_block.get(), ssa_blkaddr), ZX_OK);
 
     // Corrupt root_ino block address.
     ASSERT_EQ(ssa_block->entries[offset].nid, target_file_ino);
     ssa_block->entries[offset].nid += 1;
-    ASSERT_EQ(fsck.WriteBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+    ASSERT_EQ(fsck.WriteBlock(ssa_block.get(), ssa_blkaddr), ZX_OK);
   }
 
   // Fsck should fail at verifying stage.
@@ -519,12 +513,12 @@ TEST(FsckTest, InvalidSsaEntryOfNode) {
 
   BlockBuffer<SummaryBlock> ssa_block;
   block_t ssa_blkaddr = fsck.GetSegmentManager().GetSumBlock(segno);
-  ASSERT_EQ(fsck.ReadBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(ssa_block.get(), ssa_blkaddr), ZX_OK);
 
   // Corrupt the nid of the summary entry. The NAT entry and the node block stay valid.
   ASSERT_EQ(ssa_block->entries[offset].nid, kTestIno);
   ssa_block->entries[offset].nid = kTestIno + 1;
-  ASSERT_EQ(fsck.WriteBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(ssa_block.get(), ssa_blkaddr), ZX_OK);
 
   // Fsck should fail at verifying stage.
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
@@ -561,7 +555,7 @@ TEST(FsckTest, WrongInodeHardlinkCount) {
 
   // Inject fault at link count and see fsck detects it.
   node_block->i.i_links = 1u;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 
   // Repair the link count and fsck should succeed.
@@ -570,19 +564,19 @@ TEST(FsckTest, WrongInodeHardlinkCount) {
 
   // Repeat above for some other values.
   node_block->i.i_links = 2u;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
   ASSERT_EQ(fsck.RepairInodeLinks(), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_OK);
 
   node_block->i.i_links = links + 1;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
   ASSERT_EQ(fsck.RepairInodeLinks(), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_OK);
 
   node_block->i.i_links = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
   ASSERT_EQ(fsck.RepairInodeLinks(), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_OK);
@@ -601,7 +595,7 @@ TEST(FsckTest, InconsistentCheckpointNodeCount) {
 
   // Read the 1st checkpoint pack header.
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
 
   // Modify the checkpoint's node count (and CRC), and write the 1st checkpoint pack, header and
   // footer both.
@@ -617,10 +611,11 @@ TEST(FsckTest, InconsistentCheckpointNodeCount) {
   ASSERT_EQ(fsck.RepairCheckpoint(), ZX_OK);
 
   // Re-read the checkpoint pack header to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_EQ(checkpoint->valid_node_count, 1u);
-  ASSERT_EQ(*(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)),
-            F2fsCalCrc32(kF2fsSuperMagic, &checkpoint, checkpoint->checksum_offset));
+  BlockBuffer<Checkpoint> expected_checkpoint(checkpoint);
+  ASSERT_EQ(SetCheckpointCrc(expected_checkpoint), ZX_OK);
+  ASSERT_EQ(std::memcmp(checkpoint.get(), expected_checkpoint.get(), kBlockSize), 0);
 
   // Re-insert the flaw.
   checkpoint->valid_node_count = 2u;
@@ -666,7 +661,7 @@ TEST(FsckTest, InconsistentInodeFooter) {
   EXPECT_EQ(fsck.ValidateNodeBlock(*node_block, node_info, FileType::kFtDir, NodeType::kTypeInode),
             ZX_ERR_INTERNAL);
 
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 }
 
@@ -691,13 +686,13 @@ TEST(FsckTest, InodeLinkCountAndBlockCount) {
   // Corrupt the link count and see if fsck can detect it.
   auto links = node_block->i.i_links;
   node_block->i.i_links = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 
   // Corrupt the block count and see if fsck can detect it.
   node_block->i.i_links = links;
   node_block->i.i_blocks = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 }
 
@@ -720,24 +715,24 @@ TEST(FsckTest, InvalidInlineLayout) {
   node_block->i.i_inline |= kExtraAttr | kInlineXattr;
   node_block->i.i_extra_isize = kMinExtraAttrSize;
   node_block->i.i_inline_xattr_size = uint16_t{kInlineXattrAddrs};
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_OK);
 
   // Shrink the inline xattr area and see if fsck can detect it.
   node_block->i.i_inline_xattr_size = uint16_t{10};
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 
   // Grow the inline xattr area beyond the block address array and see if fsck can detect it.
   node_block->i.i_inline_xattr_size = uint16_t{kAddrsPerInode + 1};
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 
   // Grow the extra attributes beyond the inode of an inline file and see if fsck can detect it.
   node_block->i.i_inline_xattr_size = uint16_t{kInlineXattrAddrs};
   node_block->i.i_inline |= kInlineData;
   node_block->i.i_extra_isize = uint16_t{kBlockSize};
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 }
 
@@ -754,7 +749,7 @@ TEST(FsckTest, InvalidNextOffsetInCurseg) {
 
   // Read the 1st checkpoint pack header.
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
 
   // Corrupt the next_blkoff for hot node curseg (and CRC), and write the 1st checkpoint pack,
   // header and footer both.
@@ -768,7 +763,7 @@ TEST(FsckTest, InvalidNextOffsetInCurseg) {
   ASSERT_EQ(fsck.RepairCheckpoint(), ZX_OK);
 
   // Re-read the checkpoint pack header to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_EQ(checkpoint->cur_node_blkoff[0], uint16_t{1});
 
   // Insert the flaw again, for hot data curseg.
@@ -781,7 +776,7 @@ TEST(FsckTest, InvalidNextOffsetInCurseg) {
   ASSERT_EQ(fsck.RepairCheckpoint(), ZX_OK);
 
   // Re-read the checkpoint pack header to check it is repaired.
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
   ASSERT_EQ(checkpoint->cur_data_blkoff[0], uint16_t{1});
 }
 
@@ -831,7 +826,7 @@ TEST(FsckTest, WrongDataExistFlag) {
 
   // Inject fault and see fsck detects it
   node_block->i.i_inline &= ~kDataExist;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info.blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info.blk_addr), ZX_OK);
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 
   // Run fsck again with repair option
@@ -877,7 +872,7 @@ TEST(FsckTest, InvalidCheckpointChecksumOffset) {
   // The first and last blocks of a checkpoint pack have the checkpoint.
   const block_t header_addr = superblock->cp_blkaddr;
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, header_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), header_addr), ZX_OK);
 
   const struct {
     uint32_t checksum_offset;
@@ -907,7 +902,7 @@ TEST(FsckTest, InvalidCpPackTotalBlockCount) {
 
   const block_t header_addr = superblock->cp_blkaddr;
   BlockBuffer<Checkpoint> checkpoint;
-  ASSERT_EQ(fsck.ReadBlock(&checkpoint, header_addr), ZX_OK);
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), header_addr), ZX_OK);
   ASSERT_TRUE(fsck.ValidateCheckpoint(header_addr).is_ok());
 
   // A checkpoint pack has more than two blocks.
@@ -951,7 +946,7 @@ TEST(FsckTest, PrintInodeWithMaxNameLen) {
 
   // It prints the inode including its name when the block count is invalid.
   node_block->i.i_blocks = 0xdeadbeef;
-  ASSERT_EQ(fsck.WriteBlock(&node_block, node_info->blk_addr), ZX_OK);
+  ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info->blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
 }
 

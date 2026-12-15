@@ -44,6 +44,7 @@ test("f2fs_unit") {
     "unit/bcache.cc",
     "unit/bitmap.cc",
     "unit/checkpoint.cc",
+    "unit/common.cc",
     "unit/dir.cc",
     "unit/dir_entry_cache.cc",
     "unit/extent_cache.cc",

@@ -848,7 +848,7 @@ void SegmentManager::ResetCurseg(CursegType type, bool modified) {
 void SegmentManager::NewCurseg(CursegType type, bool new_sec) {
   CursegInfo *curseg = CURSEG_I(type);
   uint32_t segno = curseg->segno;
-  WriteSumPage(&curseg->sum_blk, GetSumBlock(curseg->segno));
+  WriteSumPage(curseg->sum_blk.get(), GetSumBlock(curseg->segno));
   GetNewSegment(&segno, new_sec);
   curseg->next_segno = segno;
   ResetCurseg(type, 1);
@@ -883,7 +883,7 @@ void SegmentManager::ChangeCurseg(CursegType type, bool reuse) {
   CursegInfo *curseg = CURSEG_I(type);
   uint32_t new_segno = curseg->next_segno;
 
-  WriteSumPage(&curseg->sum_blk, GetSumBlock(curseg->segno));
+  WriteSumPage(curseg->sum_blk.get(), GetSumBlock(curseg->segno));
   SetTestAndInuse(new_segno);
 
   {
@@ -1261,7 +1261,7 @@ void SegmentManager::WriteNormalSummaries(block_t blkaddr, CursegType type) {
   for (int i = static_cast<int>(type); i < end; ++i) {
     CursegInfo *sum = CURSEG_I(static_cast<CursegType>(i));
     std::lock_guard curseg_lock(sum->curseg_mutex);
-    WriteSumPage(&sum->sum_blk, blkaddr + (i - static_cast<int>(type)));
+    WriteSumPage(sum->sum_blk.get(), blkaddr + (i - static_cast<int>(type)));
   }
 }
 
@@ -1321,7 +1321,7 @@ zx::result<LockedPage> SegmentManager::GetNextSitPage(uint32_t start) {
 
 bool SegmentManager::FlushSitsInJournal() {
   CursegInfo *curseg = CURSEG_I(CursegType::kCursegColdData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   // If the journal area in the current summary is full of sit entries,
   // all the sit entries will be flushed. Otherwise the sit entries
@@ -1509,7 +1509,7 @@ zx_status_t SegmentManager::BuildCurseg() {
 
 zx_status_t SegmentManager::BuildSitEntries() {
   CursegInfo *curseg = CURSEG_I(CursegType::kCursegColdData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   std::lock_guard sentry_lock(sentry_lock_);
   for (uint32_t start = 0; start < TotalSegs(); ++start) {

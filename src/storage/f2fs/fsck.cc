@@ -315,7 +315,7 @@ zx::result<NodeInfo> FsckWorker::ReadNodeBlock(nid_t nid, BlockBuffer<Node> &blo
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  ZX_ASSERT(ReadBlock(&block, node_info.blk_addr) == ZX_OK);
+  ZX_ASSERT(ReadBlock(block.get(), node_info.blk_addr) == ZX_OK);
 
   return zx::ok(node_info);
 }
@@ -593,7 +593,7 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
 zx_status_t FsckWorker::CheckDentryBlock(uint32_t block_address, uint32_t &child_count,
                                          uint32_t &child_files) {
   BlockBuffer<DentryBlock> de_blk;
-  ZX_ASSERT(ReadBlock(&de_blk, block_address) == ZX_OK);
+  ZX_ASSERT(ReadBlock(de_blk.get(), block_address) == ZX_OK);
   return CheckDentries(child_count, child_files, de_blk->dentry_bitmap, de_blk->dentry,
                        de_blk->filename, kNrDentryInBlock);
 }
@@ -667,7 +667,7 @@ zx_status_t FsckWorker::CheckOrphanNodes() {
 
   for (block_t i = 0; i < orphan_blkaddr; ++i) {
     BlockBuffer<OrphanBlock> orphan_block;
-    ZX_ASSERT(ReadBlock(&orphan_block, start_blk + i) == ZX_OK);
+    ZX_ASSERT(ReadBlock(orphan_block.get(), start_blk + i) == ZX_OK);
 
     for (block_t j = 0; j < orphan_block->entry_count; ++j) {
       nid_t ino = orphan_block->ino[j];
@@ -917,9 +917,9 @@ zx_status_t FsckWorker::RepairNat() {
       }
 
       BlockBuffer<NatBlock> nat_block;
-      ZX_ASSERT(ReadBlock(&nat_block, block_addr) == ZX_OK);
+      ZX_ASSERT(ReadBlock(nat_block.get(), block_addr) == ZX_OK);
       nat_block->entries[entry_off] = RawNatEntry{};
-      if (auto status = WriteBlock(&nat_block, block_addr); status != ZX_OK) {
+      if (auto status = WriteBlock(nat_block.get(), block_addr); status != ZX_OK) {
         return status;
       }
     }
@@ -929,17 +929,17 @@ zx_status_t FsckWorker::RepairNat() {
     if (superblock_info_->TestCpFlags(CpFlag::kCpCompactSumFlag)) {
       block_t summary_addr = StartSummaryBlock();
       BlockBuffer fs_block;
-      ReadBlock(&fs_block, summary_addr);
-      memcpy(&fs_block, &summary_block->n_nats, kSumJournalSize);
-      return WriteBlock(&fs_block, summary_addr);
+      ReadBlock(fs_block.get(), summary_addr);
+      memcpy(fs_block.get(), &summary_block->n_nats, kSumJournalSize);
+      return WriteBlock(fs_block.get(), summary_addr);
     } else {
       if (superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
         return WriteBlock(
-            &summary_block,
+            summary_block.get(),
             SummaryBlockAddress(kNrCursegType, static_cast<int>(CursegType::kCursegHotData)));
       } else {
         return WriteBlock(
-            &summary_block,
+            summary_block.get(),
             SummaryBlockAddress(kNrCursegDataType, static_cast<int>(CursegType::kCursegHotData)));
       }
     }
@@ -1009,17 +1009,18 @@ zx_status_t FsckWorker::RepairSit() {
     if (superblock_info_->TestCpFlags(CpFlag::kCpCompactSumFlag)) {
       block_t summary_addr = StartSummaryBlock();
       BlockBuffer<uint8_t> fs_block;
-      ReadBlock(&fs_block, summary_addr);
-      memcpy(fs_block.get<uint8_t>() + kSumJournalSize, &summary_block->n_sits, kSumJournalSize);
-      return WriteBlock(&fs_block, summary_addr);
+      ReadBlock(fs_block.get(), summary_addr);
+      memcpy(fs_block.bytes().subspan<kSumJournalSize, kSumJournalSize>().data(),
+             &summary_block->n_sits, kSumJournalSize);
+      return WriteBlock(fs_block.get(), summary_addr);
     } else {
       if (superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
         return WriteBlock(
-            &summary_block,
+            summary_block.get(),
             SummaryBlockAddress(kNrCursegType, static_cast<int>(CursegType::kCursegColdData)));
       } else {
         return WriteBlock(
-            &summary_block,
+            summary_block.get(),
             SummaryBlockAddress(kNrCursegDataType, static_cast<int>(CursegType::kCursegColdData)));
       }
     }
@@ -1071,14 +1072,16 @@ zx_status_t FsckWorker::RepairCheckpoint() {
 
   if (need_update_checkpoint) {
     BlockBuffer<Checkpoint> checkpoint(ckpt_block);
-    uint32_t crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
-    *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
-
-    if (auto status = WriteBlock(&checkpoint, superblock_info_->StartCpAddr()); status != ZX_OK) {
+    if (zx_status_t status = SetCheckpointCrc(checkpoint); status != ZX_OK) {
       return status;
     }
-    if (auto status = WriteBlock(&checkpoint, superblock_info_->StartCpAddr() +
-                                                  checkpoint->cp_pack_total_block_count - 1);
+
+    if (auto status = WriteBlock(checkpoint.get(), superblock_info_->StartCpAddr());
+        status != ZX_OK) {
+      return status;
+    }
+    if (auto status = WriteBlock(checkpoint.get(), superblock_info_->StartCpAddr() +
+                                                       checkpoint->cp_pack_total_block_count - 1);
         status != ZX_OK) {
       return status;
     }
@@ -1095,7 +1098,7 @@ zx_status_t FsckWorker::RepairInodeLinks() {
     }
 
     node_block->i.i_links = links.actual_links;
-    if (WriteBlock(&node_block, node_info->blk_addr) != ZX_OK) {
+    if (WriteBlock(node_block.get(), node_info->blk_addr) != ZX_OK) {
       return ZX_ERR_INTERNAL;
     }
   }
@@ -1111,7 +1114,7 @@ zx_status_t FsckWorker::RepairDataExistFlag() {
     }
 
     node_block->i.i_inline |= kDataExist;
-    if (WriteBlock(&node_block, node_info->blk_addr) != ZX_OK) {
+    if (WriteBlock(node_block.get(), node_info->blk_addr) != ZX_OK) {
       return ZX_ERR_INTERNAL;
     }
   }
@@ -1317,11 +1320,11 @@ FsckWorker::ValidateCheckpoint(block_t cp_addr) {
   auto cp_block_ptr = std::make_unique<BlockBuffer<Checkpoint>>();
   auto &cp_block = *cp_block_ptr;
   // Read the 1st cp block in this CP pack
-  if (ReadBlock(&cp_block, cp_addr) != ZX_OK) {
+  if (ReadBlock(cp_block.get(), cp_addr) != ZX_OK) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
+  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(cp_block.get());
       crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), cp_block->checksum_offset)) {
     return zx::error(ZX_ERR_INTERNAL);
   }
@@ -1334,11 +1337,11 @@ FsckWorker::ValidateCheckpoint(block_t cp_addr) {
     return zx::error(ZX_ERR_INTERNAL);
   }
   cp_addr += *total_cp_blocks - 1;
-  if (ReadBlock(&cp_block, cp_addr) != ZX_OK) {
+  if (ReadBlock(cp_block.get(), cp_addr) != ZX_OK) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
+  if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(cp_block.get());
       crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), cp_block->checksum_offset)) {
     return zx::error(ZX_ERR_INTERNAL);
   }
@@ -1384,10 +1387,10 @@ zx_status_t FsckWorker::GetValidCheckpoint() {
     superblock_info_->SetExtraSitBitmap(raw_sb.cp_payload * kBlockSize);
     for (uint32_t i = 0; i < raw_sb.cp_payload; ++i) {
       BlockBuffer blk;
-      if (zx_status_t status = ReadBlock(&blk, cp_start_blk_no + 1 + i); status != ZX_OK) {
+      if (zx_status_t status = ReadBlock(blk.get(), cp_start_blk_no + 1 + i); status != ZX_OK) {
         return status;
       }
-      CloneBits(superblock_info_->GetExtraSitBitmap(), &blk, GetBitSize(i * kBlockSize),
+      CloneBits(superblock_info_->GetExtraSitBitmap(), blk.get(), GetBitSize(i * kBlockSize),
                 GetBitSize(kBlockSize));
     }
   }
@@ -1479,7 +1482,7 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
 
   start = StartSummaryBlock();
 
-  ReadBlock(&fs_block, start++);
+  ReadBlock(fs_block.get(), start++);
 
   curseg = segment_manager_->CURSEG_I(CursegType::kCursegHotData);
   memcpy(&curseg->sum_blk->n_nats, fs_block.get<uint8_t>(), kSumJournalSize);
@@ -1488,7 +1491,8 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
   }
 
   curseg = segment_manager_->CURSEG_I(CursegType::kCursegColdData);
-  memcpy(&curseg->sum_blk->n_sits, fs_block.get<uint8_t>() + kSumJournalSize, kSumJournalSize);
+  memcpy(&curseg->sum_blk->n_sits,
+         fs_block.bytes().subspan<kSumJournalSize, kSumJournalSize>().data(), kSumJournalSize);
   if (SitsInCursum(*curseg->sum_blk) > static_cast<int>(kSitJournalEntries)) {
     return ZX_ERR_OUT_OF_RANGE;
   }
@@ -1516,13 +1520,17 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
     }
 
     for (uint32_t j = 0; j < blk_off; ++j) {
-      memcpy(&curseg->sum_blk->entries[j], &fs_block.get<uint8_t>()[offset], kSummarySize);
+      zx::result entry = fs_block.bytes(offset, kSummarySize);
+      if (entry.is_error()) {
+        return entry.status_value();
+      }
+      memcpy(&curseg->sum_blk->entries[j], entry->data(), kSummarySize);
       offset += kSummarySize;
       if (offset + kSummarySize <= kBlockSize - kSumFooterSize) {
         continue;
       }
-      memset(&fs_block, 0, kBlockSize);
-      ReadBlock(&fs_block, start++);
+      memset(fs_block.get(), 0, kBlockSize);
+      ReadBlock(fs_block.get(), start++);
       offset = 0;
     }
   }
@@ -1535,7 +1543,7 @@ zx_status_t FsckWorker::RestoreNodeSummary(uint32_t segno, SummaryBlock &summary
   block_t addr = segment_manager_->StartBlock(segno);
   // scan the node segment
   for (uint32_t i = 0; i < superblock_info_->GetBlocksPerSeg(); ++i, ++addr) {
-    if (ReadBlock(&node_block, addr)) {
+    if (ReadBlock(node_block.get(), addr)) {
       break;
     }
     summary_block.entries[i].nid = node_block->footer.nid;
@@ -1578,7 +1586,7 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   }
 
   BlockBuffer<SummaryBlock> summary_block;
-  ReadBlock(&summary_block, block_address);
+  ReadBlock(summary_block.get(), block_address);
 
   if (IsNodeSeg(type)) {
     if (!superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
@@ -1719,7 +1727,7 @@ SegType FsckWorker::GetSumBlockInfo(uint32_t segno, BlockBuffer<SummaryBlock> &s
     }
   }
 
-  ZX_ASSERT(ReadBlock(&summary_block, ssa_blk) == ZX_OK);
+  ZX_ASSERT(ReadBlock(summary_block.get(), ssa_blk) == ZX_OK);
 
   if (IsSumNodeSeg(summary_block->footer)) {
     return SegType::kSegTypeNode;
@@ -1773,7 +1781,7 @@ zx::result<RawNatEntry> FsckWorker::GetNatEntry(nid_t nid) {
   }
 
   BlockBuffer<NatBlock> nat_block;
-  ZX_ASSERT(ReadBlock(&nat_block, block_addr) == ZX_OK);
+  ZX_ASSERT(ReadBlock(nat_block.get(), block_addr) == ZX_OK);
   return zx::ok(nat_block->entries[entry_off]);
 }
 
@@ -1793,7 +1801,7 @@ zx::result<NodeInfo> FsckWorker::GetNodeInfo(nid_t nid) {
 void FsckWorker::BuildSitEntries() {
   SitInfo &sit_i = segment_manager_->GetSitInfo();
   CursegInfo *curseg = segment_manager_->CURSEG_I(CursegType::kCursegColdData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   for (uint32_t segno = 0; segno < segment_manager_->TotalSegs(); ++segno) {
     SegmentEntry &segment_entry = sit_i.sentries[segno];
@@ -1880,7 +1888,7 @@ void FsckWorker::BuildSitAreaBitmap() {
 zx::result<RawNatEntry> FsckWorker::LookupNatInJournal(nid_t nid) {
   RawNatEntry raw_nat;
   CursegInfo *curseg = segment_manager_->CURSEG_I(CursegType::kCursegHotData);
-  SummaryBlock *sum = &curseg->sum_blk;
+  SummaryBlock *sum = curseg->sum_blk.get();
 
   for (int i = 0; i < NatsInCursum(*sum); ++i) {
     if (NidInJournal(*sum, i) == nid) {
@@ -1921,7 +1929,7 @@ void FsckWorker::BuildNatAreaBitmap() {
     }
 
     BlockBuffer<NatBlock> nat_block;
-    ZX_ASSERT(ReadBlock(&nat_block, block_addr) == ZX_OK);
+    ZX_ASSERT(ReadBlock(nat_block.get(), block_addr) == ZX_OK);
 
     nid = block_off * kNatEntryPerBlock;
     for (uint32_t i = 0; i < kNatEntryPerBlock; ++i) {
