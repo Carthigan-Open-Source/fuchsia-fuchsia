@@ -67,20 +67,13 @@ class VnodeF2fs : public fs::PagedVnode,
   explicit VnodeF2fs(F2fs* fs, ino_t ino, umode_t mode, LockedPage node_page = {});
   virtual ~VnodeF2fs();
 
-  uint32_t InlineDataOffset() const {
-    return kBlockSize - sizeof(NodeFooter) -
-           sizeof(uint32_t) * (kAddrsPerInode + kNidsPerInode - 1) + extra_isize_;
-  }
-  size_t MaxInlineData() const { return sizeof(uint32_t) * (GetAddrsPerInode() - 1); }
-  size_t MaxInlineDentry() const {
-    return GetBitSize(MaxInlineData()) / (GetBitSize(kSizeOfDirEntry + kDentrySlotLen) + 1);
-  }
-  size_t GetAddrsPerInode() const {
-    return safemath::checked_cast<size_t>(
-        (safemath::CheckSub(kAddrsPerInode, safemath::CheckDiv(extra_isize_, sizeof(uint32_t))) -
-         inline_xattr_size_)
-            .ValueOrDie());
-  }
+  // The layout of the inode block. The inode page gets the values for it only when the vnode is
+  // written to the page, so f2fs gets them from the vnode.
+  InodeLayout GetInodeLayout() const { return InodeLayout(extra_isize_, inline_xattr_size_); }
+  size_t InlineDataOffset() const { return GetInodeLayout().InlineDataOffset(); }
+  size_t MaxInlineData() const { return GetInodeLayout().MaxInlineData(); }
+  size_t MaxInlineDentry() const { return GetInodeLayout().MaxInlineDentry(); }
+  size_t GetAddrsPerInode() const { return GetInodeLayout().AddrsPerInode(); }
 
   void InitializeFromPage(LockedPage& node_page) __TA_REQUIRES(mutex_);
   zx_status_t CreateFileCacheUnsafe(uint64_t nbytes = 0) __TA_REQUIRES(mutex_);

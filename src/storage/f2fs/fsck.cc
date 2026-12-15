@@ -17,29 +17,6 @@
 
 namespace f2fs {
 namespace {
-size_t MaxInlineDentry(const Inode &inode) {
-  return GetBitSize(inode.MaxInlineData()) / (GetBitSize(kSizeOfDirEntry + kDentrySlotLen) + 1);
-}
-
-const uint8_t *InlineDataPtr(const Inode &inode) {
-  uint16_t extra_isize = (inode.i_inline & kExtraAttr) ? inode.i_extra_isize.get() : 0;
-  return reinterpret_cast<const uint8_t *>(
-      &inode.i_addr[extra_isize / sizeof(uint32_t) + kInlineStartOffset]);
-}
-
-const uint8_t *InlineDentryBitmap(const Inode &inode) { return InlineDataPtr(inode); }
-
-const DirEntry *InlineDentryArray(const Inode &inode) {
-  size_t reserved =
-      inode.MaxInlineData() - MaxInlineDentry(inode) * (kSizeOfDirEntry + kDentrySlotLen);
-  return reinterpret_cast<const DirEntry *>(InlineDentryBitmap(inode) + reserved);
-}
-
-const uint8_t (*InlineDentryNameArray(const Inode &inode)) [kDentrySlotLen] {
-  size_t reserved = inode.MaxInlineData() - MaxInlineDentry(inode) * kDentrySlotLen;
-  return reinterpret_cast<const uint8_t (*)[kDentrySlotLen]>(InlineDentryBitmap(inode) + reserved);
-}
-
 static bool TestBit(const void *addr, size_t pos, size_t size) {
   if (pos >= size)
     return false;
@@ -82,17 +59,6 @@ static inline uint32_t OffsetInSegment(SuperblockInfo &sbi, SegmentManager &mana
                                        uint64_t block_address) {
   return static_cast<uint32_t>(BlkoffFromMain(manager, block_address) %
                                (1 << sbi.GetLogBlocksPerSeg()));
-}
-
-static inline uint16_t AddrsPerInode(const Inode *i) {
-  uint16_t inline_xattr_isize = 0;
-
-  if ((i->i_inline & kExtraAttr) && (i->i_inline & kInlineXattr)) {
-    inline_xattr_isize = i->i_inline_xattr_size;
-  } else if ((i->i_inline & kInlineXattr) || (i->i_inline & kInlineDentry)) {
-    inline_xattr_isize = kInlineXattrAddrs;
-  }
-  return kAddrsPerInode - inline_xattr_isize;
 }
 
 zx_status_t FsckWorker::ReadBlock(void *buffer, block_t bno) { return bc_->Readblk(bno, buffer); }
@@ -391,8 +357,8 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
 
     if (node_block.i.i_inline & kInlineData) {
       if (!(node_block.i.i_inline & kDataExist)) {
-        auto zeroes = std::make_unique<char[]>(node_block.i.MaxInlineData());
-        if (memcmp(zeroes.get(), InlineDataPtr(node_block.i), node_block.i.MaxInlineData())) {
+        const std::span inline_data = InodeLayout::FromInode(node_block.i).InlineData(node_block.i);
+        if (std::ranges::any_of(inline_data, [](uint8_t byte) { return byte != 0; })) {
           FX_LOGS(WARNING) << "\tinode[" << nid << "] has junk inline data";
           fsck_.data_exist_flag_set.insert(nid);
         }
@@ -400,24 +366,24 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
       break;
     }
 
+    const InodeLayout layout = InodeLayout::FromInode(node_block.i);
     if (node_block.i.i_inline & kInlineDentry) {
-      if (auto status =
-              CheckDentries(child_count, child_files, InlineDentryBitmap(node_block.i),
-                            InlineDentryArray(node_block.i), InlineDentryNameArray(node_block.i),
-                            MaxInlineDentry(node_block.i));
+      const std::span dentries = layout.InlineDentries(node_block.i);
+      if (auto status = CheckDentries(
+              child_count, child_files, layout.InlineDentryBitmap(node_block.i).data(),
+              dentries.data(), layout.InlineDentryNames(node_block.i).data(), dentries.size());
           status != ZX_OK) {
         return zx::error(status);
       }
     } else {
-      uint16_t base =
-          (node_block.i.i_inline & kExtraAttr) ? node_block.i.i_extra_isize / sizeof(uint32_t) : 0;
-
       // check data blocks in inode
-      for (uint16_t index = base; index < AddrsPerInode(&node_block.i); ++index) {
-        if (node_block.i.i_addr[index] != 0) {
+      const std::span addrs = layout.Addrs(node_block.i);
+      for (size_t index = 0; index < addrs.size(); ++index) {
+        if (addrs[index] != 0) {
           ++block_count;
-          if (auto status = CheckDataBlock(node_block.i.i_addr[index], child_count, child_files,
-                                           ftype, nid, index - base, node_info.version);
+          if (auto status =
+                  CheckDataBlock(addrs[index], child_count, child_files, ftype, nid,
+                                 safemath::checked_cast<uint16_t>(index), node_info.version);
               status != ZX_OK) {
             return zx::error(status);
           }
@@ -1165,10 +1131,14 @@ void FsckWorker::PrintInodeInfo(const Inode &inode) {
   DisplayMember(sizeof(uint32_t), inode.i_addr[2], "i_addr[2]");  // Pointers to data blocks
   DisplayMember(sizeof(uint32_t), inode.i_addr[3], "i_addr[3]");  // Pointers to data blocks
 
-  for (uint32_t i = 4; i < AddrsPerInode(&inode); ++i) {
-    if (inode.i_addr[i] != 0x0) {
-      FX_LOGS(INFO) << "\ti_addr[0x" << std::hex << i << "] points data block [0x"
-                    << inode.i_addr[i] << "]";
+  // The first four entries of |i_addr| are above.
+  const InodeLayout layout = InodeLayout::FromInode(inode);
+  const std::span<const Le32> addrs = layout.Addrs(inode);
+  for (size_t i = 0; i < addrs.size(); ++i) {
+    const size_t index = layout.FirstAddrIndex() + i;
+    if (index >= 4 && addrs[i] != 0x0) {
+      FX_LOGS(INFO) << "\ti_addr[0x" << std::hex << index << "] points data block [0x" << addrs[i]
+                    << "]";
       break;
     }
   }

@@ -96,7 +96,7 @@ fuchsia_io::NodeProtocolKinds Dir::GetProtocols() const {
 DirEntry &Dir::GetDirEntry(const DentryInfo &info, fbl::RefPtr<Page> &page) {
   if (info.page_index == kCachedInlineDirEntryPageIndex) {
     ZX_DEBUG_ASSERT(TestFlag(InodeInfoFlag::kInlineDentry));
-    return InlineDentryArray(page.get(), *this)[info.bit_pos];
+    return GetInodeLayout().InlineDentries(page->GetAddress<Node>()->i)[info.bit_pos];
   }
   ZX_DEBUG_ASSERT(!TestFlag(InodeInfoFlag::kInlineDentry));
   return page->GetAddress<DentryBlock>()->dentry[info.bit_pos];
@@ -641,8 +641,9 @@ zx::result<PageBitmap> Dir::GetBitmap(fbl::RefPtr<Page> dentry_page) {
     if (GetKey() != dentry_page->GetKey()) {
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    return zx::ok(
-        PageBitmap(dentry_page, InlineDentryBitmap(dentry_page.get()), MaxInlineDentry()));
+    return zx::ok(PageBitmap(
+        dentry_page, GetInodeLayout().InlineDentryBitmap(dentry_page->GetAddress<Node>()->i).data(),
+        MaxInlineDentry()));
   }
   if (GetKey() != dentry_page->GetVnode().GetKey()) {
     return zx::error(ZX_ERR_INVALID_ARGS);

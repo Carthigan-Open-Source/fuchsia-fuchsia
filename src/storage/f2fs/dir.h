@@ -157,12 +157,6 @@ class Dir : public VnodeF2fs, public fbl::Recyclable<Dir> {
   bool IsEmptyInlineDir();
   DirEntry &GetDirEntry(const DentryInfo &info, fbl::RefPtr<Page> &page);
 
-  // inline helper
-  uint64_t InlineDentryBitmapSize() const;
-  uint8_t *InlineDentryBitmap(Page *page);
-  DirEntry *InlineDentryArray(Page *page, VnodeF2fs &vnode);
-  char (*InlineDentryFilenameArray(Page *page, VnodeF2fs &vnode))[kDentrySlotLen];
-
   // link helper to update child in Rename()
   zx::result<DentryInfo> FindEntrySafe(std::string_view name, fbl::RefPtr<Page> *res_page)
       __TA_EXCLUDES(mutex_);

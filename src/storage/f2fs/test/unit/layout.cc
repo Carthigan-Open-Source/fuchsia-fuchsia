@@ -110,15 +110,123 @@ TEST(SummaryBlockTest, JournalEntryCount) {
   ASSERT_FALSE(block->HasValidSitJournal());
 }
 
-TEST(InodeTest, MaxInlineData) {
+TEST(InodeLayoutTest, Sizes) {
+  // An inode without extra attributes and inline xattrs.
+  constexpr InodeLayout kPlain(0, 0);
+  EXPECT_EQ(kPlain.FirstAddrIndex(), 0U);
+  EXPECT_EQ(kPlain.AddrsPerInode(), size_t{kAddrsPerInode});
+  EXPECT_EQ(kPlain.InlineDataOffset(), offsetof(Inode, i_addr) + sizeof(uint32_t));
+  EXPECT_EQ(kPlain.MaxInlineData(), sizeof(uint32_t) * (kAddrsPerInode - 1));
+
+  // Extra attributes move the first block address, and inline xattrs take the last ones.
+  constexpr size_t kExtraSize = 2 * sizeof(uint32_t);
+  constexpr InodeLayout kLayout(kExtraSize, kInlineXattrAddrs);
+  EXPECT_EQ(kLayout.FirstAddrIndex(), 2U);
+  EXPECT_EQ(kLayout.AddrsPerInode(), size_t{kAddrsPerInode} - 2 - kInlineXattrAddrs);
+  EXPECT_EQ(kLayout.InlineDataOffset(), kPlain.InlineDataOffset() + kExtraSize);
+  EXPECT_EQ(kLayout.MaxInlineData(), sizeof(uint32_t) * (kLayout.AddrsPerInode() - 1));
+
+  // The inline area has room for a bit, DirEntry and a name slot of each inline dentry.
+  const size_t dentries = kLayout.MaxInlineDentry();
+  EXPECT_GT(dentries, 0U);
+  EXPECT_EQ(kLayout.InlineDentryBitmapSize(), (dentries + 7) / 8);
+  constexpr size_t kDentrySize = sizeof(DirEntry) + kDentrySlotLen;
+  EXPECT_LE(kLayout.InlineDentryBitmapSize() + (dentries * kDentrySize), kLayout.MaxInlineData());
+  // It does not have room for one more.
+  EXPECT_GT(((dentries + 1) * kDentrySize * 8) + dentries + 1, kLayout.MaxInlineData() * 8);
+}
+
+TEST(InodeLayoutTest, Parts) {
   BlockBuffer<Node> node;
   Inode &inode = node->i;
-  // An inode with inline dentries has the address entries for inline xattrs, with extra attributes
-  // too.
-  inode.i_inline = kExtraAttr | kInlineDentry;
+  const uint8_t *block = node.get<uint8_t>();
+  const InodeLayout layout(2 * sizeof(uint32_t), kInlineXattrAddrs);
+
+  const std::span addrs = layout.Addrs(inode);
+  ASSERT_EQ(addrs.data(), inode.i_addr + 2);
+  ASSERT_EQ(addrs.size(), layout.AddrsPerInode());
+
+  // The inline area follows the first block address.
+  const std::span inline_data = layout.InlineData(inode);
+  ASSERT_EQ(inline_data.data(), block + layout.InlineDataOffset());
+  ASSERT_EQ(inline_data.data(), reinterpret_cast<const uint8_t *>(&addrs[1]));
+  ASSERT_EQ(inline_data.size(), layout.MaxInlineData());
+  ASSERT_EQ(inline_data.data() + inline_data.size(),
+            reinterpret_cast<const uint8_t *>(addrs.data() + addrs.size()));
+  // The block addresses end where the inline xattrs start in |i_addr|.
+  ASSERT_EQ(addrs.data() + addrs.size(), inode.i_addr + kAddrsPerInode - kInlineXattrAddrs);
+
+  // It keeps the bitmap, the entries and the names of inline dentries in order, and the names
+  // end where it ends.
+  const std::span bitmap = layout.InlineDentryBitmap(inode);
+  const std::span entries = layout.InlineDentries(inode);
+  const std::span names = layout.InlineDentryNames(inode);
+  ASSERT_EQ(bitmap.data(), inline_data.data());
+  ASSERT_EQ(bitmap.size(), layout.InlineDentryBitmapSize());
+  ASSERT_EQ(entries.size(), layout.MaxInlineDentry());
+  ASSERT_EQ(names.size(), layout.MaxInlineDentry());
+  ASSERT_LE(bitmap.data() + bitmap.size(), reinterpret_cast<const uint8_t *>(entries.data()));
+  ASSERT_EQ(reinterpret_cast<const uint8_t *>(entries.data()) + entries.size_bytes(),
+            reinterpret_cast<const uint8_t *>(names.data()));
+  ASSERT_EQ(reinterpret_cast<const uint8_t *>(names.data()) + names.size_bytes(),
+            inline_data.data() + inline_data.size());
+}
+
+TEST(InodeLayoutTest, PartsOutOfInode) {
+  BlockBuffer<Node> node;
+  Inode &inode = node->i;
+  // The values leave no block address in the inode.
+  for (const InodeLayout &layout : {
+           InodeLayout(sizeof(uint32_t) * kAddrsPerInode, 0),
+           InodeLayout(0, kAddrsPerInode),
+           InodeLayout(sizeof(uint32_t) * (kAddrsPerInode + 1), 0),
+           InodeLayout(sizeof(uint32_t), std::numeric_limits<size_t>::max()),
+       }) {
+    EXPECT_EQ(layout.AddrsPerInode(), 0U);
+    EXPECT_EQ(layout.MaxInlineData(), 0U);
+    EXPECT_EQ(layout.MaxInlineDentry(), 0U);
+    // It gives no address out of |i_addr|.
+    EXPECT_EQ(layout.Addrs(inode).data(), nullptr);
+    EXPECT_EQ(layout.InlineData(inode).data(), nullptr);
+    EXPECT_EQ(layout.InlineDentryBitmap(inode).data(), nullptr);
+    EXPECT_EQ(layout.InlineDentries(inode).data(), nullptr);
+    EXPECT_EQ(layout.InlineDentryNames(inode).data(), nullptr);
+  }
+}
+
+TEST(InodeLayoutTest, FromInode) {
+  BlockBuffer<Node> node;
+  Inode &inode = node->i;
+  ASSERT_EQ(InodeLayout::FromInode(inode).AddrsPerInode(), size_t{kAddrsPerInode});
+
+  // An inode with inline dentries or inline xattrs has the address entries for inline xattrs.
+  for (const uint8_t flag : {kInlineDentry, kInlineXattr}) {
+    inode.i_inline = flag;
+    const InodeLayout layout = InodeLayout::FromInode(inode);
+    ASSERT_EQ(layout.FirstAddrIndex(), 0U);
+    ASSERT_EQ(layout.AddrsPerInode(), size_t{kAddrsPerInode} - kInlineXattrAddrs);
+  }
+
+  // An inode with extra attributes has their size, and the number of the entries for inline
+  // xattrs if it has inline xattrs.
+  inode.i_inline = kExtraAttr;
   inode.i_extra_isize = 3 * sizeof(uint32_t);
-  ASSERT_EQ(inode.MaxInlineData(),
-            sizeof(uint32_t) * (kAddrsPerInode - 3 - kInlineXattrAddrs - kInlineStartOffset));
+  inode.i_inline_xattr_size = 10;
+  InodeLayout layout = InodeLayout::FromInode(inode);
+  ASSERT_EQ(layout.FirstAddrIndex(), 3U);
+  ASSERT_EQ(layout.AddrsPerInode(), size_t{kAddrsPerInode} - 3);
+  inode.i_inline = kExtraAttr | kInlineXattr;
+  layout = InodeLayout::FromInode(inode);
+  ASSERT_EQ(layout.FirstAddrIndex(), 3U);
+  ASSERT_EQ(layout.AddrsPerInode(), size_t{kAddrsPerInode} - 3 - 10);
+  ASSERT_EQ(inode.MaxInlineData(), layout.MaxInlineData());
+
+  // An inode with inline dentries has the entries for inline xattrs with extra attributes too.
+  inode.i_inline = kExtraAttr | kInlineDentry;
+  layout = InodeLayout::FromInode(inode);
+  ASSERT_EQ(layout.FirstAddrIndex(), 3U);
+  ASSERT_EQ(layout.AddrsPerInode(), size_t{kAddrsPerInode} - 3 - kInlineXattrAddrs);
+  ASSERT_EQ(inode.MaxInlineData(), layout.MaxInlineData());
 }
 
 }  // namespace

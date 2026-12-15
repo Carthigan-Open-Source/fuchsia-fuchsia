@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include <bit>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -338,24 +339,6 @@ inline bool Inode::IsValidInlineLayout() const {
   return true;
 }
 
-inline uint32_t Inode::MaxInlineData() const {
-  uint16_t extra_isize = 0;
-  uint16_t inline_xattr_isize = 0;
-
-  if ((i_inline & kInlineXattr) || (i_inline & kInlineDentry)) {
-    inline_xattr_isize = kInlineXattrAddrs;
-  }
-  if (i_inline & kExtraAttr) {
-    extra_isize = i_extra_isize;
-    if (i_inline & kInlineXattr) {
-      inline_xattr_isize = i_inline_xattr_size;
-    }
-  }
-
-  return sizeof(uint32_t) *
-         (kAddrsPerInode - (extra_isize / sizeof(uint32_t)) - inline_xattr_isize - 1);
-}
-
 // An inode keeps inline data only when its size fits in the inline area. This mirrors
 // f2fs_sanity_check_inline_data() that Linux f2fs runs when it loads an inode, which does not
 // check an inode that has blocks. |inode| should have a valid inline layout.
@@ -618,6 +601,139 @@ struct DentryBlock {
   DirEntry dentry[kNrDentryInBlock];
   uint8_t filename[kNrDentryInBlock][kNameLen];
 } __attribute__((packed));
+
+// The layout of the area of |i_addr| in an inode block. The area keeps the extra attributes, then
+// the block addresses or the inline area for the inline data or the inline dentries, and then the
+// inline xattrs. Two values decide where they are. f2fs gets the values from a vnode, which keeps
+// them in memory, and fsck gets them from an inode on a device.
+class InodeLayout {
+ public:
+  // |extra_isize| is the size of the extra attributes in bytes, and |inline_xattr_addrs| is the
+  // number of the address entries for the inline xattrs.
+  constexpr InodeLayout(size_t extra_isize, size_t inline_xattr_addrs)
+      : extra_addrs_(extra_isize / sizeof(uint32_t)), inline_xattr_addrs_(inline_xattr_addrs) {}
+  // It gets the values from |inode|, which should have a valid inline layout.
+  static InodeLayout FromInode(const Inode &inode);
+
+  // The index of the first block address in |i_addr|, and the number of the block addresses.
+  constexpr size_t FirstAddrIndex() const { return extra_addrs_; }
+  constexpr size_t AddrsPerInode() const {
+    if (extra_addrs_ >= kAddrsPerInode || inline_xattr_addrs_ >= kAddrsPerInode - extra_addrs_) {
+      return 0;
+    }
+    return kAddrsPerInode - extra_addrs_ - inline_xattr_addrs_;
+  }
+  // The inline area starts after the first block address. They are its offset in an inode block
+  // and its size in bytes.
+  constexpr size_t InlineDataOffset() const { return offsetof(Inode, i_addr) + InlineAreaStart(); }
+  constexpr size_t MaxInlineData() const {
+    return AddrsPerInode() > kInlineStartOffset
+               ? sizeof(uint32_t) * (AddrsPerInode() - kInlineStartOffset)
+               : 0;
+  }
+  // The inline area keeps a bitmap, DirEntry and a name slot for each inline dentry.
+  constexpr size_t MaxInlineDentry() const {
+    return (MaxInlineData() * kBitsPerByte) /
+           (((kSizeOfDirEntry + kDentrySlotLen) * kBitsPerByte) + 1);
+  }
+  constexpr size_t InlineDentryBitmapSize() const {
+    return (MaxInlineDentry() + kBitsPerByte - 1) / kBitsPerByte;
+  }
+
+  // The parts of |inode|. They are empty when the values leave no bytes for them.
+  std::span<Le32> Addrs(Inode &inode) const { return Addrs<Le32>(inode); }
+  std::span<const Le32> Addrs(const Inode &inode) const { return Addrs<const Le32>(inode); }
+  std::span<uint8_t> InlineData(Inode &inode) const {
+    return InlineArea<uint8_t>(inode, 0, MaxInlineData());
+  }
+  std::span<const uint8_t> InlineData(const Inode &inode) const {
+    return InlineArea<const uint8_t>(inode, 0, MaxInlineData());
+  }
+  std::span<uint8_t> InlineDentryBitmap(Inode &inode) const {
+    return InlineArea<uint8_t>(inode, 0, InlineDentryBitmapSize());
+  }
+  std::span<const uint8_t> InlineDentryBitmap(const Inode &inode) const {
+    return InlineArea<const uint8_t>(inode, 0, InlineDentryBitmapSize());
+  }
+  std::span<DirEntry> InlineDentries(Inode &inode) const {
+    return InlineDentries<DirEntry, uint8_t>(inode);
+  }
+  std::span<const DirEntry> InlineDentries(const Inode &inode) const {
+    return InlineDentries<const DirEntry, const uint8_t>(inode);
+  }
+  std::span<uint8_t[kDentrySlotLen]> InlineDentryNames(Inode &inode) const {
+    return InlineDentryNames<uint8_t[kDentrySlotLen], uint8_t>(inode);
+  }
+  std::span<const uint8_t[kDentrySlotLen]> InlineDentryNames(const Inode &inode) const {
+    return InlineDentryNames<const uint8_t[kDentrySlotLen], const uint8_t>(inode);
+  }
+
+ private:
+  // The offset of the inline area in |i_addr| in bytes.
+  constexpr size_t InlineAreaStart() const {
+    return (extra_addrs_ + kInlineStartOffset) * sizeof(uint32_t);
+  }
+
+  template <typename Addr, typename I>
+  std::span<Addr> Addrs(I &inode) const {
+    // |extra_addrs_| can be out of |i_addr| only when the inode has no block address.
+    if (AddrsPerInode() == 0) {
+      return {};
+    }
+    return {inode.i_addr + extra_addrs_, AddrsPerInode()};
+  }
+
+  // |len| bytes from |offset| of the inline area of |inode|. The callers give only the bytes in
+  // the area, which ends where the block addresses end. The area can be out of |i_addr| only when
+  // it has no bytes.
+  template <typename Byte, typename I>
+  std::span<Byte> InlineArea(I &inode, size_t offset, size_t len) const {
+    if (len == 0) {
+      return {};
+    }
+    return {reinterpret_cast<Byte *>(inode.i_addr) + InlineAreaStart() + offset, len};
+  }
+
+  template <typename Entry, typename Byte, typename I>
+  std::span<Entry> InlineDentries(I &inode) const {
+    const size_t count = MaxInlineDentry();
+    const std::span<Byte> bytes =
+        InlineArea<Byte>(inode, MaxInlineData() - (count * (kSizeOfDirEntry + kDentrySlotLen)),
+                         count * kSizeOfDirEntry);
+    return {reinterpret_cast<Entry *>(bytes.data()), bytes.empty() ? 0 : count};
+  }
+
+  template <typename Name, typename Byte, typename I>
+  std::span<Name> InlineDentryNames(I &inode) const {
+    const size_t count = MaxInlineDentry();
+    const std::span<Byte> bytes =
+        InlineArea<Byte>(inode, MaxInlineData() - (count * kDentrySlotLen), count * kDentrySlotLen);
+    return {reinterpret_cast<Name *>(bytes.data()), bytes.empty() ? 0 : count};
+  }
+
+  size_t extra_addrs_;
+  size_t inline_xattr_addrs_;
+};
+static_assert(sizeof(DirEntry) == kSizeOfDirEntry);
+
+inline InodeLayout InodeLayout::FromInode(const Inode &inode) {
+  size_t extra_isize = 0;
+  size_t inline_xattr_addrs = 0;
+  if ((inode.i_inline & kInlineXattr) || (inode.i_inline & kInlineDentry)) {
+    inline_xattr_addrs = kInlineXattrAddrs;
+  }
+  if (inode.i_inline & kExtraAttr) {
+    extra_isize = inode.i_extra_isize;
+    if (inode.i_inline & kInlineXattr) {
+      inline_xattr_addrs = inode.i_inline_xattr_size;
+    }
+  }
+  return InodeLayout(extra_isize, inline_xattr_addrs);
+}
+
+inline uint32_t Inode::MaxInlineData() const {
+  return static_cast<uint32_t>(InodeLayout::FromInode(*this).MaxInlineData());
+}
 
 // file types used in InodeInfo->flags
 enum class FileType {
