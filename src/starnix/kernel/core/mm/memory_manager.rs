@@ -606,6 +606,9 @@ enum MadviseReadOnlyAdvice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MadviseAdvice {
     UpdateFlags(MadviseFlagAdvice),
+    /// Advice that normally executes under the `MemoryManagerState` read lock. `MADV_DONTNEED` and
+    /// `MADV_FREE` escalate to the write lock when zeroing ranges overlapping a
+    /// `userfaultfd`-registered mapping to serialize against concurrent population.
     ReadOnly(MadviseReadOnlyAdvice),
 }
 
@@ -2735,8 +2738,38 @@ impl MemoryManagerState {
         result
     }
 
+    /// Returns whether `madvise_read_only` must escalate to the `MemoryManagerState` write lock
+    /// because it will zero a `userfaultfd`-registered mapping.
+    fn madvise_requires_write_lock(
+        &self,
+        context: &MappingContext,
+        addr: UserAddress,
+        length: usize,
+        advice: MadviseReadOnlyAdvice,
+    ) -> Result<bool, Errno> {
+        if !matches!(advice, MadviseReadOnlyAdvice::DontNeed | MadviseReadOnlyAdvice::Free)
+            || self.userfaultfds.is_empty()
+        {
+            return Ok(false);
+        }
+        if !addr.is_aligned(*PAGE_SIZE) {
+            return error!(EINVAL);
+        }
+        let end_addr =
+            addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?.round_up(*PAGE_SIZE)?;
+        if end_addr > context.max_address() {
+            return error!(EFAULT);
+        }
+        Ok(self
+            .mappings
+            .range(addr..end_addr)
+            .any(|(_, mapping)| mapping.flags().contains(MappingFlags::UFFD)))
+    }
+
     /// Applies `madvise(2)` advice that operates on backing VMOs or provides paging hints without
-    /// modifying `self.mappings`, allowing it to execute under a shared read lock.
+    /// modifying `self.mappings`, allowing it to execute under a shared read lock (except when
+    /// zeroing `userfaultfd`-registered pages, for which callers must hold the write lock and pass
+    /// `allow_uffd_reset = true`).
     ///
     /// Flag-mutating advice values are handled by [`Self::madvise_update_flags`].
     fn madvise_read_only(
@@ -2746,6 +2779,7 @@ impl MemoryManagerState {
         addr: UserAddress,
         length: usize,
         advice: MadviseReadOnlyAdvice,
+        allow_uffd_reset: bool,
     ) -> Result<(), Errno> {
         let context = &mm.mapping_context;
         if !addr.is_aligned(*PAGE_SIZE) {
@@ -2898,7 +2932,19 @@ impl MemoryManagerState {
                 MappingBacking::Memory(backing) => backing.memory(),
                 MappingBacking::PrivateAnonymous => &context.private_anonymous.backing,
             };
+            let reset_uffd = op == zx::VmoOp::ZERO && mapping.flags().contains(MappingFlags::UFFD);
             let do_op = || {
+                if reset_uffd {
+                    debug_assert!(allow_uffd_reset);
+                    // Strip user VMAR permissions before zeroing so concurrent user threads trap
+                    // via `userfaultfd` instead of reading freshly zeroed pages.
+                    let len = range_to_zero.end - range_to_zero.start;
+                    context.protect_vmar_range(
+                        range_to_zero.start,
+                        len,
+                        ProtectionFlags::empty(),
+                    )?;
+                }
                 memory.op_range(op, start_offset, end_offset - start_offset).map_err(|s| match s {
                     zx::Status::OUT_OF_RANGE => errno!(EINVAL),
                     zx::Status::NO_MEMORY => errno!(ENOMEM),
@@ -2911,6 +2957,13 @@ impl MemoryManagerState {
                 mm.inflight_vmspliced_payloads.handle_zeroing(memory, &range_to_zero, do_op)?;
             } else {
                 do_op()?;
+            }
+            if reset_uffd {
+                for userfault in &self.userfaultfds {
+                    if let Some(userfault) = userfault.upgrade() {
+                        userfault.reset_pages(range_to_zero.clone());
+                    }
+                }
             }
         }
         Ok(())
@@ -6600,7 +6653,33 @@ impl MemoryManager {
             }
             MadviseAdvice::ReadOnly(advice) => {
                 let state = self.state.read();
-                state.madvise_read_only(current_task, self, addr, length, advice)
+                if !state.madvise_requires_write_lock(
+                    &self.mapping_context,
+                    addr,
+                    length,
+                    advice,
+                )? {
+                    return state.madvise_read_only(
+                        current_task,
+                        self,
+                        addr,
+                        length,
+                        advice,
+                        /* allow_uffd_reset = */ false,
+                    );
+                }
+                std::mem::drop(state);
+                // Re-run under the write lock to exclude concurrent `populate_from_uffd` calls
+                // while stripping VMAR permissions, zeroing the VMO, and resetting UFFD state.
+                let state = self.state.write();
+                state.madvise_read_only(
+                    current_task,
+                    self,
+                    addr,
+                    length,
+                    advice,
+                    /* allow_uffd_reset = */ true,
+                )
             }
         }
     }

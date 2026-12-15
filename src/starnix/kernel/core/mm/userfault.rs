@@ -8,6 +8,7 @@ use range_map::RangeMap;
 use starnix_logging::track_stub;
 use starnix_sync::{LockDepMutex, UserFaultInner};
 use starnix_uapi::errors::Errno;
+use starnix_uapi::range_ext::RangeExt as _;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     UFFD_FEATURE_EVENT_FORK, UFFD_FEATURE_EVENT_REMAP, UFFD_FEATURE_EVENT_REMOVE,
@@ -48,6 +49,27 @@ impl UserFault {
 
     pub fn remove_pages(&self, range: Range<UserAddress>) -> bool {
         !self.state.lock().userfault_pages.remove(range).is_empty()
+    }
+
+    /// Resets any populated pages already registered with this `UserFault` inside `range` back to
+    /// unpopulated (`false`), without registering addresses outside this `UserFault`'s ownership.
+    pub fn reset_pages(&self, range: Range<UserAddress>) {
+        let mut state = self.state.lock();
+        let to_reset: Vec<Range<UserAddress>> = state
+            .userfault_pages
+            .range(range.clone())
+            .filter_map(|(entry_range, is_populated)| {
+                if *is_populated {
+                    let overlap = entry_range.intersect(&range);
+                    (!overlap.is_empty()).then_some(overlap)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for subrange in to_reset {
+            let _ = state.userfault_pages.insert(subrange, false);
+        }
     }
 
     pub fn get_registered_pages_overlapping_range(
