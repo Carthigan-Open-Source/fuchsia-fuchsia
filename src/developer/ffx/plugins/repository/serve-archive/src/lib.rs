@@ -3,15 +3,13 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
-use fuchsia as _;
-#[cfg(test)]
 use serde_json as _;
 
 use anyhow::Context as _;
 use camino::Utf8PathBuf;
 use ffx_config::EnvironmentContext;
 use ffx_repository_serve_archive_args::ServeArchiveCommand;
-use ffx_repository_server_start::{CommandStatus, ServerStartTool};
+use ffx_repository_server_start::{CommandStatus, ServerStartTool, validate_strict_target};
 use ffx_repository_server_start_args::{
     StartCommand, default_alias_conflict_mode, default_tunnel_addr,
 };
@@ -55,6 +53,11 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
             no_device,
             delivery_blob_type,
         } = cmd;
+
+        // Fail fast before creating a temporary repository and copying archive blobs.
+        if !no_device {
+            validate_strict_target(&context)?;
+        }
 
         let temp_dir = TempDir::new().context("failed to create temporary directory for repo")?;
         let temp_dir_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
@@ -132,7 +135,12 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
     }
 }
 
+// `--no-device` serves without talking to a target, so a target is optional at
+// CLI validation time; `DefaultServeArchiveTools::serve_archive` and
+// `serve_impl_validate_args` still require `--target` in strict mode when
+// `--no-device` is not passed.
 #[derive(FfxTool)]
+#[target(Optional)]
 #[check(AvailabilityFlag("repository.serve-archive"))]
 pub struct ServeArchiveTool<T: ServeArchiveTools> {
     #[command]
@@ -165,4 +173,59 @@ impl<T: ServeArchiveTools> FfxMain for ServeArchiveTool<T> {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use ffx_writer::TestBuffers;
+    use fho::{FhoEnvironment, TryFromEnv};
+
+    #[fuchsia::test]
+    async fn test_serve_archive_target_need_optional() {
+        assert_eq!(
+            <ServeArchiveTool<DefaultServeArchiveTools> as fho::FfxTool>::target_need(),
+            fho::TargetNeed::Optional
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_archive_strict_requires_target_before_publish() {
+        let runtime_args = ffx_config::runtime::populate_runtime(&[], None).unwrap();
+        let strict_ctx =
+            EnvironmentContext::strict(ffx_config::environment::ExecutableKind::Test, runtime_args)
+                .unwrap();
+        let fho_env =
+            FhoEnvironment::new_with_args(&strict_ctx, &["some", "repo", "serve-archive"]);
+        let target_spec = Deferred::<TargetInfoQueryHolder>::try_from_env(&fho_env).await.unwrap();
+        let rcs_proxy_connector =
+            RetryConnector::<RemoteControlProxyHolder>::try_from_env(&fho_env).await.unwrap();
+        let host_address = Deferred::<HostAddrHolder>::try_from_env(&fho_env).await.unwrap();
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::<CommandStatus>::new_test(None, &buffers);
+
+        // Use a non-existent archive so any attempt to publish before checking the strict-mode
+        // target requirement would fail with a publish error instead.
+        let cmd = ServeArchiveCommand {
+            archive: Utf8PathBuf::from("/nonexistent/archive.far"),
+            repository: "devhost".to_string(),
+            address: ([127, 0, 0, 1], 0).into(),
+            alias: vec![],
+            tunnel_addr: None,
+            no_device: false,
+            delivery_blob_type: Default::default(),
+        };
+
+        let err = DefaultServeArchiveTools::serve_archive(
+            cmd,
+            strict_ctx,
+            target_spec,
+            rcs_proxy_connector,
+            host_address,
+            writer,
+        )
+        .await
+        .expect_err("expected missing target error in strict mode");
+        assert!(
+            err.to_string().contains("Specify `--target <target>`"),
+            "expected missing target error before archive publish, got: {err:?}"
+        );
+    }
+}

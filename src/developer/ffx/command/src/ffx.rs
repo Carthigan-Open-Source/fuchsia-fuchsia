@@ -558,20 +558,25 @@ pub fn check_strict_constraints(
     Ok(())
 }
 
+/// Returns whether `target` is an explicit address or symbolic target query
+/// accepted by `--strict` mode (as opposed to a bare nodename or empty string).
+pub fn is_valid_strict_target(target: &str) -> bool {
+    match target.parse::<addr::TargetAddr>() {
+        // A scope error means the address is well-formed but its network
+        // interface doesn't currently exist on the host. Target resolution
+        // reports that at runtime.
+        Ok(_) | Err(addr::TargetAddrParseError::Scope { .. }) => true,
+        Err(_) => VALID_STRICT_PREFIXES.iter().any(|&p| target.starts_with(p) && target != p),
+    }
+}
+
 fn validate_strict_target(target: Option<&str>, errors: &mut Vec<StrictCheckErrorEnum>) {
     match target {
         None => errors.push(StrictCheckErrorEnum::MustHaveTarget),
-        Some(t) => match t.parse::<addr::TargetAddr>() {
-            // A scope error means the address is well-formed but its network
-            // interface doesn't currently exist on the host. Target resolution
-            // reports that at runtime.
-            Ok(_) | Err(addr::TargetAddrParseError::Scope { .. }) => {}
-            Err(_) => {
-                if !VALID_STRICT_PREFIXES.iter().any(|&p| t.starts_with(p) && t != p) {
-                    errors.push(StrictCheckErrorEnum::TargetSpecificationInvalid(t.to_string()));
-                }
-            }
-        },
+        Some(t) if !is_valid_strict_target(t) => {
+            errors.push(StrictCheckErrorEnum::TargetSpecificationInvalid(t.to_string()));
+        }
+        Some(_) => {}
     }
 }
 

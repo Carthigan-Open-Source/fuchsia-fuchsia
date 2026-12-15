@@ -168,6 +168,18 @@ pub enum ServerValidationErrorKind {
     #[error("{0}")]
     TargetNotFound(String),
 
+    #[user]
+    #[error(
+        "ffx strict requires that the target be explicitly specified unless --no-device is passed. Specify `--target <target>`."
+    )]
+    MissingTargetInStrictMode,
+
+    #[user]
+    #[error(
+        "ffx strict requires that the Target be specified by address or have the prefix \"id:<serial-number>\", \"usb:cid:\", \"vsock:cid:\", or \"uart:\". Actually passed: \"{0}\""
+    )]
+    InvalidTargetInStrictMode(String),
+
     #[unexpected]
     #[error("Target connection failed: {0}")]
     TargetConnectionFailed(#[source] anyhow::Error),
@@ -271,6 +283,25 @@ impl From<anyhow::Error> for ServeError {
     }
 }
 
+pub fn validate_strict_target(
+    context: &EnvironmentContext,
+) -> std::result::Result<(), ServerValidationError> {
+    if context.is_strict() {
+        match ffx_target::get_target_specifier(context)
+            .map_err(ServerValidationErrorKind::Unexpected)?
+        {
+            Some(t) if fho::is_valid_strict_target(&t) => {}
+            Some(t) if !t.is_empty() => {
+                return Err(ServerValidationErrorKind::InvalidTargetInStrictMode(t).into());
+            }
+            _ => {
+                return Err(ServerValidationErrorKind::MissingTargetInStrictMode.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn serve_impl_validate_args(
     cmd: &StartCommand,
     rcs_proxy_connector: &RetryConnector<RemoteControlProxyHolder>,
@@ -278,6 +309,7 @@ pub async fn serve_impl_validate_args(
 ) -> std::result::Result<Option<PkgServerInfo>, ServerValidationError> {
     // Check that there is a target device identified, it is OK if it is not online.
     if !cmd.no_device {
+        validate_strict_target(context)?;
         let res = rcs_proxy_connector
             .try_connect(|target, err| {
                 log::info!(
@@ -1090,7 +1122,7 @@ mod test {
     }
 
     async fn make_fake_rcs_proxy_connector(
-        test_env: &TestEnv,
+        context: &EnvironmentContext,
     ) -> RetryConnector<RemoteControlProxyHolder> {
         let (fake_repo, _) = FakeRepositoryManager::new();
         let (fake_engine, _content) = FakeEngine::new();
@@ -1098,8 +1130,7 @@ mod test {
 
         let connector = make_target_connector(fdomain_client);
 
-        let env =
-            FhoEnvironment::new_with_args(&test_env.context, &["some", "repo", "start", "test"]);
+        let env = FhoEnvironment::new_with_args(context, &["some", "repo", "start", "test"]);
         let target_env = target_interface(&env);
         target_env.set_connector_for_test(connector);
 
@@ -1308,7 +1339,7 @@ mod test {
             ),
         ];
 
-        let rcs_proxy_connector = make_fake_rcs_proxy_connector(&env).await;
+        let rcs_proxy_connector = make_fake_rcs_proxy_connector(&env.context).await;
 
         for (cmd, expected) in test_cases {
             let result = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &env.context)
@@ -1364,7 +1395,7 @@ mod test {
         let expected: Result<Option<PkgServerInfo>> =
             Err(user_error!("repo-path {:?} does not exist", build_dir.path().join("amber-files")));
 
-        let fake_rcs_proxy_connector = make_fake_rcs_proxy_connector(&env).await;
+        let fake_rcs_proxy_connector = make_fake_rcs_proxy_connector(&env.context).await;
 
         let result = serve_impl_validate_args(&cmd, &fake_rcs_proxy_connector, &env.context)
             .await
@@ -1519,7 +1550,7 @@ mod test {
             ),
         ];
 
-        let rcs_proxy_connector = make_fake_rcs_proxy_connector(&env).await;
+        let rcs_proxy_connector = make_fake_rcs_proxy_connector(&env.context).await;
 
         for (cmd, expected) in test_cases {
             let result = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &env.context).await;
@@ -1592,6 +1623,89 @@ mod test {
 
         let expected: String = "No devices/emulators found. Please ensure the device you want to use is connected and reachable, or an emulator is started.".into();
         assert_eq!(err.to_string(), expected);
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_impl_validate_args_strict_target_requirement() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let instance_root = tmp.path().join("repo_instances");
+        fs::create_dir_all(&instance_root).expect("instance root dir");
+        let repo_path = tmp.path().join("repo_path");
+        fs::create_dir_all(&repo_path).expect("repo path dir");
+
+        let make_strict_ctx = |target: Option<&str>| {
+            let mut args = vec![format!("repository.process_dir={}", instance_root.display())];
+            if let Some(t) = target {
+                args.push(format!("{{\"target\":{{\"default\":\"{t}\"}}}}"));
+            }
+            let runtime_args = ffx_config::runtime::populate_runtime(&args, None).unwrap();
+            EnvironmentContext::strict(ffx_config::environment::ExecutableKind::Test, runtime_args)
+                .unwrap()
+        };
+
+        let strict_ctx = make_strict_ctx(None);
+        let fho_env = FhoEnvironment::new_with_args(&strict_ctx, &["some", "repo", "start"]);
+        let rcs_proxy_connector = RetryConnector::try_from_env(&fho_env).await.unwrap();
+
+        let mut cmd = StartCommand {
+            repository: Some("some_repo".into()),
+            trusted_root: None,
+            address: Some((REPO_LOCALHOST_IPV4_ADDR, 8888).into()),
+            repo_path: Some(Utf8PathBuf::from_path_buf(repo_path).expect("utf8 repo_path")),
+            product_bundle: None,
+            alias: vec![],
+            storage_type: None,
+            alias_conflict_mode: RepositoryRegistrationAliasConflictMode::ErrorOut,
+            port_path: None,
+            tunnel_addr: None,
+            no_device: true,
+            refresh_metadata: false,
+            auto_publish: None,
+            background: false,
+            foreground: true,
+            disconnected: false,
+        };
+
+        let result = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &strict_ctx).await;
+        assert!(result.is_ok(), "expected --no-device to succeed without target, got: {result:?}");
+
+        cmd.no_device = false;
+        let err = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &strict_ctx)
+            .await
+            .expect_err("expected missing target error in strict mode");
+        assert_matches!(*err.kind, ServerValidationErrorKind::MissingTargetInStrictMode);
+
+        // An empty target specifier (e.g., `-c target.default=`) must also be rejected in strict
+        // mode.
+        let empty_target_ctx = make_strict_ctx(Some(""));
+        let err = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &empty_target_ctx)
+            .await
+            .expect_err("expected missing target error for empty target in strict mode");
+        assert_matches!(*err.kind, ServerValidationErrorKind::MissingTargetInStrictMode);
+
+        // Non-address / malformed specifiers via `-c target.default=...` must be rejected with the
+        // same strict syntax rules as `--target`.
+        for invalid in ["my-nodename", "   ", "id:"] {
+            let invalid_ctx = make_strict_ctx(Some(invalid));
+            let err = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &invalid_ctx)
+                .await
+                .expect_err("expected invalid target error in strict mode");
+            assert_matches!(
+                *err.kind,
+                ServerValidationErrorKind::InvalidTargetInStrictMode(ref got) if got == invalid
+            );
+        }
+
+        // With an explicit valid strict target configured, validation succeeds.
+        for valid in ["127.0.0.1:8022", "id:EM-1234"] {
+            let with_target_ctx = make_strict_ctx(Some(valid));
+            let fake_connector = make_fake_rcs_proxy_connector(&with_target_ctx).await;
+            let result = serve_impl_validate_args(&cmd, &fake_connector, &with_target_ctx).await;
+            assert!(
+                result.is_ok(),
+                "expected strict mode with explicit target {valid:?} to succeed, got: {result:?}"
+            );
+        }
     }
 
     #[fuchsia::test]
