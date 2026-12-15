@@ -52,8 +52,9 @@ use zerocopy::byteorder::big_endian::{U16, U32};
 /// A processor over the fake register block.
 pub type TestProcessor = TransferRequestProcessor<FakeMmio>;
 
-/// Register block size shared by the single-doorbell unit tests.
-pub const MMIO_SIZE: usize = 4096;
+/// Register block size shared by the unit tests (`0x500 + 64 * 0x80 = 0x2500` covers the 64-slot
+/// `CRYPTOCFG` table).
+pub const MMIO_SIZE: usize = 16384;
 /// Page size assumed for test data VMOs.
 pub const PAGE_SIZE: u64 = 4096;
 /// Overall Command Status value reported by the fake for a successful request.

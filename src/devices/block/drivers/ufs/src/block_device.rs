@@ -13,6 +13,7 @@ use crate::constants::{
     PROVISIONING_TYPE_THIN_READ_ZERO, WORKER_SCHEDULER_ROLE,
 };
 use crate::descriptors::UnitDescriptor;
+use crate::request_list::InlineCryptoConfig;
 use crate::scsi::{Direction, Fua, ScsiOpcode, UnmapParameterList};
 use crate::transfer_request_processor::{
     DataTransfer, IoCompleter, IoCompletion, TransferRequestProcessor,
@@ -162,6 +163,7 @@ impl<M: Mmio + Send + Sync + 'static> LunIo<M> {
         vmo: Option<&Arc<zx::Vmo>>,
         vmo_offset: u64,
         direction: Direction,
+        inline_crypto: block_protocol::InlineCryptoOptions,
     ) -> Result<([u8; 16], DataTransfer<'static>), Status> {
         let is_write = matches!(direction, Direction::Write { .. });
         if is_write && self.device_flags.contains(DeviceFlag::READONLY) {
@@ -175,11 +177,25 @@ impl<M: Mmio + Send + Sync + 'static> LunIo<M> {
 
         let cdb = ScsiOpcode::build_rw_cdb(direction, device_block_offset, block_count);
 
-        let transfer = if is_write {
+        let mut transfer = if is_write {
             DataTransfer::write(vmo, vmo_offset, expected_transfer_len)
         } else {
             DataTransfer::read(vmo, vmo_offset, expected_transfer_len)
         };
+        if inline_crypto.is_enabled {
+            if !self.processor.controller().is_crypto_enabled() {
+                return Err(Status::NOT_SUPPORTED);
+            }
+            // Reject transfers whose 64-bit Data Unit Number would wrap `u64::MAX`.
+            inline_crypto
+                .dun
+                .checked_add(u64::from(block_count) - 1)
+                .ok_or(Status::OUT_OF_RANGE)?;
+            transfer = transfer.with_crypto(InlineCryptoConfig {
+                slot: inline_crypto.slot,
+                dun: inline_crypto.dun,
+            });
+        }
         Ok((cdb, transfer))
     }
 
@@ -214,21 +230,14 @@ impl<M: Mmio + Send + Sync + 'static> LunIo<M> {
     ) {
         let unmap_params;
         let prepared = match operation {
-            // TODO(https://fxbug.dev/588007497): Support inline crypto in the Rust UFS driver.
-            Operation::Read {
-                options: block_protocol::ReadOptions { inline_crypto, .. }, ..
-            }
-            | Operation::Write {
-                options: block_protocol::WriteOptions { inline_crypto, .. },
-                ..
-            } if inline_crypto.is_enabled => Err(Status::NOT_SUPPORTED),
-            Operation::Read { device_block_offset, block_count, vmo_offset, .. } => self
+            Operation::Read { device_block_offset, block_count, vmo_offset, options, .. } => self
                 .prepare_read_write(
                     *device_block_offset,
                     *block_count,
                     vmo,
                     *vmo_offset,
                     Direction::Read,
+                    options.inline_crypto,
                 )
                 .map(|(cdb, transfer)| (cdb, Some(transfer))),
             Operation::Write { device_block_offset, block_count, vmo_offset, options, .. } => {
@@ -246,6 +255,7 @@ impl<M: Mmio + Send + Sync + 'static> LunIo<M> {
                         vmo,
                         *vmo_offset,
                         Direction::Write { fua },
+                        options.inline_crypto,
                     )
                     .map(|(cdb, transfer)| (cdb, Some(transfer)))
                 }
@@ -492,7 +502,9 @@ mod tests {
         let Operation::Write { options, .. } = &mut barrier_write else { unreachable!() };
         options.flags |= block_protocol::WriteFlags::PRE_BARRIER;
         assert_eq!(reject(barrier_write), Err(Status::NOT_SUPPORTED));
-        // Inline crypto.
+        // Inline crypto while disabled on controller returns NOT_SUPPORTED.
+        let rw_unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+        let rw_device = super::tests::device(2, &rw_unit, Arc::clone(&processor));
         let mut crypto_read = read(0, 1, 0);
         let Operation::Read { options, .. } = &mut crypto_read else { unreachable!() };
         options.inline_crypto.is_enabled = true;
@@ -500,7 +512,9 @@ mod tests {
         let mut crypto_write = write(0, 1, Fua::Off);
         let Operation::Write { options, .. } = &mut crypto_write else { unreachable!() };
         options.inline_crypto.is_enabled = true;
-        assert_eq!(reject(crypto_write), Err(Status::NOT_SUPPORTED));
+        let (completion, mut rx) = io_callback();
+        rw_device.handle_operation(&crypto_write, Some(&vmo), completion);
+        assert_eq!(delivered(&mut rx), Err(Status::NOT_SUPPORTED));
         // Zero block count is rejected with INVALID_ARGS.
         assert_eq!(reject(read(0, 0, 0)), Err(Status::INVALID_ARGS));
         // Out of range, including offset + count overflow.
@@ -867,5 +881,63 @@ mod tests {
         assert_data_tree!(inspector, root: {
             ufs: contains { "block.read.count": 4u64, "block.read.kib": 2u64 }
         });
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_read_write() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let power = crate::testing::test_power(&processor);
+        let mut p = power.lock().await;
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        p.write_crypto_cfg(7, 4096).unwrap();
+
+        let vmo = Arc::new(zx::Vmo::create(2 * PAGE_SIZE).unwrap());
+        let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+        let dev = device(0, &unit, Arc::clone(&processor));
+
+        // Unconfigured or out-of-range hardware keyslots fail with INVALID_ARGS before hardware.
+        for bad_slot in [8u8, 64u8] {
+            let mut bad_slot_read = read(0, 1, 0);
+            let Operation::Read { options, .. } = &mut bad_slot_read else { unreachable!() };
+            options.inline_crypto =
+                block_protocol::InlineCryptoOptions { is_enabled: true, slot: bad_slot, dun: 0x10 };
+            let (done, mut rx) = io_callback();
+            dev.handle_operation(&bad_slot_read, Some(&vmo), done);
+            assert_eq!(delivered(&mut rx), Err(Status::INVALID_ARGS));
+        }
+
+        // 64-bit DUN overflow across `block_count == 2` -> OUT_OF_RANGE.
+        let mut dun_wrap = write(0, 2, Fua::Off);
+        let Operation::Write { options, .. } = &mut dun_wrap else { unreachable!() };
+        options.inline_crypto =
+            block_protocol::InlineCryptoOptions { is_enabled: true, slot: 7, dun: u64::MAX };
+        let (done, mut rx) = io_callback();
+        dev.handle_operation(&dun_wrap, Some(&vmo), done);
+        assert_eq!(delivered(&mut rx), Err(Status::OUT_OF_RANGE));
+
+        // Valid encrypted write programs CE=1, CCI=7, and 64-bit DUN into the UTRD.
+        let mut enc_write = write(2, 2, Fua::Off);
+        let Operation::Write { options, .. } = &mut enc_write else { unreachable!() };
+        options.inline_crypto = block_protocol::InlineCryptoOptions {
+            is_enabled: true,
+            slot: 7,
+            dun: 0x0123_4567_89AB_CDEF,
+        };
+        let (write_done, mut write_rx) = io_callback();
+        dev.handle_operation(&enc_write, Some(&vmo), write_done);
+        let slot = wait_for_any_doorbell(&utp);
+        let utrd = utp.utrd(slot);
+        assert!(utrd.crypto_enabled());
+        assert_eq!(utrd.crypto_config_index(), 7);
+        assert_eq!(utrd.data_unit_number(), 0x0123_4567_89AB_CDEF);
+        utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut write_rx), Ok(()));
+
+        // Clearing CRYPTOCFG[7] rejects subsequent IO immediately.
+        p.clear_crypto_cfg(7).unwrap();
+        let (cleared_done, mut cleared_rx) = io_callback();
+        dev.handle_operation(&enc_write, Some(&vmo), cleared_done);
+        assert_eq!(delivered(&mut cleared_rx), Err(Status::INVALID_ARGS));
     }
 }

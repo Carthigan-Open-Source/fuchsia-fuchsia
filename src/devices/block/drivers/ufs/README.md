@@ -86,6 +86,7 @@ deadlock without extra dispatcher threads.
 | `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
 | `src/power_stats.rs` | `fuchsia.hardware.power.stats` residency server. |
 | `src/power_worker.rs` | Serialized `PowerWorker` for runtime idle and suspend/resume. |
+| `src/inline_crypto.rs` | UFSHCI inline encryption keyslot management. |
 | `src/quirks.rs` | Host controller and device UniPro timing quirks. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |
 | `src/transfer_request_processor.rs` | 32-slot UTP engine, BTI pin, and ISR. |
@@ -194,9 +195,10 @@ controller:
   bandwidth dropped after the runtime sleep delay (unless deferred for
   WriteBooster flush or urgent background operations). Incoming IO wakes the
   device on demand.
-* `SystemSleep`: System-suspend fallback where the device enters sleep, the
-  link hibernates, and interconnect bandwidth votes drop to zero while parking
-  client IO.
+* `SystemSleep`: System-suspend fallback when the PHY does not support
+  power-down or inline encryption keys are programmed, where the device enters
+  sleep, the link hibernates, and interconnect bandwidth votes drop to zero
+  while parking client IO.
 * `PowerDown`: Deep system suspend where the device enters power-down, the link
   hibernates, and the controller is disabled, parking client IO.
 
@@ -215,8 +217,8 @@ the driver tries the full hardware reset again, up to three attempts in total,
 and then panics rather than hanging client IO.
 
 The driver does not reset the hardware while a logical unit may hold unflushed
-cached writes, because a reset can discard them. It panics instead so that the
-system reboots.
+cached writes or while inline encryption keys are programmed, because a reset
+can discard them. It panics instead so that the system reboots.
 
 Before `RuntimeSleep` and system suspend, the driver sends `SYNCHRONIZE CACHE`
 to each logical unit that may hold unflushed writes. On `RuntimeSleep`, a flush

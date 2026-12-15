@@ -197,7 +197,7 @@ fn is_recoverable_error(err: UfsError) -> bool {
                 | zx::Status::INVALID_ARGS
                 | zx::Status::NOT_SUPPORTED
         ),
-        UfsError::InvalidParameter | UfsError::InvalidSlot(_) => false,
+        UfsError::InvalidParameter | UfsError::InvalidSlot(_) | UfsError::NotSupported => false,
     }
 }
 
@@ -258,7 +258,11 @@ fn log_transition(
 /// Inspect `power_step` value when no external power transition step is pending.
 pub const POWER_STEP_IDLE: &str = "idle";
 
-/// A call to another driver that a power transition or bring-up waits for.
+/// Label for an untimed cross-driver call awaited while holding [`PowerControl`].
+///
+/// Includes inline-crypto keyslot requests because holding [`PowerControl`] blocks subsequent
+/// power transitions, so tagging them exposes a hung backend in Inspect `power_step` and stall
+/// warnings without introducing a separate mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerStep {
     BusRestore,
@@ -269,6 +273,8 @@ pub enum PowerStep {
     PhyPowerDown,
     PhyInit,
     PhyPrePowerModeChange,
+    ProgramKeySlot,
+    EvictKeySlot,
 }
 
 impl PowerStep {
@@ -282,11 +288,17 @@ impl PowerStep {
             Self::PhyPowerDown => "phy_power_down",
             Self::PhyInit => "phy_init",
             Self::PhyPrePowerModeChange => "phy_pre_power_mode_change",
+            Self::ProgramKeySlot => "program_key_slot",
+            Self::EvictKeySlot => "evict_key_slot",
         }
     }
 }
 
 impl DeviceManager {
+    fn can_power_down(&self) -> bool {
+        self.power_down_supported && self.crypto_slots.is_empty()
+    }
+
     /// Awaits an external power step without a timeout, warning at [`POWER_STEP_STALL_WARN`] and
     /// every [`POWER_STEP_STALL_REPEAT`] while keeping Inspect `power_step` updated.
     ///
@@ -349,6 +361,33 @@ impl<M: Mmio, H: PowerHooks> PowerControl<M, H> {
             inner: self.inner.lock().await,
             processor: &self.processor,
             phy: self.phy.as_ref(),
+        }
+    }
+
+    /// Acquires [`PowerControl`] in [`PowerState::Active`] with client IO admission open.
+    ///
+    /// Used by inline encryption updates to wake a suspended controller without holding a client
+    /// transaction guard across [`Self::lock`], which would deadlock [`PowerGuard::suspend`].
+    ///
+    /// 1. Wait for open admission via [`TransferRequestProcessor::wait_for_io_admission`].
+    /// 2. Lock `PowerControl`.
+    /// 3. Confirm the processor is open, `Active`, and admitting client IO; else drop and retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::IoError`] if the processor closes or stops while waiting.
+    pub async fn acquire_active(&self) -> Result<PowerGuard<'_, M, H>, UfsError> {
+        loop {
+            self.processor.wait_for_io_admission().await?;
+            let guard = self.lock().await;
+            let state = {
+                let reqs = guard.processor.requests();
+                reqs.check_open()?;
+                reqs.power()
+            };
+            if state.mode == PowerState::Active && state.allows_client_io() {
+                return Ok(guard);
+            }
         }
     }
 }
@@ -858,7 +897,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             }
             // Client IO stays parked until resume, so the flush covers every dirty LU.
             paused.flush_dirty_volatile_cache(false).await?;
-            if paused.power_down_supported {
+            if target == PowerState::PowerDown {
                 paused.enter_power_down().await
             } else {
                 paused.enter_sleep().await
@@ -897,7 +936,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         let start = zx::MonotonicInstant::get();
         let from = state.mode;
         let target =
-            if self.power_down_supported { PowerState::PowerDown } else { PowerState::SystemSleep };
+            if self.can_power_down() { PowerState::PowerDown } else { PowerState::SystemSleep };
         let res = match from {
             PowerState::SystemSleep | PowerState::PowerDown => {
                 // Dark-wake re-suspend: switch demand-wake admission back to parked while keeping
@@ -964,6 +1003,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             }
             return Err(("UFS PHY init", err));
         }
+        with_step("Enable inline crypto", self.ensure_cgen_enabled())?;
         with_step("UFS link startup", self.link_startup().await)?;
         with_step("Transfer list init", self.reinit_after_power_down())?;
         with_step("NOP OUT", self.processor.send_nop_out().await)?;
@@ -1321,6 +1361,16 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         state: DevicePowerState,
     ) -> Result<(), (u32, UfsError)> {
         self.panic_if_volatile_cache_dirty(state).await;
+        // A controller reset wipes volatile `CRYPTOCFG` keyslots, and without key restore Fxfs
+        // has no path to reprogram keys; fail unrecoverably so `resume()` panics and reboots.
+        if !self.inner.manager.crypto_slots.is_empty() {
+            error!(
+                state:?,
+                live_keyslots = self.inner.manager.crypto_slots.len();
+                "Refusing UFS hardware reset: active inline encryption keys would be lost"
+            );
+            return Err((0, UfsError::NotSupported));
+        }
         for attempt in 1..=HARDWARE_RESET_ATTEMPTS {
             let err = if let Err(err) = self.reset_hardware().await {
                 err
@@ -7929,5 +7979,146 @@ pub mod tests {
         drop(stats_proxy);
         scope.cancel().await;
         phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_suspend_falls_back_to_system_sleep_with_active_crypto_keys() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+
+        let hardware = thread::spawn(move || {
+            // 1. Suspend must request `Sleep` (NOT `PowerDown`) while a keyslot is active.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            // 2. Resume from SystemSleep: DME_HIBERNATE_EXIT -> SSU(Active) -> SetFlag(BkOps).
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        mgr.crypto_slots.insert(4, 4096);
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+        let mut p = power.lock().await;
+        p.write_crypto_cfg(4, 4096).unwrap();
+
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::SystemSleep);
+        assert_eq!(p.register_access(), RegisterAccess::Blocked);
+        assert!(p.hooks().drop_bandwidth_called);
+        assert!(processor.controller().is_crypto_slot_configured(4));
+
+        // Resume from SystemSleep preserves `CRYPTOCFG[4]` and reopens client IO.
+        p.resume().await;
+        assert_eq!(p.power(), DevicePowerState::ACTIVE);
+        assert!(processor.controller().is_crypto_slot_configured(4));
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_resume_from_power_down_reasserts_cgen_or_fails_if_hce_cleared() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+
+        // 1. Simulate UfsPhy::Init power-cycling the controller domain and leaving
+        //    `HCE = 1, CGEN = 0`; `reset_hardware` must re-assert `HCE.CGEN = 1`.
+        let vmo_for_hook = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        p.hooks_mut().on_init_phy = Some(Arc::new(move |_| {
+            map_vmo(&vmo_for_hook, MMIO_SIZE).store32(HostControllerEnableReg::OFFSET, 1);
+        }));
+        p.resume().await;
+        assert_eq!(p.power(), DevicePowerState::ACTIVE);
+        let check_regs = fake_utp(&mmio_vmo, &processor).regs;
+        let hce = HostControllerEnableReg::read(&check_regs);
+        assert!(hce.host_controller_enable());
+        assert!(hce.crypto_general_enable());
+
+        // 2. If init_phy leaves HCE == 0, ensure_cgen_enabled returns Err(UfsError::IoError).
+        p.hooks_mut().on_init_phy = None;
+        assert_eq!(p.suspend().await, Ok(()));
+        hardware.join().unwrap();
+        let vmo_for_zero = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        p.hooks_mut().on_init_phy = Some(Arc::new(move |_| {
+            map_vmo(&vmo_for_zero, MMIO_SIZE).store32(HostControllerEnableReg::OFFSET, 0);
+        }));
+        let (failed_state, attempts, err) = p.try_resume().await.unwrap_err();
+        assert_eq!(err, UfsError::IoError);
+        assert_eq!(attempts, HARDWARE_RESET_ATTEMPTS);
+        assert_eq!(
+            failed_state,
+            DevicePowerState {
+                mode: PowerState::PowerDown,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+        drop(p);
+        drop(power);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_reset_with_live_crypto_keys_returns_unrecoverable_error() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+
+        let hardware = thread::spawn(move || {
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            // Fail `DME_HIBERNATE_EXIT` so resume falls back to `reset_hardware_for_resume`.
+            assert!(
+                wait_until(|| uic_opcode(&uic_regs) == UicCommandOpcode::DmeHibernateExit as u32),
+                "DME_HIBERNATE_EXIT not issued"
+            );
+            complete_uic_command(&mut uic_regs, 1, 0, |is: &mut InterruptStatusReg| {
+                is.set_uic_hibernate_exit_status(true);
+            });
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        mgr.crypto_slots.insert(4, 4096);
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
+        let mut p = power.lock().await;
+        p.write_crypto_cfg(4, 4096).unwrap();
+
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::SystemSleep);
+
+        let (failed_state, attempts, err) = p.try_resume().await.unwrap_err();
+        assert_eq!(err, UfsError::NotSupported);
+        assert!(!is_recoverable_error(err));
+        assert_eq!(attempts, 0);
+        assert_eq!(failed_state.mode, PowerState::SystemSleep);
+        assert!(processor.controller().is_crypto_slot_configured(4));
+        assert!(p.crypto_slots.contains_key(&4));
+        hardware.join().unwrap();
     }
 }

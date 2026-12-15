@@ -529,3 +529,41 @@ pub const MAX_RPMB_RELIABLE_WRITE_SECTORS: u8 = (MAX_RPMB_TRANSFER_SIZE / RPMB_F
 pub const STAGING_VMO_SIZE: u64 = MAX_RPMB_TRANSFER_SIZE;
 /// Stack buffer size used when copying frames between client and staging VMOs.
 pub const COPY_CHUNK_SIZE: usize = 1024;
+
+// UFSHCI 3.0 section 5.7 / 4.0 section 5.8 & 6.1.1: Inline Cryptographic Engine constants.
+
+/// UTRD DW0 bit 23: Crypto Enable (`CE`, UFSHCI 3.0/4.0 section 6.1.1).
+pub const UTRD_CRYPTO_ENABLE_BIT: u32 = 1 << 23;
+/// UTRD DW0 bits 7:0: Crypto Configuration Index (`CCI`, UFSHCI 3.0/4.0 section 6.1.1).
+pub const UTRD_CRYPTO_CONFIG_INDEX_MASK: u32 = 0xFF;
+/// Unit of `CCAP.CFGPTR` in bytes (`0x100`, UFSHCI 3.0 section 5.7.1 / 4.0 section 5.8.1).
+pub const CRYPTO_CFG_PTR_UNIT: usize = 0x100;
+/// MMIO byte offset of `CRYPTOCAP[0]` (`0x104`, UFSHCI 3.0 section 5.7.2 / 4.0 section 5.8.2).
+pub const CRYPTO_CAP_ARRAY_OFFSET: usize = 0x104;
+/// UFSHCI `CRYPTOCAP.ALGID` value for AES-XTS (`0`, UFSHCI 3.0 section 5.7.2 / 4.0 section 5.8.2).
+pub const CRYPTO_ALG_AES_XTS: u32 = 0;
+/// UFSHCI `CRYPTOCAP.KS` value for 256-bit keys (`3`, UFSHCI 3.0 section 5.7.2 / 4.0 section 5.8.2;
+/// two 256-bit XTS keys = 64 bytes total).
+pub const CRYPTO_KEY_SIZE_256: u32 = 3;
+/// Fallback MMIO byte offset of `CRYPTOCFG[0]` (`0x500`) when secure hardware leaves `CCAP == 0`.
+pub const DEFAULT_CRYPTO_CFG_OFFSET: usize = 0x500;
+/// Fallback hardware keyslot count (`64`) when the whole `CCAP` register reads `0`.
+///
+/// Secure hardware can hide `CCAP`. When `CCAP != 0`, `CFGC = 0` encodes 1 entry (UFSHCI 4.0
+/// section 5.8.1).
+pub const DEFAULT_CRYPTO_SLOT_COUNT: usize = 64;
+/// Byte stride of each `CRYPTOCFG[i]` entry (`128` bytes = 32 dwords, UFSHCI 3.0 section 5.7.3 /
+/// 4.0 section 5.8.3).
+pub const CRYPTO_CFG_STRIDE: usize = 0x80;
+/// Byte offset of `CRYPTOCFG[i]` DW16 (`CFGE | CAPIDX | DUSIZE`, UFSHCI 3.0 section 5.7.3 / 4.0
+/// section 5.8.3).
+pub const CRYPTO_CFG_DW16_OFFSET: usize = 16 * 4;
+/// Byte offset of `CRYPTOCFG[i]` DW17 (reserved / vendor metadata, UFSHCI 3.0 section 5.7.3 / 4.0
+/// section 5.8.3).
+pub const CRYPTO_CFG_DW17_OFFSET: usize = 17 * 4;
+/// Minimum supported crypto data unit size in bytes (512 B = `DUSIZE` bit 0).
+pub const MIN_CRYPTO_DATA_UNIT_SIZE: u32 = 512;
+/// Maximum supported crypto data unit size in bytes (64 KiB = `DUSIZE` bit 7).
+pub const MAX_CRYPTO_DATA_UNIT_SIZE: u32 = 65536;
+/// Maximum architectural UFSHCI keyslot count (`CCAP.CFGC` is 8 bits -> up to 256 entries).
+pub const MAX_CRYPTO_SLOTS: usize = 256;

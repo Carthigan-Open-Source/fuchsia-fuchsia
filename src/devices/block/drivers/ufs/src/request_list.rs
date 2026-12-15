@@ -32,8 +32,8 @@
 use crate::UfsError;
 use crate::constants::{
     MAX_REGULAR_LUNS, MAX_REQUEST_LIST_SIZE, UTP_COMMAND_DESCRIPTOR_SIZE, UTRD_COMMAND_TYPE_MASK,
-    UTRD_COMMAND_TYPE_SHIFT, UTRD_DATA_DIRECTION_MASK, UTRD_DATA_DIRECTION_SHIFT,
-    UTRD_INTERRUPT_BIT, UTRD_OCS_MASK,
+    UTRD_COMMAND_TYPE_SHIFT, UTRD_CRYPTO_CONFIG_INDEX_MASK, UTRD_CRYPTO_ENABLE_BIT,
+    UTRD_DATA_DIRECTION_MASK, UTRD_DATA_DIRECTION_SHIFT, UTRD_INTERRUPT_BIT, UTRD_OCS_MASK,
 };
 use crate::dma_buffer::ContiguousDmaBuffer;
 use crate::inspect::BlockIoOp;
@@ -100,6 +100,16 @@ pub enum DataDirection {
     HostToDevice = 1,
     /// Device to host (read).
     DeviceToHost = 2,
+}
+
+/// Inline encryption parameters for one UTRD (`CE`, `CCI`, `DUNL`, `DUNU`, UFSHCI 3.0/4.0
+/// section 6.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineCryptoConfig {
+    /// Hardware `CRYPTOCFG` index (`CCI`, bits `7:0` of DW0).
+    pub slot: u8,
+    /// 64-bit Data Unit Number (`DUNL` in DW1, `DUNU` in DW3).
+    pub dun: u64,
 }
 
 /// UTP Transfer Request Descriptor (32 bytes, UFSHCI 3.0/4.0 section 6.1.1). Little-endian.
@@ -211,6 +221,33 @@ impl TransferRequestDescriptor {
     /// Sets the PRDT offset (in dwords) and entry count.
     pub fn set_prdt_offset_and_length(&mut self, offset: u16, length: u16) {
         self.prdt_offset_and_length = ((offset as u32) << 16) | length as u32;
+    }
+
+    /// Returns whether inline encryption (`CE`, DW0 bit 23) is enabled for this request.
+    #[cfg(test)]
+    pub fn crypto_enabled(&self) -> bool {
+        (self.dword0 & UTRD_CRYPTO_ENABLE_BIT) != 0
+    }
+
+    /// Returns the `CRYPTOCFG` index (`CCI`, DW0 bits 7:0).
+    #[cfg(test)]
+    pub fn crypto_config_index(&self) -> u8 {
+        (self.dword0 & UTRD_CRYPTO_CONFIG_INDEX_MASK) as u8
+    }
+
+    /// Returns the 64-bit Data Unit Number (`DUNL | (DUNU << 32)`).
+    #[cfg(test)]
+    pub fn data_unit_number(&self) -> u64 {
+        u64::from(self.dword1) | (u64::from(self.dword3) << 32)
+    }
+
+    /// Enables inline encryption (`CE = 1`) with `CRYPTOCFG[config.slot]` and `config.dun`.
+    pub fn set_crypto(&mut self, config: InlineCryptoConfig) {
+        self.dword0 = (self.dword0 & !UTRD_CRYPTO_CONFIG_INDEX_MASK)
+            | UTRD_CRYPTO_ENABLE_BIT
+            | u32::from(config.slot);
+        self.dword1 = config.dun as u32;
+        self.dword3 = (config.dun >> 32) as u32;
     }
 }
 
@@ -693,6 +730,14 @@ mod tests {
         assert_eq!(desc.response_upiu_offset_and_length, 0x0008_000E);
         desc.set_prdt_offset_and_length(22, 3);
         assert_eq!((desc.prdt_offset(), desc.prdt_length()), (22, 3));
+
+        assert!(!desc.crypto_enabled());
+        desc.set_crypto(InlineCryptoConfig { slot: 0x1A, dun: 0xFEDC_BA98_7654_3210 });
+        assert!(desc.crypto_enabled());
+        assert_eq!(desc.crypto_config_index(), 0x1A);
+        assert_eq!(desc.data_unit_number(), 0xFEDC_BA98_7654_3210);
+        assert_eq!(desc.dword1, 0x7654_3210);
+        assert_eq!(desc.dword3, 0xFEDC_BA98);
     }
 
     #[fuchsia::test]

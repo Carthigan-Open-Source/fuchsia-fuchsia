@@ -56,8 +56,8 @@ use crate::registers::{
     UtrListBaseAddressReg, UtrListBaseAddressUpperReg, UtrListDoorBellReg, UtrListRunStopReg,
 };
 use crate::request_list::{
-    self, DataDirection, OverallCommandStatus, RequestList, RequestSlot, SlotCacheOp,
-    SlotCompletion, SlotState, TransferRequestDescriptor,
+    self, DataDirection, InlineCryptoConfig, OverallCommandStatus, RequestList, RequestSlot,
+    SlotCacheOp, SlotCompletion, SlotState, TransferRequestDescriptor,
 };
 use crate::scsi::{self, InquiryData, ScsiOpcode, ScsiStatus, SenseKey};
 use crate::transfer::{self, CommandDescriptorLayout, PrdtEntry};
@@ -152,6 +152,7 @@ pub struct DataTransfer<'a> {
     length: u32,
     logical_bytes: u64,
     direction: TransferDirection,
+    crypto: Option<InlineCryptoConfig>,
 }
 
 impl DataTransfer<'static> {
@@ -162,6 +163,7 @@ impl DataTransfer<'static> {
             length: u32::try_from(len).expect("inline read length exceeds u32::MAX"),
             logical_bytes: len as u64,
             direction: TransferDirection::Read,
+            crypto: None,
         }
     }
 
@@ -172,6 +174,7 @@ impl DataTransfer<'static> {
             length,
             logical_bytes: u64::from(length),
             direction: TransferDirection::Read,
+            crypto: None,
         }
     }
 
@@ -182,6 +185,7 @@ impl DataTransfer<'static> {
             length,
             logical_bytes: u64::from(length),
             direction: TransferDirection::Write,
+            crypto: None,
         }
     }
 }
@@ -194,11 +198,18 @@ impl<'a> DataTransfer<'a> {
             length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
             logical_bytes: bytes.len() as u64,
             direction: TransferDirection::Write,
+            crypto: None,
         }
     }
 
     pub fn inline_unmap(bytes: &'a [u8], unmapped_bytes: u64) -> Self {
         Self { logical_bytes: unmapped_bytes, ..Self::inline_write(bytes) }
+    }
+
+    /// Enables inline encryption for this transfer using `crypto`.
+    pub fn with_crypto(mut self, crypto: InlineCryptoConfig) -> Self {
+        self.crypto = Some(crypto);
+        self
     }
 
     fn pin_range(&self, page_size: u64) -> Result<(u64, u64), UfsError> {
@@ -533,6 +544,11 @@ impl<M: Mmio> Requests<'_, M> {
         self.list.power()
     }
 
+    /// Fails with `IoError` once submissions are closed or the request list is stopped.
+    pub fn check_open(&self) -> Result<(), UfsError> {
+        self.list.check_open()
+    }
+
     /// Returns whether every slot is free and no client transaction or slot waiter is live.
     ///
     /// A timed-out admin slot counts as busy, so runtime low-power transitions wait for its late
@@ -620,6 +636,7 @@ struct PreparedTransfer<'p, 'a> {
     prdt: &'p [PrdtEntry],
     inline_data: Option<InlineTransfer<'a>>,
     direction: DataDirection,
+    crypto: Option<InlineCryptoConfig>,
 }
 
 /// Submits UTP transfer requests and processes their completions.
@@ -1160,10 +1177,13 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         .await
     }
 
-    async fn begin_transaction(
+    /// Waits until client IO admission is open, parking on `blocked_on_admission` while closed,
+    /// then runs `on_admitted` under the same `request_list` lock.
+    async fn wait_for_admission_with<R>(
         &self,
         fail_on_system_suspend: bool,
-    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        mut on_admitted: impl FnMut(&RequestList) -> R,
+    ) -> Result<R, zx::Status> {
         let mut waiting: Option<CountGuard<'_>> = None;
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
@@ -1172,9 +1192,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             let power = list.power();
             if power.allows_client_io() {
-                let count = Some(CountGuard::new(&self.active_client_transactions));
-                self.on_activity_start(&list);
-                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, count }));
+                return Poll::Ready(Ok(on_admitted(&list)));
             }
             if fail_on_system_suspend && power.is_system_suspended() {
                 return Poll::Ready(Err(zx::Status::UNAVAILABLE));
@@ -1184,6 +1202,26 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             list.register_admission_waker(cx.waker());
             Poll::Pending
+        })
+        .await
+    }
+
+    /// Waits for client IO admission to open, requesting a wake if needed.
+    ///
+    /// Unlike [`Self::begin_client_transaction`], takes no [`ClientTransactionGuard`] so callers
+    /// can lock `PowerControl` without deadlocking suspend.
+    pub async fn wait_for_io_admission(&self) -> Result<(), UfsError> {
+        self.wait_for_admission_with(false, |_| ()).await.map_err(|_| UfsError::IoError)
+    }
+
+    async fn begin_transaction(
+        &self,
+        fail_on_system_suspend: bool,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        self.wait_for_admission_with(fail_on_system_suspend, |list| {
+            let count = Some(CountGuard::new(&self.active_client_transactions));
+            self.on_activity_start(list);
+            ClientTransactionGuard { processor: self, count }
         })
         .await
     }
@@ -1250,6 +1288,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) -> Result<Option<(u64, u64)>, UfsError> {
         match &transfer.buffer {
             TransferBuffer::Vmo(_) => {
+                if let Some(crypto) = transfer.crypto {
+                    if !self.controller.is_crypto_enabled() {
+                        return Err(UfsError::NotSupported);
+                    }
+                    if usize::from(crypto.slot) >= self.controller.crypto_slot_count()
+                        || !self.controller.is_crypto_slot_configured(crypto.slot)
+                    {
+                        return Err(UfsError::InvalidParameter);
+                    }
+                }
                 if (transfer.offset & DWORD_ALIGN_MASK) != 0
                     || (u64::from(transfer.length) & DWORD_ALIGN_MASK) != 0
                 {
@@ -1262,7 +1310,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 Ok(Some((offset, length)))
             }
             TransferBuffer::Inline(bytes) => {
-                if bytes.is_empty()
+                if transfer.crypto.is_some()
+                    || bytes.is_empty()
                     || bytes.len() > INLINE_DATA_SIZE
                     || !bytes.len().is_multiple_of(4)
                 {
@@ -1271,7 +1320,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 Ok(None)
             }
             TransferBuffer::InlineRead(len) => {
-                if *len == 0 || *len > INLINE_DATA_SIZE || !len.is_multiple_of(4) {
+                if transfer.crypto.is_some()
+                    || *len == 0
+                    || *len > INLINE_DATA_SIZE
+                    || !len.is_multiple_of(4)
+                {
                     return Err(UfsError::InvalidParameter);
                 }
                 Ok(None)
@@ -1288,6 +1341,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) -> Result<R, UfsError> {
         let page_size = self.page_size;
         let pin_range = transfer.as_ref().map(|t| self.validate_transfer(t)).transpose()?.flatten();
+        let crypto = transfer.as_ref().and_then(|t| t.crypto);
         let inline_data = match &transfer {
             Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => {
                 Some(InlineTransfer::Write(*bytes))
@@ -1381,6 +1435,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             prdt: &prdt_table[..prdt_count],
             inline_data,
             direction,
+            crypto,
         };
         let result = f(&mut prepared);
         // SAFETY: Any PMT still in `prepared.pmt` was not stored in a scheduled slot.
@@ -1405,6 +1460,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         cache_intent: CacheIntent,
     ) -> Result<(), UfsError> {
         if request.len() != layout.request_length() {
+            return Err(UfsError::InvalidParameter);
+        }
+        if let Some(crypto) = prepared.crypto
+            && (usize::from(crypto.slot) >= self.controller.crypto_slot_count()
+                || !self.controller.is_crypto_slot_configured(crypto.slot))
+        {
             return Err(UfsError::InvalidParameter);
         }
         list.check_open()?;
@@ -1464,6 +1525,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             if prdt_len == 0 { 0 } else { dwords(layout.prdt_offset()) },
             prdt_len,
         );
+        if let Some(crypto) = prepared.crypto {
+            descriptor.set_crypto(crypto);
+        }
 
         io_buffer
             .write_struct(slot as usize * size_of::<TransferRequestDescriptor>(), &descriptor)
@@ -5663,5 +5727,65 @@ mod tests {
                 cdb[0]
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_sdb_descriptors() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+        // Crypto disabled -> NotSupported (`ZX_ERR_NOT_SUPPORTED`).
+        let (done, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(
+                DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        assert_eq!(crate::testing::delivered(&mut rx), Err(zx::Status::NOT_SUPPORTED));
+
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        // Unprogrammed slot -> InvalidParameter (`ZX_ERR_INVALID_ARGS`).
+        let (done, mut rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(
+                DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        assert_eq!(crate::testing::delivered(&mut rx), Err(zx::Status::INVALID_ARGS));
+
+        let power = crate::testing::test_power(&processor);
+        let mut p = power.lock().await;
+        p.write_crypto_cfg(3, 4096).unwrap();
+        let (done, rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(
+                DataTransfer::write(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)
+                    .with_crypto(InlineCryptoConfig { slot: 3, dun: 0xAA55_0001_0000_0002 }),
+            ),
+            done,
+        );
+        let slot = crate::testing::wait_for_any_doorbell(&utp);
+        let utrd = utp.utrd(slot);
+        assert!(utrd.crypto_enabled());
+        assert_eq!(utrd.crypto_config_index(), 3);
+        assert_eq!(utrd.data_unit_number(), 0xAA55_0001_0000_0002);
+        // GeneralCryptoError OCS (`0x0A`) maps to IO failure cleanly.
+        utp.complete(
+            slot,
+            scsi_response(slot, 0).as_bytes(),
+            OverallCommandStatus::GeneralCryptoError as u8,
+        );
+        assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
     }
 }

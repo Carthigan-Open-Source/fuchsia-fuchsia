@@ -5,10 +5,12 @@
 //! UFS device initialization, descriptor/flag/attribute queries, UniPro link configuration and
 //! device features.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
+use fidl_fuchsia_hardware_inlineencryption as finlineencryption;
 use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
 use fuchsia_async as fasync;
@@ -170,6 +172,10 @@ pub struct DeviceManager {
     /// Bound LUNs (including well-known LUNs such as RPMB) whose Unit Attention state is cleared
     /// after a `PowerDown` resume.
     pub bound_luns: Vec<u8>,
+    /// Programmed inline encryption hardware keyslots mapped to their `data_unit_size` in bytes.
+    pub crypto_slots: BTreeMap<u8, u32>,
+    /// Active inline encryption backend proxy, retained for teardown once hardware crypto is on.
+    pub inline_crypto: Option<finlineencryption::ControllerProxy>,
     /// True after the first high-speed switch succeeds; logs that switch at `INFO` and later
     /// ones at `DEBUG`.
     power_mode_logged: bool,
@@ -197,6 +203,8 @@ impl DeviceManager {
             link_idle_disabled: false,
             runtime_sleep_disabled: false,
             bound_luns: Vec::new(),
+            crypto_slots: BTreeMap::new(),
+            inline_crypto: None,
             power_mode_logged: false,
             inspect: DeviceInspect::default(),
             #[cfg(test)]

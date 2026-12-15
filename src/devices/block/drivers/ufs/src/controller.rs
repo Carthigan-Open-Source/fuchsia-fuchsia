@@ -13,14 +13,18 @@
 
 use crate::constants::{
     AUTO_HIBERNATE_DISABLED, AUTO_HIBERNATE_MAX_TIMER_SCALE, AUTO_HIBERNATE_MAX_TIMER_VALUE,
+    CRYPTO_ALG_AES_XTS, CRYPTO_CAP_ARRAY_OFFSET, CRYPTO_CFG_DW16_OFFSET, CRYPTO_CFG_DW17_OFFSET,
+    CRYPTO_CFG_STRIDE, CRYPTO_KEY_SIZE_256, DEFAULT_CRYPTO_CFG_OFFSET, DEFAULT_CRYPTO_SLOT_COUNT,
     HCE_DISABLE_TIMEOUT, HCE_ENABLE_TIMEOUT, ISR_ERROR_LOG_INTERVAL, LINK_STARTUP_ATTEMPTS,
-    LINK_STARTUP_RETRY_DELAY, PA_PWRMODE, UIC_COMMAND_TIMEOUT, UIC_DATA_LINK_LAYER_PA_INIT_ERROR,
+    LINK_STARTUP_RETRY_DELAY, MAX_CRYPTO_DATA_UNIT_SIZE, MAX_CRYPTO_SLOTS,
+    MIN_CRYPTO_DATA_UNIT_SIZE, PA_PWRMODE, UIC_COMMAND_TIMEOUT, UIC_DATA_LINK_LAYER_PA_INIT_ERROR,
     UIC_PHY_ADAPTER_LAYER_LINE_RESET,
 };
 use crate::power::{PowerGuard, PowerHooks};
 use crate::power_stats::HibernateStats;
 use crate::registers::{
-    AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
+    AutoHibernateIdleTimerReg, CapabilityReg, CryptoCapEntryReg, CryptoCapabilityReg,
+    CryptoConfigDword16Reg, HostControllerEnableReg, HostControllerStatusReg,
     HostUicErrorCodeDataLinkLayerReg, HostUicErrorCodeDmeReg, HostUicErrorCodeNetworkLayerReg,
     HostUicErrorCodePhyAdapterLayerReg, HostUicErrorCodeTransportLayerReg, InterruptEnableReg,
     InterruptStatusReg, PowerModeStatus, UtrListDoorBellReg, VersionReg,
@@ -32,9 +36,9 @@ use fuchsia_inspect::{Inspector, Node as InspectNode};
 use fuchsia_sync::Mutex;
 use log::{debug, error, info, warn};
 use mmio::{Mmio, ReadableRegister, Register, WritableRegister};
-use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::{array, fmt};
 
 /// Host controller register accessibility and controller off/quarantine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +99,10 @@ struct ControllerState<M: Mmio> {
     suppressed_isr_errors: u64,
     /// Current register reachability and host-controller off/quarantine state.
     access: RegisterAccess,
+    /// MMIO byte offset of `CRYPTOCFG[0]` set by [`UfsController::enable_inline_crypto`].
+    crypto_cfg_offset: usize,
+    /// Cached `CRYPTOCAP[0..CC]` entries read by [`UfsController::enable_inline_crypto`].
+    crypto_cap_entries: Vec<CryptoCapEntryReg>,
 }
 
 impl<M: Mmio> ControllerState<M> {
@@ -129,6 +137,17 @@ impl<M: Mmio> ControllerState<M> {
     fn write_hce(&mut self, enable: bool) {
         let mut hce = HostControllerEnableReg::from_raw(0);
         hce.set_host_controller_enable(enable);
+        hce.write(self.mmio_mut());
+    }
+
+    /// Asserts `HCE.CGEN = 1` alongside `HCE.HCE = 1` once `HCE.HCE == 1` has been polled ready.
+    ///
+    /// Written separately after `HCE.HCE` settles because some host controllers clear or ignore
+    /// `HCE.CGEN` if it is asserted in the initial `HCE = 1` reset write.
+    fn enable_cgen(&mut self) {
+        let mut hce = HostControllerEnableReg::from_raw(0);
+        hce.set_host_controller_enable(true);
+        hce.set_crypto_general_enable(true);
         hce.write(self.mmio_mut());
     }
 
@@ -366,6 +385,11 @@ pub struct UfsController<M: Mmio> {
     uic_error_count: AtomicU64,
     fatal_error_count: AtomicU64,
     missed_interrupt_count: AtomicU64,
+    crypto_enabled: AtomicBool,
+    crypto_slot_count: AtomicUsize,
+    /// Bitmap of hardware keyslots with `CRYPTOCFG[slot].CFGE = 1` ready for encrypted IO;
+    /// cleared on hardware reset.
+    active_crypto_slots: [AtomicU64; 4],
     #[cfg(test)]
     host_controller_timeout_ns: AtomicU64,
     // Separate from `host_controller_timeout_ns`: tests that shorten the HCE timeout to 5 ms must
@@ -410,6 +434,8 @@ impl<M: Mmio> UfsController<M> {
                 last_isr_error_log_ns: None,
                 suppressed_isr_errors: 0,
                 access: RegisterAccess::Reachable,
+                crypto_cfg_offset: DEFAULT_CRYPTO_CFG_OFFSET,
+                crypto_cap_entries: Vec::new(),
             }),
             interrupt_gate: Arc::new(InterruptGate::new()),
             hibernate_stats,
@@ -417,6 +443,9 @@ impl<M: Mmio> UfsController<M> {
             uic_error_count: AtomicU64::new(0),
             fatal_error_count: AtomicU64::new(0),
             missed_interrupt_count: AtomicU64::new(0),
+            crypto_enabled: AtomicBool::new(false),
+            crypto_slot_count: AtomicUsize::new(0),
+            active_crypto_slots: array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             host_controller_timeout_ns: AtomicU64::new(0),
             #[cfg(test)]
@@ -542,6 +571,166 @@ impl<M: Mmio> UfsController<M> {
     #[cfg(test)]
     pub fn with_mmio_unchecked<R>(&self, f: impl FnOnce(&mut M) -> R) -> R {
         f(&mut self.state.lock().mmio)
+    }
+
+    /// Clears the active-slot bitmap when volatile `CRYPTOCFG` registers are lost on controller
+    /// reset or `PowerDown`.
+    fn clear_crypto_slots(&self) {
+        for word in &self.active_crypto_slots {
+            word.store(0, Ordering::Release);
+        }
+    }
+
+    /// Probes UFSHCI inline encryption support and enables `HCE.CGEN`.
+    ///
+    /// Returns the number of hardware keyslots. Returns `0` if `CCAP` or `CRYPTOCFG` falls outside
+    /// the mapped MMIO range or `CRYPTOCAP` does not advertise AES-256-XTS.
+    ///
+    /// Secure hardware can hide `CAP.CS` and `CCAP` as `0` from non-secure software while
+    /// `HCE.CGEN` and `CRYPTOCFG` still work. When `CCAP == 0`, this method falls back to
+    /// [`DEFAULT_CRYPTO_SLOT_COUNT`] slots at [`DEFAULT_CRYPTO_CFG_OFFSET`].
+    pub fn enable_inline_crypto(&self) -> usize {
+        let mut state = self.state.lock();
+        let mmio = state.mmio();
+        if mmio.len() < CRYPTO_CAP_ARRAY_OFFSET {
+            warn!(
+                mmio_len = mmio.len(),
+                required = CRYPTO_CAP_ARRAY_OFFSET;
+                "UFS MMIO window too small for CCAP; leaving crypto disabled"
+            );
+            return 0;
+        }
+        let cap = CapabilityReg::read(mmio);
+        let ccap = CryptoCapabilityReg::read(mmio);
+        let cfg_offset =
+            if ccap.0 == 0 { DEFAULT_CRYPTO_CFG_OFFSET } else { ccap.config_array_offset() };
+        let slot_count = if ccap.0 == 0 { DEFAULT_CRYPTO_SLOT_COUNT } else { ccap.config_count() }
+            .min(MAX_CRYPTO_SLOTS);
+        let cap_count = ccap.capability_count();
+        let cap_table_end = CRYPTO_CAP_ARRAY_OFFSET.saturating_add(cap_count.saturating_mul(4));
+        let Some(required_end) = slot_count
+            .checked_mul(CRYPTO_CFG_STRIDE)
+            .and_then(|bytes| cfg_offset.checked_add(bytes))
+        else {
+            warn!("UFS inline crypto CRYPTOCFG range overflowed; leaving crypto disabled");
+            return 0;
+        };
+        if slot_count == 0
+            || cfg_offset < cap_table_end
+            || required_end > mmio.len()
+            || cap_table_end > mmio.len()
+        {
+            warn!(
+                cfg_offset,
+                cap_table_end,
+                slot_count,
+                cap_count,
+                mmio_len = mmio.len();
+                "UFS inline crypto registers invalid or out of bounds; leaving crypto disabled"
+            );
+            return 0;
+        }
+        let mut cap_entries = Vec::with_capacity(cap_count);
+        for idx in 0..cap_count {
+            let raw = mmio.load32(CRYPTO_CAP_ARRAY_OFFSET + idx * 4);
+            cap_entries.push(CryptoCapEntryReg::from_raw(raw));
+        }
+        if !cap_entries.is_empty()
+            && !cap_entries.iter().any(|entry| {
+                entry.algorithm_id() == CRYPTO_ALG_AES_XTS
+                    && entry.key_size() == CRYPTO_KEY_SIZE_256
+                    && entry.supported_data_unit_size_mask() != 0
+            })
+        {
+            let raw_entries: Vec<u32> = cap_entries.iter().map(|entry| entry.0).collect();
+            warn!(
+                ccap = ccap.0,
+                cap_count,
+                entries:? = raw_entries;
+                "UFS CRYPTOCAP advertises no AES-256-XTS entry; leaving inline crypto disabled"
+            );
+            return 0;
+        }
+        state.crypto_cfg_offset = cfg_offset;
+        state.crypto_cap_entries = cap_entries;
+        self.clear_crypto_slots();
+        self.crypto_slot_count.store(slot_count, Ordering::Release);
+        self.crypto_enabled.store(true, Ordering::Release);
+        if HostControllerEnableReg::read(state.mmio()).host_controller_enable() {
+            state.enable_cgen();
+        }
+        info!(
+            cap_crypto_support = cap.crypto_support(),
+            ccap = ccap.0,
+            cfg_offset,
+            slot_count,
+            cap_count;
+            "UFS inline crypto enabled (HCE.CGEN=1)"
+        );
+        slot_count
+    }
+
+    /// Returns whether inline encryption has been enabled on this controller.
+    pub fn is_crypto_enabled(&self) -> bool {
+        self.crypto_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of `CRYPTOCFG` keyslots managed by this controller (`0` if disabled).
+    pub fn crypto_slot_count(&self) -> usize {
+        self.crypto_slot_count.load(Ordering::Acquire)
+    }
+
+    /// Returns whether hardware key `slot` currently has `CRYPTOCFG[slot].CFGE = 1` and is open to
+    /// new encrypted IO submissions.
+    pub fn is_crypto_slot_configured(&self, slot: u8) -> bool {
+        let word = usize::from(slot >> 6);
+        let bit = 1u64 << (slot & 63);
+        (self.active_crypto_slots[word].load(Ordering::Acquire) & bit) != 0
+    }
+
+    fn crypto_du_mask(data_unit_size: u32) -> Result<u8, UfsError> {
+        if !data_unit_size.is_power_of_two()
+            || !(MIN_CRYPTO_DATA_UNIT_SIZE..=MAX_CRYPTO_DATA_UNIT_SIZE).contains(&data_unit_size)
+        {
+            return Err(UfsError::InvalidParameter);
+        }
+        Ok(1u8 << (data_unit_size / MIN_CRYPTO_DATA_UNIT_SIZE).trailing_zeros())
+    }
+
+    /// Validates `data_unit_size` (power of two in `512..=65536`, supported by `CRYPTOCAP`
+    /// when present) and returns its 8-bit `DUSIZE` mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::InvalidParameter`] if invalid or unsupported.
+    pub fn validate_crypto_data_unit_size(&self, data_unit_size: u32) -> Result<u8, UfsError> {
+        let du_mask = Self::crypto_du_mask(data_unit_size)?;
+        let state = self.state.lock();
+        if !state.crypto_cap_entries.is_empty() {
+            Self::aes_xts_256_cap_index(&state.crypto_cap_entries, du_mask)?;
+        }
+        Ok(du_mask)
+    }
+
+    /// Selects the 0-based `CRYPTOCAP` index (`CAPIDX`) for AES-256-XTS supporting `du_mask`, or
+    /// `0` on hardware-managed key controllers where `CCAP` reads as `0`.
+    fn aes_xts_256_cap_index(
+        cap_entries: &[CryptoCapEntryReg],
+        du_mask: u8,
+    ) -> Result<u8, UfsError> {
+        if cap_entries.is_empty() {
+            return Ok(0);
+        }
+        let du_mask_u32 = u32::from(du_mask);
+        cap_entries
+            .iter()
+            .position(|entry| {
+                entry.algorithm_id() == CRYPTO_ALG_AES_XTS
+                    && entry.key_size() == CRYPTO_KEY_SIZE_256
+                    && (entry.supported_data_unit_size_mask() & du_mask_u32) != 0
+            })
+            .and_then(|idx| u8::try_from(idx).ok())
+            .ok_or(UfsError::InvalidParameter)
     }
 
     /// Disables all controller interrupts.
@@ -889,6 +1078,7 @@ impl<M: Mmio> UfsController<M> {
             state.ah8_logged = false;
             state.last_isr_error_log_ns = None;
             state.suppressed_isr_errors = 0;
+            self.clear_crypto_slots();
             state.disable_interrupts();
             let enabled = HostControllerEnableReg::read(state.mmio()).host_controller_enable();
             if enabled {
@@ -903,7 +1093,11 @@ impl<M: Mmio> UfsController<M> {
             return Err(err);
         }
         self.state.lock().write_hce(true);
-        self.wait_for_hce(true).await
+        self.wait_for_hce(true).await?;
+        if self.is_crypto_enabled() {
+            self.state.lock().enable_cgen();
+        }
+        Ok(())
     }
 
     /// Masks interrupts, disables the host controller (`HCE = 0`), and waits for it to stop.
@@ -924,6 +1118,7 @@ impl<M: Mmio> UfsController<M> {
             state.ah8_timer_raw = 0;
             state.ah8_logged = false;
             state.access = RegisterAccess::OffUnconfirmed;
+            self.clear_crypto_slots();
             InterruptEnableReg::from_raw(0).write(&mut state.mmio);
             HostControllerEnableReg::from_raw(0).write(&mut state.mmio);
         }
@@ -1099,7 +1294,8 @@ impl<M: Mmio> UfsController<M> {
                     | UfsError::InvalidParameter
                     | UfsError::InvalidSlot(_)
                     | UfsError::CheckCondition
-                    | UfsError::Busy),
+                    | UfsError::Busy
+                    | UfsError::NotSupported),
                 ) => {
                     warn!(attempt, err:% = e; "UFS link startup failed");
                     return Err(e);
@@ -1386,6 +1582,7 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
                 state.access
             );
             f(&mut state.mmio);
+            controller.clear_crypto_slots();
             state.access = if HostControllerEnableReg::read(&state.mmio).host_controller_enable() {
                 RegisterAccess::OffUnconfirmed
             } else {
@@ -1404,6 +1601,90 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         let controller = self.controller();
         controller.state.lock().access = RegisterAccess::OffUnconfirmed;
         controller.hibernate_stats.record_exit();
+        controller.clear_crypto_slots();
+    }
+
+    /// Programs `CRYPTOCFG[slot]` DW16 (`CFGE | CAPIDX | DUSIZE`) and DW17 (`0`) after the backend
+    /// installs the key.
+    ///
+    /// Controller MMIO stays reachable in `PowerState::Active` even while auto-hibernate parks
+    /// the link, so writing `CRYPTOCFG` neither touches UIC nor wakes the link.
+    pub fn write_crypto_cfg(&mut self, slot: u8, data_unit_size: u32) -> Result<(), UfsError> {
+        let controller = self.controller();
+        let du_mask = UfsController::<M>::crypto_du_mask(data_unit_size)?;
+        let mut state = controller.state.lock();
+        if !controller.is_crypto_enabled() {
+            return Err(UfsError::IoError);
+        }
+        let slot_idx = usize::from(slot);
+        if slot_idx >= controller.crypto_slot_count() {
+            return Err(UfsError::InvalidParameter);
+        }
+        let cap_idx =
+            UfsController::<M>::aes_xts_256_cap_index(&state.crypto_cap_entries, du_mask)?;
+        let base = state.crypto_cfg_offset + slot_idx * CRYPTO_CFG_STRIDE;
+        let mut dw16 = CryptoConfigDword16Reg::from_raw(0);
+        dw16.set_config_enable(true);
+        dw16.set_capability_index(u32::from(cap_idx));
+        dw16.set_data_unit_size(u32::from(du_mask));
+        // UFSHCI 4.0 section 7.1.3: clear `CFGE` (`DW16 = 0`) before writing `DW17`, then set
+        // `CFGE = 1` in `DW16`.
+        // BARRIER: Order `DW17` before enabling `CFGE`, and order `CFGE = 1` before publishing
+        // `active_crypto_slots` so no thread rings a doorbell for an incomplete keyslot.
+        {
+            let mmio = state.mmio_mut();
+            mmio.store32(base + CRYPTO_CFG_DW16_OFFSET, 0);
+            mmio.store32(base + CRYPTO_CFG_DW17_OFFSET, 0);
+            mmio.write_barrier();
+            mmio.store32(base + CRYPTO_CFG_DW16_OFFSET, dw16.0);
+            mmio.write_barrier();
+        }
+        let word = usize::from(slot >> 6);
+        controller.active_crypto_slots[word].fetch_or(1u64 << (slot & 63), Ordering::Release);
+        Ok(())
+    }
+
+    /// Marks `slot` inactive and clears `CRYPTOCFG[slot]` DW16 (`CFGE = 0`) and DW17 on hardware
+    /// once `block_server`'s epoch barrier confirms no transfer referencing `slot` is in flight.
+    pub fn clear_crypto_cfg(&mut self, slot: u8) -> Result<(), UfsError> {
+        let controller = self.controller();
+        let mut state = controller.state.lock();
+        let slot_idx = usize::from(slot);
+        if !controller.is_crypto_enabled() || slot_idx >= controller.crypto_slot_count() {
+            return Err(UfsError::InvalidParameter);
+        }
+        let word = usize::from(slot >> 6);
+        controller.active_crypto_slots[word].fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
+        let base = state.crypto_cfg_offset + slot_idx * CRYPTO_CFG_STRIDE;
+        let mmio = state.mmio_mut();
+        mmio.store32(base + CRYPTO_CFG_DW16_OFFSET, 0);
+        mmio.store32(base + CRYPTO_CFG_DW17_OFFSET, 0);
+        mmio.write_barrier();
+        Ok(())
+    }
+
+    /// Re-asserts `HCE.CGEN` when inline encryption is enabled.
+    ///
+    /// `UfsPhy::Init` can power-cycle the controller domain and leave `HCE = 1, CGEN = 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::IoError`] if `HCE` reads `0`.
+    pub fn ensure_cgen_enabled(&mut self) -> Result<(), UfsError> {
+        let controller = self.controller();
+        if !controller.is_crypto_enabled() {
+            return Ok(());
+        }
+        let mut state = controller.state.lock();
+        let hce = HostControllerEnableReg::read(state.mmio());
+        if !hce.host_controller_enable() {
+            error!("Host controller disabled after PHY init; cannot assert HCE.CGEN");
+            return Err(UfsError::IoError);
+        }
+        if !hce.crypto_general_enable() {
+            state.enable_cgen();
+        }
+        Ok(())
     }
 
     /// Returns whether autonomous auto-hibernate is currently active in hardware (`AHIT != 0` and
@@ -1551,11 +1832,12 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
 mod tests {
     use super::*;
     use crate::constants::{
-        HIBERNATE_TIMEOUT, PA_MAXRXHSGEAR, PA_TXGEAR, POWER_MODE_CHANGE_TIMEOUT,
+        HIBERNATE_TIMEOUT, MIN_MMIO_SIZE, PA_MAXRXHSGEAR, PA_TXGEAR, POWER_MODE_CHANGE_TIMEOUT,
     };
     use crate::registers::{
         PowerModeStatus, UicCommandArgument1Reg, UicCommandReg, UtrListRunStopReg,
     };
+    use crate::testing::MMIO_SIZE;
     use crate::testing::fake_ufs::{
         CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
         HCS_UIC_COMMAND_READY, complete_uic_command, hcs_power_mode_status, uic_hardware,
@@ -2685,5 +2967,147 @@ mod tests {
         let after_unreachable = controller.hibernate_stats().snapshot();
         assert_eq!(after_unreachable.entry_count, 2);
         assert_eq!(after_unreachable.total_time, zx::BootDuration::from_millis(22));
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_enable_ccap_fallback_and_cryptocfg_lifecycle() {
+        let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
+        let mut regs = FakeMmio::new(&vmo, MMIO_SIZE);
+        let mut hce = HostControllerEnableReg::from_raw(0);
+        hce.set_host_controller_enable(true);
+        hce.write(&mut regs);
+
+        // `CCAP == 0` fallback (hardware-managed key path): 64 slots at `0x500`, `HCE.CGEN = 1`.
+        let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, MMIO_SIZE)));
+        let bti = fake_bti::FakeBti::create().unwrap();
+        let processor = Arc::new(
+            crate::transfer_request_processor::TransferRequestProcessor::new(
+                &bti,
+                Arc::clone(&controller),
+            )
+            .unwrap(),
+        );
+        let power = crate::testing::test_power(&processor);
+        let mut p = power.lock().await;
+        assert!(!controller.is_crypto_enabled());
+        assert_eq!(controller.enable_inline_crypto(), DEFAULT_CRYPTO_SLOT_COUNT);
+        assert!(controller.is_crypto_enabled());
+        assert!(HostControllerEnableReg::read(&regs).crypto_general_enable());
+
+        // Invalid data unit sizes and out-of-range slots are rejected.
+        assert_eq!(p.write_crypto_cfg(0, 0), Err(UfsError::InvalidParameter));
+        assert_eq!(p.write_crypto_cfg(0, 256), Err(UfsError::InvalidParameter));
+        assert_eq!(p.write_crypto_cfg(0, 4097), Err(UfsError::InvalidParameter));
+        assert_eq!(p.write_crypto_cfg(0, 131_072), Err(UfsError::InvalidParameter));
+        assert_eq!(p.write_crypto_cfg(64, 4096), Err(UfsError::InvalidParameter));
+
+        // 4096-byte data unit -> DUSIZE bit 3 (`0x08`) and CFGE (`1 << 31`) in CRYPTOCFG[5] DW16.
+        p.write_crypto_cfg(5, 4096).unwrap();
+        assert!(controller.is_crypto_slot_configured(5));
+        let slot5_dw16 =
+            regs.load32(DEFAULT_CRYPTO_CFG_OFFSET + 5 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET);
+        assert_eq!(slot5_dw16, 0x8000_0008);
+
+        // Clearing the slot zeroes `CFGE`/`DUSIZE` and marks the slot inactive.
+        p.clear_crypto_cfg(5).unwrap();
+        assert!(!controller.is_crypto_slot_configured(5));
+        assert_eq!(
+            regs.load32(DEFAULT_CRYPTO_CFG_OFFSET + 5 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET),
+            0
+        );
+
+        // Re-enabling the host controller (`reset_and_enable`) preserves `HCE.CGEN = 1` and clears
+        // the software active-slot bitmap.
+        p.write_crypto_cfg(2, 512).unwrap();
+        assert!(controller.is_crypto_slot_configured(2));
+        controller.reset_and_enable().await.unwrap();
+        assert!(!controller.is_crypto_slot_configured(2));
+        assert!(HostControllerEnableReg::read(&regs).host_controller_enable());
+        assert!(HostControllerEnableReg::read(&regs).crypto_general_enable());
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_crypto_cryptocap_capidx_and_hce_cgen_sequencing() {
+        let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
+        let mut regs = FakeMmio::new(&vmo, MMIO_SIZE);
+        let mut hce = HostControllerEnableReg::from_raw(0);
+        hce.set_host_controller_enable(true);
+        hce.write(&mut regs);
+
+        // Verify `enable_inline_crypto` rejects entries with the wrong algorithm (`ALGID = 1`,
+        // AES-CBC) or key size (`KS = 1`, 128-bit).
+        regs.store32(CryptoCapabilityReg::OFFSET, 0x0500_3F02);
+        regs.store32(CRYPTO_CAP_ARRAY_OFFSET, (CRYPTO_KEY_SIZE_256 << 16) | (0xFF << 8) | 1);
+        regs.store32(CRYPTO_CAP_ARRAY_OFFSET + 4, (1 << 16) | (0xFF << 8) | CRYPTO_ALG_AES_XTS);
+        let unsupported = UfsController::new(FakeMmio::new(&vmo, MMIO_SIZE));
+        assert_eq!(unsupported.enable_inline_crypto(), 0);
+        assert!(!unsupported.is_crypto_enabled());
+
+        // Populate `CCAP = 0x0500_3F02` (`83902210`, matching DWC UFSHCI): `CFGPTR = 0x05`
+        // (`0x500`), `CFGC = 0x3F` (64 slots), `CC = 0x02` (2 `CRYPTOCAP` entries, 1-based).
+        // - `CRYPTOCAP[0]`: AES-128-XTS (`ALGID = 0`, `KS = 1`, `SDUSB = 0xFF`, skipped).
+        // - `CRYPTOCAP[1]`: AES-256-XTS (`ALGID = 0`, `KS = 3`, `SDUSB = 0x09` = 512 B + 4 KiB).
+        // - `0x10C` (`idx = 2`, past `CC = 2`): poison value to ensure `CC` is treated as 1-based.
+        regs.store32(CRYPTO_CAP_ARRAY_OFFSET, (1 << 16) | (0xFF << 8) | CRYPTO_ALG_AES_XTS);
+        regs.store32(
+            CRYPTO_CAP_ARRAY_OFFSET + 4,
+            (CRYPTO_KEY_SIZE_256 << 16) | (0x09 << 8) | CRYPTO_ALG_AES_XTS,
+        );
+        regs.store32(CRYPTO_CAP_ARRAY_OFFSET + 8, 0xDEAD_BEEF);
+
+        let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, MMIO_SIZE)));
+        let bti = fake_bti::FakeBti::create().unwrap();
+        let processor = Arc::new(
+            crate::transfer_request_processor::TransferRequestProcessor::new(
+                &bti,
+                Arc::clone(&controller),
+            )
+            .unwrap(),
+        );
+        let power = crate::testing::test_power(&processor);
+        let mut p = power.lock().await;
+        assert_eq!(controller.enable_inline_crypto(), 64);
+        assert!(controller.is_crypto_enabled());
+
+        // 4096 B (`DUSIZE = 0x08`) is supported by `CRYPTOCAP[1]`, selecting `CAPIDX = 1`.
+        p.write_crypto_cfg(3, 4096).unwrap();
+        let dw16 = regs.load32(0x500 + 3 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET);
+        assert_eq!(dw16, 0x8000_0108);
+
+        // 1024 B (`DUSIZE = 0x02`) is not in `CRYPTOCAP[1].SDUSB` (`0x09`) and is rejected.
+        assert_eq!(p.write_crypto_cfg(3, 1024), Err(UfsError::InvalidParameter));
+        assert_eq!(
+            controller.validate_crypto_data_unit_size(1024),
+            Err(UfsError::InvalidParameter)
+        );
+
+        // `reset_and_enable` writes `HCE = 1` with `CGEN = 0` first and asserts `HCE.CGEN = 1`
+        // in a separate write after `HCE.HCE == 1` is observed.
+        let hce_cleared = HostControllerEnableReg::from_raw(0);
+        hce_cleared.write(&mut regs);
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let vmo_hw = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let hw = thread::spawn(move || {
+            let regs = FakeMmio::new(&vmo_hw, MMIO_SIZE);
+            ready_hw.wait();
+            assert!(wait_until(|| HostControllerEnableReg::read(&regs).0 != 0));
+            assert!(wait_until(|| HostControllerEnableReg::read(&regs).0 == 0x3));
+        });
+        ready.wait();
+        controller.reset_and_enable().await.unwrap();
+        hw.join().unwrap();
+        assert_eq!(HostControllerEnableReg::read(&regs).0, 0x3);
+    }
+
+    #[fuchsia::test]
+    fn test_enable_inline_crypto_short_mmio_returns_zero() {
+        let min_size = usize::try_from(MIN_MMIO_SIZE).unwrap();
+        for mmio_len in [min_size, CRYPTO_CAP_ARRAY_OFFSET - 1] {
+            let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
+            let controller = UfsController::new(FakeMmio::new(&vmo, mmio_len));
+            assert_eq!(controller.enable_inline_crypto(), 0, "mmio_len={mmio_len:#x}");
+            assert!(!controller.is_crypto_enabled(), "mmio_len={mmio_len:#x}");
+        }
     }
 }
