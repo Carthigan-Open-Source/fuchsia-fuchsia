@@ -239,59 +239,63 @@ mod tests {
             #[trf::test(config(switch_case = true, max_items = 16))]
             async fn test_custom_service() {}
         "#;
-        let component = fidl_fuchsia_component_decl::Component {
+        let component = fidl_fuchsia_component_decl_common::Component {
             uses: Some(vec![
-                fidl_fuchsia_component_decl::Use::Config(
-                    fidl_fuchsia_component_decl::UseConfiguration {
-                        source: Some(fidl_fuchsia_component_decl::Ref::Parent(
-                            fidl_fuchsia_component_decl::ParentRef {},
+                fidl_fuchsia_component_decl_common::Use::Config(
+                    fidl_fuchsia_component_decl_common::UseConfiguration {
+                        source: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                            fidl_fuchsia_component_decl_common::ParentRef {},
                         )),
                         source_name: Some("fuchsia.sys.custom.SwitchCase".to_string()),
                         target_name: Some("switch_case".to_string()),
-                        type_: Some(fidl_fuchsia_component_decl::ConfigType {
-                            layout: fidl_fuchsia_component_decl::ConfigTypeLayout::Bool,
+                        type_: Some(fidl_fuchsia_component_decl_common::ConfigType {
+                            layout: fidl_fuchsia_component_decl_common::ConfigTypeLayout::Bool,
                             parameters: Some(vec![]),
                             constraints: vec![],
                         }),
-                        availability: Some(fidl_fuchsia_component_decl::Availability::Required),
+                        availability: Some(
+                            fidl_fuchsia_component_decl_common::Availability::Required,
+                        ),
                         ..Default::default()
                     },
                 ),
-                fidl_fuchsia_component_decl::Use::Config(
-                    fidl_fuchsia_component_decl::UseConfiguration {
-                        source: Some(fidl_fuchsia_component_decl::Ref::Parent(
-                            fidl_fuchsia_component_decl::ParentRef {},
+                fidl_fuchsia_component_decl_common::Use::Config(
+                    fidl_fuchsia_component_decl_common::UseConfiguration {
+                        source: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                            fidl_fuchsia_component_decl_common::ParentRef {},
                         )),
                         source_name: Some("fuchsia.sys.custom.MaxItems".to_string()),
                         target_name: Some("max_items".to_string()),
-                        type_: Some(fidl_fuchsia_component_decl::ConfigType {
-                            layout: fidl_fuchsia_component_decl::ConfigTypeLayout::Uint32,
+                        type_: Some(fidl_fuchsia_component_decl_common::ConfigType {
+                            layout: fidl_fuchsia_component_decl_common::ConfigTypeLayout::Uint32,
                             parameters: Some(vec![]),
                             constraints: vec![],
                         }),
-                        availability: Some(fidl_fuchsia_component_decl::Availability::Required),
+                        availability: Some(
+                            fidl_fuchsia_component_decl_common::Availability::Required,
+                        ),
                         ..Default::default()
                     },
                 ),
             ]),
-            capabilities: Some(vec![fidl_fuchsia_component_decl::Capability::Protocol(
-                fidl_fuchsia_component_decl::Protocol {
+            capabilities: Some(vec![fidl_fuchsia_component_decl_common::Capability::Protocol(
+                fidl_fuchsia_component_decl_common::Protocol {
                     name: Some("fuchsia.sys.custom.Service".to_string()),
                     source_path: Some("/svc/fuchsia.sys.custom.Service".to_string()),
                     ..Default::default()
                 },
             )]),
-            exposes: Some(vec![fidl_fuchsia_component_decl::Expose::Protocol(
-                fidl_fuchsia_component_decl::ExposeProtocol {
-                    source: Some(fidl_fuchsia_component_decl::Ref::Self_(
-                        fidl_fuchsia_component_decl::SelfRef {},
+            exposes: Some(vec![fidl_fuchsia_component_decl_common::Expose::Protocol(
+                fidl_fuchsia_component_decl_common::ExposeProtocol {
+                    source: Some(fidl_fuchsia_component_decl_common::Ref::Self_(
+                        fidl_fuchsia_component_decl_common::SelfRef {},
                     )),
                     source_name: Some("fuchsia.sys.custom.Service".to_string()),
-                    target: Some(fidl_fuchsia_component_decl::Ref::Parent(
-                        fidl_fuchsia_component_decl::ParentRef {},
+                    target: Some(fidl_fuchsia_component_decl_common::Ref::Parent(
+                        fidl_fuchsia_component_decl_common::ParentRef {},
                     )),
                     target_name: Some("fuchsia.sys.custom.Service".to_string()),
-                    availability: Some(fidl_fuchsia_component_decl::Availability::Required),
+                    availability: Some(fidl_fuchsia_component_decl_common::Availability::Required),
                     ..Default::default()
                 },
             )]),

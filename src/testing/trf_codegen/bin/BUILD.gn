@@ -44,7 +44,7 @@ if (is_host) {
     edition = "2024"
     visibility = [ "//*" ]
     deps = [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
       "//src/lib/fidl/rust/fidl",
       "//src/sys/lib/cm_rust",
       "//third_party/rust_crates:anyhow",
@@ -68,7 +68,7 @@ if (is_host) {
     ]
     edition = "2024"
     deps = [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
       "//src/lib/fidl/rust/fidl",
       "//src/sys/lib/cm_rust",
       "//third_party/rust_crates:anyhow",

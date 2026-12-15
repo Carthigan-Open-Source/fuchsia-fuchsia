@@ -14,7 +14,7 @@ use cm_rust::{
     ComponentDecl, ConfigNestedValueType, ConfigValueType, ExposeDecl, ExposeSource, ExposeTarget,
     UseDecl, UseSource,
 };
-use fidl_fuchsia_component_decl as fdecl;
+use fidl_fuchsia_component_decl_common as fdecl;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
