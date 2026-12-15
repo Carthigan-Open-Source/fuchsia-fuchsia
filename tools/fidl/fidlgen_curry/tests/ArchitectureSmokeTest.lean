@@ -6,8 +6,9 @@ found in the LICENSE file.
 
 /-
 Smoke test exercising the `fidlgen_curry` frontend (`Ir`, `Target`, `Names`,
-`Lower`, `Common`, `Schema`, `IrConformance`) and stub backend dependency graph
-across `//sdk/vx/tcb/fidl` and `//sdk/vx/specs/fidl`.
+`Lower`, `Common`, `Schema`, `Decoders`, `IrConformance`), `verify`
+(`Sha256`, `LayoutCheck`), and `codegen` core (`Doc`, `Lean`, `Rust`,
+`CodingTable`) across `//sdk/vx/tcb/fidl` and `//sdk/vx/specs/fidl`.
 Transitive pure-axiom and Linux/`ProofLib` import exclusion checks are enforced
 automatically by `lean_proof_test` (`//build/vx:lean_env_audit.lean`).
 -/
@@ -18,11 +19,13 @@ import sdk.vx.tcb.fidl.Persist
 import sdk.vx.tcb.fidl.Transport
 import sdk.vx.specs.fidl.WirePredicates
 import sdk.vx.specs.fidl.Encoder
+import tools.fidl.fidlgen_curry.codegen.coding_table.CodingTable
 import sdk.vx.specs.fidl.ValidatorContract
 import sdk.vx.specs.fidl.PersistSpec
 import tools.fidl.fidlgen_curry.Main
 import tools.fidl.fidlgen_curry.verify.Sha256
 import tools.fidl.fidlgen_curry.verify.LayoutCheck
+import tools.fidl.fidlgen_curry.codegen.rust.IrAnalysis
 
 namespace FidlgenCurry.Tests
 
@@ -45,7 +48,7 @@ theorem fidl_tcb_constants :
     ZX_CHANNEL_MAX_MSG_HANDLES = 64 := by
   decide
 
-theorem frontend_and_stub_pipeline_roundtrip :
+theorem frontend_and_coding_table_roundtrip :
     let lib : IrLibrary :=
       { name := "fuchsia.smoke"
         protocols := []
@@ -59,9 +62,8 @@ theorem frontend_and_stub_pipeline_roundtrip :
     validateLayoutHints lib = .ok () ∧
     (emitSchemaModuleChecked "FidlGen.Smoke" lib [] []).isOk = true ∧
     (emitIrConformanceModule "FidlGen.Smoke" "FidlGen.Smoke" lib [] []).isOk = true ∧
-    (compileLibrarySchema lib).libraryName = "fuchsia.smoke" ∧
-    codingTableStaticName = "CODING_TABLE" :=
-  ⟨by decide, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    (compileIrLibrary lib).isOk = true :=
+  ⟨by decide, rfl, rfl, rfl, rfl, by decide⟩
 
 theorem framework_error_lowers_to_strict_enum (lib : IrLibrary) (sh : IrTypeShapeV2) :
     lowerType lib 1 (.internal "framework_error" sh) =

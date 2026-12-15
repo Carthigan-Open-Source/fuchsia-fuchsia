@@ -9,6 +9,15 @@ load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+filegroup(
+    name = "arch_neutral_srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Target.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
 lean_library(
     name = "target",
     src = "Target.lean",
