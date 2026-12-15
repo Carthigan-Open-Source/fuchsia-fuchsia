@@ -9,6 +9,7 @@ edition = "2024"
 
 [dependencies]
 sapphire-collections = { path = "../sapphire-collections" }
+thiserror = { version = "2.0.18", default-features = false }
 
 [features]
 default = []

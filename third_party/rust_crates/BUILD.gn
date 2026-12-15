@@ -19641,6 +19641,7 @@ rustc_library("sapphire-buffer-v0_1_0") {
 
   deps = []
   deps += [ ":sapphire-collections-v0_1_0" ]
+  deps += [ ":thiserror-v2_0_21" ]
 
   rustenv = []
 
@@ -19671,6 +19672,7 @@ rustc_test("sapphire-buffer-v0_1_0.test") {
   deps = []
   deps += [ ":sapphire-collections-v0_1_0" ]
   deps += [ ":proptest-v1_12_0" ]
+  deps += [ ":thiserror-v2_0_21" ]
 
   rustenv = []
 
