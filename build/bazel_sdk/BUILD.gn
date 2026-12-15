@@ -51,6 +51,7 @@ if (is_host) {
       "fuchsia_rules_common/debug_symbols/tools/pylib/elf_info.py",
       "fuchsia_rules_common/packages/rebase_package_manifest.py",
       "fuchsia_rules_common/packages/tools/validate_component_manifests.py",
+      "tests/fuchsia/debug_symbols/elf_strip_test.py",
       "tests/fuchsia/drivers/verify_driver_binary.py",
       "tests/fuchsia/licenses/review/review_test.py",
       "tests/scripts/generate_bazel_launcher.py",
