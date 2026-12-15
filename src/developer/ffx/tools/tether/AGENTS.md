@@ -192,7 +192,7 @@ targets:
   provisioning, `LookupAdmin` save/restore, and unrouted `fnp*` preemption.
 * **src/egress_policy.rs**: `IpCidr`, JSON policy loader, DNS/NAT64 checks, and
   `netstack3_filter` routine compiler.
-* **src/host_netstack/mod.rs**: `HostNetstack` facade over unmodified
+* **src/host_netstack.rs**: `HostNetstack` facade over unmodified
   `netstack3-core` (`PureIpDevice`, routes, filters, TCP/UDP sockets).
 * **src/host_netstack/bindings.rs**: Host `BindingsContext` implementation
   (Tokio timer wheel, TCP ring buffers, UDP receive channels, OS RNG).

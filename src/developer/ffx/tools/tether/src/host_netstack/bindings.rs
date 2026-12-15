@@ -350,7 +350,14 @@ impl<T: Send> RcNotifier<T> for HostReferenceNotifier<T> {
 
 /// Receiver half of [`HostReferenceNotifier`].
 pub struct HostReferenceReceiver<T> {
-    _receiver: oneshot::Receiver<T>,
+    receiver: oneshot::Receiver<T>,
+}
+
+impl<T> HostReferenceReceiver<T> {
+    /// Awaits deferred resource destruction completion.
+    pub async fn wait(self) -> Option<T> {
+        self.receiver.await.ok()
+    }
 }
 
 impl<T> fmt::Debug for HostReferenceReceiver<T> {
@@ -1273,7 +1280,7 @@ impl ReferenceNotifiers for HostBindingsCtx {
         _debug_references: DynDebugReferences,
     ) -> (Self::ReferenceNotifier<T>, Self::ReferenceReceiver<T>) {
         let (tx, rx) = oneshot::channel();
-        (HostReferenceNotifier(Some(tx)), HostReferenceReceiver { _receiver: rx })
+        (HostReferenceNotifier(Some(tx)), HostReferenceReceiver { receiver: rx })
     }
 }
 

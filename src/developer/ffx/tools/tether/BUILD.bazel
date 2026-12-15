@@ -11,9 +11,10 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "lib",
     srcs = [
+        "src/args.rs",
         "src/egress_policy.rs",
+        "src/host_netstack.rs",
         "src/host_netstack/bindings.rs",
-        "src/host_netstack/mod.rs",
         "src/lib.rs",
         "src/transport.rs",
     ],
@@ -29,6 +30,7 @@ rustc_library(
         "//src/connectivity/network/netstack3/core:netstack3-core",
         "//src/lib/fuchsia-sync",
         "//src/lib/network/packet",
+        "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:rand",
