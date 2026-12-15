@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "magma-gpu"
-version = "0.1.90"
+version = "0.1.91"
 authors = ["Magma GPU project"]
 build = false
 autolib = false
@@ -26,7 +26,7 @@ license = "MIT"
 
 [lib]
 name = "magma_gpu"
-path = "lib.rs"
+path = "lib/lib.rs"
 
 [dependencies.cfg-if]
 version = "1.0.0"

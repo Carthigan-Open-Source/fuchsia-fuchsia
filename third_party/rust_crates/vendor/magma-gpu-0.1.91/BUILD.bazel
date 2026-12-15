@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "magma-gpu",
     package_url = "",
-    package_version = "0.1.90",
+    package_version = "0.1.91",
 )
 
 license(
@@ -48,7 +48,7 @@ rust_library(
             "WORKSPACE.bazel",
         ],
     ),
-    crate_root = "lib.rs",
+    crate_root = "lib/lib.rs",
     edition = "2021",
     proc_macro_deps = [
         "//third_party/rust_crates/vendor/remain-0.2.16:remain",
@@ -71,7 +71,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.1.90",
+    version = "0.1.91",
     deps = [
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",

@@ -13242,16 +13242,16 @@ rustc_macro("macro_rules_attribute-proc_macro-v0_2_3") {
   applicable_licenses = [ ":macro_rules_attribute-proc_macro-v0_2_3.license" ]
 }
 
-license("magma-gpu-v0_1_90.license") {
+license("magma-gpu-v0_1_91.license") {
   public_package_name = "magma_gpu"
   license_files =
-      [ "//third_party/rust_crates/vendor/magma-gpu-0.1.90/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/magma-gpu-0.1.91/LICENSE" ]
 }
 
-rustc_library("magma-gpu-v0_1_90") {
+rustc_library("magma-gpu-v0_1_91") {
   crate_name = "magma_gpu"
-  source_root = "//third_party/rust_crates/vendor/magma-gpu-0.1.90/lib.rs"
-  output_name = "magma_gpu-ab1f938358450af8"
+  source_root = "//third_party/rust_crates/vendor/magma-gpu-0.1.91/lib/lib.rs"
+  output_name = "magma_gpu-6a117d8f37c61c28"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -13277,13 +13277,13 @@ rustc_library("magma-gpu-v0_1_90") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=ab1f938358450af8",
-    "-Cextra-filename=-ab1f938358450af8",
+    "-Cmetadata=6a117d8f37c61c28",
+    "-Cextra-filename=-6a117d8f37c61c28",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":magma-gpu-v0_1_90.license" ]
+  applicable_licenses = [ ":magma-gpu-v0_1_91.license" ]
 }
 
 license("maplit-v1_0_2.license") {
@@ -19477,7 +19477,7 @@ rustc_library("rutabaga_gfx-v0_1_90") {
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":log-v0_4_35" ]
-  deps += [ ":magma-gpu-v0_1_90" ]
+  deps += [ ":magma-gpu-v0_1_91" ]
   deps += [ ":remain-v0_2_16($host_toolchain)" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]

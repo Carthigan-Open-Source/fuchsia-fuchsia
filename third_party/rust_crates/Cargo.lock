@@ -3045,9 +3045,9 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "magma-gpu"
-version = "0.1.90"
+version = "0.1.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "263279861a72034f0459faadecd82c532f8c9a3f4ec2bc83f90af27566e9f119"
+checksum = "c6e18afe95d4966b78781c02551a84af97c97205220f7f7f4d3beab2284ea4d9"
 dependencies = [
  "cfg-if",
  "libc",

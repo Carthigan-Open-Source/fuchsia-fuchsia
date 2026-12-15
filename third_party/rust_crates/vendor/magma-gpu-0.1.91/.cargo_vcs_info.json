@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "1a2f1e2948a9f0a321a4698112f4b993269b9a34"
+  },
+  "path_in_vcs": "third_party/mesa3d/src/virtio/magma-gpu-rs"
+}
