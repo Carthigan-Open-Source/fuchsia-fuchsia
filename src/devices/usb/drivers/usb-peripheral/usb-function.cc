@@ -247,30 +247,19 @@ void UsbFunction::DisconnectEndpoint(DisconnectEndpointRequest& request,
                                      DisconnectEndpointCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__, "ep_address", request.endpoint_address());
   const uint8_t ep_address = request.endpoint_address();
-  if (!peripheral_->ValidateEndpoint(index_, ep_address)) {
-    completer.Reply(fit::as_error(ZX_ERR_NOT_FOUND));
-    return;
-  }
   auto async_completer = completer.ToAsync();
-  peripheral_->DisconnectEndpoint(
-      ep_address, [weak_this = weak_from_this(), ep_address,
-                   async_completer = std::move(async_completer)](zx_status_t status) mutable {
+  peripheral_->DisconnectFunctionEndpoint(
+      index_, ep_address,
+      [ep_address, async_completer = std::move(async_completer)](zx_status_t status) mutable {
         if (status != ZX_OK) {
-          if (status != ZX_ERR_NOT_SUPPORTED && status != ZX_ERR_CANCELED) {
+          if (status != ZX_ERR_NOT_SUPPORTED && status != ZX_ERR_CANCELED &&
+              status != ZX_ERR_NOT_FOUND && status != ZX_ERR_PEER_CLOSED) {
             fdf::error("Failed to disconnect endpoint 0x{:02x}: {}", ep_address,
                        zx_status_get_string(status));
           }
           async_completer.Reply(fit::as_error(status));
           return;
         }
-        std::shared_ptr self = weak_this.lock();
-        if (!self) {
-          fdf::warn("UsbFunction destroyed while DisconnectEndpoint was pending.");
-          async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
-          return;
-        }
-        self->peripheral_->dci_inspect().RecordEvent(
-            std::format("endpoint 0x{:02x} disconnected", ep_address));
         async_completer.Reply(fit::ok());
       });
 }

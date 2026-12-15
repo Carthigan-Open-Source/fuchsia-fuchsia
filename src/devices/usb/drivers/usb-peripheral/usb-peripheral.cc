@@ -497,7 +497,7 @@ void UsbPeripheral::DisconnectEndpoint(uint8_t ep_address,
     return;
   }
   dci_->DisconnectEndpoint(ep_address)
-      .Then([callback = std::move(callback)](
+      .Then([this, ep_address, callback = std::move(callback)](
                 fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::DisconnectEndpoint>&
                     result) mutable {
         if (!result.ok()) {
@@ -505,7 +505,7 @@ void UsbPeripheral::DisconnectEndpoint(uint8_t ep_address,
             callback(ZX_ERR_NOT_SUPPORTED);
             return;
           }
-          if (!result.is_canceled()) {
+          if (!result.is_canceled() && !result.is_peer_closed()) {
             fdf::error("Failed to send DisconnectEndpoint request: {}", result.status_string());
           }
           callback(result.status());
@@ -515,7 +515,174 @@ void UsbPeripheral::DisconnectEndpoint(uint8_t ep_address,
           callback(result->error_value());
           return;
         }
+        dci_inspect_.RecordEvent(std::format("endpoint 0x{:02x} disconnected", ep_address));
         callback(ZX_OK);
+      });
+}
+
+void UsbPeripheral::DisconnectFunctionEndpoint(size_t function_index, uint8_t ep_address,
+                                               fit::callback<void(zx_status_t)> callback) {
+  std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address);
+  if (!ep_index.has_value() || *ep_index == 0 || *ep_index == 16) {
+    callback(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  if (ValidateEndpoint(function_index, ep_address)) {
+    DisconnectEndpoint(ep_address, std::move(callback));
+    return;
+  }
+  // If teardown has already claimed this endpoint from `function_index`, wait for the DCI
+  // disconnect to finish and propagate its status. Unallocated or sibling-owned endpoints still
+  // return ZX_ERR_NOT_FOUND.
+  EndpointTeardownEntry& entry = endpoint_teardown_[*ep_index];
+  if (entry.owner_function == function_index) {
+    if (entry.state == EndpointTeardownState::kDisconnecting) {
+      entry.disconnect_waiters.push_back(std::move(callback));
+      return;
+    }
+    if (entry.state == EndpointTeardownState::kDisconnected) {
+      callback(entry.disconnect_status);
+      return;
+    }
+  }
+  callback(ZX_ERR_NOT_FOUND);
+}
+
+void UsbPeripheral::OnEndpointDisconnectedForTeardown(uint8_t ep_index, zx_status_t status) {
+  EndpointTeardownEntry& entry = endpoint_teardown_[ep_index];
+  entry.disconnect_status = status;
+  if (!entry.owner_function.has_value()) {
+    ZX_DEBUG_ASSERT(entry.disconnect_waiters.empty());
+    return;
+  }
+  entry.state = EndpointTeardownState::kDisconnected;
+  std::vector<fit::callback<void(zx_status_t)>> waiters = std::move(entry.disconnect_waiters);
+  entry.disconnect_waiters.clear();
+  for (auto& waiter : waiters) {
+    if (waiter) {
+      waiter(status);
+    }
+  }
+}
+
+void UsbPeripheral::OnEndpointTeardownComplete(uint8_t ep_index,
+                                               fit::callback<void()> on_batch_complete) {
+  EndpointTeardownEntry& entry = endpoint_teardown_[ep_index];
+  if (!entry.owner_function.has_value()) {
+    ZX_DEBUG_ASSERT(entry.disconnect_waiters.empty());
+    entry.state = EndpointTeardownState::kIdle;
+    entry.disconnect_status = ZX_OK;
+  }
+  ZX_DEBUG_ASSERT(pending_endpoint_teardowns_ > 0);
+  --pending_endpoint_teardowns_;
+
+  std::vector<fit::callback<void()>> drain_callbacks;
+  bool run_check_cleared = false;
+  if (pending_endpoint_teardowns_ == 0) {
+    drain_callbacks = std::move(pending_endpoint_teardown_callbacks_);
+    pending_endpoint_teardown_callbacks_.clear();
+    run_check_cleared = check_all_functions_cleared_pending_;
+  }
+
+  if (on_batch_complete) {
+    on_batch_complete();
+  }
+  for (auto& cb : drain_callbacks) {
+    if (cb) {
+      cb();
+    }
+  }
+  if (run_check_cleared && check_all_functions_cleared_pending_) {
+    CheckAllFunctionsCleared();
+  }
+}
+
+void UsbPeripheral::TeardownEndpoints(const std::vector<EndpointTeardownTarget>& targets,
+                                      std::string_view context,
+                                      fit::callback<void()> on_batch_complete) {
+  if (targets.empty()) {
+    if (on_batch_complete) {
+      on_batch_complete();
+    }
+    return;
+  }
+
+  struct BatchState {
+    size_t remaining;
+    fit::callback<void()> on_complete;
+  };
+  std::shared_ptr<BatchState> batch;
+  if (on_batch_complete) {
+    batch = std::make_shared<BatchState>(BatchState{
+        .remaining = targets.size(),
+        .on_complete = std::move(on_batch_complete),
+    });
+  }
+
+  // Claim every target entry and account for `pending_endpoint_teardowns_` before issuing any DCI
+  // requests so synchronous completions (e.g. when `!dci_.is_valid()`) cannot fire completion
+  // callbacks before all targets are started.
+  for (const EndpointTeardownTarget& target : targets) {
+    EndpointTeardownEntry& entry = endpoint_teardown_[target.ep_index];
+    ZX_DEBUG_ASSERT(entry.state != EndpointTeardownState::kDisconnecting);
+    ZX_DEBUG_ASSERT(entry.disconnect_waiters.empty());
+    entry.state = EndpointTeardownState::kDisconnecting;
+    entry.owner_function = target.owner_function;
+    entry.disconnect_status = ZX_OK;
+  }
+  pending_endpoint_teardowns_ += targets.size();
+
+  std::string context_str(context);
+  for (const EndpointTeardownTarget& target : targets) {
+    auto finish_free = [this, ep_index = target.ep_index, batch] mutable {
+      fit::callback<void()> batch_cb;
+      if (batch && --batch->remaining == 0) {
+        batch_cb = std::move(batch->on_complete);
+      }
+      OnEndpointTeardownComplete(ep_index, std::move(batch_cb));
+    };
+
+    if (!target.disconnect) {
+      FreeEndpointInternal(target.ep_address, context_str, std::move(finish_free));
+      continue;
+    }
+
+    DisconnectEndpointForTeardown(
+        target.ep_address, [this, target, context_str,
+                            finish_free = std::move(finish_free)](zx_status_t status) mutable {
+          auto finish_endpoint = [this, target, status, context_str = std::move(context_str),
+                                  finish_free = std::move(finish_free)] mutable {
+            OnEndpointDisconnectedForTeardown(target.ep_index, status);
+            FreeEndpointInternal(target.ep_address, context_str, std::move(finish_free));
+          };
+          if (status == ZX_ERR_NOT_SUPPORTED && target.cancel_on_not_supported) {
+            UsbDciCancelAll(target.ep_address, [finish_endpoint = std::move(finish_endpoint)](
+                                                   zx_status_t) mutable { finish_endpoint(); });
+            return;
+          }
+          finish_endpoint();
+        });
+  }
+}
+
+void UsbPeripheral::DisconnectEndpointForTeardown(uint8_t ep_address,
+                                                  fit::callback<void(zx_status_t)> on_complete) {
+  if (!dci_.is_valid()) {
+    if (on_complete) {
+      on_complete(ZX_ERR_BAD_STATE);
+    }
+    return;
+  }
+  DisconnectEndpoint(
+      ep_address, [ep_address, on_complete = std::move(on_complete)](zx_status_t status) mutable {
+        if (status != ZX_OK && status != ZX_ERR_NOT_SUPPORTED && status != ZX_ERR_CANCELED &&
+            status != ZX_ERR_PEER_CLOSED) {
+          fdf::warn("DisconnectEndpoint 0x{:02x} failed during teardown: {}", ep_address,
+                    zx_status_get_string(status));
+        }
+        if (on_complete) {
+          on_complete(status);
+        }
       });
 }
 
@@ -1617,11 +1784,16 @@ void UsbPeripheral::AllocEndpointDynamicAsync(
           fdf::error("DCI returned invalid endpoint address {:#x}", ep_addr);
           need_free = true;
           res = zx::error(ZX_ERR_BAD_STATE);
-        } else if (endpoint_map_[index].has_value()) {
+        } else if (endpoint_map_[index].has_value() ||
+                   endpoint_teardown_[index].state == EndpointTeardownState::kDisconnecting) {
           fdf::error("DCI returned already allocated endpoint address {:#x}", ep_addr);
           need_free = true;
           res = zx::error(ZX_ERR_ALREADY_BOUND);
         } else {
+          ZX_DEBUG_ASSERT(endpoint_teardown_[index].disconnect_waiters.empty());
+          endpoint_teardown_[index].state = EndpointTeardownState::kIdle;
+          endpoint_teardown_[index].owner_function.reset();
+          endpoint_teardown_[index].disconnect_status = ZX_OK;
           endpoint_map_[index] = function_index;
           res = zx::ok(ep_addr);
         }
@@ -1660,9 +1832,10 @@ zx_status_t UsbPeripheral::AllocEndpointBestFit(
       continue;
     }
 
-    // Check if already allocated.
+    // Check if already allocated or tearing down.
     uint8_t ep_index = EpAddressToIndex(ep.ep_address);
-    if (endpoint_map_[ep_index].has_value()) {
+    if (endpoint_map_[ep_index].has_value() ||
+        endpoint_teardown_[ep_index].state == EndpointTeardownState::kDisconnecting) {
       continue;
     }
 
@@ -1693,6 +1866,10 @@ zx_status_t UsbPeripheral::AllocEndpointBestFit(
 
   const auto& ep = dci_endpoints_[*best_index];
   uint8_t ep_index = EpAddressToIndex(ep.ep_address);
+  ZX_DEBUG_ASSERT(endpoint_teardown_[ep_index].disconnect_waiters.empty());
+  endpoint_teardown_[ep_index].state = EndpointTeardownState::kIdle;
+  endpoint_teardown_[ep_index].owner_function.reset();
+  endpoint_teardown_[ep_index].disconnect_status = ZX_OK;
   endpoint_map_[ep_index] = function_index;
   *out_address = ep.ep_address;
   return ZX_OK;
@@ -1715,7 +1892,12 @@ zx_status_t UsbPeripheral::AllocEndpointLegacy(size_t function_index,
   }
 
   for (uint8_t endpoint_index = start; endpoint_index <= end; endpoint_index++) {
-    if (!endpoint_map_[endpoint_index].has_value()) {
+    if (!endpoint_map_[endpoint_index].has_value() &&
+        endpoint_teardown_[endpoint_index].state != EndpointTeardownState::kDisconnecting) {
+      ZX_DEBUG_ASSERT(endpoint_teardown_[endpoint_index].disconnect_waiters.empty());
+      endpoint_teardown_[endpoint_index].state = EndpointTeardownState::kIdle;
+      endpoint_teardown_[endpoint_index].owner_function.reset();
+      endpoint_teardown_[endpoint_index].disconnect_status = ZX_OK;
       endpoint_map_[endpoint_index] = function_index;
       *out_address = EpIndexToAddress(endpoint_index);
       return ZX_OK;
@@ -1726,39 +1908,41 @@ zx_status_t UsbPeripheral::AllocEndpointLegacy(size_t function_index,
   return ZX_ERR_NO_RESOURCES;
 }
 
-void UsbPeripheral::FreeEndpointInternal(uint8_t index, std::string_view context) {
-  if (index >= std::size(endpoint_map_)) {
-    return;
-  }
-  // Physical endpoint 0 (index 0 for OUT, index 16 for IN) is the default
-  // control endpoint and is managed by the controller, not dynamically allocated.
-  if (index == 0 || index == 16) {
-    return;
-  }
+void UsbPeripheral::FreeEndpointInternal(uint8_t ep_addr, std::string_view context,
+                                         fit::callback<void()> on_complete) {
   if (!supports_dynamic_ep_sizing_ || !dci_.is_valid()) {
+    if (on_complete) {
+      on_complete();
+    }
     return;
   }
-  uint8_t ep_addr = EpIndexToAddress(index);
   dci_->FreeEndpoint(ep_addr).Then(
-      [ep_addr, context = std::string(context)](
-          fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::FreeEndpoint>& result) {
+      [ep_addr, context = std::string(context), on_complete = std::move(on_complete)](
+          fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::FreeEndpoint>& result) mutable {
         if (!result.ok()) {
-          fdf::error("FreeEndpoint {:#x} failed in {} (framework): {}", ep_addr, context,
-                     result.status_string());
+          if (!result.is_canceled() && !result.is_peer_closed()) {
+            fdf::error("FreeEndpoint {:#x} failed in {} (framework): {}", ep_addr, context,
+                       result.status_string());
+          }
         } else if (result->is_error()) {
           fdf::error("FreeEndpoint {:#x} failed in {} (DCI error): {}", ep_addr, context,
                      zx_status_get_string(result->error_value()));
         }
+        if (on_complete) {
+          on_complete();
+        }
       });
 }
 
-std::vector<uint8_t> UsbPeripheral::RollbackLocalAllocations(std::shared_ptr<AllocContext> ctx) {
+std::vector<UsbPeripheral::EndpointTeardownTarget> UsbPeripheral::RollbackLocalAllocations(
+    const std::shared_ptr<AllocContext>& ctx) {
   if (config_generation_ != ctx->config_generation ||
       GetReleaseGeneration(ctx->function_index) != ctx->release_generation) {
     ctx->allocations.interface_nums.clear();
     ctx->allocations.endpoint_addrs.clear();
     ctx->allocations.string_indices.clear();
     ctx->allocated_strings.clear();
+    ctx->connected_endpoints_mask = 0;
     return {};
   }
   if (ctx->function_index < functions_.size() && functions_[ctx->function_index] != nullptr) {
@@ -1781,13 +1965,22 @@ std::vector<uint8_t> UsbPeripheral::RollbackLocalAllocations(std::shared_ptr<All
       strings_[str_idx - 1].function_index.reset();
     }
   }
-  std::vector<uint8_t> eps_to_free;
+  std::vector<EndpointTeardownTarget> targets;
   for (uint8_t ep_addr : ctx->allocations.endpoint_addrs) {
     uint8_t index = EpAddressToIndex(ep_addr);
     if (index < std::size(endpoint_map_) && endpoint_map_[index] == ctx->function_index) {
       endpoint_map_[index].reset();
-      if (supports_dynamic_ep_sizing_ && index != 0 && index != 16) {
-        eps_to_free.push_back(ep_addr);
+      if (index != 0 && index != 16) {
+        const bool was_connected = (ctx->connected_endpoints_mask & (uint32_t{1} << index)) != 0;
+        if (was_connected || supports_dynamic_ep_sizing_) {
+          targets.push_back({
+              .ep_index = index,
+              .ep_address = ep_addr,
+              .owner_function = std::nullopt,
+              .disconnect = was_connected,
+              .cancel_on_not_supported = false,
+          });
+        }
       }
     }
   }
@@ -1795,46 +1988,13 @@ std::vector<uint8_t> UsbPeripheral::RollbackLocalAllocations(std::shared_ptr<All
   ctx->allocations.endpoint_addrs.clear();
   ctx->allocations.string_indices.clear();
   ctx->allocated_strings.clear();
-  return eps_to_free;
+  ctx->connected_endpoints_mask = 0;
+  return targets;
 }
 
 void UsbPeripheral::RollbackAllocations(std::shared_ptr<AllocContext> ctx,
                                         fit::callback<void()> on_complete) {
-  std::vector<uint8_t> eps_to_free = RollbackLocalAllocations(ctx);
-  if (eps_to_free.empty() || !dci_.is_valid()) {
-    if (on_complete) {
-      on_complete();
-    }
-    return;
-  }
-
-  struct RollbackState {
-    size_t remaining;
-    fit::callback<void()> on_complete;
-  };
-  auto state = std::make_shared<RollbackState>(RollbackState{
-      .remaining = eps_to_free.size(),
-      .on_complete = std::move(on_complete),
-  });
-
-  for (uint8_t ep_addr : eps_to_free) {
-    dci_->FreeEndpoint(ep_addr).Then(
-        [ep_addr,
-         state](fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::FreeEndpoint>& result) {
-          if (!result.ok()) {
-            if (!result.is_canceled()) {
-              fdf::error("FreeEndpoint {:#x} failed in rollback (framework): {}", ep_addr,
-                         result.status_string());
-            }
-          } else if (result->is_error()) {
-            fdf::error("FreeEndpoint {:#x} failed in rollback (DCI error): {}", ep_addr,
-                       zx_status_get_string(result->error_value()));
-          }
-          if (--state->remaining == 0 && state->on_complete) {
-            state->on_complete();
-          }
-        });
-  }
+  TeardownEndpoints(RollbackLocalAllocations(ctx), "rollback", std::move(on_complete));
 }
 
 void UsbPeripheral::AllocResources(
@@ -1844,18 +2004,34 @@ void UsbPeripheral::AllocResources(
     fit::callback<void(zx::result<ResourceAllocations>)> callback) {
   TRACE_DURATION("usb-peripheral", __func__, "function_index", function_index);
 
-  auto ctx = std::make_shared<AllocContext>();
-  ctx->function_index = function_index;
-  ctx->endpoints = std::move(endpoints);
-  ctx->callback = std::move(callback);
-
   if (IsStoppingOrClearing() || function_index >= functions_.size() ||
       functions_[function_index] == nullptr) {
-    ctx->callback(zx::error(ZX_ERR_BAD_STATE));
+    callback(zx::error(ZX_ERR_BAD_STATE));
     return;
   }
+  if (pending_endpoint_teardowns_ > 0) {
+    const uint64_t config_generation = config_generation_;
+    const uint64_t release_generation = GetReleaseGeneration(function_index);
+    pending_endpoint_teardown_callbacks_.push_back(
+        [this, function_index, config_generation, release_generation, interface_count,
+         endpoints = std::move(endpoints), strings = std::move(strings),
+         callback = std::move(callback)] mutable {
+          if (IsAllocCanceled(function_index, config_generation, release_generation)) {
+            callback(zx::error(ZX_ERR_CANCELED));
+            return;
+          }
+          AllocResources(function_index, interface_count, std::move(endpoints), std::move(strings),
+                         std::move(callback));
+        });
+    return;
+  }
+
+  auto ctx = std::make_shared<AllocContext>();
+  ctx->function_index = function_index;
   ctx->config_generation = config_generation_;
   ctx->release_generation = GetReleaseGeneration(function_index);
+  ctx->endpoints = std::move(endpoints);
+  ctx->callback = std::move(callback);
 
   // Allocate interfaces
   for (uint8_t i = 0; i < interface_count; i++) {
@@ -1964,7 +2140,13 @@ void UsbPeripheral::ConnectNextEndpoint(std::shared_ptr<AllocContext> ctx) {
   ctx->connect_index++;
 
   ConnectToEndpoint(
-      ep_addr, std::move(endpoint), [this, ctx = std::move(ctx)](zx_status_t status) mutable {
+      ep_addr, std::move(endpoint),
+      [this, ep_addr, ctx = std::move(ctx)](zx_status_t status) mutable {
+        if (status == ZX_OK) {
+          const uint8_t ep_index = EpAddressToIndex(ep_addr);
+          ZX_DEBUG_ASSERT(ep_index < USB_MAX_EPS);
+          ctx->connected_endpoints_mask |= (uint32_t{1} << ep_index);
+        }
         if (IsAllocCanceled(ctx->function_index, ctx->config_generation, ctx->release_generation)) {
           auto callback = std::move(ctx->callback);
           RollbackAllocations(std::move(ctx), [cb = std::move(callback)]() mutable {
@@ -2735,7 +2917,8 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
   DeviceState prev_state = state_;
   if (stopping_driver) {
     SetState(DeviceState::kStoppingDriver);
-    if (prev_state == DeviceState::kNoConfiguration && !clear_in_progress_) {
+    if (prev_state == DeviceState::kNoConfiguration && !clear_in_progress_ &&
+        pending_endpoint_teardowns_ == 0) {
       if (callback && *callback) {
         (*callback)();
       }
@@ -2808,10 +2991,17 @@ void UsbPeripheral::CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunct
       pending_set_configuration_.reset();
     }
     configurations_.clear();
-    std::vector<uint8_t> endpoints_to_cancel;
+    std::vector<EndpointTeardownTarget> endpoints_to_teardown;
     for (size_t i = 0; i < std::size(endpoint_map_); i++) {
       if (endpoint_map_[i].has_value() && i != 0 && i != 16) {
-        endpoints_to_cancel.push_back(EpIndexToAddress(static_cast<uint8_t>(i)));
+        const uint8_t ep_index = static_cast<uint8_t>(i);
+        endpoints_to_teardown.push_back({
+            .ep_index = ep_index,
+            .ep_address = EpIndexToAddress(ep_index),
+            .owner_function = endpoint_map_[i],
+            .disconnect = true,
+            .cancel_on_not_supported = true,
+        });
       }
       endpoint_map_[i].reset();
     }
@@ -2841,30 +3031,20 @@ void UsbPeripheral::CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunct
       CheckAllFunctionsCleared();
     };
 
-    if (endpoints_to_cancel.empty() || !dci_.is_valid()) {
-      finish_removal();
-      return;
-    }
-
-    // Cancel requests on all endpoints that were allocated to functions.
+    // Disconnect all endpoints that were allocated to functions, falling back to UsbDciCancelAll()
+    // only when the DCI does not support DisconnectEndpoint().
     // EP0 is managed directly by the controller driver and is reset in StopController().
     // We avoid sweeping unallocated endpoints because controller drivers like dwc3 return
-    // ZX_ERR_INVALID_ARGS when CancelAll is called on endpoints that are not allocated.
-    struct CancelState {
-      size_t remaining;
-      fit::callback<void()> on_complete;
-    };
-    auto cancel_state = std::make_shared<CancelState>(CancelState{
-        .remaining = endpoints_to_cancel.size(),
-        .on_complete = std::move(finish_removal),
-    });
-    for (uint8_t ep_address : endpoints_to_cancel) {
-      UsbDciCancelAll(ep_address, [cancel_state](zx_status_t) {
-        if (--cancel_state->remaining == 0 && cancel_state->on_complete) {
-          cancel_state->on_complete();
-        }
-      });
+    // ZX_ERR_INVALID_ARGS when DisconnectEndpoint or CancelAll is called on endpoints that are not
+    // allocated. Disconnecting here cancels and drains in-flight transfers and unbinds any active
+    // endpoint channels (including endpoints handed off to another process) even though
+    // endpoint_map_ is cleared before child removal.
+    TeardownEndpoints(endpoints_to_teardown, "teardown");
+    if (pending_endpoint_teardowns_ > 0) {
+      pending_endpoint_teardown_callbacks_.push_back(std::move(finish_removal));
+      return;
     }
+    finish_removal();
   });
 }
 
@@ -2876,7 +3056,19 @@ void UsbPeripheral::CheckAllFunctionsCleared() {
     check_functions_cleared_after_add_ = true;
     return;
   }
+  if (pending_endpoint_teardowns_ > 0) {
+    check_all_functions_cleared_pending_ = true;
+    return;
+  }
   check_functions_cleared_after_add_ = false;
+  check_all_functions_cleared_pending_ = false;
+  for (EndpointTeardownEntry& entry : endpoint_teardown_) {
+    ZX_DEBUG_ASSERT(entry.state != EndpointTeardownState::kDisconnecting);
+    ZX_DEBUG_ASSERT(entry.disconnect_waiters.empty());
+    entry.state = EndpointTeardownState::kIdle;
+    entry.owner_function.reset();
+    entry.disconnect_status = ZX_OK;
+  }
   functions_.clear();
   resource_release_generations_.clear();
   config_generation_++;  // Increment configuration generation fence.
@@ -3753,11 +3945,23 @@ void UsbPeripheral::ReleaseResources(size_t function_index) {
   }
 
   // Clear entries in endpoint_map_.
+  std::vector<EndpointTeardownTarget> endpoints_to_teardown;
   for (size_t i = 0; i < std::size(endpoint_map_); i++) {
     if (endpoint_map_[i] == function_index) {
-      FreeEndpointInternal(static_cast<uint8_t>(i), "release");
+      const uint8_t ep_index = static_cast<uint8_t>(i);
+      const uint8_t ep_addr = EpIndexToAddress(ep_index);
+      if (i != 0 && i != 16) {
+        // Leave `owner_function` unset: the releasing client is gone, so a newly connected
+        // `UsbFunction` client must receive ZX_ERR_NOT_FOUND for addresses it did not allocate.
+        endpoints_to_teardown.push_back({
+            .ep_index = ep_index,
+            .ep_address = ep_addr,
+            .owner_function = std::nullopt,
+            .disconnect = true,
+            .cancel_on_not_supported = false,
+        });
+      }
       endpoint_map_[i].reset();
-      const uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(i));
       ClearStalledEp(ep_addr);
       ClearEnabledEp(ep_addr);
     }
@@ -3776,6 +3980,8 @@ void UsbPeripheral::ReleaseResources(size_t function_index) {
   while (!strings_.empty() && !strings_.back().allocated) {
     strings_.pop_back();
   }
+
+  TeardownEndpoints(endpoints_to_teardown, "release");
 }
 
 UsbPeripheral::ResourceAllocations UsbPeripheral::GetResourceAllocations(size_t function_index) {
