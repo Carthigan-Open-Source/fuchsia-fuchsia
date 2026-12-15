@@ -110,6 +110,19 @@ pub(crate) fn bool_to_string(val: bool) -> String {
     if val { "yes".to_string() } else { "no".to_string() }
 }
 
+/// Maximum number of hexadecimal digits in a MAP message handle (MAP v1.4.2 Sections 3.1.1 and
+/// 3.1.6.1).
+const MAX_HANDLE_LEN: usize = 16;
+
+/// Parses a MAP hexadecimal message handle (1 to 16 hex digits; leading zeros permitted per
+/// MAP v1.4.2 Sections 3.1.1 and 3.1.6.1).
+pub(crate) fn parse_handle(val: &str) -> Result<u64, Error> {
+    if val.is_empty() || val.len() > MAX_HANDLE_LEN || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::invalid_data(val));
+    }
+    u64::from_str_radix(val, 16).map_err(Error::invalid_data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +190,36 @@ mod tests {
             assert!(
                 matches!(MapTimestamp::from_str(invalid), Err(Error::InvalidData(_))),
                 "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn parse_handle_valid_and_invalid() {
+        for (input, expected) in [
+            ("0", 0),
+            ("1", 1),
+            ("0000000000000001", 1),
+            ("20000100001", 0x20000100001),
+            ("aBcDeF0123456789", 0xabcdef0123456789),
+            ("ffffffffffffffff", u64::MAX),
+        ] {
+            assert_eq!(parse_handle(input).expect("valid handle"), expected);
+        }
+
+        for bad in [
+            "",
+            "+1234",
+            "-1234",
+            " 1234",
+            "0x1234",
+            "not-hex",
+            "00000000000000001",
+            "1234567890abcdef0",
+        ] {
+            assert!(
+                matches!(parse_handle(bad), Err(Error::InvalidData(_))),
+                "expected error for handle {bad:?}"
             );
         }
     }

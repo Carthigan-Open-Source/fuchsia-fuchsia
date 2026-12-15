@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use fidl_fuchsia_bluetooth_map::{Audience, Notification, NotificationType};
+use log::warn;
 use objects::{Builder, ObexObjectError as Error, Parser};
 use std::collections::HashSet;
 use std::fmt;
@@ -13,7 +14,7 @@ use xml::reader::{ParserConfig, XmlEvent};
 use xml::writer::{EmitterConfig, XmlEvent as XmlWriteEvent};
 
 use crate::MessageType;
-use crate::packets::{MapTimestamp, bool_to_string, str_to_bool, truncate_string};
+use crate::packets::{MapTimestamp, bool_to_string, parse_handle, str_to_bool, truncate_string};
 
 // From MAP v1.4.2 section 3.1.7 Event-Report Object:
 //
@@ -90,7 +91,8 @@ impl FromStr for Type {
             "NewMessage" => Self::NewMessage,
             "DeliverySuccess" => Self::DeliverySuccess,
             "SendingSuccess" => Self::SendingSuccess,
-            "SendingFailure" => Self::DeliveryFailure,
+            "DeliveryFailure" => Self::DeliveryFailure,
+            "SendingFailure" => Self::SendingFailure,
             "MessageDeleted" => Self::MessageDeleted,
             "MessageShift" => Self::MessageShift,
             "ReadStatusChanged" => Self::ReadStatusChanged,
@@ -246,38 +248,33 @@ impl EventAttribute {
         }
         Ok(())
     }
+
+    /// Parses a known `MAP-event-report` XML attribute, returning `Ok(None)` for unrecognized
+    /// names.
+    fn from_xml_attribute(src: &OwnedAttribute) -> Result<Option<Self>, Error> {
+        let attr = match src.name.local_name.as_str() {
+            TYPE_ATTR => Self::Type(src.value.parse()?),
+            HANDLE_ATTR => Self::Handle(parse_handle(&src.value)?),
+            // Restricted to 512 bytes per MAP v1.4.2 Section 3.1.7.
+            FOLDER_ATTR => Self::Folder(truncate_string(&src.value, 512)),
+            OLD_FOLDER_ATTR => Self::OldFolder(truncate_string(&src.value, 512)),
+            MSG_TYPE_ATTR => Self::MessageType(src.value.parse()?),
+            DATETIME_ATTR => Self::Datetime(src.value.parse()?),
+            // Restricted to 256 bytes per MAP v1.4.2 Section 3.1.7.
+            SUBJECT_ATTR => Self::Subject(truncate_string(&src.value, 256)),
+            SENDER_NAME_ATTR => Self::SenderName(truncate_string(&src.value, 256)),
+            PRIORITY_ATTR => Self::Priority(str_to_bool(&src.value)?),
+            _ => return Ok(None),
+        };
+        Ok(Some(attr))
+    }
 }
 
 impl TryFrom<&OwnedAttribute> for EventAttribute {
     type Error = Error;
 
     fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
-        let attr_name = src.name.local_name.as_str();
-        let attribute = match attr_name {
-            TYPE_ATTR => Self::Type(str::parse(src.value.as_str())?),
-            HANDLE_ATTR => {
-                if src.value.len() > 16 {
-                    return Err(Error::invalid_data(&src.value));
-                }
-                Self::Handle(u64::from_be_bytes(
-                    hex::decode(format!("{:0>16}", src.value.as_str()))
-                        .map_err(|e| Error::invalid_data(e))?
-                        .as_slice()
-                        .try_into()
-                        .unwrap(),
-                ))
-            }
-            // Shall be restricted to 512 bytes
-            FOLDER_ATTR => Self::Folder(truncate_string(&src.value, 512)),
-            OLD_FOLDER_ATTR => Self::OldFolder(truncate_string(&src.value, 512)),
-            MSG_TYPE_ATTR => Self::MessageType(str::parse(src.value.as_str())?),
-            DATETIME_ATTR => Self::Datetime(src.value.parse()?),
-            SUBJECT_ATTR => Self::Subject(truncate_string(&src.value, 256)),
-            SENDER_NAME_ATTR => Self::SenderName(truncate_string(&src.value, 256)),
-            PRIORITY_ATTR => Self::Priority(str_to_bool(&src.value)?),
-            val => return Err(Error::invalid_data(val)),
-        };
-        Ok(attribute)
+        Self::from_xml_attribute(src)?.ok_or_else(|| Error::invalid_data(&src.name.local_name))
     }
 }
 
@@ -387,17 +384,25 @@ impl TryFrom<(XmlEvent, EventReportVersion)> for EventReport {
         if name.local_name.as_str() != EVENT_ELEM {
             return Err(Error::invalid_data(&name.local_name));
         }
-        let mut seen_attrs: HashSet<_> = HashSet::new();
+        let mut seen_attrs: HashSet<&str> = HashSet::new();
         let mut attrs = vec![];
 
-        attributes.iter().try_for_each(|a| {
-            let attr = EventAttribute::try_from(a)?;
-            if !seen_attrs.insert(std::mem::discriminant(&attr)) {
-                return Err(Error::DuplicateData(a.name.local_name.to_string()));
+        // Per MAP v1.4.2 Section 3.1.7, gracefully skip unknown attributes and unparsable
+        // optional attribute values.
+        for a in attributes {
+            let Some(parsed) = EventAttribute::from_xml_attribute(a).transpose() else {
+                continue;
+            };
+            let attr_name = a.name.local_name.as_str();
+            if !seen_attrs.insert(attr_name) {
+                return Err(Error::DuplicateData(attr_name.to_string()));
             }
-            attrs.push(attr);
-            Ok(())
-        })?;
+            match parsed {
+                Ok(attr) => attrs.push(attr),
+                Err(e) if attr_name == TYPE_ATTR => return Err(e),
+                Err(_) => warn!(attr = attr_name; "Ignoring unparsable EventReport attribute"),
+            }
+        }
 
         let event_report = EventReport { version: src.1, attrs };
         let _ = event_report.validate()?;
@@ -819,5 +824,134 @@ mod tests {
         let built = std::str::from_utf8(&buf).expect("valid utf8");
         assert!(built.contains(r#"datetime="20110221T130510-0800""#), "unexpected XML: {built}");
         assert_eq!(EventReport::parse(Cursor::new(buf)).expect("round-trips"), report);
+    }
+
+    #[fuchsia::test]
+    fn event_report_type_from_str_roundtrip() {
+        for variant in [
+            Type::NewMessage,
+            Type::DeliverySuccess,
+            Type::SendingSuccess,
+            Type::DeliveryFailure,
+            Type::SendingFailure,
+            Type::MessageDeleted,
+            Type::MessageShift,
+            Type::ReadStatusChanged,
+        ] {
+            let s = variant.to_string();
+            assert_eq!(Type::from_str(&s).expect("valid type"), variant);
+        }
+        assert_eq!(Type::from_str("DeliveryFailure").unwrap(), Type::DeliveryFailure);
+        assert_eq!(Type::from_str("SendingFailure").unwrap(), Type::SendingFailure);
+    }
+
+    #[fuchsia::test]
+    fn event_attribute_rejects_empty_and_invalid_handle() {
+        for bad in [
+            "",
+            "+1234",
+            "-1234",
+            " 1234",
+            "0x1234",
+            "not-hex",
+            "00000000000000001",
+            "1234567890abcdef0",
+        ] {
+            let attr = OwnedAttribute::new(xml::name::OwnedName::local(HANDLE_ATTR), bad);
+            assert!(
+                matches!(EventAttribute::try_from(&attr), Err(Error::InvalidData(_))),
+                "expected invalid data for handle {bad:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn event_attribute_rejects_unknown_attr() {
+        let attr = OwnedAttribute::new(xml::name::OwnedName::local("unknown"), "val");
+        assert!(matches!(EventAttribute::try_from(&attr), Err(Error::InvalidData(_))));
+    }
+
+    #[fuchsia::test]
+    fn event_report_try_from_rejects_duplicate_attrs() {
+        let start = XmlEvent::StartElement {
+            name: xml::name::OwnedName::local(EVENT_ELEM),
+            attributes: vec![
+                OwnedAttribute::new(xml::name::OwnedName::local(TYPE_ATTR), "NewMessage"),
+                OwnedAttribute::new(xml::name::OwnedName::local(HANDLE_ATTR), "not-hex"),
+                OwnedAttribute::new(xml::name::OwnedName::local(HANDLE_ATTR), "1234"),
+            ],
+            namespace: xml::namespace::Namespace::empty(),
+        };
+        assert!(matches!(
+            EventReport::try_from((start, EventReportVersion::V1_1)),
+            Err(Error::DuplicateData(ref attr)) if attr == HANDLE_ATTR
+        ));
+    }
+
+    #[fuchsia::test]
+    fn parse_event_report_ignores_unknown_attrs() {
+        let xml = br#"<?xml version="1.0"?>
+<MAP-event-report version="1.1">
+    <event type="NewMessage" handle="12345678"
+           conversation_id="A1B2C3" vendor_ext="foo"/>
+</MAP-event-report>"#;
+        let report = EventReport::parse(Cursor::new(xml)).expect("ignores unknown attrs");
+        assert_eq!(
+            report.attrs,
+            vec![EventAttribute::Type(Type::NewMessage), EventAttribute::Handle(0x12345678)]
+        );
+    }
+
+    #[fuchsia::test]
+    fn parse_event_report_ignores_unparsable_optional_attrs() {
+        let xml = br#"<?xml version="1.0"?>
+<MAP-event-report version="1.1">
+    <event type="NewMessage" handle="12345678" msg_type=""
+           datetime="bad-date" priority="maybe"/>
+</MAP-event-report>"#;
+        let report =
+            EventReport::parse(Cursor::new(xml)).expect("ignores unparsable optional attrs");
+        assert_eq!(
+            report.attrs,
+            vec![EventAttribute::Type(Type::NewMessage), EventAttribute::Handle(0x12345678)]
+        );
+
+        let xml_empty_handle = br#"<?xml version="1.0"?>
+<MAP-event-report version="1.1">
+    <event type="NewMessage" handle="" folder="TELECOM/MSG/INBOX"/>
+</MAP-event-report>"#;
+        let report =
+            EventReport::parse(Cursor::new(xml_empty_handle)).expect("empty handle is ignored");
+        assert_eq!(
+            report.attrs,
+            vec![
+                EventAttribute::Type(Type::NewMessage),
+                EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
+            ]
+        );
+
+        let xml_non_hex_handle = br#"<?xml version="1.0"?>
+<MAP-event-report version="1.1">
+    <event type="SendingFailure" handle="not-hex"/>
+</MAP-event-report>"#;
+        let report =
+            EventReport::parse(Cursor::new(xml_non_hex_handle)).expect("non-hex handle is ignored");
+        assert_eq!(report.attrs, vec![EventAttribute::Type(Type::SendingFailure)]);
+        let notification: Notification = (&report).try_into().expect("valid notification");
+        assert_eq!(notification.type_, Some(NotificationType::SendingFailure));
+        assert_eq!(notification.message_handle, None);
+    }
+
+    #[fuchsia::test]
+    fn parse_event_report_rejects_invalid_type_and_disallowed_attrs() {
+        for bad_xml in [
+            br#"<MAP-event-report version="1.0"><event handle="1234"/></MAP-event-report>"#.as_slice(),
+            br#"<MAP-event-report version="1.0"><event type="UnknownEvent"/></MAP-event-report>"#.as_slice(),
+            br#"<MAP-event-report version="1.0"><event type="DeliverySuccess" old_folder="X"/></MAP-event-report>"#.as_slice(),
+            br#"<MAP-event-report version="1.0"><event type="NewMessage" subject="Hi"/></MAP-event-report>"#.as_slice(),
+            br#"<MAP-event-report version="1.1"><event type="DeliverySuccess" subject="Hi"/></MAP-event-report>"#.as_slice(),
+        ] {
+            let _ = EventReport::parse(Cursor::new(bad_xml)).expect_err("should fail");
+        }
     }
 }

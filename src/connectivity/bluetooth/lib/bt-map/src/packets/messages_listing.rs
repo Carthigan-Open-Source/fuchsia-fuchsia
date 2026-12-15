@@ -15,7 +15,9 @@ use xml::reader::{ParserConfig, XmlEvent};
 use xml::writer::{EmitterConfig, XmlEvent as XmlWriteEvent};
 
 use crate::MessageType;
-use crate::packets::{ISO_8601_TIME_FORMAT, bool_to_string, str_to_bool, truncate_string};
+use crate::packets::{
+    ISO_8601_TIME_FORMAT, bool_to_string, parse_handle, str_to_bool, truncate_string,
+};
 
 // From MAP v1.4.2 section 3.1.6 Message-Listing Object:
 //
@@ -248,20 +250,7 @@ impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
     fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
         let attr_name = src.name.local_name.as_str();
         let attribute = match attr_name {
-            HANDLE_ATTR => {
-                // MAP v1.4.2 section 3.1.6.1 - "handle" is the message handle in hexadecimal representation with up to 16
-                // digits; leading zero digits may be used so the MCE shall accept both handles with and without leading zeros.
-                if src.value.len() > 16 {
-                    return Err(Error::invalid_data(&src.value));
-                }
-                Self::Handle(u64::from_be_bytes(
-                    hex::decode(format!("{:0>16}", src.value.as_str()))
-                        .map_err(|e| Error::invalid_data(e))?
-                        .as_slice()
-                        .try_into()
-                        .unwrap(),
-                ))
-            }
+            HANDLE_ATTR => Self::Handle(parse_handle(&src.value)?),
             SUBJECT_ATTR => {
                 // MAP v1.4.2 section 3.1.6.1 - "subject" parameter shall not exceed 256 bytes.
                 if src.value.len() > 256 {
