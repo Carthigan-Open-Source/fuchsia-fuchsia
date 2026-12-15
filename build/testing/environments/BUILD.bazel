@@ -315,6 +315,21 @@ fx_test_environment(
 )
 
 fx_test_environment(
+    name = "hickory_env",
+    dimensions = {"device_type": device_types.hickory},
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_test_environment(
+    name = "hickory_dev_env",
+    dimensions = {
+        "device_type": device_types.hickory,
+        "pool": "fuchsia.dev.tests",
+    },
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_test_environment(
     name = "iris_env",
     dimensions = {"device_type": device_types.iris},
     visibility = ["//visibility:public"],

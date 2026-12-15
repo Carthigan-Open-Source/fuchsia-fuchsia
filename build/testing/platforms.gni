@@ -173,6 +173,16 @@ test_platforms = [
     os = "Linux"
   },
 
+  {
+    device_type = "Hickory"
+    cpu = "arm64"
+  },
+  {
+    device_type = "Hickory"
+    cpu = "arm64"
+    pool = "fuchsia.dev.tests"
+  },
+
   # https://fxbug.dev/503341454
   {
     device_type = "Iris"

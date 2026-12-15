@@ -13,6 +13,7 @@ device_types = struct(
     atlas = "Atlas",
     crosvm = "crosvm",
     gce = "GCE",
+    hickory = "Hickory",
     iris = "Iris",
     kola = "Kola",
     lilac = "Lilac",
