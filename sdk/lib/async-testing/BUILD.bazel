@@ -55,6 +55,7 @@ idk_cc_source_library_zx(
         "//src/ui/scenic/lib/focus/tests:__pkg__",
         "//src/ui/scenic/lib/view_tree/tests:__pkg__",
         "//src/ui/scenic/tests:__pkg__",
+        "//src/zircon/bin/role_manager/tests/profile:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
