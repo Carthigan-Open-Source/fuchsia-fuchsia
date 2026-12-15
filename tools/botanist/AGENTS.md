@@ -28,7 +28,8 @@ documented here.
   In `RunCommand` stage methods (`setupEnvironment`, `bootTargets`,
   `connectTargets`, `setupTestbedConfig`), register cross-stage resource
   teardowns via `s.session.Cleanup(...)` rather than `defer` (which would run
-  when the stage returns, before `executeTests`).
+  when the stage returns, before `executeTests`). Add new lifecycle steps as
+  `botanist.Stage` entries executed via `botanist.RunStages` with a canonical `Phase`.
 * **Target recovery**: Never re-run `targets.StartTargets` or tear down the
   serial server mid-run (closing the serial socket causes `CaptureSerialLog`
   to hit `io.EOF` and abort the `errgroup`, and `StartSerialServer` is a no-op

@@ -819,12 +819,54 @@ func (r *RunCommand) executeTests(ctx context.Context, s *runSession, testsPath 
 		return nil
 	}
 
+	if err := r.setupTestbedConfig(ctx, s); err != nil {
+		return err
+	}
+
 	// testrunner treats a FUCHSIA_NODENAME that is neither empty nor the
 	// emulator's as a physical device that DMC can power-cycle, and skips
 	// refreshing such a target's address on reconnect. A nodename
 	// discovered from the booted target says nothing about either, so
 	// pass only a statically known nodename.
 	return r.runAgainstTarget(ctx, s.primaryTarget, s.primaryNodename, testsPath, s.testbedConfig, s.testbedPath)
+}
+
+func (r *RunCommand) testStages(rs *runSession, testsPath string) []botanist.Stage {
+	return []botanist.Stage{
+		{
+			Phase: botanist.PhaseTargetBoot,
+			Skip: func() string {
+				if r.skipSetup {
+					return "skip-setup flag enabled"
+				}
+				return ""
+			},
+			Run: func(ctx context.Context, _ *botanist.Session) error {
+				return r.bootTargets(ctx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTargetConnectivity,
+			Skip: func() string {
+				if r.skipSetup {
+					return "skip-setup flag enabled"
+				}
+				if !r.expectsSSH {
+					return "target does not expect SSH"
+				}
+				return ""
+			},
+			Run: func(ctx context.Context, _ *botanist.Session) error {
+				return r.connectTargets(ctx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTestExecution,
+			Run: func(ctx context.Context, _ *botanist.Session) error {
+				return r.executeTests(ctx, rs, testsPath)
+			},
+		},
+	}
 }
 
 func (r *RunCommand) execute(ctx context.Context, args []string) error {
@@ -857,43 +899,39 @@ func (r *RunCommand) execute(ctx context.Context, args []string) error {
 	// Derive targetCtx from the outer command context so targets stay alive
 	// through StopTargets in Teardown (after pre-teardown stageCancel() stops watchers).
 	targetCtx, cancelTargets := context.WithCancel(ctx)
-	s := &runSession{
+	rs := &runSession{
 		session:       botanist.NewSession(),
 		cancel:        cancel,
 		targetCtx:     targetCtx,
 		cancelTargets: cancelTargets,
 	}
 
-	err := func() error {
-		ctx, stageCancel := context.WithCancel(ctx)
-		defer func() {
-			// Cancel the stage context before Teardown so background watchers
-			// (t.Wait, CaptureSerialLog) treat target shutdown as intentional.
-			// Teardown cleanups derive their own logger-backed contexts and are
-			// unaffected.
-			stageCancel()
-			s.session.Teardown()
-		}()
-		if !r.skipSetup {
-			if err := r.setupEnvironment(ctx, s); err != nil {
-				return err
-			}
-			if err := r.bootTargets(ctx, s); err != nil {
-				return err
-			}
-			if r.expectsSSH {
-				if err := r.connectTargets(ctx, s); err != nil {
-					return err
+	stages := append([]botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Skip: func() string {
+				if r.skipSetup {
+					return "skip-setup flag enabled"
 				}
-			}
-			if err := r.setupTestbedConfig(ctx, s); err != nil {
-				return err
-			}
+				return ""
+			},
+			Run: func(ctx context.Context, _ *botanist.Session) error {
+				return r.setupEnvironment(ctx, rs)
+			},
+		},
+	}, r.testStages(rs, testsPath)...)
+	return r.runStages(ctx, rs, stages)
+}
+
+func (r *RunCommand) runStages(ctx context.Context, rs *runSession, stages []botanist.Stage) error {
+	err := botanist.RunStages(ctx, rs.session, stages)
+	if rs.egErr != nil {
+		phase := botanist.PhaseTestExecution
+		var pErr *botanist.PhaseError
+		if errors.As(err, &pErr) && pErr.Phase().IsValid() {
+			phase = pErr.Phase()
 		}
-		return r.executeTests(ctx, s, testsPath)
-	}()
-	if s.egErr != nil {
-		return s.egErr
+		return botanist.NewPhaseError(phase, rs.egErr)
 	}
 	return err
 }

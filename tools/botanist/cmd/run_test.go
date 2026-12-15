@@ -208,27 +208,7 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 		experiments:     experiments,
 	}
 	eg.Go(func() error {
-		ctx, stageCancel := context.WithCancel(ctx)
-		defer func() {
-			stageCancel()
-			rs.session.Teardown()
-		}()
-		if err := r.bootTargets(ctx, rs); err != nil {
-			return err
-		}
-		if r.expectsSSH {
-			if err := r.connectTargets(ctx, rs); err != nil {
-				return err
-			}
-		}
-		testbedConfig, testbedConfigPath, err := r.createTestbedConfig(rs.baseTargets)
-		if err != nil {
-			return err
-		}
-		rs.testbedConfig = testbedConfig
-		rs.testbedPath = testbedConfigPath
-		rs.session.Cleanup(func() { _ = os.Remove(testbedConfigPath) })
-		return r.executeTests(ctx, rs, testsPath)
+		return r.runStages(ctx, rs, r.testStages(rs, testsPath))
 	})
 }
 
@@ -1094,8 +1074,7 @@ func TestLogBotanistFailure(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			logCtx := logger.WithLogger(context.Background(), logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, "botanist "))
+			logCtx, logBuf := newBotanistLoggerCtx(t)
 
 			logBotanistFailure(logCtx, tc.executeErr)
 
@@ -1126,22 +1105,44 @@ func newBotanistLoggerCtx(t *testing.T) (context.Context, *syncBuffer) {
 	return logCtx, logBuf
 }
 
-func TestExecuteSkipSetup(t *testing.T) {
-	logCtx, _ := newBotanistLoggerCtx(t)
+func TestExecuteSkipSetupLogsSkippedPhases(t *testing.T) {
+	logCtx, logBuf := newBotanistLoggerCtx(t)
 
 	cmd := &RunCommand{
 		skipSetup: true,
 	}
 
-	// When skipSetup is true, execute bypasses target setup and runs testrunner directly.
+	// When skipSetup is true, it executes testrunner directly in the test_execution phase.
+	// We expect skip markers for the earlier phases and a PhaseTestExecution failure.
 	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
-	if err := cmd.execute(logCtx, []string{testsPath}); !errors.Is(err, os.ErrNotExist) {
+	err := cmd.execute(logCtx, []string{testsPath})
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cmd.execute(logCtx, %q) = %v, want os.ErrNotExist from testrunner", testsPath, err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("cmd.execute(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+	}
+	logOutput := logBuf.String()
+	if strings.Contains(logOutput, "phase completed: test_execution") {
+		t.Errorf("cmd.execute(...) logs contain unexpected %q:\n%s", "phase completed: test_execution", logOutput)
+	}
+
+	expectedSkips := []string{
+		"botanist INFO: phase skipped: environment_and_tools (reason: skip-setup flag enabled)",
+		"botanist INFO: phase skipped: target_boot (reason: skip-setup flag enabled)",
+		"botanist INFO: phase skipped: target_connectivity (reason: skip-setup flag enabled)",
+	}
+
+	for _, want := range expectedSkips {
+		if !strings.Contains(logOutput, want) {
+			t.Errorf("logs missing expected skip marker %q; got:\n%s", want, logOutput)
+		}
 	}
 }
 
-func TestDispatchTestsBootTest(t *testing.T) {
-	logCtx, _ := newBotanistLoggerCtx(t)
+func TestDispatchTestsBootTestLogsSkippedConnectivity(t *testing.T) {
+	logCtx, logBuf := newBotanistLoggerCtx(t)
 
 	target := newFFXTarget(t, t.TempDir(), "#!/bin/sh\nexit 0\n", ffxutil.UseFFXStrict)
 	cmd := &RunCommand{
@@ -1157,8 +1158,24 @@ func TestDispatchTestsBootTest(t *testing.T) {
 
 	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
 	cmd.dispatchTests(egCtx, cancel, eg, []targets.Base{target}, []targets.FuchsiaTarget{target}, target, nil, testsPath, make(botanist.Experiments))
-	if err := eg.Wait(); !errors.Is(err, os.ErrNotExist) {
+	err := eg.Wait()
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cmd.dispatchTests(...) = %v, want os.ErrNotExist from testrunner", err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("cmd.dispatchTests(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+	}
+
+	logOutput := logBuf.String()
+	if !strings.Contains(logOutput, "botanist INFO: phase completed: target_boot") {
+		t.Errorf("logs missing target_boot completion marker; got:\n%s", logOutput)
+	}
+	if !strings.Contains(logOutput, "botanist INFO: phase skipped: target_connectivity (reason: target does not expect SSH)") {
+		t.Errorf("logs missing target_connectivity skip marker; got:\n%s", logOutput)
+	}
+	if strings.Contains(logOutput, "phase skipped: test_execution") {
+		t.Errorf("test_execution should not be skipped for boot-test; got:\n%s", logOutput)
 	}
 }
 
@@ -1197,29 +1214,44 @@ func TestRunCommandPropagatesTargetWaitCrash(t *testing.T) {
 	}
 
 	cmd := &RunCommand{}
-	if err := cmd.startTargetWatchers(ctx, rs); err != nil {
-		t.Fatalf("startTargetWatchers failed: %v", err)
+
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTestExecution,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				<-target1Started
+				<-target2Started
+				close(triggerCrash)
+				<-stageCtx.Done()
+				if watcherCtx.Err() == nil {
+					t.Errorf("expected egCtx to be canceled before parent ctx")
+				}
+				return stageCtx.Err()
+			},
+		},
 	}
 
-	<-target1Started
-	<-target2Started
-	close(triggerCrash)
-
-	<-ctx.Done()
-	if watcherCtx.Err() == nil {
-		t.Errorf("expected egCtx to be canceled before parent ctx")
+	err := cmd.runStages(ctx, rs, stages)
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("expected target Wait() crash %v to be propagated, got: %v", waitErr, err)
 	}
-
-	rs.session.Teardown()
-	if !errors.Is(rs.egErr, waitErr) {
-		t.Fatalf("expected target crash error %v, got %v", waitErr, rs.egErr)
-	} else if !strings.Contains(rs.egErr.Error(), "target target-1 failed") {
-		t.Fatalf("expected error to mention target-1, got %v", rs.egErr)
+	if !strings.Contains(err.Error(), "target target-1 failed") {
+		t.Fatalf("expected error to mention target-1, got: %v", err)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("expected PhaseTestExecution wrapper on target Wait() crash, got: %v", err)
 	}
 }
 
 func TestRunCommandPropagatesTargetWaitCrashOverSymptomError(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	waitErr := errors.New("qemu terminated unexpectedly")
@@ -1239,27 +1271,34 @@ func TestRunCommandPropagatesTargetWaitCrashOverSymptomError(t *testing.T) {
 	}
 
 	cmd := &RunCommand{}
-	err := func() error {
-		stageCtx, stageCancel := context.WithCancel(ctx)
-		defer func() {
-			stageCancel()
-			rs.session.Teardown()
-		}()
-		if err := cmd.startTargetWatchers(stageCtx, rs); err != nil {
-			return err
-		}
-		close(triggerCrash)
-		<-stageCtx.Done()
-		return symptomErr
-	}()
-	if rs.egErr != nil {
-		err = rs.egErr
+
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTargetConnectivity,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				close(triggerCrash)
+				<-stageCtx.Done()
+				return symptomErr
+			},
+		},
 	}
+
+	err := cmd.runStages(ctx, rs, stages)
 	if !errors.Is(err, waitErr) {
-		t.Fatalf("RunCommand error = %v, want %v", err, waitErr)
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, waitErr)
 	}
 	if errors.Is(err, symptomErr) {
-		t.Errorf("RunCommand error = %v, want symptom error %v superseded", err, symptomErr)
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want symptom error %v superseded", err, symptomErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTargetConnectivity {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTargetConnectivity)
 	}
 }
 
@@ -1268,8 +1307,10 @@ func TestStartTargetWatchersCancelsOnSerialLogFailure(t *testing.T) {
 	defer cancel()
 
 	serialErr := errors.New("serial collection failed")
+	triggerCrash := make(chan struct{})
 	target := &MockTarget{
 		captureSerialLogFunc: func(filename string) error {
+			<-triggerCrash
 			return serialErr
 		},
 		waitFunc: func(waitCtx context.Context) error {
@@ -1286,14 +1327,36 @@ func TestStartTargetWatchersCancelsOnSerialLogFailure(t *testing.T) {
 	}
 
 	cmd := &RunCommand{serialLogDir: t.TempDir()}
-	if err := cmd.startTargetWatchers(ctx, rs); err != nil {
-		t.Fatalf("startTargetWatchers failed: %v", err)
+
+	stageCanceled := false
+	stages := []botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+		{
+			Phase: botanist.PhaseTestExecution,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				close(triggerCrash)
+				<-stageCtx.Done()
+				stageCanceled = true
+				return stageCtx.Err()
+			},
+		},
 	}
 
-	<-ctx.Done()
-	rs.session.Teardown()
-	if !errors.Is(rs.egErr, serialErr) {
-		t.Fatalf("expected serial log error %v, got %v", serialErr, rs.egErr)
+	err := cmd.runStages(ctx, rs, stages)
+	if !stageCanceled {
+		t.Error("active stage canceled = false, want true on serial collection error")
+	}
+	if !errors.Is(err, serialErr) {
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, serialErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
 	}
 }
 
@@ -1348,13 +1411,13 @@ func TestStartTargetWatchersStopsOnCancel(t *testing.T) {
 	rs.session.Teardown()
 
 	if rs.egErr != nil {
-		t.Errorf("expected nil rs.egErr on normal teardown, got %v", rs.egErr)
+		t.Errorf("rs.egErr = %v, want nil on normal teardown", rs.egErr)
 	}
 	if ctx.Err() == nil {
-		t.Error("expected teardown to cancel parent ctx")
+		t.Error("ctx.Err() = nil, want canceled after teardown")
 	}
 	if !serialExited || !waitExited {
-		t.Errorf("expected teardown to join watcher goroutines (serialExited=%v, waitExited=%v)", serialExited, waitExited)
+		t.Errorf("watchers exited = (serial:%t, wait:%t), want (true, true)", serialExited, waitExited)
 	}
 }
 
@@ -1387,22 +1450,65 @@ func TestConnectTargetsPrioritizesForegroundFailureOverTeardownWait(t *testing.T
 		productBundleName: "test-bundle-name",
 	}
 
-	err := func() error {
-		ctx, stageCancel := context.WithCancel(ctx)
-		defer func() {
-			stageCancel()
-			rs.session.Teardown()
-		}()
-		if err := cmd.startTargetWatchers(ctx, rs); err != nil {
-			return err
-		}
-		return cmd.connectTargets(ctx, rs)
-	}()
+	stages := append([]botanist.Stage{
+		{
+			Phase: botanist.PhaseEnvironmentAndTools,
+			Run: func(stageCtx context.Context, _ *botanist.Session) error {
+				return cmd.startTargetWatchers(stageCtx, rs)
+			},
+		},
+	}, cmd.testStages(rs, "tests.json")...)
+
+	err := cmd.runStages(ctx, rs, stages)
 	if !errors.Is(err, connectErr) {
-		t.Fatalf("expected foreground error %v, got %v", connectErr, err)
+		t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, connectErr)
+	}
+	if errors.Is(err, teardownWaitErr) {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want teardown error %v excluded", err, teardownWaitErr)
 	}
 	if rs.egErr != nil {
-		t.Errorf("expected rs.egErr to be nil when t.Wait fails after cancellation, got: %v", rs.egErr)
+		t.Errorf("rs.egErr = %v, want nil when t.Wait fails after cancellation", rs.egErr)
+	}
+	var pErr *botanist.PhaseError
+	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTargetConnectivity {
+		t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTargetConnectivity)
+	}
+}
+
+func TestRunStagesEgErrFallsBackToTestExecution(t *testing.T) {
+	cases := []struct {
+		name     string
+		stageErr error
+	}{
+		{name: "nil_stage_error", stageErr: nil},
+		{name: "untagged_stage_error", stageErr: errors.New("untagged failure")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := newBotanistLoggerCtx(t)
+			egErr := errors.New("background eg failure")
+			rs := &runSession{
+				session: botanist.NewSession(),
+				egErr:   egErr,
+			}
+			cmd := &RunCommand{}
+			stages := []botanist.Stage{
+				{
+					Phase: botanist.PhaseUnknown,
+					Run: func(_ context.Context, _ *botanist.Session) error {
+						return tc.stageErr
+					},
+				},
+			}
+			err := cmd.runStages(ctx, rs, stages)
+			if !errors.Is(err, egErr) {
+				t.Fatalf("cmd.runStages(ctx, rs, stages) = %v, want %v", err, egErr)
+			}
+			var pErr *botanist.PhaseError
+			if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
+				t.Errorf("cmd.runStages(ctx, rs, stages) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+			}
+		})
 	}
 }
 
