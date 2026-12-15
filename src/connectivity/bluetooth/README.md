@@ -52,7 +52,7 @@ Source code shortcuts:
     *   [Shared](/sdk/fidl/fuchsia.bluetooth)
     *   [System API](/sdk/fidl/fuchsia.bluetooth.sys)
     *   [BR/EDR (Profile)](/sdk/fidl/fuchsia.bluetooth.bredr)
-    *   [GATT](/sdk/fidl/fuchsia.bluetooth.gatt)
+    *   [GATT](/sdk/fidl/fuchsia.bluetooth.gatt2)
     *   [LE](/sdk/fidl/fuchsia.bluetooth.le)
 -   [Private API](fidl)
 -   [Tools](tools)

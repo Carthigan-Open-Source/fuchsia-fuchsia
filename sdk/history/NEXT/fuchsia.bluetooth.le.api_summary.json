@@ -306,15 +306,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.le/Central.ConnectPeripheral",
-        "strictness": "strict",
-        "ordinal": "8164300664993142618",
-        "direction": "two_way",
-        "request": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest",
-        "response": "fuchsia.bluetooth.le/CentralConnectPeripheralResponse"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.bluetooth.le/Central.CreateConnectedIsochronousGroup",
         "strictness": "strict",
         "ordinal": "433229464384712211",
@@ -421,39 +412,6 @@
         "name": "fuchsia.bluetooth.le/Central",
         "openness": "closed",
         "transport": "channel"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest.gatt_client",
-        "ordinal": "3",
-        "type": "server_end:fuchsia.bluetooth.gatt/Client"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest.identifier",
-        "ordinal": "1",
-        "type": "string:16"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest.options",
-        "ordinal": "2",
-        "type": "fuchsia.bluetooth.le/ConnectionOptions"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest",
-        "resourceness": "resource"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralResponse.status",
-        "ordinal": "1",
-        "type": "fuchsia.bluetooth/Status"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.bluetooth.le/CentralConnectPeripheralResponse"
     },
     {
         "kind": "struct/member",
@@ -2018,15 +1976,6 @@
         "ordinal": "3576709534865494980",
         "direction": "one_way",
         "request": "fuchsia.bluetooth.le/CentralConnectRequest"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.le/PrivilegedCentral.ConnectPeripheral",
-        "strictness": "strict",
-        "ordinal": "8164300664993142618",
-        "direction": "two_way",
-        "request": "fuchsia.bluetooth.le/CentralConnectPeripheralRequest",
-        "response": "fuchsia.bluetooth.le/CentralConnectPeripheralResponse"
     },
     {
         "kind": "protocol/member",

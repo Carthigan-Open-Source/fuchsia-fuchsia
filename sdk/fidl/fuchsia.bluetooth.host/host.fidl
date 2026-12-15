@@ -25,6 +25,10 @@ open protocol Receiver {
 type ProtocolRequest = flexible resource union {
     1: central server_end:fuchsia.bluetooth.le.Central;
     2: peripheral server_end:fuchsia.bluetooth.le.Peripheral;
+    /// # Deprecation
+    ///
+    /// Use `gatt2_server` ([`fuchsia.bluetooth.gatt2/Server`]) instead.
+    @available(removed=NEXT, note="Use gatt2_server instead")
     3: gatt_server server_end:fuchsia.bluetooth.gatt.Server;
     4: gatt2_server server_end:fuchsia.bluetooth.gatt2.Server;
     5: profile server_end:fuchsia.bluetooth.bredr.Profile;
@@ -173,10 +177,10 @@ open protocol Host {
     ///
     ///   - If the peer is known to support the LE transport then a logical link over that
     ///     transport will be established to the device. If the connection attempt is successful,
-    ///     GATT services in the local database (populated via RequestGattServer()) will become
-    ///     available to the peer. Similarly, remote GATT services that are discovered on the
-    ///     peer will become available to holders of a gatt.Client capability and to device drivers
-    ///     that can bind to the bt-gatt-svc class of devices.
+    ///     GATT services in the local database (populated via a gatt2.Server from
+    ///     RequestProtocol()) will become available to the peer. Similarly, remote GATT services
+    ///     that are discovered on the peer will become available to holders of a gatt2.Client
+    ///     capability and to device drivers that can bind to the bt-gatt-svc class of devices.
     ///
     /// The result of the procedure will be communicated via `status`. If the remote device
     /// supports both BR/EDR and LE transports and a link cannot be established over both, then an

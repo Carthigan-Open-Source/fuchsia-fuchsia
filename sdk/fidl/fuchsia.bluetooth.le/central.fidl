@@ -252,7 +252,13 @@ closed protocol Central {
     /// On success, `gatt_client` will be bound and can be used for GATT client
     /// role procedures. On failure, `gatt_client` will be closed and `status` will
     /// indicate an error.
-    @deprecated("Use Connect instead")
+    ///
+    /// # Deprecation
+    ///
+    /// Use [`fuchsia.bluetooth.le/Central.Connect`] instead, and request a
+    /// [`fuchsia.bluetooth.gatt2/Client`] via
+    /// [`fuchsia.bluetooth.le/Connection.RequestGattClient`].
+    @available(removed=NEXT, note="Use Connect instead")
     strict ConnectPeripheral(resource struct {
         identifier bt.PeerIdString;
         options ConnectionOptions;
