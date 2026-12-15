@@ -881,8 +881,7 @@ group("testing_support") {
 }
 
 group("camera") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/camera/bin/device:camera_device" ]
+  deps = []
 }
 
 group("factory_data") {

@@ -37,6 +37,7 @@ cml_shard(
     name = "use.shard",
     shard = "use.shard.cml",
     visibility = [
+        "//src/camera/bin/device:__pkg__",
         "//src/connectivity/bluetooth/tools/bt-snoop:__pkg__",
         "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/services/device_registry:__pkg__",
