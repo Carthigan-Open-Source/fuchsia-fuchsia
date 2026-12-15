@@ -6,6 +6,7 @@
 
 #include <lib/async/cpp/time.h>
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "src/devices/bin/driver_manager/bind/bind_manager.h"
@@ -28,6 +29,11 @@ zx::duration kBootupTimeoutDuration = zx::sec(2) * kTimeoutMultiplier;
 zx::duration kLastUpdatedTimeoutDuration = zx::sec(20) * kTimeoutMultiplier;
 zx::duration kMaxTimeoutDuration = zx::sec(60) * kTimeoutMultiplier;
 
+// Returns whether `a` and `b` refer to the same node (or are both empty).
+bool IsSameNode(const std::weak_ptr<Node>& a, const std::weak_ptr<Node>& b) {
+  return !a.owner_before(b) && !b.owner_before(a);
+}
+
 }  // namespace
 
 void BootupTracker::Start() {
@@ -45,19 +51,32 @@ void BootupTracker::WaitForBootup(fit::callback<void()> callback) {
 
 void BootupTracker::NotifyNewStartRequest(std::string node_moniker, std::string driver_url,
                                           std::weak_ptr<Node> node) {
-  if (outstanding_start_requests_.find(node_moniker) != outstanding_start_requests_.end()) {
+  auto [begin, end] = outstanding_start_requests_.equal_range(node_moniker);
+  if (begin != end) {
     fdf_log::warn("Bootup tracker received conflicting start requests for node {}", node_moniker);
   }
-  outstanding_start_requests_[node_moniker] = {
-      .driver_url = std::move(driver_url),
-      .node = std::move(node),
-  };
+  // A node only has one outstanding start request at a time, so a new request from the same node
+  // replaces its previous one. Requests from different nodes with colliding monikers are tracked
+  // separately, and each is cleared only by its own node's completion.
+  auto itr = std::find_if(
+      begin, end, [&node](const auto& entry) { return IsSameNode(entry.second.node, node); });
+  if (itr != end) {
+    itr->second.driver_url = std::move(driver_url);
+  } else {
+    outstanding_start_requests_.emplace(std::move(node_moniker),
+                                        StartRequest{
+                                            .driver_url = std::move(driver_url),
+                                            .node = std::move(node),
+                                        });
+  }
   UpdateTrackerAndResetTimer();
 }
 
-void BootupTracker::NotifyStartComplete(std::string node_moniker) {
-  if (auto itr = outstanding_start_requests_.find(node_moniker);
-      itr != outstanding_start_requests_.end()) {
+void BootupTracker::NotifyStartComplete(std::string node_moniker, std::weak_ptr<Node> node) {
+  auto [begin, end] = outstanding_start_requests_.equal_range(node_moniker);
+  auto itr = std::find_if(
+      begin, end, [&node](const auto& entry) { return IsSameNode(entry.second.node, node); });
+  if (itr != end) {
     outstanding_start_requests_.erase(itr);
   } else {
     fdf_log::info("Bootup tracker notified for an unknown start request for {}", node_moniker);
@@ -78,6 +97,15 @@ void BootupTracker::BootupDoneForTesting() {
 bool BootupTracker::BootupComplete() const { return bootup_done_; }
 
 void BootupTracker::CheckBootupDone() {
+  // A node can be destroyed after its start was requested but before its start completes (for
+  // example, while its component is still being created), in which case it never reports the
+  // completion. Drop such requests so that they cannot hold up bootup forever. Requests that were
+  // made without a node are kept.
+  std::erase_if(outstanding_start_requests_, [](const auto& entry) {
+    const std::weak_ptr<Node>& node = entry.second.node;
+    return !IsSameNode(node, std::weak_ptr<Node>()) && node.expired();
+  });
+
   if (IsUpdateDeadlineExceeded() &&
       (!outstanding_start_requests_.empty() || bind_manager_->HasOngoingBind())) {
     fdf_log::warn("Deadline exceeded in the bootup tracker with:");

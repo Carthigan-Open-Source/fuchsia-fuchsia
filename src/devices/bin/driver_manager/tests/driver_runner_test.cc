@@ -711,6 +711,40 @@ TEST_P(DriverRunnerTest, StartRootDriver_AddOwnedChild_DuplicateNames) {
   realm().AssertDestroyedChildren({CreateChildRef("root", "boot-drivers")});
 }
 
+// Start the root driver, and add child nodes with names that are not valid devfs entry names or
+// that collide with the entries devfs reserves in each device directory.
+TEST_P(DriverRunnerTest, StartRootDriver_AddOwnedChild_InvalidNames) {
+  SetupDriverRunner();
+  auto root_driver = StartRootDriver();
+  ASSERT_EQ(ZX_OK, root_driver.status_value());
+
+  for (std::string_view name :
+       {"", ".", "..", "a/b", "/", "device_controller", "device_topology", "device_protocol"}) {
+    SCOPED_TRACE(name);
+    std::shared_ptr<CreatedChild> invalid_child = root_driver->driver->AddChild(name, true, true);
+    EXPECT_TRUE(RunLoopUntilIdle());
+    AssertNodeNotBound(invalid_child);
+  }
+  {
+    const std::string name("a\0b", 3);
+    std::shared_ptr<CreatedChild> invalid_child = root_driver->driver->AddChild(name, true, true);
+    EXPECT_TRUE(RunLoopUntilIdle());
+    AssertNodeNotBound(invalid_child);
+  }
+
+  // Names that are valid but contain characters that are folded when forming the component moniker
+  // are still accepted.
+  std::shared_ptr<CreatedChild> child = root_driver->driver->AddChild("a.b:c", true, false);
+  EXPECT_TRUE(RunLoopUntilIdle());
+  AssertNodeBound(child);
+
+  ASSERT_NE(nullptr, root_driver->driver.get());
+  EXPECT_TRUE(root_driver->driver->node().is_valid());
+
+  StopDriverComponent(std::move(root_driver->controller));
+  realm().AssertDestroyedChildren({CreateChildRef("root", "boot-drivers")});
+}
+
 // Start the root driver, and add a child node with an offer that is missing a
 // source.
 TEST_P(DriverRunnerTest, StartRootDriver_AddUnownedChild_OfferMissingSource) {
@@ -4484,6 +4518,81 @@ TEST_P(DriverRunnerTest, MatchUnmatchedSpecsSkipsMidRemoveRebindingComposite) {
             seen_driver_url_suffixes);
 
   StopDriverComponent(std::move(root_driver->controller));
+}
+
+namespace {
+
+class FakeComponentOwner : public driver_manager::ComponentOwner {
+ public:
+  void SetController(fidl::ClientEnd<fuchsia_component::Controller> component_controller) override {
+  }
+  void OnComponentStarted(const std::weak_ptr<driver_manager::BootupTracker>& bootup_tracker,
+                          const std::string& moniker,
+                          zx::result<driver_manager::StartedComponent> component) override {
+    started_results.push_back(component.status_value());
+  }
+  void RequestStartComponent(
+      fuchsia_process::wire::HandleInfo startup_handle, const std::string& moniker,
+      const std::weak_ptr<driver_manager::BootupTracker>& bootup_tracker) override {
+    start_requests++;
+  }
+  bool HasComponentController() const override { return has_component_controller; }
+
+  bool has_component_controller = true;
+  std::vector<zx_status_t> started_results;
+  size_t start_requests = 0;
+};
+
+}  // namespace
+
+// Distinct owners that produce the same moniker must not be able to take over each other's
+// component while the original owner still has its component.
+TEST_P(DriverRunnerTest, RunnerRefusesMonikerOwnedByAnotherOwner) {
+  driver_manager::Runner runner(dispatcher(), fidl::WireClient(ConnectToRealm(), dispatcher()),
+                                fidl::WireClient(ConnectToIntrospector(), dispatcher()),
+                                driver_manager::OfferInjector({}));
+  size_t create_child_count = 0;
+  realm().SetCreateChildHandler(
+      [&create_child_count](fdecl::CollectionRef collection, fdecl::Child decl,
+                            std::vector<fdecl::Offer> offers) { create_child_count++; });
+
+  constexpr std::string_view kMoniker = "dev.attacker.foo_bar";
+  auto victim = std::make_shared<FakeComponentOwner>();
+  auto attacker = std::make_shared<FakeComponentOwner>();
+
+  auto [victim_client, victim_server] = fidl::Endpoints<fuchsia_component::Controller>::Create();
+  runner.CreateDriverComponent(victim, std::move(victim_server), kMoniker, second_driver_url,
+                               "boot-drivers", {});
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(1u, create_child_count);
+  EXPECT_EQ(1u, victim->start_requests);
+
+  // The attacker's request for the same moniker is refused, and the victim keeps receiving its
+  // own component starts.
+  auto [attacker_client, attacker_server] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  runner.CreateDriverComponent(attacker, std::move(attacker_server), kMoniker, second_driver_url,
+                               "boot-drivers", {});
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(1u, create_child_count);
+  EXPECT_THAT(attacker->started_results, ElementsAre(ZX_ERR_ALREADY_EXISTS));
+  EXPECT_EQ(0u, attacker->start_requests);
+
+  runner.StartDriverComponent(std::string(kMoniker));
+  EXPECT_EQ(2u, victim->start_requests);
+  EXPECT_EQ(0u, attacker->start_requests);
+  EXPECT_TRUE(victim->started_results.empty());
+
+  // Once the victim no longer has a component, the moniker can be reused.
+  victim->has_component_controller = false;
+  auto [attacker_client2, attacker_server2] =
+      fidl::Endpoints<fuchsia_component::Controller>::Create();
+  runner.CreateDriverComponent(attacker, std::move(attacker_server2), kMoniker, second_driver_url,
+                               "boot-drivers", {});
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(2u, create_child_count);
+  EXPECT_EQ(1u, attacker->start_requests);
+  EXPECT_EQ(2u, victim->start_requests);
 }
 
 // The tests are parameterized on whether to use the dynamic linker or not.

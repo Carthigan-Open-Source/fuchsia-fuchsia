@@ -37,6 +37,7 @@
 #include "src/devices/bin/driver_manager/shutdown/node_removal_tracker.h"
 #include "src/devices/lib/log/log.h"
 #include "src/lib/fxl/strings/join_strings.h"
+#include "src/storage/lib/vfs/cpp/vnode.h"
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -124,6 +125,17 @@ zx::result<std::optional<std::unordered_set<std::string>>> ParseAllowedDevfsClas
   fdf_log::error("Failed to start driver '{}': failed to parse devfs_class_names: {}", url,
                  parsed.status_string());
   return zx::error(ZX_ERR_INVALID_ARGS);
+}
+
+// Every node added through AddChild() is published in devfs's topological tree under its own name:
+// AddChildHelper() adds it with Devnode::add_child() and publishes it with DevfsDevice::publish(),
+// and asserts that both succeed. A node name must therefore be accepted by
+// fs::PseudoDir::AddEntry(), which devfs uses for its directories, and must not collide with the
+// entries that devfs adds to every device directory. Any other name would crash driver_manager.
+bool IsValidNodeName(std::string_view name) {
+  return fs::IsValidName(name) && name != fuchsia_device_fs::wire::kDeviceControllerName &&
+         name != fuchsia_device_fs::wire::kDeviceTopologyName &&
+         name != fuchsia_device_fs::wire::kDeviceProtocolName;
 }
 
 }  // namespace
@@ -1490,6 +1502,11 @@ void Node::AddChildHelper(fuchsia_driver_framework::NodeAddArgs args,
     return;
   }
   std::string_view name = args.name().value();
+  if (!IsValidNodeName(name)) {
+    fdf_log::error("Failed to add Node '{}', name is invalid", name);
+    callback(fit::as_error(fdf::NodeError::kNameInvalid));
+    return;
+  }
   for (auto& child : children_) {
     if (child->name() == name) {
       fdf_log::error("Failed to add Node '{}', name already exists among siblings", name);
@@ -2776,16 +2793,16 @@ void Node::OnComponentStarted(const std::weak_ptr<BootupTracker>& bootup_tracker
   if (component.is_error()) {
     ++start_generation_;
     if (auto tracker_ptr = bootup_tracker.lock(); tracker_ptr) {
-      tracker_ptr->NotifyStartComplete(moniker);
+      tracker_ptr->NotifyStartComplete(moniker, weak_from_this());
     }
     OnStartError(component.error_value());
     CompleteBind(component.take_error());
     return;
   }
 
-  pending_start_bootup_notify_ = [bootup_tracker, moniker]() {
+  pending_start_bootup_notify_ = [bootup_tracker, moniker, node_weak = weak_from_this()]() {
     if (auto tracker_ptr = bootup_tracker.lock(); tracker_ptr) {
-      tracker_ptr->NotifyStartComplete(moniker);
+      tracker_ptr->NotifyStartComplete(moniker, node_weak);
     }
   };
 
@@ -2816,7 +2833,7 @@ void Node::RequestStartComponent(fuchsia_process::wire::HandleInfo startup_handl
         name());
     if (!pending_start_bootup_notify_) {
       if (auto tracker_ptr = bootup_tracker.lock(); tracker_ptr) {
-        tracker_ptr->NotifyStartComplete(moniker);
+        tracker_ptr->NotifyStartComplete(moniker, weak_from_this());
       }
     }
     return;

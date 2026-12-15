@@ -5,6 +5,7 @@
 #include "src/devices/bin/driver_manager/runner.h"
 
 #include <fidl/fuchsia.component/cpp/common_types_format.h>
+#include <lib/async/cpp/task.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/processargs.h>
 
@@ -45,6 +46,28 @@ void Runner::CreateDriverComponent(const std::shared_ptr<ComponentOwner>& owner,
                                    std::string_view moniker, std::string_view url,
                                    std::string_view collection_name,
                                    const std::vector<NodeOffer>& offers) {
+  std::string child_moniker(moniker);
+
+  // Distinct nodes can produce the same moniker (for example, node names that differ only by '.'
+  // and '_' map to the same moniker). Refuse to create a component for a moniker that is still in
+  // use by another node, as doing so would redirect that node's component starts to the new owner.
+  if (auto it = moniker_to_owner_.find(child_moniker); it != moniker_to_owner_.end()) {
+    std::shared_ptr existing_owner = it->second.lock();
+    if (existing_owner && existing_owner != owner && existing_owner->HasComponentController()) {
+      fdf_log::error("Failed to create child '{}': moniker is already owned by another node",
+                     child_moniker);
+      // Report the failure asynchronously, matching the behavior of a failed `CreateChild` call.
+      async::PostTask(dispatcher_, [owner = std::weak_ptr(owner), child_moniker,
+                                    bootup_tracker = bootup_tracker_]() {
+        if (std::shared_ptr locked_owner = owner.lock(); locked_owner) {
+          locked_owner->OnComponentStarted(bootup_tracker, child_moniker,
+                                           zx::error(ZX_ERR_ALREADY_EXISTS));
+        }
+      });
+      return;
+    }
+  }
+
   fidl::Arena arena;
   auto child_decl = fdecl::wire::Child::Builder(arena)
                         .name(fidl::StringView::FromExternal(moniker))
@@ -100,8 +123,6 @@ void Runner::CreateDriverComponent(const std::shared_ptr<ComponentOwner>& owner,
   if (offers_dictionary) {
     child_args_builder.additional_inputs(std::move(offers_dictionary.value()));
   }
-
-  std::string child_moniker(moniker);
 
   auto create_callback =
       [this,
