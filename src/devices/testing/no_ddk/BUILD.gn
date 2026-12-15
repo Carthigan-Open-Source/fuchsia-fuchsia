@@ -33,13 +33,15 @@ source_set("no_ddk") {
   configs += [ "//build/config:all_source" ]
   deps = []
   deps += [
-    "//sdk/lib/fdio",
     "//src/lib/ddk",
     "//zircon/system/public",
     "//zircon/system/ulib/zx",
   ]
   if (is_fuchsia) {
-    deps += [ "//src/devices/bin/driver_runtime" ]
+    deps += [
+      "//sdk/lib/fdio",
+      "//src/devices/bin/driver_runtime",
+    ]
   }
   visibility = [ "//*" ]
 }

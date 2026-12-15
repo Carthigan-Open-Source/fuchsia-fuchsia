@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Our fake ACPICA OSL only compiles on Linux.
+fx_cc_test_binary(
+    name = "acpi-host-test-bin",
+    srcs = [
+        "acpi-host-test.cc",
+        "acpi-stubs.cc",
+        "table.cc",
+        "table.h",
+        "table-manager.cc",
+        "table-manager.h",
+    ],
+    # GN inherited -Wno-conversion from //third_party/acpica:disable_warnings via public_configs.
+    copts = ["-Wno-conversion"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/devices/board/lib/acpi:host-acpi",
+        "//src/devices/testing/no_ddk",
+        "//third_party/acpica",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_test(
+    name = "acpi-host-test",
+    binary = ":acpi-host-test-bin",
+    data = ["//src/devices/board/tests/acpi-host-tests/tables:test-data"],
+    target_compatible_with = ["@platforms//os:linux"],
+    # Pass the path to the test data into the test.
+    test_args = ["test_data/acpi_host_tests/tables"],
+)

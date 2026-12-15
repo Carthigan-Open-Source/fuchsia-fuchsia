@@ -13,12 +13,12 @@ fx_cc_library(
     # GN sets -D_ALL_SOURCE via the //build/config:all_source config.
     configs = ["//build/config:all_source"],
     implementation_deps = [
-        "//sdk/lib/fdio",
         "//src/lib/ddk",
         "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/zx",
     ] + select({
         "@platforms//os:fuchsia": [
+            "//sdk/lib/fdio",
             "//src/devices/bin/driver_runtime",
         ],
         "//conditions:default": [],
