@@ -591,6 +591,37 @@ fn discover_command_rejected(transport_mode: Transport) {
     assert_matches!(error, Error::RemoteRejected(e) if e == RemoteReject::rejected(SignalIdentifier::Discover, 0x31));
 }
 
+#[test_case(Transport::Socket, 0x00 ; "socket_seid_0x00")]
+#[test_case(Transport::Socket, 0x3F ; "socket_seid_0x3f")]
+#[test_case(Transport::Fidl, 0x00 ; "fidl_seid_0x00")]
+#[test_case(Transport::Fidl, 0x3F ; "fidl_seid_0x3f")]
+#[fuchsia::test]
+fn discover_command_reserved_seid(transport_mode: Transport, reserved_seid: u8) {
+    let mut exec = fasync::TestExecutor::new();
+    let (peer, mut remote) = setup_peer(transport_mode);
+    let mut response_fut = Box::pin(peer.discover());
+    assert!(exec.run_until_stalled(&mut response_fut).is_pending());
+
+    let received = recv_remote(&mut exec, &mut remote).unwrap();
+    assert_eq!(0x01, received[1]); // 0x01 = Discover
+
+    let txlabel_raw = received[0] & 0xF0;
+
+    let response: &[u8] = &[
+        txlabel_raw | 0x0 << 2 | 0x2, // txlabel (same), Single (0b00), Response Accept (0b10)
+        0x01,                         // Discover
+        0x01 << 2 | 0x0 << 1,         // SEID (1), Not In Use (0b0)
+        0x00 << 4 | 0x1 << 3,         // Audio (0x00), Sink (0x01)
+        reserved_seid << 2 | 0x0 << 1, // Reserved SEID, Not In Use (0b0)
+        0x00 << 4 | 0x1 << 3,         // Audio (0x00), Sink (0x01)
+    ];
+    let mut write_fut = remote.send(response.to_vec());
+    exec.run_until_stalled(&mut write_fut).expect("should be ready").expect("write should succeed");
+
+    let complete = exec.run_until_stalled(&mut response_fut);
+    assert_matches!(complete, Poll::Ready(Err(Error::OutOfRange)));
+}
+
 // GetCapabilities tests
 const CMD_GET_CAPABILITIES_VALUE: &'static u8 = &0x02;
 const CMD_GET_CAPABILITIES: &'static [u8] = &[
