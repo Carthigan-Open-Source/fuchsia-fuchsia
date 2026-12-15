@@ -139,12 +139,18 @@ unsafe impl<T: 'static> RcuDroppable for core::sync::atomic::AtomicPtr<T> {}
 // SAFETY: OnceLock<T> drops its inner value T when dropped.
 #[cfg(feature = "std")]
 unsafe impl<T: RcuDroppable + Sync> RcuDroppable for std::sync::OnceLock<T> {}
-// SAFETY: std::sync::mpsc::Sender closes the channel on drop without blocking.
+// SAFETY: Dropping `std::sync::mpsc::Sender` closes the channel without blocking, and if the
+// receiver was already dropped, drops any buffered `T` values (which are `RcuDroppable`).
+// Note that if the last sender is dropped via RCU, receivers observe channel disconnection
+// asynchronously after the RCU grace period.
 #[cfg(feature = "std")]
-unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::Sender<T> {}
-// SAFETY: std::sync::mpsc::SyncSender closes the channel on drop without blocking.
+unsafe impl<T: RcuDroppable> RcuDroppable for std::sync::mpsc::Sender<T> {}
+// SAFETY: Dropping `std::sync::mpsc::SyncSender` closes the channel without blocking, and if the
+// receiver was already dropped, drops any buffered `T` values (which are `RcuDroppable`).
+// Note that if the last sender is dropped via RCU, receivers observe channel disconnection
+// asynchronously after the RCU grace period.
 #[cfg(feature = "std")]
-unsafe impl<T: Send + 'static> RcuDroppable for std::sync::mpsc::SyncSender<T> {}
+unsafe impl<T: RcuDroppable> RcuDroppable for std::sync::mpsc::SyncSender<T> {}
 // SAFETY: HashMap deallocates table memory and drops keys, values, and hasher, all of which are RcuDroppable.
 #[cfg(feature = "std")]
 unsafe impl<K: RcuDroppable, V: RcuDroppable, S: RcuDroppable> RcuDroppable
@@ -322,5 +328,9 @@ mod tests {
         assert_rcu_droppable::<CopyStruct>();
         assert_rcu_droppable::<GenericCopyHolder<NotRcuDroppable>>();
         assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<std::sync::mpsc::Sender<u32>>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<std::sync::mpsc::SyncSender<u32>>();
     }
 }
