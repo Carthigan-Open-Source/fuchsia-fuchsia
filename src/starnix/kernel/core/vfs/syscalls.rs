@@ -1088,10 +1088,7 @@ pub fn sys_linkat(
         if context.directory_mode == DirectoryMode::MustBeDirectory {
             return error!(ENOENT);
         }
-        if target.mount != parent.mount {
-            return error!(EXDEV);
-        }
-        parent.link(current_task, basename, &target.entry.node)
+        parent.link(current_task, basename, &target)
     })?;
 
     Ok(())

@@ -138,6 +138,14 @@ atomic_bitflags! {
         /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
         /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
         const DONT_CACHE_POSIX_ACL = 1 << 5;
+
+        /// VFS-managed flag indicating that this directory node has been removed from its
+        /// filesystem (for example, by `rmdir(2)` or by being overwritten in `rename(2)`) and
+        /// cannot hold or accept children.
+        ///
+        /// Cleared automatically by [`FsNode::new_internal`]; callers of [`FsNode::new_uncached`]
+        /// or [`FileSystem::create_node_with_flags`] should not pass it.
+        const IS_DEAD_DIR = 1 << 6;
     }
 }
 
@@ -1513,7 +1521,8 @@ impl FsNode {
             FsNodeFlags::NO_ACCESS_ACL
                 | FsNodeFlags::NO_DEFAULT_ACL
                 | FsNodeFlags::HAS_POSIX_ACL_CACHE
-                | FsNodeFlags::DONT_CACHE_POSIX_ACL,
+                | FsNodeFlags::DONT_CACHE_POSIX_ACL
+                | FsNodeFlags::IS_DEAD_DIR,
         );
         if !fs.supports_posix_acl() || flags.contains(FsNodeFlags::IS_PRIVATE) || info.mode.is_lnk()
         {
@@ -3495,6 +3504,17 @@ impl FsNode {
     /// Returns `true` if [`FsNodeFlags::HAS_NO_PRIVILEGES`] is set on this node.
     pub fn has_no_privileges(&self) -> bool {
         self.flags.load(Ordering::Acquire).contains(FsNodeFlags::HAS_NO_PRIVILEGES)
+    }
+
+    /// Marks this directory node as removed from its filesystem.
+    pub(super) fn mark_dead_dir(&self) {
+        debug_assert!(self.is_dir());
+        self.flags.fetch_or(FsNodeFlags::IS_DEAD_DIR, Ordering::Release);
+    }
+
+    /// Returns `true` if this node is a directory that has been removed from its filesystem.
+    pub fn is_dead_dir(&self) -> bool {
+        self.flags.load(Ordering::Acquire).contains(FsNodeFlags::IS_DEAD_DIR)
     }
 
     /// Sets [`FsNodeFlags::HAS_NO_PRIVILEGES`] if `self.info()` does not have `S_ISUID` or

@@ -2820,7 +2820,7 @@ mod test {
             let first_link = overlay_root
                 .create_node(current_task, "a".into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .expect("create a");
-            overlay_root.link(current_task, "b".into(), &first_link.entry.node).expect("link b");
+            overlay_root.link(current_task, "b".into(), &first_link).expect("link b");
             // Look up `"b"` fresh through `OverlayNodeOps::lookup` to verify cache deduplication.
             let second_link = overlay_root
                 .lookup_child(current_task, &mut LookupContext::default(), "b".into())
@@ -2881,7 +2881,7 @@ mod test {
                 .create_node(current_task, "hardlink_a".into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .expect("create hardlink_a");
             lower_root
-                .link(current_task, "hardlink_b".into(), &lower_hardlink_a.entry.node)
+                .link(current_task, "hardlink_b".into(), &lower_hardlink_a)
                 .expect("link hardlink_b");
             let overlay_hardlink_a = overlay_root
                 .lookup_child(current_task, &mut LookupContext::default(), "hardlink_a".into())
@@ -2904,7 +2904,7 @@ mod test {
             assert_eq!(stack.node_cache.len(), 1);
 
             overlay_root
-                .link(current_task, "single_link".into(), &overlay_single.entry.node)
+                .link(current_task, "single_link".into(), &overlay_single)
                 .expect("link single");
             let linked = overlay_root
                 .lookup_child(current_task, &mut LookupContext::default(), "single_link".into())

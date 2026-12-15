@@ -182,6 +182,10 @@ impl Namespace {
         if put_old_mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
         }
+        // Reject attaching `current_root_mount` to a removed directory before mutating any mounts.
+        if put_old.entry.is_dead() {
+            return error!(ENOENT);
+        }
 
         let current_root_mountpoint = mounts_guard.defer_drop(
             current_root_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EINVAL))?,
@@ -723,6 +727,10 @@ impl Mount {
         // Prevent a detached mount from being modified via any lingering file descriptors to it.
         if source_mount.is_detached(&mounts_guard) || target_mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
+        }
+        // Reject moving a mount onto a removed entry before detaching `source_mount`.
+        if target_dir.is_dead() {
+            return error!(ENOENT);
         }
 
         let source_mountpoint =
@@ -1710,15 +1718,21 @@ impl NamespaceNode {
         )?))
     }
 
+    /// Creates a hard link named `name` in `self` pointing to `target`.
+    ///
+    /// Returns `EXDEV` if `target` is on a different mount than `self`.
     pub fn link(
         &self,
         current_task: &CurrentTask,
         name: &FsStr,
-        child: &FsNodeHandle,
+        target: &NamespaceNode,
     ) -> Result<NamespaceNode, Errno> {
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                dir.link(current_task, mount, name, child)
+                if target.mount != *mount {
+                    return error!(EXDEV);
+                }
+                dir.link(current_task, mount, name, &target.entry.node)
             })?;
         Ok(self.with_new_entry(dir_entry))
     }
@@ -2219,11 +2233,9 @@ impl NamespaceNode {
     }
 
     pub fn mount(&self, what: WhatToMount, flags: MountpointFlags) -> Result<(), Errno> {
-        let target = self.clone().enter_mount();
-
         // A target node may not have a mount point if it's an anonymous node. Modern Linux (6.15+)
         // returns ENOENT in this case, rather than the more intuitive EINVAL.
-        if target.mount.is_none() {
+        if self.mount.is_none() {
             return error!(ENOENT);
         }
 
@@ -2231,12 +2243,6 @@ impl NamespaceNode {
             WhatToMount::Fs(fs) => fs.root().node.is_dir(),
             WhatToMount::Bind(node) => node.entry.node.is_dir(),
         };
-
-        // The source and target need to both be identical types. In other words, if attempting to
-        // mount a source file onto a target directory (or vice versa), we should err.
-        if source_is_dir != target.entry.node.is_dir() {
-            return error!(ENOTDIR);
-        }
 
         let kernel = self.entry.node.fs().kernel.upgrade().expect("can't mount without a kernel");
         let mounts_guard = kernel.mounts_lock();
@@ -2248,6 +2254,15 @@ impl NamespaceNode {
         // Prevent a detached mount from being modified via any lingering file descriptors to it.
         if mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
+        }
+        // Reject mounting onto a removed entry so mounts cannot anchor to dead directories.
+        if mountpoint.entry.is_dead() {
+            return error!(ENOENT);
+        }
+        // The source and target need to both be identical types. In other words, if attempting to
+        // mount a source file onto a target directory (or vice versa), we should err.
+        if source_is_dir != mountpoint.entry.node.is_dir() {
+            return error!(ENOTDIR);
         }
         let writeable_mount = mounts_guard.retain(mount);
         let writeable_entry = mounts_guard.retain(&mountpoint.entry);

@@ -360,7 +360,7 @@ impl DirEntry {
 
     /// Set the parent of this DirEntry.
     fn set_parent(self: &DirEntryHandle, parent: DirEntryHandle, is_dir: bool) {
-        if parent.is_evicted() {
+        if parent.is_uncached() {
             self.clear_canonical_dir_entry();
         } else if is_dir {
             *self.node.canonical_dir_entry.lock() =
@@ -436,9 +436,9 @@ impl DirEntry {
         self.flags.fetch_and(!flags, Ordering::AcqRel)
     }
 
-    /// Returns true if this DirEntry is dead.
+    /// Returns true if this DirEntry is dead or its directory node has been removed.
     pub fn is_dead(&self) -> bool {
-        self.flags().contains(DirEntryFlags::IS_DEAD)
+        self.flags().contains(DirEntryFlags::IS_DEAD) || self.node.is_dead_dir()
     }
 
     /// Returns true if this DirEntry has been evicted from parent and filesystem caches.
@@ -452,22 +452,26 @@ impl DirEntry {
         self.flags().contains(DirEntryFlags::NO_KEY)
     }
 
-    /// Returns true if this directory is allowed to cache children (neither an evicted entry nor a
-    /// locked encrypted directory).
+    /// Returns true if this DirEntry is evicted, dead, or backed by a removed directory node.
+    fn is_uncached(&self) -> bool {
+        self.flags().intersects(DirEntryFlags::IS_EVICTED | DirEntryFlags::IS_DEAD)
+            || self.node.is_dead_dir()
+    }
+
+    /// Returns true if this directory is allowed to cache children (neither an evicted/dead entry
+    /// nor a locked encrypted directory).
     fn can_cache_children(&self, current_task: &CurrentTask) -> bool {
-        !self.is_evicted() && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+        !self.is_uncached() && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
     }
 
     /// Returns true if this directory is allowed to cache children using a pre-acquired
     /// `FsNodeInfo` guard.
     fn can_cache_children_with_info(&self, current_task: &CurrentTask, info: &FsNodeInfo) -> bool {
-        !self.is_evicted() && self.node.fail_if_locked(current_task, info).is_ok()
+        !self.is_uncached() && self.node.fail_if_locked(current_task, info).is_ok()
     }
 
     fn can_use_negative_cache(&self, current_task: &CurrentTask) -> bool {
-        !self.is_dead()
-            && self.node.fs().can_cache_negative_dentries()
-            && self.can_cache_children(current_task)
+        self.node.fs().can_cache_negative_dentries() && self.can_cache_children(current_task)
     }
 
     fn can_use_negative_cache_with_info(
@@ -475,8 +479,7 @@ impl DirEntry {
         current_task: &CurrentTask,
         info: &FsNodeInfo,
     ) -> bool {
-        !self.is_dead()
-            && self.node.fs().can_cache_negative_dentries()
+        self.node.fs().can_cache_negative_dentries()
             && self.can_cache_children_with_info(current_task, info)
     }
 
@@ -747,52 +750,79 @@ impl DirEntry {
         // (even in the error paths).
         let mut negative_purge = NegativePurgeGuard::new(&self.node);
         let child_to_unlink;
+        let was_already_dead;
 
-        let mut self_children = self.lock_children();
-        child_to_unlink =
-            self_children.component_lookup(current_task, mount, name, &mut negative_purge)?;
-        child_to_unlink.require_no_mounts(mount)?;
-
-        // Check that this filesystem entry must be a directory. This can
-        // happen if the path terminates with a trailing slash.
-        //
-        // Example: If we're unlinking a symlink `/foo/bar/`, this would
-        // result in `ENOTDIR` because of the trailing slash, even if
-        // `UnlinkKind::NonDirectory` was used.
-        if directory_mode == DirectoryMode::MustBeDirectory && !child_to_unlink.node.is_dir() {
-            return error!(ENOTDIR);
-        }
-
-        match kind {
-            UnlinkKind::Directory => {
-                if !child_to_unlink.node.is_dir() {
-                    return error!(ENOTDIR);
-                }
-            }
-            UnlinkKind::NonDirectory => {
-                if child_to_unlink.node.is_dir() {
-                    return error!(EISDIR);
-                }
-            }
-        }
-
-        if child_to_unlink.has_nokey_name()
-            && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+        // Scope the parent and child `children` locks so both drop before `finish_destroy` evicts
+        // caches, detaches mounts, and emits deletion notifications.
         {
-            return error!(ENOENT);
+            let mut self_children = self.lock_children();
+            child_to_unlink =
+                self_children.component_lookup(current_task, mount, name, &mut negative_purge)?;
+            child_to_unlink.require_no_mounts(mount)?;
+
+            // Check that this filesystem entry must be a directory. This can
+            // happen if the path terminates with a trailing slash.
+            //
+            // Example: If we're unlinking a symlink `/foo/bar/`, this would
+            // result in `ENOTDIR` because of the trailing slash, even if
+            // `UnlinkKind::NonDirectory` was used.
+            if directory_mode == DirectoryMode::MustBeDirectory && !child_to_unlink.node.is_dir() {
+                return error!(ENOTDIR);
+            }
+
+            match kind {
+                UnlinkKind::Directory => {
+                    if !child_to_unlink.node.is_dir() {
+                        return error!(ENOTDIR);
+                    }
+                }
+                UnlinkKind::NonDirectory => {
+                    if child_to_unlink.node.is_dir() {
+                        return error!(EISDIR);
+                    }
+                }
+            }
+
+            if child_to_unlink.has_nokey_name()
+                && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+            {
+                return error!(ENOENT);
+            }
+
+            // Serialize removing a directory with concurrent creations or renames on this
+            // `DirEntry` by holding its `children` write lock across the underlying unlink and
+            // marking it dead, so a concurrent mutation either runs first (making unlink fail with
+            // `ENOTEMPTY`) or runs afterward and observes `is_dead_dir()` -> `ENOENT`.
+            //
+            // `children` is per-`DirEntry`, so evicted or `NO_KEY` aliases on the same `FsNode`
+            // have separate `children` locks; evicted or locked aliases never populate `children`
+            // or `dcache`, and once `mark_dead_dir()` runs, all directory handles reject mutations
+            // with `ENOENT` and stop caching. Skip locking across filesystem boundaries so LockDep
+            // levels of distinct filesystems cannot invert.
+            let _child_children =
+                if child_to_unlink.node.is_dir() && self.node.same_fs(&child_to_unlink.node) {
+                    let _token = allow_subclass();
+                    Some(child_to_unlink.children.write())
+                } else {
+                    None
+                };
+
+            let _mount_write_guard = mount.try_add_writer()?;
+            self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
+            if child_to_unlink.node.is_dir() {
+                child_to_unlink.node.mark_dead_dir();
+            }
+            was_already_dead = child_to_unlink.mark_dead();
+            if self.can_use_negative_cache(current_task) {
+                self_children.seed_negative(name, &mut negative_purge);
+            } else {
+                self_children.children.remove(name);
+            }
         }
 
-        let _mount_write_guard = mount.try_add_writer()?;
-        self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
-        if self.can_use_negative_cache(current_task) {
-            self_children.seed_negative(name, &mut negative_purge);
-        } else {
-            self_children.children.remove(name);
+        if !was_already_dead {
+            child_to_unlink.finish_destroy(&current_task.kernel().mounts);
         }
-        child_to_unlink.clear_canonical_dir_entry();
-
-        std::mem::drop(self_children);
-        child_to_unlink.destroy(&current_task.kernel().mounts);
 
         Ok(())
     }
@@ -843,17 +873,28 @@ impl DirEntry {
         }
     }
 
+    /// Marks this directory entry `IS_DEAD` and returns whether it was already marked `IS_DEAD`.
+    fn mark_dead(&self) -> bool {
+        self.raise_flags(DirEntryFlags::IS_DEAD).contains(DirEntryFlags::IS_DEAD)
+    }
+
+    /// Completes destruction of a directory entry after transitioning it to `IS_DEAD`, evicting it
+    /// from filesystem caches, detaching mounts, and emitting deletion notifications.
+    ///
+    /// Callers must not hold any `DirEntry::children` locks.
+    fn finish_destroy(self: DirEntryHandle, mounts: &Mounts) {
+        self.evict_from_cache(Some(mounts));
+        self.notify_deletion();
+    }
+
     /// Destroy this directory entry.
     ///
     /// Notice that this method takes `self` by value to destroy this reference.
     fn destroy(self: DirEntryHandle, mounts: &Mounts) {
-        let was_already_dead =
-            self.raise_flags(DirEntryFlags::IS_DEAD).contains(DirEntryFlags::IS_DEAD);
-        if was_already_dead {
+        if self.mark_dead() {
             return;
         }
-        self.evict_from_cache(Some(mounts));
-        self.notify_deletion();
+        self.finish_destroy(mounts);
     }
 
     fn evict_from_cache(self: &DirEntryHandle, mounts: Option<&Mounts>) {
@@ -938,40 +979,11 @@ impl DirEntry {
             return error!(EBUSY);
         }
 
-        // Destination entry names must fit within `NAME_MAX` (for `RENAME_EXCHANGE`, `old_basename`
-        // also becomes a destination entry name).
-        if new_basename.len() > NAME_MAX as usize
-            || (flags.contains(RenameFlags::EXCHANGE) && old_basename.len() > NAME_MAX as usize)
-        {
-            return error!(ENAMETOOLONG);
-        }
-
-        // If the names and parents are the same, then there's nothing to do
-        // and we can report success.
-        if Arc::ptr_eq(&old_parent.node, &new_parent.node) && old_basename == new_basename {
-            if flags.contains(RenameFlags::NOREPLACE) {
-                return error!(EEXIST);
-            }
-            return Ok(());
+        if !old_parent.node.is_dir() || !new_parent.node.is_dir() {
+            return error!(ENOTDIR);
         }
 
         let _mount_write_guard = mount.try_add_writer()?;
-
-        // This task must have write access to the old and new parent nodes.
-        old_parent.node.check_access(
-            current_task,
-            mount,
-            Access::WRITE,
-            CheckAccessReason::InternalPermissionChecks,
-            old_parent,
-        )?;
-        new_parent.node.check_access(
-            current_task,
-            mount,
-            Access::WRITE,
-            CheckAccessReason::InternalPermissionChecks,
-            new_parent,
-        )?;
 
         // The mount check ensures that the nodes we're touching are part of the
         // same file system. It doesn't matter where we grab the FileSystem reference from.
@@ -982,6 +994,7 @@ impl DirEntry {
         let renamed;
         let lookup_replaced;
         let mut maybe_replaced = None;
+        let mut replaced_was_already_dead = false;
         let mut peer_handles = SmallVec::<[DirEntryHandle; 2]>::new();
         let mut evicted_peer_entries = SmallVec::<[DirEntryHandle; 2]>::new();
         let mut is_case_only_rename = false;
@@ -1014,14 +1027,61 @@ impl DirEntry {
             // Instead, we use the RenameGuard helper to grab the appropriate locks.
             let mut state = RenameGuard::lock(old_parent, new_parent);
 
+            // Verify search access on both parents before looking up either basename so an
+            // unsearchable destination directory fails with `EACCES` even when `old_basename` does
+            // not exist.
+            old_parent.check_search_access(current_task, mount, old_basename)?;
+            if !same_parent_node {
+                new_parent.check_search_access(current_task, mount, new_basename)?;
+            }
+
             // Now that we know the old_parent child list cannot change, we
             // establish the DirEntry that we are going to try to rename.
-            renamed = state.old_parent_children().component_lookup(
+            renamed = state.old_parent_children().lookup_child_unchecked(
                 current_task,
                 mount,
                 old_basename,
+                LookupMode::Lookup,
                 &mut negative_purge,
             )?;
+            if new_parent.node.is_dead_dir() {
+                return error!(ENOENT);
+            }
+
+            // Destination entry names must fit within `NAME_MAX` (for `RENAME_EXCHANGE`,
+            // `old_basename` also becomes a destination entry name).
+            if new_basename.len() > NAME_MAX as usize
+                || (flags.contains(RenameFlags::EXCHANGE) && old_basename.len() > NAME_MAX as usize)
+            {
+                return error!(ENAMETOOLONG);
+            }
+
+            // If the names and parents are the same, then there's nothing to do
+            // and we can report success (or `EEXIST` for `RENAME_NOREPLACE`).
+            if same_parent_node && old_basename == new_basename {
+                if flags.contains(RenameFlags::NOREPLACE) {
+                    return error!(EEXIST);
+                }
+                return Ok(());
+            }
+
+            // This task must have write access to the old and new parent nodes.
+            old_parent.node.check_access(
+                current_task,
+                mount,
+                Access::WRITE,
+                CheckAccessReason::InternalPermissionChecks,
+                old_parent,
+            )?;
+            if !same_parent_node {
+                new_parent.node.check_access(
+                    current_task,
+                    mount,
+                    Access::WRITE,
+                    CheckAccessReason::InternalPermissionChecks,
+                    new_parent,
+                )?;
+            }
 
             // We need to check if there is already a DirEntry with
             // new_basename in new_parent. If so, there are additional checks
@@ -1034,7 +1094,7 @@ impl DirEntry {
             } else {
                 LookupMode::LookupNoNegativeInsert
             };
-            lookup_replaced = state.new_parent_children().lookup_child(
+            lookup_replaced = state.new_parent_children().lookup_child_unchecked(
                 current_task,
                 mount,
                 new_basename,
@@ -1061,6 +1121,27 @@ impl DirEntry {
                     }
                 }
             }
+
+            // Hold an overwritten directory `DirEntry`'s `children` write lock across `fs.rename`
+            // and marking it dead so concurrent creations or renames through this entry cannot
+            // race with the emptiness check and leave live children under a dead directory.
+            // (Per-`DirEntry` `children` locks do not serialize evicted or `NO_KEY` aliases on the
+            // same `FsNode`, though evicted or locked aliases never populate `children` or
+            // `dcache`, and `mark_dead_dir()` still causes all aliases to reject subsequent
+            // mutations with `ENOENT` and stop caching.)
+            let _replaced_children = match &lookup_replaced {
+                Ok(replaced)
+                    if !flags.intersects(RenameFlags::EXCHANGE | RenameFlags::NOREPLACE)
+                        && !Arc::ptr_eq(&renamed.node, &replaced.node)
+                        && replaced.node.is_dir()
+                        && new_parent.node.same_fs(&replaced.node)
+                        && (renamed.node.is_dir() || flags.contains(RenameFlags::REPLACE_ANY)) =>
+                {
+                    let _token = allow_subclass();
+                    Some(replaced.children.write())
+                }
+                _ => None,
+            };
 
             // Lock the info for the parents to ensure that subsequent checks on their
             // state (e.g., sticky bit checks) and the actual rename operation are not racy.
@@ -1243,8 +1324,8 @@ impl DirEntry {
                     .get(new_basename)
                     .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(r)))
             });
-            let old_parent_evicted = old_parent.is_evicted();
-            let new_parent_evicted = new_parent.is_evicted();
+            let old_parent_uncached = old_parent.is_uncached();
+            let new_parent_uncached = new_parent.is_uncached();
             let new_parent_info_ref =
                 state.new_parent_info().unwrap_or_else(|| state.old_parent_info());
             let new_parent_can_cache =
@@ -1271,7 +1352,7 @@ impl DirEntry {
                 // Reparent `replaced` when exchanging.
                 let replaced =
                     maybe_replaced.as_ref().expect("replaced expected with RENAME_EXCHANGE");
-                if old_parent_evicted {
+                if old_parent_uncached {
                     evict_replaced_subtree = true;
                 } else {
                     replaced.lower_flags(DirEntryFlags::IS_EVICTED);
@@ -1291,7 +1372,14 @@ impl DirEntry {
             } else {
                 if let Some(replaced) = maybe_replaced.as_ref() {
                     if !Arc::ptr_eq(&renamed, replaced) {
-                        replaced.clear_canonical_dir_entry();
+                        if is_case_only_rename {
+                            replaced.clear_canonical_dir_entry();
+                        } else {
+                            if replaced_is_dir {
+                                replaced.node.mark_dead_dir();
+                            }
+                            replaced_was_already_dead = replaced.mark_dead();
+                        }
                     }
                 }
                 // Remove the renamed child from the old_parent's child list.
@@ -1315,7 +1403,7 @@ impl DirEntry {
 
             // We need to update the parent and local name for the DirEntry
             // we are renaming to reflect its new parent and its new name.
-            if new_parent_evicted {
+            if new_parent_uncached {
                 evict_renamed_subtree = true;
             } else {
                 renamed.lower_flags(DirEntryFlags::IS_EVICTED);
@@ -1380,8 +1468,8 @@ impl DirEntry {
             if !flags.contains(RenameFlags::EXCHANGE) && !Arc::ptr_eq(&renamed, &replaced) {
                 if is_case_only_rename {
                     fs.will_destroy_dir_entry(&replaced);
-                } else {
-                    replaced.destroy(&current_task.kernel().mounts);
+                } else if !replaced_was_already_dead {
+                    replaced.finish_destroy(&current_task.kernel().mounts);
                 }
             }
         }
@@ -1529,6 +1617,9 @@ impl DirEntry {
         ) -> Result<(FsNodeHandle, CreationStatus), Errno>,
     ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
         self.check_search_access(current_task, mount, name)?;
+        if self.node.is_dead_dir() {
+            return error!(ENOENT);
+        }
 
         // Check if the child is already in children. In that case, we can simply return the
         // child if it is still valid, and we do not need to call create_fn.
@@ -2022,10 +2113,15 @@ impl<'a> DirEntryLockedChildren<'a> {
         name: &FsStr,
         negative_purge: &mut NegativePurgeGuard<'_>,
     ) -> Result<DirEntryHandle, Errno> {
-        self.lookup_child(current_task, mount, name, LookupMode::Lookup, negative_purge)
+        self.entry.check_search_access(current_task, mount, name)?;
+        self.lookup_child_unchecked(current_task, mount, name, LookupMode::Lookup, negative_purge)
     }
 
-    fn lookup_child(
+    /// Looks up `name` in `self` without checking search (`Access::EXEC`) access.
+    ///
+    /// Callers must have already verified search access on `self.entry` via
+    /// [`DirEntry::check_search_access`].
+    fn lookup_child_unchecked(
         &mut self,
         current_task: &CurrentTask,
         mount: &MountInfo,
@@ -2033,7 +2129,6 @@ impl<'a> DirEntryLockedChildren<'a> {
         mode: LookupMode,
         negative_purge: &mut NegativePurgeGuard<'_>,
     ) -> Result<DirEntryHandle, Errno> {
-        self.entry.check_search_access(current_task, mount, name)?;
         let (node, _) = self.get_or_create_child(
             current_task,
             mount,
@@ -2061,11 +2156,14 @@ impl<'a> DirEntryLockedChildren<'a> {
             bool,
         ) -> Result<(FsNodeHandle, CreationStatus), Errno>,
     ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
+        if self.entry.node.is_dead_dir() {
+            return error!(ENOENT);
+        }
         let cached_negative = match self.children.lookup(name) {
             CachedChild::Positive(child) => {
                 debug_assert!(!child.has_nokey_name());
                 debug_assert!(!self.entry.is_evicted());
-                // Do not cache a child in a locked or evicted directory.
+                // Do not cache a child in a locked, evicted, or dead directory.
                 child.record_dcache_use(|| self.entry.can_cache_children(current_task));
                 return Ok((child, CreationStatus::Existed));
             }
@@ -2082,8 +2180,7 @@ impl<'a> DirEntryLockedChildren<'a> {
             self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
         let can_use_negative = cached_negative
             && parent_unlocked_before
-            && !self.entry.is_dead()
-            && !self.entry.is_evicted()
+            && !self.entry.is_uncached()
             && self.entry.node.fs().can_cache_negative_dentries();
         if cached_negative {
             if mode != LookupMode::Create && can_use_negative {
@@ -2115,9 +2212,9 @@ impl<'a> DirEntryLockedChildren<'a> {
 
         let parent_unlocked = parent_unlocked_before
             && self.entry.node.fail_if_locked(current_task, &self.entry.node.info()).is_ok();
-        let parent_evicted = self.entry.is_evicted();
+        let parent_uncached = self.entry.is_uncached();
 
-        let reusable_dir = if node_mode.is_dir() && !parent_evicted {
+        let reusable_dir = if node_mode.is_dir() && !parent_uncached {
             let canonical = node.canonical_dir_entry.lock();
             if std::ptr::eq(canonical.parent.as_ptr(), Arc::as_ptr(self.entry)) {
                 canonical.entry.upgrade()
@@ -2147,7 +2244,7 @@ impl<'a> DirEntryLockedChildren<'a> {
                 child.parent.update(None);
                 return Err(err);
             }
-            if node_mode.is_dir() && !parent_evicted {
+            if node_mode.is_dir() && !parent_uncached {
                 *child.node.canonical_dir_entry.lock() = CanonicalDirEntry {
                     parent: Arc::downgrade(self.entry),
                     entry: Arc::downgrade(&child),
@@ -2156,7 +2253,7 @@ impl<'a> DirEntryLockedChildren<'a> {
             child
         };
 
-        if parent_evicted {
+        if parent_uncached {
             child.raise_flags(DirEntryFlags::IS_EVICTED);
         }
         if !parent_unlocked_before
@@ -2167,8 +2264,8 @@ impl<'a> DirEntryLockedChildren<'a> {
             child.lower_flags(DirEntryFlags::NO_KEY);
         }
 
-        // Do not cache a child in a locked or evicted directory.
-        if parent_unlocked && !parent_evicted {
+        // Do not cache a child in a locked, evicted, or dead directory.
+        if parent_unlocked && !parent_uncached {
             self.children.insert(name, Arc::downgrade(&child));
             child.node.fs().did_create_dir_entry(&child);
         } else {
@@ -3313,7 +3410,7 @@ mod tests {
             cf1.entry.set_casefold(&current_task, true).expect("enable casefold");
             let cf2 = alias(&cf1, "cf_dir_alias");
             let shared = create_file(&cf1, "link1");
-            cf1.link(&current_task, "link2".into(), &shared.entry.node).expect("hard link");
+            cf1.link(&current_task, "link2".into(), &shared).expect("hard link");
             let _foo = create_file(&cf1, "Foo");
 
             let renames_before = counting_fs(&fs).rename_count.load(Ordering::SeqCst);
@@ -4890,7 +4987,7 @@ mod tests {
             let target = root
                 .create_node(&current_task, "target".into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .expect("create target");
-            root.link(&current_task, "missing".into(), &target.entry.node).expect("link");
+            root.link(&current_task, "missing".into(), &target).expect("link");
             assert!(lookup(&root, b"missing").is_ok());
             drop(created);
 
@@ -5210,7 +5307,8 @@ mod tests {
                 );
             };
 
-            // Dead directory neither serves pre-existing negatives nor caches new ones.
+            // Removed directory (`IS_DEAD_DIR`) short-circuits to `ENOENT` without consulting the
+            // filesystem or populating negative entries.
             let dead = root
                 .create_node(&current_task, "dead".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
                 .expect("create dead");
@@ -5225,6 +5323,24 @@ mod tests {
             let n = lookups.load(Ordering::SeqCst);
             miss(&dead, "ghost");
             miss(&dead, "ghost");
+            assert_eq!(lookups.load(Ordering::SeqCst), n);
+
+            // Entry-only invalidated directory (`IS_DEAD` without `IS_DEAD_DIR`) neither serves
+            // pre-existing negatives nor caches new ones.
+            let destroyed = root
+                .create_node(&current_task, "destroyed".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create destroyed");
+            miss(&destroyed, "ghost");
+            *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Destroy);
+            let _fresh = root
+                .lookup_child(&current_task, &mut LookupContext::default(), "destroyed".into())
+                .expect("re-lookup destroyed");
+            *counting_fs(&fs).revalidate_result.lock() = None;
+            assert!(destroyed.entry.is_dead());
+            assert!(!destroyed.entry.node.is_dead_dir());
+            let n = lookups.load(Ordering::SeqCst);
+            miss(&destroyed, "ghost");
+            miss(&destroyed, "ghost");
             assert_eq!(lookups.load(Ordering::SeqCst), n + 2);
 
             // Unlocked encrypted dir caches negatives; locking it stops serving & caching them.
@@ -5247,6 +5363,252 @@ mod tests {
             miss(&enc, "absent");
             miss(&enc, "absent");
             assert_eq!(lookups.load(Ordering::SeqCst), n + 2);
+        })
+        .await;
+    }
+
+    fn create_permanent_counting_fs(
+        current_task: &CurrentTask,
+    ) -> (FileSystemHandle, NamespaceNode) {
+        let (fs, _) = create_counting_fs_with_options(
+            current_task,
+            CacheMode::Permanent,
+            CountingTestFs::default(),
+        );
+        let root = Namespace::new(fs.clone()).root();
+        (fs, root)
+    }
+
+    #[fuchsia::test]
+    async fn test_dead_dir_does_not_leak_dcache() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let root = Namespace::new(fs).root();
+
+            let assert_dead_dir = |dead: &NamespaceNode| {
+                assert!(dead.entry.flags().contains(DirEntryFlags::IS_DEAD));
+                assert!(dead.entry.node.is_dead_dir());
+                assert_eq!(
+                    dead.open_create_node(
+                        current_task,
+                        "file".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .unwrap_err(),
+                    errno!(ENOENT),
+                );
+                assert!(dead.entry.copy_child_names().is_empty());
+            };
+
+            // Directory removed via `rmdir`.
+            let (weak_rmdir_entry, weak_rmdir_node) = {
+                let dead = root
+                    .create_node(current_task, "dead".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                    .expect("create dead");
+                let weak_entry = Arc::downgrade(&dead.entry);
+                let weak_node = Arc::downgrade(&dead.entry.node);
+
+                root.unlink(
+                    current_task,
+                    "dead".into(),
+                    UnlinkKind::Directory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("rmdir dead");
+                assert_dead_dir(&dead);
+
+                (weak_entry, weak_node)
+            };
+
+            // Directory overwritten via `rename`.
+            let src_dir = root
+                .create_node(current_task, "src_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create src_dir");
+            let (weak_renamed_entry, weak_renamed_node) = {
+                let dst_dir = root
+                    .create_node(
+                        current_task,
+                        "dst_dir".into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create dst_dir");
+                let weak_entry = Arc::downgrade(&dst_dir.entry);
+                let weak_node = Arc::downgrade(&dst_dir.entry.node);
+
+                NamespaceNode::rename(
+                    current_task,
+                    &root,
+                    "src_dir".into(),
+                    &root,
+                    "dst_dir".into(),
+                    RenameFlags::empty(),
+                )
+                .expect("rename src_dir over dst_dir");
+                assert_dead_dir(&dst_dir);
+                (weak_entry, weak_node)
+            };
+            drop(src_dir);
+
+            current_task.trigger_delayed_releaser();
+            assert!(weak_rmdir_entry.upgrade().is_none());
+            assert!(weak_rmdir_node.upgrade().is_none());
+            assert!(weak_renamed_entry.upgrade().is_none());
+            assert!(weak_renamed_node.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_evicted_alias_observes_dead_dir_after_unlink() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, root) = create_permanent_counting_fs(current_task);
+            let src_file = root
+                .create_node(current_task, "src_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create src_file");
+            let (weak_alias_entry, weak_alias_node) = {
+                let evicted_alias = root
+                    .create_node(
+                        current_task,
+                        "aliased".into(),
+                        mode!(IFDIR, 0o755),
+                        DeviceId::NONE,
+                    )
+                    .expect("create aliased");
+                *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Evict);
+                let live_dir = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "aliased".into())
+                    .expect("re-lookup aliased");
+                *counting_fs(&fs).revalidate_result.lock() = None;
+                assert!(evicted_alias.entry.is_evicted());
+                assert!(!Arc::ptr_eq(&evicted_alias.entry, &live_dir.entry));
+                assert!(Arc::ptr_eq(&evicted_alias.entry.node, &live_dir.entry.node));
+
+                root.unlink(
+                    current_task,
+                    "aliased".into(),
+                    UnlinkKind::Directory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("rmdir aliased");
+                drop(live_dir);
+
+                assert!(evicted_alias.entry.is_dead());
+                assert!(evicted_alias.entry.node.is_dead_dir());
+                assert_eq!(
+                    evicted_alias
+                        .open_create_node(
+                            current_task,
+                            "child".into(),
+                            mode!(IFREG, 0o644),
+                            DeviceId::NONE,
+                        )
+                        .unwrap_err(),
+                    errno!(ENOENT),
+                );
+                assert_eq!(
+                    NamespaceNode::rename(
+                        current_task,
+                        &root,
+                        "src_file".into(),
+                        &evicted_alias,
+                        "moved".into(),
+                        RenameFlags::empty(),
+                    )
+                    .unwrap_err(),
+                    errno!(ENOENT),
+                );
+                (Arc::downgrade(&evicted_alias.entry), Arc::downgrade(&evicted_alias.entry.node))
+            };
+            drop(src_file);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_alias_entry.upgrade().is_none());
+            assert!(weak_alias_node.upgrade().is_none());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_revalidate_destroy_marks_entry_dead_without_dead_dir() {
+        spawn_kernel_and_run(async |current_task| {
+            let (fs, root) = create_permanent_counting_fs(current_task);
+            let src_file = root
+                .create_node(current_task, "src_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create src_file");
+            let destroyed_dir = root
+                .create_node(
+                    current_task,
+                    "destroyed_dir".into(),
+                    mode!(IFDIR, 0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create destroyed_dir");
+            let existing_child = destroyed_dir
+                .create_node(current_task, "existing".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create existing");
+            drop(existing_child);
+            destroyed_dir.entry.remove_child("existing".into(), &current_task.kernel().mounts);
+
+            *counting_fs(&fs).revalidate_result.lock() = Some(RevalidateResult::Destroy);
+            let fresh = root
+                .lookup_child(current_task, &mut LookupContext::default(), "destroyed_dir".into())
+                .expect("re-lookup destroyed_dir");
+            *counting_fs(&fs).revalidate_result.lock() = None;
+            assert!(destroyed_dir.entry.is_dead());
+            assert!(!destroyed_dir.entry.node.is_dead_dir());
+            assert!(!fresh.entry.is_dead());
+            assert!(!fresh.entry.node.is_dead_dir());
+
+            // Entry-only invalidation (such as `SimpleDirectory` or procfs revalidation) leaves
+            // the underlying node writable for both the invalidated handle and fresh entries,
+            // while preventing the invalidated entry from repopulating `children` or the dcache.
+            let weak_created = {
+                let (created, status) = destroyed_dir
+                    .open_create_node(
+                        current_task,
+                        "created".into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create on live invalidated dir entry");
+                assert!(matches!(status, CreationStatus::Created(_)));
+                assert!(destroyed_dir.entry.copy_child_names().is_empty());
+                Arc::downgrade(&created.entry)
+            };
+            assert!(weak_created.upgrade().is_none());
+            fresh
+                .lookup_child(current_task, &mut LookupContext::default(), "created".into())
+                .expect("fresh entry sees created child");
+
+            NamespaceNode::rename(
+                current_task,
+                &root,
+                "src_file".into(),
+                &destroyed_dir,
+                "moved".into(),
+                RenameFlags::empty(),
+            )
+            .expect("rename into live invalidated dir entry");
+            assert!(destroyed_dir.entry.copy_child_names().is_empty());
+            destroyed_dir
+                .unlink(
+                    current_task,
+                    "moved".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink in live invalidated dir entry");
+
+            let weak_existing = {
+                let looked_up = destroyed_dir
+                    .lookup_child(current_task, &mut LookupContext::default(), "existing".into())
+                    .expect("lookup existing on destroyed dir entry");
+                assert!(destroyed_dir.entry.copy_child_names().is_empty());
+                Arc::downgrade(&looked_up.entry)
+            };
+            assert!(weak_existing.upgrade().is_none());
+            drop(src_file);
         })
         .await;
     }

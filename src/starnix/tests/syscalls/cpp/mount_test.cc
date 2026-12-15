@@ -2208,6 +2208,15 @@ TEST_F(MountTest, PivotRootErrors) {
     ASSERT_THAT(mount(nullptr, "/", nullptr, MS_SHARED | MS_REC, nullptr), SyscallSucceeds());
     EXPECT_THAT(sys_pivot_root("/dir", "/dir/old"), SyscallFailsWithErrno(EINVAL));
     ASSERT_THAT(mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr), SyscallSucceeds());
+
+    // ENOENT: put_old has been removed (leaves / and /dir mounts intact).
+    fbl::unique_fd dead_old_fd(open("/dir/old", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(dead_old_fd.get(), SyscallSucceeds());
+    ASSERT_THAT(rmdir("/dir/old"), SyscallSucceeds());
+    ASSERT_THAT(fchdir(dead_old_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(sys_pivot_root("/dir", "."), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(chdir("/"), SyscallSucceeds());
+    EXPECT_THAT(access("/dir/file", F_OK), SyscallSucceeds());
   });
   ASSERT_TRUE(helper.WaitForChildren());
 }

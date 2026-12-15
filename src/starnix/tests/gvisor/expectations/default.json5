@@ -648,10 +648,6 @@
                 // TODO(https://fxbug.dev/584256561): Return ENOTDIR when opening symlink to directory with trailing slash and O_DIRECTORY|O_NOFOLLOW.
                 "OpenTest.SymlinkDirectoryNoFollow",
 
-                // open_create_test
-                // TODO(https://fxbug.dev/578125840): Return ENOENT when creating a file in a deleted directory.
-                "CreateTest.CreateInDeletedDirFails",
-
                 // packet_socket_dgram_test
                 "AllInetTests/CookedPacketTest.BindDrop/*",
                 "AllInetTests/CookedPacketTest.ReceiveOutbound/*",

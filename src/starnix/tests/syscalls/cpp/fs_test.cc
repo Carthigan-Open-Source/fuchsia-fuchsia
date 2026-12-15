@@ -4142,4 +4142,202 @@ TEST(FsTest, FaccessatConcurrentPathNulOverwrite) {
   }
 }
 
+TEST(FsTest, OperationsInRemovedDirFailWithEnoent) {
+  test_helper::ScopedTempDir temp_dir;
+  const std::string live_path = temp_dir.path() + "/live";
+  const std::string dead_path = temp_dir.path() + "/dead";
+  ASSERT_THAT(mkdir(live_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dead_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(live_path + "/file", "data"));
+  ASSERT_THAT(mkdir((live_path + "/subdir").c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd live_fd(open(live_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(live_fd.get(), SyscallSucceeds());
+  fbl::unique_fd dead_fd(open(dead_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dead_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(rmdir(dead_path.c_str()), SyscallSucceeds());
+
+  EXPECT_THAT(openat(dead_fd.get(), "file", O_CREAT | O_RDWR, 0644), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mkdirat(dead_fd.get(), "sub", 0755), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mknodat(dead_fd.get(), "fifo", S_IFIFO | 0644, 0), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(symlinkat("target", dead_fd.get(), "sym"), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(linkat(live_fd.get(), "file", dead_fd.get(), "hardlink", 0),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(linkat(live_fd.get(), "subdir", dead_fd.get(), "dirlink", 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  EXPECT_THAT(renameat(live_fd.get(), "file", dead_fd.get(), "moved_file"),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(renameat(dead_fd.get(), "a", dead_fd.get(), "a"), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(renameat2(dead_fd.get(), "a", dead_fd.get(), "a", RENAME_NOREPLACE),
+              SyscallFailsWithErrno(ENOENT));
+
+  // Dead-directory rejection precedes NAME_MAX validation on that directory, while renaming from a
+  // live source directory still validates the source component length first.
+  const std::string overlong_name(NAME_MAX + 1, 'a');
+  EXPECT_THAT(openat(dead_fd.get(), overlong_name.c_str(), O_CREAT | O_RDWR, 0644),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(renameat(live_fd.get(), "file", dead_fd.get(), overlong_name.c_str()),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(renameat(live_fd.get(), overlong_name.c_str(), dead_fd.get(), "moved"),
+              SyscallFailsWithErrno(ENAMETOOLONG));
+
+  // Reserved names and trailing slashes preserve standard error codes.
+  EXPECT_THAT(openat(dead_fd.get(), ".", O_CREAT | O_RDWR, 0644), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(openat(dead_fd.get(), ".", O_CREAT | O_EXCL | O_RDWR, 0644),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(openat(dead_fd.get(), "foo/", O_CREAT | O_RDWR, 0644), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(mkdirat(dead_fd.get(), ".", 0755), SyscallFailsWithErrno(EEXIST));
+
+  // Creation via /proc/self/fd/<dead_fd> also fails with ENOENT.
+  const std::string proc_child = fxl::StringPrintf("/proc/self/fd/%d/file", dead_fd.get());
+  EXPECT_THAT(open(proc_child.c_str(), O_CREAT | O_RDWR, 0644), SyscallFailsWithErrno(ENOENT));
+
+  // Relative AF_UNIX socket bind in a removed cwd fails with ENOENT, while `..` still traverses to
+  // the live parent.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(fchdir(dead_fd.get()), SyscallSucceeds());
+
+    fbl::unique_fd sock_fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(sock_fd.get(), SyscallSucceeds());
+    sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = "sock"};
+    EXPECT_THAT(bind(sock_fd.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)),
+                SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd sibling_fd(open("../sibling", O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(sibling_fd.get(), SyscallSucceeds());
+    EXPECT_THAT(unlink("../sibling"), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(FsTest, OperationsInRenameOverwrittenDirFailWithEnoent) {
+  test_helper::ScopedTempDir temp_dir;
+  const std::string src_dir = temp_dir.path() + "/src_dir";
+  const std::string dst_dir = temp_dir.path() + "/dst_dir";
+  ASSERT_THAT(mkdir(src_dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dst_dir.c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd dst_fd(open(dst_dir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dst_fd.get(), SyscallSucceeds());
+
+  ASSERT_THAT(rename(src_dir.c_str(), dst_dir.c_str()), SyscallSucceeds());
+
+  EXPECT_THAT(openat(dst_fd.get(), "file", O_CREAT | O_RDWR, 0644), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST(FsTest, DeadDirErrorPrecedenceWithPermissions) {
+  test_helper::ScopedTempDir temp_dir;
+  const std::string live_path = temp_dir.path() + "/live";
+  const std::string ro_live_path = temp_dir.path() + "/ro_live";
+  const std::string ro_dead_path = temp_dir.path() + "/ro_dead";
+  const std::string no_exec_dead_path = temp_dir.path() + "/no_exec_dead";
+  ASSERT_THAT(mkdir(live_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(ro_live_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(ro_dead_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(no_exec_dead_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(live_path + "/file", "data"));
+  ASSERT_TRUE(files::WriteFile(ro_live_path + "/existing", "data"));
+
+  fbl::unique_fd live_fd(open(live_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(live_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_live_fd(open(ro_live_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_live_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_dead_fd(open(ro_dead_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_dead_fd.get(), SyscallSucceeds());
+  fbl::unique_fd no_exec_dead_fd(open(no_exec_dead_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(no_exec_dead_fd.get(), SyscallSucceeds());
+
+  ASSERT_THAT(fchmod(ro_live_fd.get(), 0555), SyscallSucceeds());
+  auto restore_ro_live = fit::defer([&] { fchmod(ro_live_fd.get(), 0755); });
+  ASSERT_THAT(fchmod(ro_dead_fd.get(), 0555), SyscallSucceeds());
+  ASSERT_THAT(fchmod(no_exec_dead_fd.get(), 0000), SyscallSucceeds());
+  ASSERT_THAT(rmdir(ro_dead_path.c_str()), SyscallSucceeds());
+  ASSERT_THAT(rmdir(no_exec_dead_path.c_str()), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::DropAllCapabilities();
+
+    // A searchable (0555) dead directory reports ENOENT rather than EACCES.
+    EXPECT_THAT(openat(ro_dead_fd.get(), "file", O_CREAT | O_RDWR, 0644),
+                SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(renameat(live_fd.get(), "file", ro_dead_fd.get(), "moved"),
+                SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(renameat(ro_dead_fd.get(), "a", live_fd.get(), "b"), SyscallFailsWithErrno(ENOENT));
+
+    // A non-searchable (0000) dead directory fails search access with EACCES before dead checks
+    // (including when the source name does not exist). Address entries via `/proc/self/fd` so
+    // lookup reaches `DirEntry` search checks rather than stopping in `resolve_dir_fd`.
+    const std::string no_exec_prefix =
+        fxl::StringPrintf("/proc/self/fd/%d/", no_exec_dead_fd.get());
+    EXPECT_THAT(open((no_exec_prefix + "file").c_str(), O_CREAT | O_RDWR, 0644),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(renameat(live_fd.get(), "missing", AT_FDCWD, (no_exec_prefix + "moved").c_str()),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(renameat(AT_FDCWD, (no_exec_prefix + "a").c_str(), live_fd.get(), "b"),
+                SyscallFailsWithErrno(EACCES));
+
+    // A searchable read-only (0555) live directory allows same-name no-op rename of an existing
+    // entry, fails with ENOENT when missing, and fails with EACCES for a distinct target.
+    EXPECT_THAT(renameat(ro_live_fd.get(), "existing", ro_live_fd.get(), "existing"),
+                SyscallSucceeds());
+    EXPECT_THAT(
+        renameat2(ro_live_fd.get(), "existing", ro_live_fd.get(), "existing", RENAME_NOREPLACE),
+        SyscallFailsWithErrno(EEXIST));
+    EXPECT_THAT(renameat(ro_live_fd.get(), "missing", ro_live_fd.get(), "missing"),
+                SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(renameat(ro_live_fd.get(), "existing", ro_live_fd.get(), "renamed"),
+                SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
+  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "need CAP_SYS_ADMIN to mount tmpfs";
+  }
+
+  test_helper::ScopedTempDir temp_dir;
+  const std::string private_root = temp_dir.path() + "/private";
+  auto private_mount =
+      test_helper::ScopedMount::CreateDirAndMount("none", private_root, "tmpfs", 0, "");
+  ASSERT_THAT(private_mount, SyscallResultIsOk());
+  ASSERT_THAT(mount(nullptr, private_root.c_str(), nullptr, MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+
+  const std::string src_path = private_root + "/src";
+  const std::string dead_path = private_root + "/dead";
+  auto src_mount = test_helper::ScopedMount::CreateDirAndMount("none", src_path, "tmpfs", 0, "");
+  ASSERT_THAT(src_mount, SyscallResultIsOk());
+  ASSERT_THAT(mkdir(dead_path.c_str(), 0755), SyscallSucceeds());
+  const std::string marker_path = src_path + "/marker";
+  ASSERT_TRUE(files::WriteFile(marker_path, "present"));
+
+  fbl::unique_fd src_fd(open(src_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(src_fd.get(), SyscallSucceeds());
+  fbl::unique_fd dead_fd(open(dead_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dead_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(rmdir(dead_path.c_str()), SyscallSucceeds());
+
+  // Cross-mount hard linking into a removed directory returns ENOENT rather than EXDEV.
+  EXPECT_THAT(linkat(src_fd.get(), "marker", dead_fd.get(), "xdev_hl", 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(fchdir(dead_fd.get()), SyscallSucceeds());
+    EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(mount(marker_path.c_str(), ".", nullptr, MS_BIND, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(mount(src_path.c_str(), ".", nullptr, MS_MOVE, nullptr),
+                SyscallFailsWithErrno(ENOENT));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Failed MS_MOVE onto a removed directory must leave the source mount attached.
+  EXPECT_THAT(access(marker_path.c_str(), F_OK), SyscallSucceeds());
+}
+
 }  // namespace
