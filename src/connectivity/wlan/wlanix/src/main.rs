@@ -1739,6 +1739,17 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 );
                 *connect_started_cb.lock() = Some((bssid, ssid));
             });
+            let on_not_found = || {
+                let event = fidl_wlanix::SupplicantStaIfaceCallbackOnNetworkNotFoundRequest {
+                    ssid: Some(ssid.clone()),
+                    ..Default::default()
+                };
+                maybe_run_callback(
+                    "SupplicantStaIfaceCallbackProxy::onNetworkNotFound",
+                    |callback_proxy| callback_proxy.on_network_not_found(&event),
+                    &mut sta_iface_state.lock().callback,
+                );
+            };
             let (status_code, connected_bssid, connection_ctx) = match iface
                 .connect_to_network(
                     network_id,
@@ -1747,6 +1758,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                     bssid,
                     key_mgmt,
                     on_connect_started,
+                    &on_not_found,
                 )
                 .await
             {
@@ -1860,6 +1872,22 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 }
                 Err(e) => {
                     error!("Error while connecting to network: {}", e);
+                    // A timed-out reject tells Android that no AP rejected the attempt. The
+                    // HAL drops the event unless all four fields are set.
+                    let event =
+                        fidl_wlanix::SupplicantStaIfaceCallbackOnAssociationRejectedRequest {
+                            ssid: Some(ssid.clone()),
+                            bssid: Some(bssid.map(|bssid| bssid.to_array()).unwrap_or_default()),
+                            status_code: Some(fidl_ieee80211::StatusCode::InternalFailure),
+                            timed_out: Some(true),
+                            wake_lease: wake_lease.as_ref().and_then(WakeLease::duplicate_token),
+                            ..Default::default()
+                        };
+                    maybe_run_callback(
+                        "SupplicantStaIfaceCallbackProxy::onAssociationRejected",
+                        |callback_proxy| callback_proxy.on_association_rejected(event),
+                        &mut sta_iface_state.lock().callback,
+                    );
                     (fidl_ieee80211::StatusCode::RefusedReasonUnspecified, None, None)
                 }
             };
@@ -1872,7 +1900,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                     wake_lease.as_ref(),
                 );
             }
-            // Drop the wake lease now that the connection is established, before the long-running
+            // Drop the wake lease now that the attempt is over, before the long-running
             // handle_client_connect_transactions task takes over.
             drop(wake_lease);
             if let Some(ctx) = connection_ctx {
@@ -5348,6 +5376,72 @@ mod tests {
             exec.run_until_stalled(&mut pin!(next_mcast_message(&mut mcast_stream))),
             Poll::Pending
         );
+        assert!(test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
+    }
+
+    #[fuchsia::test]
+    fn test_select_reports_each_network_not_found() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        *test.iface_manager.get_client_iface().not_found_count.lock() = 2;
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = add_network_with_ssid(&test, &sta_iface, b"foo");
+
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        for _ in 0..2 {
+            let not_found = assert_matches!(
+                exec.run_until_stalled(&mut cb_stream.next()),
+                Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnNetworkNotFound { payload, .. }))) => payload
+            );
+            assert_eq!(not_found.ssid, Some(b"foo".to_vec()));
+        }
+        let on_state_changed = assert_matches!(
+            exec.run_until_stalled(&mut cb_stream.next()),
+            Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_select_gives_up_with_timed_out_reject() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        *test.iface_manager.get_client_iface().connect_error.lock() =
+            Some(format_err!("SME closed the channel"));
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = add_network_with_ssid(&test, &sta_iface, b"foo");
+        network
+            .set_bssid(&fidl_wlanix::SupplicantStaNetworkSetBssidRequest {
+                bssid: Some([1, 2, 3, 4, 5, 6]),
+                ..Default::default()
+            })
+            .expect("SetBssid failed");
+
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        let state = assert_matches!(
+            exec.run_until_stalled(&mut cb_stream.next()),
+            Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
+        );
+        assert_eq!(state.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Associating));
+        let reject = assert_matches!(
+            exec.run_until_stalled(&mut cb_stream.next()),
+            Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected { payload, .. }))) => payload
+        );
+        assert_eq!(reject.ssid, Some(b"foo".to_vec()));
+        assert_eq!(reject.bssid, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(reject.status_code, Some(fidl_ieee80211::StatusCode::InternalFailure));
+        assert_eq!(reject.timed_out, Some(true));
+        // The events carry copies of the select's wake lease until they're handled.
+        drop((state, reject));
         assert!(test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
     }
 
