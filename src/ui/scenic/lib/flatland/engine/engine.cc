@@ -325,7 +325,10 @@ bool Engine::HasRenderables(const FlatlandDisplay& display) {
 }
 
 // TODO(https://fxbug.dev/42162342) If we put Screenshot on its own thread, we should make this
-// call thread safe.
+// call thread safe (src/ui/scenic/lib/flatland/image_import/DESIGN.md#trusted-on-main,
+// src/ui/scenic/lib/flatland/image_import/DESIGN.md#frame,
+// src/ui/scenic/lib/flatland/image_import/DESIGN.md#ownership,
+// src/ui/scenic/lib/flatland/image_import/DESIGN.md#cleanup-on-main).
 Renderables Engine::PrepareRenderablesForGpuComposition(const FlatlandDisplay& display) {
   auto resolved_layers = ResolveAndCullLayers(display);
 

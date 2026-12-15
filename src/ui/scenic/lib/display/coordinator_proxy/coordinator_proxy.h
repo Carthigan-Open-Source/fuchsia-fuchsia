@@ -88,7 +88,8 @@ class CoordinatorProxy {
   // `ImageImporterImpl` arming an `async::Wait` on main when pumping a separate reply loop)
   // must cancel any pending wait before each pump of `coordinator_`'s dispatcher and re-check
   // `channel_handle() != ZX_HANDLE_INVALID` before re-arming, because binding teardown closes the
-  // handle before `SetOnFidlErrorCallback()` runs (or without invoking it on `AsyncTeardown()`).
+  // handle before `SetOnFidlErrorCallback()` runs (or without invoking it on `AsyncTeardown()`)
+  // (DESIGN.md#threads).
   zx_handle_t channel_handle() const;
 
   // Registers `callback` to run once when the FIDL binding fails: from
@@ -111,7 +112,7 @@ class CoordinatorProxy {
                            WireBufferCollectionId buffer_collection_id, uint32_t buffer_index,
                            ImageId image_id);
 
-  // Asynchronous overload of `ImportImage()`.
+  // Asynchronous overload of `ImportImage()` (DESIGN.md#threads).
   //
   // Records `image_id` when the request is sent and removes it automatically before invoking
   // `on_complete` if the import fails. `SetLayerImage()` must not be called with `image_id` until
@@ -262,12 +263,12 @@ class CoordinatorProxy {
   void NotifyExpectedPresent(const DisplayId& display_id, zx::time_monotonic expected_present_time,
                              zx::duration frame_interval);
 
-  // Validates the draft layout without requiring or sending layer images, so callers can check
-  // whether direct-to-display is viable before waiting for display image imports. Repeating
-  // `ValidateDraftLayout()` while already validated is a safe no-op. A cached `CheckConfig()`
-  // result for the draft's equivalence class is used without a FIDL round trip, even when layout
-  // diffs are sent. On failure, discards any layout diffs sent to the coordinator, resets draft
-  // state, and returns `ZX_ERR_BAD_STATE`.
+  // Validates the draft layout without requiring or sending layer images (DESIGN.md#frame), so
+  // callers can check whether direct-to-display is viable before waiting for display image imports.
+  // Repeating `ValidateDraftLayout()` while already validated is a safe no-op. A cached
+  // `CheckConfig()` result for the draft's equivalence class is used without a FIDL round trip,
+  // even when layout diffs are sent. On failure, discards any layout diffs sent to the coordinator,
+  // resets draft state, and returns `ZX_ERR_BAD_STATE`.
   // On success, until the frame is finished with `CommitValidatedConfig()` or
   // `DiscardValidatedLayout()`, calling deferred layout and display-list setters
   // (`SetDisplayMode()`, `SetDisplayColorConversion()`, `SetDisplayLayers()`,
