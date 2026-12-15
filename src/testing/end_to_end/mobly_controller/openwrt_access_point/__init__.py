@@ -39,6 +39,7 @@ from openwrt_access_point.lib.dhcp_config import Dnsmasq as Dnsmasq
 from openwrt_access_point.lib.dhcp_config import Lan as Lan
 from openwrt_access_point.lib.dhcp_controller import DhcpController
 from openwrt_access_point.lib.extended_capabilities import ExtendedCapabilities
+from openwrt_access_point.lib.network_config import Ipv6Route as Ipv6Route
 from openwrt_access_point.lib.network_config import (
     NetworkConfig as NetworkConfig,
 )
