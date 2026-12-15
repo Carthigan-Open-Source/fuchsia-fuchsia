@@ -116,7 +116,10 @@ cc_driver(
 driver_component(
     name = "usb-audio",
     dml = ":usb-audio-dml",
-    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/media/audio/drivers/usb-audio/tests:__pkg__",
+    ],
     deps = [
         ":usb-audio-driver",
         ":usb_audio_bind",

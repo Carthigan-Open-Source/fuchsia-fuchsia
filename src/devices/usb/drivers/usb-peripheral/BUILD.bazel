@@ -101,6 +101,7 @@ driver_component(
         "//src/connectivity:__subpackages__",
         "//src/developer:__subpackages__",
         "//src/devices:__subpackages__",
+        "//src/media:__subpackages__",
         "//src/starnix:__subpackages__",
         "//src/ui:__subpackages__",
         "//vendor/google:__subpackages__",

@@ -88,6 +88,7 @@ if (is_fuchsia) {
       ":*",
       "//src/camera/*",
       "//src/devices/*",
+      "//src/media/*",
       "//src/ui/*",
     ]
     public_deps = [
