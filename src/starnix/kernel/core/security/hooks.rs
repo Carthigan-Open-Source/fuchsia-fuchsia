@@ -4331,7 +4331,7 @@ mod tests {
             );
 
             // `/userdata/fbe_keys/` is labeled `fuchsia_ns_vol_keys_t`: volume-key opens
-            // (`blk_file` `{ open read write }`) are allowed, while directory mounts are denied.
+            // (`file` `{ open read write }`) are allowed, while directory mounts are denied.
             assert_eq!(
                 check_container_namespace_access(
                     current_task,
@@ -4350,6 +4350,34 @@ mod tests {
                     error!(EACCES)
                 );
             }
+
+            // `/userdata/shared/` has distinct `-d` (`fuchsia_ns_ro_dir_t`) and `--`
+            // (`fuchsia_ns_vol_keys_t`) rules: read-only directory mounts and volume-key opens
+            // match their respective class-specific rules, while read-write mounts are denied.
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/shared",
+                    NamespaceNodePurpose::VolumeKeys,
+                ),
+                Ok(())
+            );
 
             // Unlisted paths fall back to `/` (`fuchsia_ns_unlabeled_t`) and are denied for all
             // purposes.

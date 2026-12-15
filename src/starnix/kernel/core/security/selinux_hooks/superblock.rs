@@ -17,8 +17,9 @@ use fs_args::MountParams;
 use linux_uapi::AUDIT_SELINUX_ERR;
 use selinux::permission_check::PermissionCheck;
 use selinux::{
-    CommonFilePermission, DirPermission, FileClass, FileSystemMountOptions, FileSystemPermission,
-    ForClass, FsNodeClass, InitialSid, KernelPermissionSet, SecurityId, SecurityServer,
+    CommonFilePermission, DirPermission, FileClass, FilePermission, FileSystemMountOptions,
+    FileSystemPermission, ForClass, FsNodeClass, InitialSid, KernelPermissionSet, SecurityId,
+    SecurityServer,
 };
 use starnix_logging::{log_debug, track_stub};
 use starnix_uapi::error;
@@ -332,18 +333,18 @@ pub(in crate::security) fn check_container_namespace_access(
     }
 
     let source_sid = current_task_state(current_task).current_sid;
-    let permissions: KernelPermissionSet = match purpose {
+    let (class, permissions): (FileClass, KernelPermissionSet) = match purpose {
         NamespaceNodePurpose::DirectoryMount { read_only } => {
             let mut permissions = DirPermission::Open | DirPermission::Read | DirPermission::Search;
             if !read_only {
                 permissions |= DirPermission::Write;
             }
-            permissions.into()
+            (FileClass::Dir, permissions.into())
         }
-        NamespaceNodePurpose::VolumeKeys => {
-            (CommonFilePermission::Open | CommonFilePermission::Read | CommonFilePermission::Write)
-                .for_class(FileClass::BlkFile)
-        }
+        NamespaceNodePurpose::VolumeKeys => (
+            FileClass::File,
+            (FilePermission::Open | FilePermission::Read | FilePermission::Write).into(),
+        ),
     };
     // Append a trailing `/` so `genfscon fuchsia_ns` rules written with a trailing `/` match exact
     // directories and their subdirectories without matching sibling paths sharing a string prefix.
@@ -352,7 +353,7 @@ pub(in crate::security) fn check_container_namespace_access(
         .genfscon_label_for_fs_and_path(
             "fuchsia_ns".into(),
             lookup_path.as_bytes().into(),
-            /* class = */ None,
+            Some(class.into()),
         )
         .unwrap_or_else(|_| InitialSid::Unlabeled.into());
     let audit_context = [current_task.into(), Auditable::Name(path.into())];
