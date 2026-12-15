@@ -216,7 +216,7 @@ void NetworkPort::RemovePortLocked(fit::callback<void(zx_status_t)>&& on_complet
   }
 }
 
-void NetworkPort::SetPortOnline(bool online) {
+void NetworkPort::SetPortOnline(bool online, zx::eventpair wake_lease) {
   std::lock_guard lock(mutex_);
   if (online_ == online) {
     return;
@@ -232,7 +232,7 @@ void NetworkPort::SetPortOnline(bool online) {
 
   fdf::Arena arena('NETD');
   auto status = netdev_ifc_.buffer(arena)->PortStatusChanged(
-      port_id_, fidl::ToWire(arena, port_status), zx::eventpair{});
+      port_id_, fidl::ToWire(arena, port_status), std::move(wake_lease));
   if (!status.ok()) {
     fdf::error("Call to PortStatusChanged failed: {}", status.FormatDescription());
   }
