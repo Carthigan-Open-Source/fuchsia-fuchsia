@@ -26,13 +26,29 @@ namespace efi {
 // currently no support for holding one format as a view, so using this for literals will be
 // inefficient as it will allocate heap memory for a duplication of the string literal.
 //
-// Note: this implementation currently uses true UTF-16 rather than UCS-2, which may rarely result
-// in certain strings being rejected or incorrectly parsed by UEFI.
+// Note: for maximum compatibility this class accepts full UTF-16 as input, but rejects UTF-8 input
+// which can't be converted to UCS-2 output to avoid sending invalid strings into the UEFI
+// firmware.
+//
+//   Input format | Valid UCS-2? | Result
+//   -------------+--------------+--------
+//   UTF-8        | Yes          | Valid
+//   UTF-8        | No           | Invalid
+//   UTF-16       | Yes          | Valid
+//   UTF-16       | No           | Valid
+//
+// The expected usage is that 16-bit strings come from the firmware and will be processed locally
+// as UTF-8, so this adds flexibility to receive non-UCS-2 strings. UTF-16 input is stored
+// unmodified, so it can be passed back to the firmware exactly as it was received.
+//
+// Ill-formed input in either format (e.g. invalid UTF-8 sequences or unpaired UTF-16 surrogates)
+// is replaced with U+FFFD in the converted representation rather than making the String invalid.
 class String {
  public:
   // Users should check IsValid() after construction to ensure the conversion was successful. On
   // failure both representations will be erased (i.e. it will not have one valid format and the
-  // other invalid).
+  // other invalid). Construction from UTF-8 also fails if the string can't be represented in
+  // UCS-2.
   //
   // Constructors taking in string_view expect unterminated input, as is generally standard when
   // working with string_views; a null terminator will always be appended to the internal storage.
@@ -91,9 +107,10 @@ class String {
   // As with construction, the string_view input is not expected to be null-terminated, and a
   // terminator will be automatically appended in the returned storage.
   //
-  // On conversion failure, the returned vector will be empty.
+  // On conversion failure, the returned vector will be empty. As with construction, ToUcs2()
+  // fails if the string can't be represented in UCS-2.
   static fbl::Vector<char> ToUtf8(std::u16string_view contents);
-  static fbl::Vector<char16_t> ToUtf16(std::string_view contents);
+  static fbl::Vector<char16_t> ToUcs2(std::string_view contents);
 
  private:
   fbl::Vector<char> utf8_;

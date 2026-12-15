@@ -121,9 +121,64 @@ TEST(String, ToUtf8) {
             (fbl::Vector<char>{'a', 'b', 'c', ' ', '1', '2', '3', '\0'}));
 }
 
-TEST(String, ToUtf16) {
-  ASSERT_EQ(efi::String::ToUtf16("abc 123"),
+TEST(String, ToUcs2) {
+  ASSERT_EQ(efi::String::ToUcs2("abc 123"),
             (fbl::Vector<char16_t>{u'a', u'b', u'c', u' ', u'1', u'2', u'3', u'\0'}));
 }
+
+TEST(String, ConstructUtf8Multibyte) {
+  efi::String string("\xC3\xA9 \xE2\x82\xAC");
+
+  ASSERT_TRUE(string.IsValid());
+  ASSERT_EQ(string, "\xC3\xA9 \xE2\x82\xAC");
+  ASSERT_EQ(string, u"\u00E9 \u20AC");
+}
+
+TEST(String, ConstructUtf8NonUcs2) {
+  // U+1F600 can't be represented in UCS-2, so must not be passed to UEFI.
+  efi::String string("a\xF0\x9F\x98\x80");
+  ASSERT_FALSE(string.IsValid());
+  ASSERT_EQ(std::string_view(string), ""sv);
+  ASSERT_EQ(std::u16string_view(string), u""sv);
+
+  fbl::Vector<char> vector{'a', '\xF0', '\x9F', '\x98', '\x80', '\0'};
+  efi::String vector_string(std::move(vector));
+  ASSERT_FALSE(vector_string.IsValid());
+}
+
+TEST(String, ConstructUtf16SurrogatePair) {
+  // UTF-16 input (e.g. from firmware) is accepted as-is even if it isn't UCS-2, and the original
+  // UTF-16 is preserved so it can be passed back unchanged.
+  efi::String string(u"a\U0001F600");
+
+  ASSERT_TRUE(string.IsValid());
+  ASSERT_EQ(string, "a\xF0\x9F\x98\x80");
+  ASSERT_EQ(string, u"a\U0001F600");
+
+  efi::String copy(string);
+  ASSERT_TRUE(copy.IsValid());
+  ASSERT_EQ(copy, u"a\U0001F600");
+}
+
+TEST(String, LeadingNonCharacter) {
+  // U+FFFE looks like a byte-swapped BOM, but char16_t data is always in host endianness so it
+  // must not cause the rest of the string to be byte-swapped.
+  efi::String string(u"\uFFFEab");
+
+  ASSERT_TRUE(string.IsValid());
+  ASSERT_EQ(string,
+            "\xEF\xBF\xBE"
+            "ab");
+  ASSERT_EQ(string, u"\uFFFEab");
+
+  ASSERT_EQ(efi::String::ToUtf8(u"\uFFFEab"),
+            (fbl::Vector<char>{'\xEF', '\xBF', '\xBE', 'a', 'b', '\0'}));
+}
+
+TEST(String, ToUcs2Multibyte) {
+  ASSERT_EQ(efi::String::ToUcs2("\xC3\xA9"), (fbl::Vector<char16_t>{u'\u00E9', u'\0'}));
+}
+
+TEST(String, ToUcs2NonBmp) { ASSERT_TRUE(efi::String::ToUcs2("a\xF0\x9F\x98\x80").is_empty()); }
 
 }  // namespace

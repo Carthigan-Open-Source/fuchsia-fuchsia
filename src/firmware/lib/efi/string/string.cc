@@ -5,6 +5,7 @@
 #include <lib/utf_conversion/utf_conversion.h>
 
 #include <algorithm>
+#include <bit>
 
 #include <efi/string/string.h>
 
@@ -29,8 +30,14 @@ zx_status_t ConvertHelper(const char* source, size_t source_length, char16_t* de
 
 zx_status_t ConvertHelper(const char16_t* source, size_t source_length, char* dest,
                           size_t* dest_length) {
+  // char16_t data is always in host endianness, so don't let utf16_to_utf8() try to detect the
+  // byte order from a leading BOM. Otherwise a string starting with U+FFFE would be interpreted
+  // as byte-swapped.
+  constexpr uint32_t kHostEndianFlag = std::endian::native == std::endian::big
+                                           ? UTF_CONVERT_FLAG_FORCE_BIG_ENDIAN
+                                           : UTF_CONVERT_FLAG_FORCE_LITTLE_ENDIAN;
   return utf16_to_utf8(reinterpret_cast<const uint16_t*>(source), source_length,
-                       reinterpret_cast<uint8_t*>(dest), dest_length);
+                       reinterpret_cast<uint8_t*>(dest), dest_length, kHostEndianFlag);
 }
 
 enum class Term { kOmit, kAdd };
@@ -73,6 +80,24 @@ void ConvertOrErase(fbl::Vector<From>& source, fbl::Vector<To>& dest) {
   }
 }
 
+// Returns true if |contents| is valid UCS-2, i.e. contains no UTF-16 surrogates.
+//
+// UTF-16 output from utf8_to_utf16() never contains unpaired surrogates, so any surrogate here
+// came from a code point above U+FFFF, which UCS-2 cannot represent.
+bool IsUcs2(const fbl::Vector<char16_t>& contents) {
+  return std::ranges::none_of(contents, [](char16_t c) { return (c >= 0xD800) && (c <= 0xDFFF); });
+}
+
+// Converts UTF-8 to UCS-2. If the conversion fails, or the result isn't valid UCS-2 and so can't
+// be safely passed to UEFI, resets both vectors to empty.
+void ConvertToUcs2OrErase(fbl::Vector<char>& utf8, fbl::Vector<char16_t>& ucs2) {
+  ConvertOrErase(utf8, ucs2);
+  if (!IsUcs2(ucs2)) {
+    utf8.reset();
+    ucs2.reset();
+  }
+}
+
 }  // namespace
 
 String::String(std::string_view contents) {
@@ -81,7 +106,7 @@ String::String(std::string_view contents) {
   std::copy(contents.begin(), contents.end(), utf8_.begin());
   utf8_[contents.size()] = '\0';
 
-  ConvertOrErase(utf8_, ucs2_);
+  ConvertToUcs2OrErase(utf8_, ucs2_);
 }
 
 String::String(std::u16string_view contents) {
@@ -93,7 +118,7 @@ String::String(std::u16string_view contents) {
 }
 
 String::String(fbl::Vector<char>&& contents) : utf8_(std::move(contents)) {
-  ConvertOrErase(utf8_, ucs2_);
+  ConvertToUcs2OrErase(utf8_, ucs2_);
 }
 
 String::String(fbl::Vector<char16_t>&& contents) : ucs2_(std::move(contents)) {
@@ -114,9 +139,11 @@ fbl::Vector<char> String::ToUtf8(std::u16string_view contents) {
   return result;
 }
 
-fbl::Vector<char16_t> String::ToUtf16(std::string_view contents) {
+fbl::Vector<char16_t> String::ToUcs2(std::string_view contents) {
   fbl::Vector<char16_t> result;
-  Convert(contents.data(), contents.size(), result, Term::kAdd);
+  if (!Convert(contents.data(), contents.size(), result, Term::kAdd) || !IsUcs2(result)) {
+    result.reset();
+  }
   return result;
 }
 
