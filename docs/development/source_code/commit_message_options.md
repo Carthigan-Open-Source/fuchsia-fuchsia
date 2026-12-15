@@ -9,12 +9,12 @@ This page documents the options that can be used for Fuchsia presubmit. For
 general commit message formatting and content guidelines, see the
 [Commit message style guide][commit-message-style-guide].
 
-Important: While only some options (such as Git footers like `Depends-on`
-and `Build-Only`) *need* to be placed in the last paragraph of the commit
-message (with no blank lines between them and the `Change-Id` line or other
-trailers), it is safe and recommended to place all options there. If there is
-a blank line separating those that require it from `Change-Id` or other
-trailers, they will not be parsed and will have no effect.
+Important: While only some options (such as Git footers like `Depends-on`,
+`Build-Only`, and `No-Test-Exoneration`) *need* to be placed in the last
+paragraph of the commit message (with no blank lines between them and the
+`Change-Id` line or other trailers), it is safe and recommended to place all
+options there. If there is a blank line separating those that require it from
+`Change-Id` or other trailers, they will not be parsed and will have no effect.
 
 ## Buganizer issue options
 
@@ -154,6 +154,31 @@ marks them as unaffected by a change. This option is helpful when
 making changes that can implicitly affect the entire system, such
 as changes to the Zircon kernel, Component Framework, Test Manager,
 or Diagnostics.
+
+### No-Test-Exoneration
+
+`No-Test-Exoneration: true` disables automatic LUCI Analysis test exoneration
+for the presubmit build so flaky or pre-existing failing tests continue to fail
+CQ. Use this when verifying a revert change or fix against a test that is
+failing or flaking on `main` (where exoneration would otherwise pass the
+failing test even if your change does not fix it). Note that tests multiplied
+with `Multiply` already have exoneration disabled automatically;
+`No-Test-Exoneration: true` disables exoneration across the entire presubmit
+build.
+
+Important: `No-Test-Exoneration` must be in the last paragraph of the commit
+message (with no blank lines between it and the `Change-Id` line), or else it
+has no effect. Adding, removing, or changing `No-Test-Exoneration`
+disables CQ tryjob reuse so presubmit runs fresh tests.
+
+For example:
+
+```none {:.devsite-disable-click-to-copy}
+[component] Revert change breaking foo_test
+
+No-Test-Exoneration: true
+Change-Id: I3da1f71fdcd001107b17d959a3d2b46ce300eff3
+```
 
 ### Cq-Include-Trybots
 
