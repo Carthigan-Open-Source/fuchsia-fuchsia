@@ -28,9 +28,6 @@ if (is_host) {
 
   group("tests") {
     testonly = true
-    public_deps = [
-      "fuchsia_base_test/tests",
-      "mobly_logger_extension:tests",
-    ]
+    public_deps = [ "mobly_logger_extension:tests" ]
   }
 }
