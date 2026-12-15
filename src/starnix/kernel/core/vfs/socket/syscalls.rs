@@ -5,8 +5,8 @@
 use crate::bpf::attachments::SetSockOptProgramResult;
 use crate::mm::{IOVecPtr, MemoryAccessor, MemoryAccessorExt};
 use crate::security;
-use crate::syscalls::time::TimeSpecPtr;
 use crate::task::{CurrentTask, IpTables, Task, WaitCallback, Waiter};
+use crate::time::TimeSpecPtr;
 use crate::vfs::buffers::{
     AncillaryData, ControlMsg, UserBuffersInputBuffer, UserBuffersOutputBuffer,
 };

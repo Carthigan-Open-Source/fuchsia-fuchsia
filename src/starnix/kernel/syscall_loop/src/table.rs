@@ -56,11 +56,6 @@ pub fn dispatch_syscall(
 ) -> Result<SyscallResult, Errno> {
     use starnix_core::bpf::syscalls::sys_bpf;
     use starnix_core::signals::signal_handling::sys_restart_syscall;
-    use starnix_core::syscalls::time::{
-        sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
-        sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
-        sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
-    };
     use starnix_core::task::syscalls::sys_syslog;
     use starnix_core::vfs::socket::syscalls::{
         sys_accept, sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname,
@@ -124,6 +119,11 @@ pub fn dispatch_syscall(
         sys_setgroups, sys_setns, sys_setpgid, sys_setregid, sys_setresgid, sys_setresuid,
         sys_setreuid, sys_setrlimit, sys_setsid, sys_setuid, sys_swapoff, sys_swapon, sys_unshare,
         sys_vhangup,
+    };
+    use starnix_modules_syscalls::time::{
+        sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
+        sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
+        sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
     };
     use starnix_modules_userfaultfd::syscalls::sys_userfaultfd;
 

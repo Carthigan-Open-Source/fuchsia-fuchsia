@@ -41,6 +41,7 @@ rustc_library("syscalls") {
     "sched.rs",
     "signals.rs",
     "task.rs",
+    "time.rs",
   ]
   crate_name = "starnix_modules_syscalls"
   source_root = "lib.rs"
@@ -80,6 +81,7 @@ rustc_test("syscalls_test") {
     "sched.rs",
     "signals.rs",
     "task.rs",
+    "time.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"
@@ -108,6 +110,7 @@ rustc_test("syscalls_test") {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
+    "//src/lib/test_util",
     "//src/starnix/lib/role_overrides",
     "//src/starnix/lib/starnix_task_command",
     "//third_party/rust_crates:futures",

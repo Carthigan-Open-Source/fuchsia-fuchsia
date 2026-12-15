@@ -141,8 +141,6 @@ rustc_library("core") {
     "signals/mod.rs",
     "signals/signal_handling.rs",
     "signals/types.rs",
-    "syscalls/mod.rs",
-    "syscalls/time.rs",
     "task/abstract_socket_namespace.rs",
     "task/cgroup.rs",
     "task/container_namespace.rs",

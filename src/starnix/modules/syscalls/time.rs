@@ -2,15 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::MemoryAccessorExt;
-use crate::security;
-use crate::signals::SignalEvent;
-use crate::task::{
+use fuchsia_runtime::UtcInstant;
+use starnix_core::mm::MemoryAccessorExt;
+use starnix_core::security;
+use starnix_core::signals::SignalEvent;
+use starnix_core::task::{
     CurrentTask, EventHandler, SignalHandler, SignalHandlerInner, Task, ThreadGroup, Waiter,
 };
-use crate::time::utc::utc_now;
-use crate::time::{ClockId, GenericDuration, Timeline, TimerId, TimerWakeup};
-use fuchsia_runtime::UtcInstant;
+use starnix_core::time::utc::{estimate_boot_deadline_from_utc, utc_now};
+use starnix_core::time::{
+    ClockId, GenericDuration, ITimerSpecPtr, ITimerValPtr, TimeSpecPtr, TimeValPtr, Timeline,
+    TimerId, TimerWakeup,
+};
 use starnix_logging::{log_debug, log_error, log_trace, track_stub};
 use starnix_types::time::{
     NANOS_PER_SECOND, duration_from_timespec, duration_to_scheduler_clock, time_from_timespec,
@@ -30,10 +33,6 @@ use zx::{
     Task as _, {self as zx},
 };
 
-pub type TimeSpecPtr = UserRef<uapi::timespec>;
-pub type ITimerSpecPtr = UserRef<uapi::itimerspec>;
-pub type ITimerValPtr = UserRef<uapi::itimerval>;
-pub type TimeValPtr = UserRef<uapi::timeval>;
 type TimeZonePtr = UserRef<uapi::timezone>;
 
 fn get_clock_res(current_task: &CurrentTask, which_clock: i32) -> Result<timespec, Errno> {
@@ -274,8 +273,7 @@ fn clock_nanosleep_relative_to_utc(
         // Compute boot deadline that corresponds to the UTC clocks's current transformation to
         // boot. This may have changed while we were sleeping so check again on every
         // iteration.
-        let (boot_deadline, _) =
-            crate::time::utc::estimate_boot_deadline_from_utc(clock_deadline_absolute);
+        let (boot_deadline, _) = estimate_boot_deadline_from_utc(clock_deadline_absolute);
         clock_nanosleep_boot_with_deadline(
             current_task,
             is_absolute,
@@ -573,10 +571,11 @@ pub fn sys_times(current_task: &CurrentTask, buf: UserRef<tms>) -> Result<i64, E
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::mm::PAGE_SIZE;
-    use crate::testing::{map_memory, spawn_kernel_and_run};
-    use crate::time::utc::UtcClockOverrideGuard;
     use fuchsia_runtime::{UtcDuration, UtcTimeline};
+    use starnix_core::mm::PAGE_SIZE;
+    use starnix_core::signals::SignalInfo;
+    use starnix_core::testing::{map_memory, spawn_kernel_and_run};
+    use starnix_core::time::utc::UtcClockOverrideGuard;
     use starnix_uapi::signals;
     use starnix_uapi::user_address::UserAddress;
     use test_util::{assert_geq, assert_leq};
@@ -682,9 +681,7 @@ mod test {
                     ));
                     if let Some(thread_group) = thread_group.upgrade() {
                         let signal = signals::SIGALRM;
-                        thread_group
-                            .write()
-                            .send_signal(crate::signals::SignalInfo::kernel(signal));
+                        thread_group.write().send_signal(SignalInfo::kernel(signal));
                     }
                 })
                 .unwrap();
