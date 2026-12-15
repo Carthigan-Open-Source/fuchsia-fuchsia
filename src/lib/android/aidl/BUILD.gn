@@ -113,6 +113,7 @@ if (is_host) {
 
   rustc_binary("aidl_wrapper") {
     edition = "2024"
+    with_unit_tests = true
     source_root = "aidl_wrapper/main.rs"
     sources = [ "aidl_wrapper/main.rs" ]
     deps = [
@@ -121,6 +122,7 @@ if (is_host) {
       "//third_party/rust_crates:pathdiff",
       "//third_party/rust_crates:walkdir",
     ]
+    test_deps = [ "//third_party/rust_crates:tempfile" ]
     data_deps = [ ":aidl_gen" ]
   }
 
@@ -130,4 +132,9 @@ if (is_host) {
     main_source = "//third_party/android/platform/system/tools/aidl/build/aidl_rust_glue.py"
     main_callable = "execute"
   }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":aidl_wrapper_test($host_toolchain)" ]
 }

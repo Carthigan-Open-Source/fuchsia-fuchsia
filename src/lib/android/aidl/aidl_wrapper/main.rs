@@ -23,6 +23,10 @@ pub struct AidlWrapperArgs {
     #[argh(option)]
     pub base: Vec<PathBuf>,
 
+    /// additional import search paths (-I) that do not contain this library's own sources
+    #[argh(option)]
+    pub include_base: Vec<PathBuf>,
+
     /// directory into which the tool will generate the dependencies and package files
     #[argh(option)]
     dependency_dir: PathBuf,
@@ -78,10 +82,13 @@ const RUST_GLUE_ARGS: &'static str = "aidl_rust_glue_args";
 const HASH_FILE: &'static str = ".hash";
 
 fn main() -> Result<(), Error> {
-    let opt: AidlWrapperArgs = argh::from_env();
+    run(argh::from_env())
+}
+
+fn run(opt: AidlWrapperArgs) -> Result<(), Error> {
     let mut packages = BTreeSet::<String>::new();
     let mut dependencies = BTreeSet::<PathBuf>::new();
-    for base in &opt.base {
+    for base in opt.base.iter().chain(&opt.include_base) {
         dependencies.insert(base.clone());
     }
     let mut glue_args = vec![];
@@ -154,4 +161,46 @@ fn main() -> Result<(), Error> {
         dependencies.iter().map(|x| x.to_string_lossy()),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn ancestor_include_base_does_not_pollute_package_or_require_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let include_base = tmp.path().join("aidl");
+        let base = include_base.join("aidl_api/v1");
+        let pkg_dir = base.join("com/example");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(base.join(HASH_FILE), "deadbeef\n").unwrap();
+
+        let aidl_file = pkg_dir.join("IFoo.aidl");
+        fs::write(&aidl_file, "").unwrap();
+
+        let dep_dir = tmp.path().join("dep");
+        fs::create_dir_all(&dep_dir).unwrap();
+        let inputs_path = tmp.path().join("aidl_sources");
+        fs::write(&inputs_path, format!("{}\n", aidl_file.display())).unwrap();
+
+        run(AidlWrapperArgs {
+            aidl_path: PathBuf::from("true"),
+            base: vec![base.clone()],
+            include_base: vec![include_base.clone()],
+            dependency_dir: dep_dir.clone(),
+            deps: vec![],
+            args: vec![],
+            inputs_path,
+            version: Some("1".to_owned()),
+        })
+        .unwrap();
+
+        let packages = read_file::<BTreeSet<String>>(dep_dir.join(PACKAGE_FILE)).unwrap();
+        assert_eq!(packages, BTreeSet::from(["com.example".to_owned()]));
+
+        let bases = read_path_bufs(dep_dir.join(BASES_FILE)).unwrap();
+        assert_eq!(bases, BTreeSet::from([base, include_base]));
+    }
 }

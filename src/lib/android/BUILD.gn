@@ -5,7 +5,10 @@
 group("tests") {
   testonly = true
 
-  deps = [ "binder:tests" ]
+  deps = [
+    "aidl:tests",
+    "binder:tests",
+  ]
 }
 
 # Some Android libraries fail to build with thread safety analysis but we do not
