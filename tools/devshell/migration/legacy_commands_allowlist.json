@@ -26,7 +26,6 @@
     "tools/devshell/contrib/arm-esr.fx": {},
     "tools/devshell/contrib/bazel2gn": {},
     "tools/devshell/contrib/bindc.fx": {},
-    "tools/devshell/contrib/binutils": {},
     "tools/devshell/contrib/bisect-rustc": {},
     "tools/devshell/contrib/blobstats": {},
     "tools/devshell/contrib/bt-snoop-from-snapshot": {},

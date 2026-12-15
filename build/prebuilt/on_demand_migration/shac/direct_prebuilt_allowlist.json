@@ -210,7 +210,6 @@
     "tools/devshell/cleandead": 1,
     "tools/devshell/contrib/agents": 1,
     "tools/devshell/contrib/bazel2gn": 2,
-    "tools/devshell/contrib/binutils": 1,
     "tools/devshell/contrib/check-goldens": 1,
     "tools/devshell/contrib/clippy": 1,
     "tools/devshell/contrib/coverage": 2,

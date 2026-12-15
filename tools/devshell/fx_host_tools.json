@@ -1,4 +1,10 @@
 {
+    "binutils": {
+        "category": "Run, inspect and debug",
+        "contrib": true,
+        "summary": "Provides a shortcut to the prebuilt LLVM binutils tools",
+        "target": "//tools/devshell/host_tools/binutils:binutils"
+    },
     "cmc": {
         "category": "Build",
         "summary": "Component manifest compiler",
