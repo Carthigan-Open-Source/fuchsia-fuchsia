@@ -18,6 +18,7 @@ def legacy_host_go_test(
         timeout = "5m",
         target_compatible_with = None,
         visibility = None,
+        environments = [],
         **kwargs):
     """Define a host test wrapping a Go binary that can be used with Fuchsia test runners.
 
@@ -49,6 +50,7 @@ def legacy_host_go_test(
       target_compatible_with: Optional. Platform constraints for the generated targets.
          Defaults to HOST_OS_CONSTRAINTS.
       visibility: Optional. Standard Bazel visibility applied to both `<name>` and `<binary_name>`.
+      environments: Optional. Test environments, forwarded to `host_test`.
       **kwargs: Arguments to pass to `go_test`.
     """
     if "args" in kwargs:
@@ -98,6 +100,7 @@ def legacy_host_go_test(
         test_args = test_args,
         data = test_data,
         tags = host_tags,
+        environments = environments,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
     )
