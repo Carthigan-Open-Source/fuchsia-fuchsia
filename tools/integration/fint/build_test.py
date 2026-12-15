@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Unit tests for fint_build.py."""
+"""Unit tests for build_lib.py and fint_build.py."""
 
 import contextlib
 import importlib
@@ -16,15 +16,16 @@ import sys
 import tempfile
 import time
 import unittest
-from typing import Any, Generator
+from collections.abc import Generator
+from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock
 
 from build.scripts import signal_utils
-from tools.integration.fint import fint_build
+from tools.integration.fint import build_lib, fint_build
 
 # Ensure google.protobuf is importable before importing protobuf modules below.
-# Importing fint_build above already handles standalone zipimport bootstrapping
+# Importing build_lib above already handles standalone zipimport bootstrapping
 # when not invoked via python_build_time_tests.
 importlib.import_module("google.protobuf")
 
@@ -57,7 +58,7 @@ class LoadJsonDictTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             file_path = pathlib.Path(temp_dir) / "test.json"
             file_path.write_text('{"key": "value", "count": 42}')
-            data = fint_build.load_json_dict(file_path)
+            data = build_lib.load_json_dict(file_path)
             self.assertEqual(data, {"key": "value", "count": 42})
 
     def test_error_cases(self) -> None:
@@ -84,7 +85,7 @@ class LoadJsonDictTest(unittest.TestCase):
                         file_path.write_text(content)
                     f = io.StringIO()
                     with contextlib.redirect_stderr(f):
-                        data = fint_build.load_json_dict(file_path)
+                        data = build_lib.load_json_dict(file_path)
                     self.assertIsNone(data)
                     self.assertIn(expected_warn, f.getvalue())
 
@@ -94,7 +95,7 @@ class ParseNinjaActionMetricsTest(unittest.TestCase):
 
     def test_parse_ninja_action_metrics(self) -> None:
         cases: list[
-            tuple[str, fint_build.JSONValue, int, int, dict[str, int]]
+            tuple[str, build_lib.JSONValue, int, int, dict[str, int]]
         ] = [
             (
                 "valid_dict",
@@ -131,7 +132,7 @@ class ParseNinjaActionMetricsTest(unittest.TestCase):
         for name, data, exp_init, exp_final, exp_counts in cases:
             with self.subTest(name=name):
                 with contextlib.redirect_stderr(io.StringIO()):
-                    metrics = fint_build.parse_ninja_action_metrics(data)
+                    metrics = build_lib.parse_ninja_action_metrics(data)
                 self.assertEqual(metrics.initial_actions, exp_init)
                 self.assertEqual(metrics.final_actions, exp_final)
                 self.assertEqual(dict(metrics.actions_by_type), exp_counts)
@@ -154,8 +155,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -163,7 +164,7 @@ class BuildArtifactsTest(unittest.TestCase):
             )
 
             ctx.produce_build_artifacts(42)
-            manifest_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            manifest_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             self.assertTrue(manifest_path.exists())
 
             # Load and verify content
@@ -184,8 +185,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -193,7 +194,7 @@ class BuildArtifactsTest(unittest.TestCase):
             )
 
             ctx.produce_build_artifacts(42, failure_summary="test failure")
-            manifest_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            manifest_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             self.assertTrue(manifest_path.exists())
 
             # Load and verify content
@@ -223,8 +224,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -233,7 +234,7 @@ class BuildArtifactsTest(unittest.TestCase):
 
             ctx.produce_build_artifacts(42)
 
-            manifest_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            manifest_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             self.assertTrue(manifest_path.exists())
 
             # Verify debug_symbols.json was copied
@@ -270,12 +271,12 @@ class BuildArtifactsTest(unittest.TestCase):
             artifact_dir.mkdir()
 
             # Create fake raw ninja_build_trace.json.gz
-            raw_trace = build_dir / fint_build.NINJA_BUILD_TRACE_GZ
+            raw_trace = build_dir / build_lib.NINJA_BUILD_TRACE_GZ
             raw_trace.write_text("raw-trace-content")
 
             # Create fake tool paths file to provide ninjatrace_prebuilt and buildstats_prebuilt
             # using relative paths starting with ../.. from build_dir
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text(
                 json.dumps(
                     [
@@ -301,8 +302,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -317,11 +318,11 @@ class BuildArtifactsTest(unittest.TestCase):
             ) -> subprocess.CompletedProcess[bytes]:
                 executed_cmds.append(cmd)
                 if "ninjatrace" in cmd[0]:
-                    (build_dir / fint_build.NINJATRACE_JSON_GZ).write_text(
+                    (build_dir / build_lib.NINJATRACE_JSON_GZ).write_text(
                         "processed-trace"
                     )
                 elif "buildstats" in cmd[0]:
-                    (build_dir / fint_build.BUILDSTATS_JSON_GZ).write_text(
+                    (build_dir / build_lib.BUILDSTATS_JSON_GZ).write_text(
                         "processed-stats"
                     )
                 return subprocess.CompletedProcess(cmd, 0)
@@ -343,17 +344,17 @@ class BuildArtifactsTest(unittest.TestCase):
             self.assertEqual(executed_cmds[1][0], expected_buildstats_tool)
 
             # Verify that ninjatrace.json.gz was copied to artifact_dir
-            trace_dest = artifact_dir / fint_build.NINJATRACE_JSON_GZ
+            trace_dest = artifact_dir / build_lib.NINJATRACE_JSON_GZ
             self.assertTrue(trace_dest.exists())
             self.assertEqual(trace_dest.read_text(), "processed-trace")
 
             # Verify that buildstats.json.gz was copied to artifact_dir
-            stats_dest = artifact_dir / fint_build.BUILDSTATS_JSON_GZ
+            stats_dest = artifact_dir / build_lib.BUILDSTATS_JSON_GZ
             self.assertTrue(stats_dest.exists())
             self.assertEqual(stats_dest.read_text(), "processed-stats")
 
             # Verify that ninjatrace_json_files list is populated in the manifest
-            manifest_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            manifest_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             manifest_content = json.loads(manifest_path.read_text())
             self.assertEqual(
                 manifest_content.get("ninjatraceJsonFiles"),
@@ -384,19 +385,19 @@ class BuildArtifactsTest(unittest.TestCase):
             artifact_dir.mkdir()
 
             # Create raw trace, ninja_subbuilds.json, and the ninjatrace2json.py script
-            raw_trace = build_dir / fint_build.NINJA_BUILD_TRACE_GZ
+            raw_trace = build_dir / build_lib.NINJA_BUILD_TRACE_GZ
             raw_trace.write_text("raw-trace-content")
 
             subbuilds_json = build_dir / "ninja_subbuilds.json"
             subbuilds_json.write_text("[]")
 
             ninjatrace2json_script = (
-                checkout_dir / fint_build.NINJATRACE2JSON_PY_RELATIVE_PATH
+                checkout_dir / build_lib.NINJATRACE2JSON_PY_RELATIVE_PATH
             )
             ninjatrace2json_script.parent.mkdir(parents=True, exist_ok=True)
             ninjatrace2json_script.write_text("#!/usr/bin/env python3\n")
 
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text(
                 json.dumps(
                     [
@@ -416,8 +417,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -431,7 +432,7 @@ class BuildArtifactsTest(unittest.TestCase):
             ) -> subprocess.CompletedProcess[bytes]:
                 executed_cmds.append(cmd)
                 if "ninjatrace" in cmd[0]:
-                    (build_dir / fint_build.NINJATRACE_JSON_GZ).write_text(
+                    (build_dir / build_lib.NINJATRACE_JSON_GZ).write_text(
                         "processed-trace"
                     )
                 return subprocess.CompletedProcess(cmd, 0)
@@ -466,7 +467,7 @@ class BuildArtifactsTest(unittest.TestCase):
             artifact_dir.mkdir()
 
             # Create raw trace but NO tool_paths.json
-            raw_trace = build_dir / fint_build.NINJA_BUILD_TRACE_GZ
+            raw_trace = build_dir / build_lib.NINJA_BUILD_TRACE_GZ
             raw_trace.write_text("raw-trace-content")
 
             static_spec = static_pb2.Static()
@@ -474,8 +475,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -504,11 +505,11 @@ class BuildArtifactsTest(unittest.TestCase):
             artifact_dir.mkdir()
 
             # Create raw trace
-            raw_trace = build_dir / fint_build.NINJA_BUILD_TRACE_GZ
+            raw_trace = build_dir / build_lib.NINJA_BUILD_TRACE_GZ
             raw_trace.write_text("raw-trace-content")
 
             # Create a non-empty tool_paths.json list missing ninjatrace_prebuilt
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text(
                 json.dumps(
                     [
@@ -527,8 +528,8 @@ class BuildArtifactsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 artifact_dir=str(artifact_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec=static_spec,
                 context_spec=context_spec,
                 host=host,
@@ -551,8 +552,8 @@ class BuildArtifactsTest(unittest.TestCase):
         context_spec = context_pb2.Context(
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
 
         f = io.StringIO()
         with contextlib.redirect_stderr(f):
@@ -570,8 +571,8 @@ class BuildArtifactsTest(unittest.TestCase):
         context_spec = context_pb2.Context(
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
 
         f = io.StringIO()
         with contextlib.redirect_stderr(f):
@@ -579,7 +580,7 @@ class BuildArtifactsTest(unittest.TestCase):
 
         self.assertEqual(targets, [])
         self.assertIn(
-            f"Warning: include_prebuilt_binary_manifests is enabled, but {fint_build.PREBUILT_BINARY_SETS_JSON} is missing on disk.",
+            f"Warning: include_prebuilt_binary_manifests is enabled, but {build_lib.PREBUILT_BINARY_SETS_JSON} is missing on disk.",
             f.getvalue(),
         )
 
@@ -602,12 +603,12 @@ class BuildArtifactsTest(unittest.TestCase):
                         metrics_dir = temp_path / "ninja_logs"
                         metrics_dir.mkdir()
                         metrics_file = (
-                            metrics_dir / fint_build.NINJA_ACTION_METRICS_JSON
+                            metrics_dir / build_lib.NINJA_ACTION_METRICS_JSON
                         )
                         explicit_arg = metrics_file
                     else:
                         metrics_file = (
-                            build_dir / fint_build.NINJA_ACTION_METRICS_JSON
+                            build_dir / build_lib.NINJA_ACTION_METRICS_JSON
                         )
                         explicit_arg = None
 
@@ -625,13 +626,13 @@ class BuildArtifactsTest(unittest.TestCase):
                         )
                     )
 
-                    ctx = fint_build.BuildContext(
+                    ctx = build_lib.BuildContext(
                         static_spec=static_pb2.Static(),
                         context_spec=context_pb2.Context(
                             build_dir=str(build_dir),
                             artifact_dir=str(artifact_dir),
                         ),
-                        host=fint_build.HostProperties(os="linux", cpu="x64"),
+                        host=build_lib.HostProperties(os="linux", cpu="x64"),
                         verbose=False,
                     )
                     ctx.produce_build_artifacts(
@@ -639,7 +640,7 @@ class BuildArtifactsTest(unittest.TestCase):
                     )
 
                     manifest_path = (
-                        artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+                        artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
                     )
                     self.assertTrue(manifest_path.exists())
 
@@ -658,7 +659,7 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
 
     def test_resolve_affected_test_names(self) -> None:
         specs = [
-            fint_build.TestSpec(
+            build_lib.TestSpec(
                 label="//src/foo:foo_test(//build/toolchain/fuchsia:x64)",
                 os="fuchsia",
                 cpu="x64",
@@ -666,7 +667,7 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
                 name="fuchsia-pkg://fuchsia.com/foo#meta/foo.cm",
                 package_label="//src/foo:foo_pkg(//build/toolchain/fuchsia:x64)",
             ),
-            fint_build.TestSpec(
+            build_lib.TestSpec(
                 label="@@//src/bar:bar_test",
                 os="linux",
                 cpu="x64",
@@ -674,14 +675,14 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
                 name="host_x64/bar_test",
                 source_label="//src/bar:bar_test",
             ),
-            fint_build.TestSpec(
+            build_lib.TestSpec(
                 label="//src/recovery/simulator:recovery_simulator_boot_test(//build/toolchain/fuchsia:x64)",
                 os="fuchsia",
                 cpu="x64",
                 path="",
                 name="recovery_simulator_boot_test",
             ),
-            fint_build.TestSpec(
+            build_lib.TestSpec(
                 label="@@//src/recovery/simulator:recovery_simulator_serial_test",
                 os="linux",
                 cpu="x64",
@@ -735,7 +736,7 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
         for name, labels, expected in cases:
             with self.subTest(name=name):
                 self.assertEqual(
-                    fint_build.resolve_affected_test_names(specs, labels),
+                    build_lib.resolve_affected_test_names(specs, labels),
                     expected,
                 )
 
@@ -747,13 +748,13 @@ class FindAffectedTestsTest(unittest.TestCase):
         self,
         temp_path: pathlib.Path,
         changed_files: list[str],
-    ) -> fint_build.BuildContext:
+    ) -> build_lib.BuildContext:
         build_dir = temp_path / "build"
         artifact_dir = temp_path / "artifact"
         checkout_dir = temp_path / "checkout"
         for d in (build_dir, artifact_dir, checkout_dir):
             d.mkdir()
-        (build_dir / fint_build.TESTS_JSON).write_text(
+        (build_dir / build_lib.TESTS_JSON).write_text(
             json.dumps(
                 [
                     {
@@ -775,10 +776,10 @@ class FindAffectedTestsTest(unittest.TestCase):
                 context_pb2.Context.ChangedFile(path=f) for f in changed_files
             ],
         )
-        return fint_build.BuildContext(
+        return build_lib.BuildContext(
             static_pb2.Static(),
             context_spec,
-            fint_build.HostProperties(os="linux", cpu="x64"),
+            build_lib.HostProperties(os="linux", cpu="x64"),
         )
 
     @mock.patch.object(subprocess, "run")
@@ -808,7 +809,7 @@ class FindAffectedTestsTest(unittest.TestCase):
             ctx = self._make_ctx(
                 temp_path, ["src/foo/foo.cc", "src/foo/BUILD.gn"]
             )
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             ctx._find_affected_tests(result)
 
             self.assertEqual(result.affected_tests, ["foo_test"])
@@ -838,7 +839,7 @@ class FindAffectedTestsTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp_dir:
             ctx = self._make_ctx(pathlib.Path(temp_dir), ["README.md"])
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             ctx._find_affected_tests(result)
             self.assertEqual(result.affected_tests, [])
             self.assertTrue(result.build_not_affected)
@@ -847,7 +848,7 @@ class FindAffectedTestsTest(unittest.TestCase):
     def test_no_changed_files(self, mock_run: MagicMock) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             ctx = self._make_ctx(pathlib.Path(temp_dir), [])
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             ctx._find_affected_tests(result)
             mock_run.assert_not_called()
             self.assertEqual(result.affected_tests, [])
@@ -858,25 +859,25 @@ class FindAffectedTestsTest(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=1, stdout="")
         with tempfile.TemporaryDirectory() as temp_dir:
             ctx = self._make_ctx(pathlib.Path(temp_dir), ["src/foo/foo.cc"])
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             with self.assertRaises(RuntimeError):
                 ctx._find_affected_tests(result)
 
-    @mock.patch.object(fint_build, "check_ninja_noop", return_value=(0, None))
-    @mock.patch.object(fint_build, "run_gn_check", return_value=(0, None))
+    @mock.patch.object(build_lib, "check_ninja_noop", return_value=(0, None))
+    @mock.patch.object(build_lib, "run_gn_check", return_value=(0, None))
     def test_failure_sets_failure_summary(
         self, mock_gn_check: MagicMock, mock_noop: MagicMock
     ) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
             ctx = self._make_ctx(temp_path, ["src/foo/foo.cc"])
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             with (
                 mock.patch.object(
-                    fint_build.BuildContext, "_export_debug_symbols"
+                    build_lib.BuildContext, "_export_debug_symbols"
                 ),
                 mock.patch.object(
-                    fint_build.BuildContext,
+                    build_lib.BuildContext,
                     "_find_affected_tests",
                     side_effect=RuntimeError("boom"),
                 ),
@@ -889,17 +890,17 @@ class FindAffectedTestsTest(unittest.TestCase):
                 result.failure_summary, "Failed to find affected tests: boom"
             )
 
-    @mock.patch.object(fint_build, "check_ninja_noop", return_value=(0, None))
-    @mock.patch.object(fint_build, "run_gn_check", return_value=(0, None))
+    @mock.patch.object(build_lib, "check_ninja_noop", return_value=(0, None))
+    @mock.patch.object(build_lib, "run_gn_check", return_value=(0, None))
     def test_export_debug_symbols_failure_sets_failure_summary(
         self, mock_gn_check: MagicMock, mock_noop: MagicMock
     ) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
             ctx = self._make_ctx(temp_path, ["src/foo/foo.cc"])
-            result = fint_build.BuildExecution(command=["ninja"])
+            result = build_lib.BuildExecution(command=["ninja"])
             with mock.patch.object(
-                fint_build.BuildContext,
+                build_lib.BuildContext,
                 "_export_debug_symbols",
                 side_effect=RuntimeError(
                     "export_last_build_debug_symbols failed with exit code 1"
@@ -925,7 +926,7 @@ class FindAffectedTestsTest(unittest.TestCase):
             )
             manifest = json.loads(
                 (
-                    temp_path / "artifact" / fint_build.BUILD_ARTIFACTS_JSON
+                    temp_path / "artifact" / build_lib.BUILD_ARTIFACTS_JSON
                 ).read_text()
             )
             self.assertEqual(
@@ -953,8 +954,8 @@ class ExportDebugSymbolsTest(unittest.TestCase):
             with self.subTest(gn_args=gn_args):
                 static_spec = static_pb2.Static(gn_args=gn_args)
                 context_spec = context_pb2.Context()
-                host = fint_build.HostProperties(os="linux", cpu="x64")
-                ctx = fint_build.BuildContext(static_spec, context_spec, host)
+                host = build_lib.HostProperties(os="linux", cpu="x64")
+                ctx = build_lib.BuildContext(static_spec, context_spec, host)
                 self.assertEqual(ctx.should_export_breakpad_symbols, expected)
 
     @mock.patch.object(subprocess, "run")
@@ -975,8 +976,8 @@ class ExportDebugSymbolsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 checkout_dir=str(checkout_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec, context_spec, host, verbose=False
             )
 
@@ -1016,8 +1017,8 @@ class ExportDebugSymbolsTest(unittest.TestCase):
                 build_dir=str(build_dir),
                 checkout_dir=str(checkout_dir),
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(
                 static_spec, context_spec, host, verbose=False
             )
 
@@ -1041,8 +1042,8 @@ class RunGnCheckTest(unittest.TestCase):
         """Verifies run_gn_check returns (0, None) on success."""
         mock_run.return_value.returncode = 0
         mock_run.return_value.stdout = "Header dependency check OK\n"
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        status, summary = fint_build.run_gn_check(
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        status, summary = build_lib.run_gn_check(
             pathlib.Path("fake_checkout"), pathlib.Path("fake_build"), host
         )
         self.assertEqual(status, 0)
@@ -1056,8 +1057,8 @@ class RunGnCheckTest(unittest.TestCase):
         mock_run.return_value.stdout = (
             "ERROR at //foo/bar.cc:10:11: Include not allowed.\n"
         )
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        status, summary = fint_build.run_gn_check(
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        status, summary = build_lib.run_gn_check(
             pathlib.Path("fake_checkout"), pathlib.Path("fake_build"), host
         )
         self.assertEqual(status, 12)
@@ -1077,8 +1078,8 @@ class CheckNinjaNoopTest(unittest.TestCase):
             "ninja: Entering directory ...\nninja: no work to do."
         )
         mock_run.return_value.stderr = ""
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        status, summary = fint_build.check_ninja_noop(
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        status, summary = build_lib.check_ninja_noop(
             pathlib.Path("fake_checkout"),
             pathlib.Path("fake_build"),
             host,
@@ -1106,8 +1107,8 @@ class CheckNinjaNoopTest(unittest.TestCase):
             )
 
         mock_run.side_effect = mock_run_impl
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        status, summary = fint_build.check_ninja_noop(
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        status, summary = build_lib.check_ninja_noop(
             pathlib.Path("fake_checkout"),
             pathlib.Path("fake_build"),
             host,
@@ -1136,8 +1137,8 @@ class CheckNinjaNoopTest(unittest.TestCase):
         mock_run.return_value.returncode = 2
         mock_run.return_value.stdout = "ninja: error: ..."
         mock_run.return_value.stderr = ""
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        status, summary = fint_build.check_ninja_noop(
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        status, summary = build_lib.check_ninja_noop(
             pathlib.Path("fake_checkout"),
             pathlib.Path("fake_build"),
             host,
@@ -1154,7 +1155,7 @@ class HostPropertiesTest(unittest.TestCase):
 
     def test_host_properties_detection_and_matching(self) -> None:
         """Verifies HostProperties attributes, properties, and matches_tool method."""
-        host = fint_build.HostProperties(os="linux", cpu="x64")
+        host = build_lib.HostProperties(os="linux", cpu="x64")
         self.assertEqual(host.os, "linux")
         self.assertEqual(host.cpu, "x64")
         self.assertTrue(host.is_linux)
@@ -1170,13 +1171,13 @@ class HostPropertiesTest(unittest.TestCase):
         )
 
         # Test matches_tool
-        tool_matching = fint_build.ToolPathSpec(
+        tool_matching = build_lib.ToolPathSpec(
             name="tool", os="linux", cpu="x64", path="path/to/tool"
         )
-        tool_mismatch_os = fint_build.ToolPathSpec(
+        tool_mismatch_os = build_lib.ToolPathSpec(
             name="tool", os="mac", cpu="x64", path="path/to/tool"
         )
-        tool_mismatch_cpu = fint_build.ToolPathSpec(
+        tool_mismatch_cpu = build_lib.ToolPathSpec(
             name="tool", os="linux", cpu="arm64", path="path/to/tool"
         )
 
@@ -1223,8 +1224,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
 
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         targets = ctx._get_targets()
         self.assertEqual(targets, [":default"])
 
@@ -1235,8 +1236,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
 
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         targets = ctx._get_targets()
         self.assertEqual(targets, ["bar", "foo"])
 
@@ -1257,8 +1258,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
             context_spec = context_pb2.Context(
                 checkout_dir="fake_checkout", build_dir=tmp_dir
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
             self.assertEqual(ctx._get_targets(), ["prebuilt_binaries.manifest"])
 
     def test_wrap_ninja_empty_targets_skips_ninja(self) -> None:
@@ -1267,8 +1268,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
         context_spec = context_pb2.Context(
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         self.assertTrue(ctx.ninja_skipped)
         with ctx.wrap_ninja(["ninja", "-C", "out/default"]) as run:
             self.assertEqual(run.command, [sys.executable, "-c", ""])
@@ -1280,8 +1281,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
         context_spec = context_pb2.Context(
             checkout_dir="fake_checkout", build_dir="fake_dir"
         )
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         self.assertFalse(ctx.ninja_skipped)
         with ctx.wrap_ninja(["ninja", "-C", "out/default"]) as run:
             self.assertEqual(
@@ -1291,12 +1292,12 @@ class NinjaBuildWrapTest(unittest.TestCase):
 
     def test_clippy_target_spec_from_dict_pure(self) -> None:
         """Verifies ClippyTargetSpec.from_dict safely parses dictionaries."""
-        valid_dict: fint_build.JSONObject = {
+        valid_dict: build_lib.JSONObject = {
             "clippy_output": "gen/src/foo.clippy",
             "src": ["src/foo.rs", "src/bar.rs"],
             "disable_clippy": False,
         }
-        spec = fint_build.ClippyTargetSpec.from_dict(valid_dict)
+        spec = build_lib.ClippyTargetSpec.from_dict(valid_dict)
         self.assertIsNotNone(spec)
         assert spec is not None
         self.assertEqual(spec.output, pathlib.Path("gen/src/foo.clippy"))
@@ -1308,10 +1309,10 @@ class NinjaBuildWrapTest(unittest.TestCase):
 
         # Non-dict and incorrect type structures raise ValueError strictly
         with self.assertRaises(ValueError):
-            fint_build.ClippyTargetSpec.from_dict({})
-        invalid_dict: fint_build.JSONObject = {"clippy_output": 123}
+            build_lib.ClippyTargetSpec.from_dict({})
+        invalid_dict: build_lib.JSONObject = {"clippy_output": 123}
         with self.assertRaises(ValueError):
-            fint_build.ClippyTargetSpec.from_dict(invalid_dict)
+            build_lib.ClippyTargetSpec.from_dict(invalid_dict)
 
     def test_resolve_targets_clippy_all(self) -> None:
         """Verifies ALL_LINT_TARGETS includes all enabled clippy targets."""
@@ -1338,8 +1339,8 @@ class NinjaBuildWrapTest(unittest.TestCase):
             context_spec = context_pb2.Context(
                 checkout_dir="fake_checkout", build_dir=tmp_dir
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
             self.assertEqual(ctx._get_targets(), ["gen/src/foo.clippy"])
 
     def test_resolve_targets_clippy_affected(self) -> None:
@@ -1376,13 +1377,13 @@ class NinjaBuildWrapTest(unittest.TestCase):
                     context_pb2.Context.ChangedFile(path="src/foo.rs")
                 ],
             )
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
             self.assertEqual(ctx._get_targets(), ["gen/src/foo.clippy"])
 
     def test_test_spec_from_dict_pure(self) -> None:
         """Verifies TestSpec.from_dict safely parses dictionaries."""
-        valid_dict: fint_build.JSONObject = {
+        valid_dict: build_lib.JSONObject = {
             "test": {
                 "label": "@//src/foo:foo_test",
                 "os": "linux",
@@ -1390,7 +1391,7 @@ class NinjaBuildWrapTest(unittest.TestCase):
                 "path": "host_test_1",
             }
         }
-        spec = fint_build.TestSpec.from_dict(valid_dict)
+        spec = build_lib.TestSpec.from_dict(valid_dict)
         self.assertIsNotNone(spec)
         assert spec is not None
         self.assertEqual(spec.label, "@//src/foo:foo_test")
@@ -1399,7 +1400,7 @@ class NinjaBuildWrapTest(unittest.TestCase):
         self.assertEqual(spec.path, "host_test_1")
         self.assertEqual(spec.name, "")
 
-        bazel_spec = fint_build.TestSpec.from_dict(
+        bazel_spec = build_lib.TestSpec.from_dict(
             {
                 "test": {
                     "label": "@@//src/foo:foo_test",
@@ -1415,21 +1416,21 @@ class NinjaBuildWrapTest(unittest.TestCase):
 
         # Non-dict and missing key structures raise ValueError strictly
         with self.assertRaises(ValueError):
-            fint_build.TestSpec.from_dict({})
+            build_lib.TestSpec.from_dict({})
         # Create invalid dict with typed values to keep Mypy happy
-        invalid_dict: fint_build.JSONObject = {"test": "not-a-dict"}
+        invalid_dict: build_lib.JSONObject = {"test": "not-a-dict"}
         with self.assertRaises(ValueError):
-            fint_build.TestSpec.from_dict(invalid_dict)
+            build_lib.TestSpec.from_dict(invalid_dict)
 
     def test_tool_path_spec_from_dict_pure(self) -> None:
         """Verifies ToolPathSpec.from_dict safely parses dictionaries."""
-        valid_dict: fint_build.JSONObject = {
+        valid_dict: build_lib.JSONObject = {
             "name": "gn",
             "path": "prebuilt/third_party/gn/linux-x64/gn",
             "os": "linux",
             "cpu": "x64",
         }
-        tool = fint_build.ToolPathSpec.from_dict(valid_dict)
+        tool = build_lib.ToolPathSpec.from_dict(valid_dict)
         self.assertIsNotNone(tool)
         assert tool is not None
         self.assertEqual(tool.name, "gn")
@@ -1439,10 +1440,10 @@ class NinjaBuildWrapTest(unittest.TestCase):
 
         # Missing and incorrect type structures raise ValueError strictly
         with self.assertRaises(ValueError):
-            fint_build.ToolPathSpec.from_dict({})
-        invalid_dict: fint_build.JSONObject = {"name": 123}
+            build_lib.ToolPathSpec.from_dict({})
+        invalid_dict: build_lib.JSONObject = {"name": 123}
         with self.assertRaises(ValueError):
-            fint_build.ToolPathSpec.from_dict(invalid_dict)
+            build_lib.ToolPathSpec.from_dict(invalid_dict)
 
     @mock.patch.object(subprocess, "run")
     def test_lifecycle_context_manager(self, mock_run: MagicMock) -> None:
@@ -1459,19 +1460,19 @@ class NinjaBuildWrapTest(unittest.TestCase):
             )
 
             tmp_path = pathlib.Path(tmp_dir)
-            stamp_path = tmp_path / fint_build.LAST_NINJA_BUILD_SUCCESS_STAMP
+            stamp_path = tmp_path / build_lib.LAST_NINJA_BUILD_SUCCESS_STAMP
             stamp_path.write_text("old-content")
 
             source_sentinel = tmp_path / "source_force_nonhermetic_rebuild"
             source_sentinel.write_text("do not truncate")
             os.utime(source_sentinel, (0, 0))
-            sentinel = tmp_path / fint_build.FORCE_NONHERMETIC_REBUILD_SENTINEL
+            sentinel = tmp_path / build_lib.FORCE_NONHERMETIC_REBUILD_SENTINEL
             sentinel.hardlink_to(source_sentinel)
 
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
             with mock.patch.object(
-                fint_build.BuildContext, "_export_debug_symbols"
+                build_lib.BuildContext, "_export_debug_symbols"
             ) as mock_export:
                 with ctx.wrap_ninja(["ninja"]) as run:
                     # Entering should remove the success stamp
@@ -1499,7 +1500,7 @@ class BuildContextToolPathsTest(unittest.TestCase):
             build_dir = pathlib.Path(tmp_dir) / "out" / "default"
             build_dir.mkdir(parents=True)
 
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text(
                 json.dumps(
                     [
@@ -1521,8 +1522,8 @@ class BuildContextToolPathsTest(unittest.TestCase):
 
             static_spec = static_pb2.Static()
             context_spec = context_pb2.Context(build_dir=str(build_dir))
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
 
             expected_ninjatrace = build_dir / "../../prebuilt/tools/ninjatrace"
             expected_buildstats = build_dir / "../../prebuilt/tools/buildstats"
@@ -1546,8 +1547,8 @@ class BuildContextToolPathsTest(unittest.TestCase):
 
             static_spec = static_pb2.Static()
             context_spec = context_pb2.Context(build_dir=str(build_dir))
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
 
             # When tool_paths.json does not exist
             self.assertIsNone(ctx.resolve_tool_path("ninjatrace_prebuilt"))
@@ -1555,10 +1556,10 @@ class BuildContextToolPathsTest(unittest.TestCase):
             self.assertIsNone(ctx.buildstats_tool_path)
 
             # When tool_paths.json is invalid JSON
-            ctx_invalid = fint_build.BuildContext(
+            ctx_invalid = build_lib.BuildContext(
                 static_spec, context_spec, host
             )
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text("invalid json")
             self.assertIsNone(
                 ctx_invalid.resolve_tool_path("ninjatrace_prebuilt")
@@ -1570,7 +1571,7 @@ class BuildContextToolPathsTest(unittest.TestCase):
             build_dir = pathlib.Path(tmp_dir) / "out" / "default"
             build_dir.mkdir(parents=True)
 
-            tool_paths_file = build_dir / fint_build.TOOL_PATHS_JSON
+            tool_paths_file = build_dir / build_lib.TOOL_PATHS_JSON
             tool_paths_file.write_text(
                 json.dumps(
                     [
@@ -1586,8 +1587,8 @@ class BuildContextToolPathsTest(unittest.TestCase):
 
             static_spec = static_pb2.Static()
             context_spec = context_pb2.Context(build_dir=str(build_dir))
-            host = fint_build.HostProperties(os="linux", cpu="x64")
-            ctx = fint_build.BuildContext(static_spec, context_spec, host)
+            host = build_lib.HostProperties(os="linux", cpu="x64")
+            ctx = build_lib.BuildContext(static_spec, context_spec, host)
 
             first_trace = ctx.ninjatrace_tool_path
             self.assertIsNotNone(first_trace)
@@ -1608,7 +1609,7 @@ class MainExecutionTest(unittest.TestCase):
         )
         (fake_root / ".jiri_manifest").touch()
         self.enterContext(
-            mock.patch.object(fint_build, "fuchsia_root", fake_root)
+            mock.patch.object(build_lib, "fuchsia_root", fake_root)
         )
 
     @mock.patch.object(subprocess, "run")
@@ -1650,17 +1651,17 @@ class MainExecutionTest(unittest.TestCase):
                 ]
 
                 # Run main() passing arguments directly
-                exit_code = fint_build.main(real_argv)
+                exit_code = fint_build.main(real_argv, {})
                 self.assertEqual(exit_code, 0)
 
                 # Verify build_artifacts.json was written to the artifact directory
                 manifest_path = os.path.join(
-                    artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                    artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
                 )
                 self.assertTrue(os.path.exists(manifest_path))
 
                 # Load and verify content
-                with open(manifest_path, "r") as f:
+                with open(manifest_path) as f:
                     manifest_content = json.loads(f.read())
                 self.assertIn("ninjaDurationSeconds", manifest_content)
 
@@ -1717,17 +1718,17 @@ class MainExecutionTest(unittest.TestCase):
                 ]
 
                 # Run main() passing arguments directly
-                exit_code = fint_build.main(real_argv)
+                exit_code = fint_build.main(real_argv, {})
                 self.assertEqual(exit_code, 1)
 
                 # Verify build_artifacts.json was written to the artifact directory
                 manifest_path = os.path.join(
-                    artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                    artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
                 )
                 self.assertTrue(os.path.exists(manifest_path))
 
                 # Load and verify content
-                with open(manifest_path, "r") as f:
+                with open(manifest_path) as f:
                     manifest_content = json.loads(f.read())
                 self.assertIn("ninjaDurationSeconds", manifest_content)
                 self.assertIn(
@@ -1782,14 +1783,15 @@ class MainExecutionTest(unittest.TestCase):
                     "--",
                     "ninja",
                     "target",
-                ]
+                ],
+                {},
             )
             self.assertEqual(exit_code, 1)
 
             manifest_path = os.path.join(
-                artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
             )
-            with open(manifest_path, "r") as f:
+            with open(manifest_path) as f:
                 manifest_content = json.loads(f.read())
             self.assertEqual(
                 manifest_content["failureSummary"],
@@ -1835,14 +1837,15 @@ class MainExecutionTest(unittest.TestCase):
                     "--",
                     "ninja",
                     "target",
-                ]
+                ],
+                {},
             )
             self.assertEqual(exit_code, 1)
 
             manifest_path = os.path.join(
-                artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
             )
-            with open(manifest_path, "r") as f:
+            with open(manifest_path) as f:
                 manifest_content = json.loads(f.read())
             self.assertEqual(
                 manifest_content["failureSummary"],
@@ -1862,7 +1865,7 @@ class MainExecutionTest(unittest.TestCase):
             pathlib.Path(context_path).write_text(
                 f'checkout_dir: "fake_checkout"\nartifact_dir: "{artifact_dir}"\nbuild_dir: "{build_dir}"\nchanged_files {{ path: "src/foo.cc" }}'
             )
-            tests_json_path = pathlib.Path(build_dir) / fint_build.TESTS_JSON
+            tests_json_path = pathlib.Path(build_dir) / build_lib.TESTS_JSON
             tests_json_path.write_text(
                 json.dumps(
                     [
@@ -1919,14 +1922,15 @@ class MainExecutionTest(unittest.TestCase):
                     "--",
                     "ninja",
                     "target",
-                ]
+                ],
+                {},
             )
             self.assertEqual(exit_code, 0)
 
             manifest_path = os.path.join(
-                artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
             )
-            with open(manifest_path, "r") as f:
+            with open(manifest_path) as f:
                 manifest_content = json.loads(f.read())
             self.assertEqual(
                 manifest_content["affectedTests"],
@@ -1958,7 +1962,7 @@ class MainExecutionTest(unittest.TestCase):
                 context_path = context_file.name
 
             metrics_json_path = os.path.join(
-                build_dir, fint_build.NINJA_ACTION_METRICS_JSON
+                build_dir, build_lib.NINJA_ACTION_METRICS_JSON
             )
             with open(metrics_json_path, "w") as f:
                 json.dump(metrics_data, f)
@@ -1981,15 +1985,15 @@ class MainExecutionTest(unittest.TestCase):
                     context_path,
                 ] + resolved_argv
 
-                exit_code = fint_build.main(real_argv)
+                exit_code = fint_build.main(real_argv, {})
                 self.assertEqual(exit_code, 0)
 
                 manifest_path = os.path.join(
-                    artifact_dir, fint_build.BUILD_ARTIFACTS_JSON
+                    artifact_dir, build_lib.BUILD_ARTIFACTS_JSON
                 )
                 self.assertTrue(os.path.exists(manifest_path))
 
-                with open(manifest_path, "r") as f:
+                with open(manifest_path) as f:
                     manifest = json.loads(f.read())
                 if not isinstance(manifest, dict):
                     self.fail(
@@ -2032,7 +2036,7 @@ class MainExecutionTest(unittest.TestCase):
 
     @mock.patch.object(subprocess, "run")
     @mock.patch.object(signal_utils, "SignalManagedProcess")
-    @mock.patch.object(fint_build, "load_json_list")
+    @mock.patch.object(build_lib, "load_json_list")
     @mock.patch.object(pathlib.Path, "cwd")
     def test_main_omitted_context(
         self,
@@ -2042,13 +2046,13 @@ class MainExecutionTest(unittest.TestCase):
         mock_run: MagicMock,
     ) -> None:
         """Verifies that omitting --context automatically generates context_spec."""
-        empty_json_list: fint_build.JSONArray = []
+        empty_json_list: build_lib.JSONArray = []
         mock_load_json_list.return_value = empty_json_list
         with tempfile.TemporaryDirectory() as tmp_dir, tempfile.TemporaryDirectory() as fake_root_dir:
             mock_cwd.return_value = pathlib.Path(tmp_dir)
             fake_root = pathlib.Path(fake_root_dir)
             (fake_root / ".jiri_manifest").touch()
-            with mock.patch.object(fint_build, "fuchsia_root", fake_root):
+            with mock.patch.object(build_lib, "fuchsia_root", fake_root):
                 with tempfile.NamedTemporaryFile(
                     mode="w", suffix=".textproto", delete=False
                 ) as static_file:
@@ -2073,16 +2077,16 @@ class MainExecutionTest(unittest.TestCase):
                     ]
 
                     # Run main() passing arguments directly without --context
-                    exit_code = fint_build.main(real_argv)
+                    exit_code = fint_build.main(real_argv, {})
                     self.assertEqual(exit_code, 0)
 
                 finally:
                     os.unlink(static_path)
 
     @mock.patch.object(signal_utils, "SignalManagedProcess")
-    @mock.patch.object(fint_build.BuildContext, "wrap_bazel")
-    @mock.patch.object(fint_build.BuildContext, "wrap_ninja")
-    @mock.patch.object(fint_build, "make_build_context")
+    @mock.patch.object(build_lib.BuildContext, "wrap_bazel")
+    @mock.patch.object(build_lib.BuildContext, "wrap_ninja")
+    @mock.patch.object(build_lib, "make_build_context")
     def test_main_selects_wrapper_ninja(
         self,
         mock_make_ctx: MagicMock,
@@ -2094,8 +2098,8 @@ class MainExecutionTest(unittest.TestCase):
         # Setup mock context to be a real BuildContext instance
         static_spec = static_pb2.Static()
         context_spec = context_pb2.Context()
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         mock_make_ctx.return_value = ctx
 
         # Mock successful subprocess execution
@@ -2104,19 +2108,23 @@ class MainExecutionTest(unittest.TestCase):
         @contextlib.contextmanager
         def fake_wrap_ninja(
             wrapped_cmd: list[str],
-        ) -> Generator[fint_build.BuildExecution, None, None]:
-            yield fint_build.BuildExecution(command=["ninja"])
+        ) -> Generator[build_lib.BuildExecution]:
+            yield build_lib.BuildExecution(command=["ninja"])
 
         mock_wrap_ninja.side_effect = fake_wrap_ninja
 
-        fint_build.main(["--static", "fake_static", "--", "ninja"])
+        test_env = {"FINT_TEST_VAR": "1"}
+        fint_build.main(["--static", "fake_static", "--", "ninja"], test_env)
         mock_wrap_ninja.assert_called_once()
+        mock_managed.assert_called_once_with(
+            ["ninja"], verbose=False, env=test_env
+        )
         mock_wrap_bazel.assert_not_called()
 
     @mock.patch.object(signal_utils, "SignalManagedProcess")
-    @mock.patch.object(fint_build.BuildContext, "wrap_bazel")
-    @mock.patch.object(fint_build.BuildContext, "wrap_ninja")
-    @mock.patch.object(fint_build, "make_build_context")
+    @mock.patch.object(build_lib.BuildContext, "wrap_bazel")
+    @mock.patch.object(build_lib.BuildContext, "wrap_ninja")
+    @mock.patch.object(build_lib, "make_build_context")
     def test_main_selects_wrapper_bazel(
         self,
         mock_make_ctx: MagicMock,
@@ -2128,8 +2136,8 @@ class MainExecutionTest(unittest.TestCase):
         # Setup mock context to be a real BuildContext instance
         static_spec = static_pb2.Static()
         context_spec = context_pb2.Context()
-        host = fint_build.HostProperties(os="linux", cpu="x64")
-        ctx = fint_build.BuildContext(static_spec, context_spec, host)
+        host = build_lib.HostProperties(os="linux", cpu="x64")
+        ctx = build_lib.BuildContext(static_spec, context_spec, host)
         mock_make_ctx.return_value = ctx
 
         # Mock successful subprocess execution
@@ -2138,13 +2146,13 @@ class MainExecutionTest(unittest.TestCase):
         @contextlib.contextmanager
         def fake_wrap_bazel(
             wrapped_cmd: list[str],
-        ) -> Generator[fint_build.BuildExecution, None, None]:
-            yield fint_build.BuildExecution(command=["bazel"])
+        ) -> Generator[build_lib.BuildExecution]:
+            yield build_lib.BuildExecution(command=["bazel"])
 
         mock_wrap_bazel.side_effect = fake_wrap_bazel
 
         fint_build.main(
-            ["--static", "fake_static", "--mode", "bazel", "--", "bazel"]
+            ["--static", "fake_static", "--mode", "bazel", "--", "bazel"], {}
         )
         mock_wrap_bazel.assert_called_once()
         mock_wrap_ninja.assert_not_called()
@@ -2160,7 +2168,7 @@ class FintBuildMainTest(unittest.TestCase):
         )
         (fake_root / ".jiri_manifest").touch()
         self.enterContext(
-            mock.patch.object(fint_build, "fuchsia_root", fake_root)
+            mock.patch.object(build_lib, "fuchsia_root", fake_root)
         )
 
     def test_main_print_artifact_dir_success(self) -> None:
@@ -2174,7 +2182,7 @@ class FintBuildMainTest(unittest.TestCase):
             f_stdout = io.StringIO()
             with contextlib.redirect_stdout(f_stdout):
                 exit_code = fint_build.main(
-                    ["--context", str(context_file), "--print-artifact-dir"]
+                    ["--context", str(context_file), "--print-artifact-dir"], {}
                 )
 
             self.assertEqual(exit_code, 0)
@@ -2184,7 +2192,7 @@ class FintBuildMainTest(unittest.TestCase):
         """Verifies that using --print-artifact-dir without --context returns an error."""
         f_stderr = io.StringIO()
         with contextlib.redirect_stderr(f_stderr):
-            exit_code = fint_build.main(["--print-artifact-dir"])
+            exit_code = fint_build.main(["--print-artifact-dir"], {})
 
         self.assertEqual(exit_code, 1)
         self.assertIn(
@@ -2203,7 +2211,7 @@ class FintBuildMainTest(unittest.TestCase):
             f_stdout = io.StringIO()
             with contextlib.redirect_stdout(f_stdout):
                 exit_code = fint_build.main(
-                    ["--context", str(context_file), "--print-job-count"]
+                    ["--context", str(context_file), "--print-job-count"], {}
                 )
 
             self.assertEqual(exit_code, 0)
@@ -2220,7 +2228,7 @@ class FintBuildMainTest(unittest.TestCase):
             f_stdout = io.StringIO()
             with contextlib.redirect_stdout(f_stdout):
                 exit_code = fint_build.main(
-                    ["--context", str(context_file), "--print-job-count"]
+                    ["--context", str(context_file), "--print-job-count"], {}
                 )
 
             self.assertEqual(exit_code, 0)
@@ -2230,7 +2238,7 @@ class FintBuildMainTest(unittest.TestCase):
         """Verifies that using --print-job-count without --context returns an error."""
         f_stderr = io.StringIO()
         with contextlib.redirect_stderr(f_stderr):
-            exit_code = fint_build.main(["--print-job-count"])
+            exit_code = fint_build.main(["--print-job-count"], {})
 
         self.assertEqual(exit_code, 1)
         self.assertIn(
@@ -2243,7 +2251,7 @@ class FintBuildMainTest(unittest.TestCase):
         # 1. Missing static
         f_stderr = io.StringIO()
         with contextlib.redirect_stderr(f_stderr):
-            exit_code = fint_build.main(["--static", "", "--", "ninja"])
+            exit_code = fint_build.main(["--static", "", "--", "ninja"], {})
         self.assertEqual(exit_code, 2)
         self.assertIn(
             "Error: the following arguments are required: --static",
@@ -2259,7 +2267,7 @@ class FintBuildMainTest(unittest.TestCase):
         try:
             f_stderr = io.StringIO()
             with contextlib.redirect_stderr(f_stderr):
-                exit_code = fint_build.main(["--static", static_path])
+                exit_code = fint_build.main(["--static", static_path], {})
             self.assertEqual(exit_code, 2)
             self.assertIn(
                 "Error: wrapped_cmd is required for build execution",
@@ -2277,7 +2285,7 @@ class TimerTest(unittest.TestCase):
         with mock.patch.object(time, "time") as mock_time:
             # Simulate passage of 5.5 seconds
             mock_time.side_effect = [100.0, 105.5]
-            with fint_build.Timer() as t:
+            with build_lib.Timer() as t:
                 pass
             self.assertEqual(t.duration, 5.5)
 
@@ -2285,9 +2293,9 @@ class TimerTest(unittest.TestCase):
 class MakeBuildContextTest(unittest.TestCase):
     """Tests the make_build_context helper function."""
 
-    @mock.patch.object(fint_build, "load_static_spec")
-    @mock.patch.object(fint_build, "load_context_spec")
-    @mock.patch.object(fint_build.HostProperties, "detect")
+    @mock.patch.object(build_lib, "load_static_spec")
+    @mock.patch.object(build_lib, "load_context_spec")
+    @mock.patch.object(build_lib.HostProperties, "detect")
     def test_make_build_context_with_context_path(
         self,
         mock_detect: MagicMock,
@@ -2295,20 +2303,20 @@ class MakeBuildContextTest(unittest.TestCase):
         mock_load_static: MagicMock,
     ) -> None:
         """Verifies make_build_context loads both specs when context path is provided."""
-        mock_detect.return_value = fint_build.HostProperties(
+        mock_detect.return_value = build_lib.HostProperties(
             os="linux", cpu="x64"
         )
         static_path = pathlib.Path("fake_static.textproto")
         context_path = pathlib.Path("fake_context.textproto")
 
-        ctx = fint_build.make_build_context(static_path, context_path)
+        ctx = build_lib.make_build_context(static_path, context_path)
 
         mock_load_static.assert_called_once_with(static_path)
         mock_load_context.assert_called_once_with(context_path)
         self.assertEqual(ctx.host.os, "linux")
 
-    @mock.patch.object(fint_build, "load_static_spec")
-    @mock.patch.object(fint_build.HostProperties, "detect")
+    @mock.patch.object(build_lib, "load_static_spec")
+    @mock.patch.object(build_lib.HostProperties, "detect")
     @mock.patch.object(pathlib.Path, "cwd")
     def test_make_build_context_omitted_context_path(
         self,
@@ -2317,7 +2325,7 @@ class MakeBuildContextTest(unittest.TestCase):
         mock_load_static: MagicMock,
     ) -> None:
         """Verifies make_build_context generates a fallback context spec when context path is omitted."""
-        mock_detect.return_value = fint_build.HostProperties(
+        mock_detect.return_value = build_lib.HostProperties(
             os="linux", cpu="x64"
         )
         mock_cwd.return_value = pathlib.Path("/mock/cwd")
@@ -2325,8 +2333,8 @@ class MakeBuildContextTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as fake_root_dir:
             fake_root = pathlib.Path(fake_root_dir)
-            with mock.patch.object(fint_build, "fuchsia_root", fake_root):
-                ctx = fint_build.make_build_context(static_path, None)
+            with mock.patch.object(build_lib, "fuchsia_root", fake_root):
+                ctx = build_lib.make_build_context(static_path, None)
 
                 mock_load_static.assert_called_once_with(static_path)
                 self.assertEqual(
@@ -2343,7 +2351,7 @@ class MakeBuildContextTest(unittest.TestCase):
             out_dir = pathlib.Path(tmp_dir) / "out_custom"
             out_dir.mkdir()
 
-            ctx = fint_build.make_build_context(
+            ctx = build_lib.make_build_context(
                 static_path,
                 None,
                 build_dir=out_dir,
@@ -2357,7 +2365,7 @@ class BuildDirResolutionTest(unittest.TestCase):
     def test_resolve_fallback_explicit_build_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             explicit_dir = pathlib.Path(tmp_dir)
-            resolved = fint_build.resolve_fallback_build_dir(
+            resolved = build_lib.resolve_fallback_build_dir(
                 build_dir=explicit_dir
             )
             self.assertEqual(resolved, explicit_dir.resolve())
@@ -2365,10 +2373,10 @@ class BuildDirResolutionTest(unittest.TestCase):
     def test_resolve_fallback_to_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as fake_root_dir, tempfile.TemporaryDirectory() as tmp_cwd:
             fake_root = pathlib.Path(fake_root_dir)
-            with mock.patch.object(fint_build, "fuchsia_root", fake_root):
+            with mock.patch.object(build_lib, "fuchsia_root", fake_root):
                 with mock.patch.object(pathlib.Path, "cwd") as mock_cwd:
                     mock_cwd.return_value = pathlib.Path(tmp_cwd)
-                    resolved = fint_build.resolve_fallback_build_dir()
+                    resolved = build_lib.resolve_fallback_build_dir()
                     self.assertEqual(resolved, pathlib.Path(tmp_cwd).resolve())
 
     def test_resolve_fallback_from_fx_build_dir(self) -> None:
@@ -2381,8 +2389,8 @@ class BuildDirResolutionTest(unittest.TestCase):
 
             with mock.patch.object(pathlib.Path, "cwd") as mock_cwd:
                 mock_cwd.return_value = fake_root
-                with mock.patch.object(fint_build, "fuchsia_root", fake_root):
-                    resolved = fint_build.resolve_fallback_build_dir()
+                with mock.patch.object(build_lib, "fuchsia_root", fake_root):
+                    resolved = build_lib.resolve_fallback_build_dir()
                     self.assertEqual(resolved, custom_out.resolve())
 
     def test_resolve_fallback_from_out_default(self) -> None:
@@ -2393,8 +2401,8 @@ class BuildDirResolutionTest(unittest.TestCase):
 
             with mock.patch.object(pathlib.Path, "cwd") as mock_cwd:
                 mock_cwd.return_value = fake_root
-                with mock.patch.object(fint_build, "fuchsia_root", fake_root):
-                    resolved = fint_build.resolve_fallback_build_dir()
+                with mock.patch.object(build_lib, "fuchsia_root", fake_root):
+                    resolved = build_lib.resolve_fallback_build_dir()
                     self.assertEqual(resolved, default_out.resolve())
 
     def test_ingest_build_metadata(self) -> None:
@@ -2408,7 +2416,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 f'artifact_dir: "{artifact_dir}"\n', encoding="utf-8"
             )
 
-            artifacts_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            artifacts_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             initial_artifacts = build_artifacts_pb2.BuildArtifacts(
                 failure_summary="Build failed: exit status 124"
             )
@@ -2435,7 +2443,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            ret = fint_build.ingest_build_metadata(context_path, metadata_path)
+            ret = build_lib.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret, 0)
 
             # Verify build_artifacts.json was updated with active processes
@@ -2464,7 +2472,7 @@ class BuildDirResolutionTest(unittest.TestCase):
             )
 
             # Note: build_artifacts.json does NOT exist yet!
-            artifacts_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            artifacts_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
 
             metadata_path = tmp_path / "output_metadata.json"
             metadata_path.write_text(
@@ -2484,7 +2492,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            ret = fint_build.ingest_build_metadata(context_path, metadata_path)
+            ret = build_lib.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret, 0)
 
             # Verify build_artifacts.json was created with active processes
@@ -2508,7 +2516,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 f'artifact_dir: "{artifact_dir}"\n', encoding="utf-8"
             )
 
-            artifacts_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            artifacts_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             initial_artifacts = build_artifacts_pb2.BuildArtifacts(
                 failure_summary="Initial failure"
             )
@@ -2528,7 +2536,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            ret = fint_build.ingest_build_metadata(context_path, metadata_path)
+            ret = build_lib.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret, 0)
 
             updated_artifacts = build_artifacts_pb2.BuildArtifacts()
@@ -2543,7 +2551,7 @@ class BuildDirResolutionTest(unittest.TestCase):
             self.assertEqual(summary.count("1 Failed Action Detected"), 1)
 
             # Ingesting a second time should detect content is already present and skip duplicating.
-            ret2 = fint_build.ingest_build_metadata(context_path, metadata_path)
+            ret2 = build_lib.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret2, 0)
             updated_artifacts2 = build_artifacts_pb2.BuildArtifacts()
             json_format.Parse(
@@ -2570,7 +2578,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 f'artifact_dir: "{artifact_dir}"\n', encoding="utf-8"
             )
 
-            artifacts_path = artifact_dir / fint_build.BUILD_ARTIFACTS_JSON
+            artifacts_path = artifact_dir / build_lib.BUILD_ARTIFACTS_JSON
             # Corrupt artifacts file to trigger parse/write failure
             artifacts_path.write_text("invalid json", encoding="utf-8")
 
@@ -2583,7 +2591,7 @@ class BuildDirResolutionTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            ret = fint_build.ingest_build_metadata(context_path, metadata_path)
+            ret = build_lib.ingest_build_metadata(context_path, metadata_path)
             self.assertEqual(ret, 1)
 
 
@@ -2595,12 +2603,12 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             wheel_dir = pathlib.Path(tmp_dir)
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
             wheel.touch()
-            self.assertEqual(fint_build._find_protobuf_wheel(wheel_dir), wheel)
+            self.assertEqual(build_lib._find_protobuf_wheel(wheel_dir), wheel)
 
     def test_find_protobuf_wheel_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             wheel_dir = pathlib.Path(tmp_dir)
-            self.assertIsNone(fint_build._find_protobuf_wheel(wheel_dir))
+            self.assertIsNone(build_lib._find_protobuf_wheel(wheel_dir))
 
     def test_find_protobuf_wheel_multiple_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2608,22 +2616,22 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             (wheel_dir / "protobuf-6.33.0-py3-none-any.whl").touch()
             (wheel_dir / "protobuf-7.35.1-py3-none-any.whl").touch()
             with self.assertRaises(RuntimeError):
-                fint_build._find_protobuf_wheel(wheel_dir)
+                build_lib._find_protobuf_wheel(wheel_dir)
 
-    @mock.patch.object(fint_build, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(build_lib, "subprocess", autospec=True, spec_set=True)
     def test_ensure_protobuf_wheel_existing_skips_fetch(
         self, mock_subprocess: mock.Mock
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = pathlib.Path(tmp_dir)
-            wheel_dir = root / fint_build.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel_dir = root / build_lib.PREBUILT_PROTOBUF_WHEEL_DIR
             wheel_dir.mkdir(parents=True)
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
             wheel.touch()
-            self.assertEqual(fint_build._ensure_protobuf_wheel(root), wheel)
+            self.assertEqual(build_lib._ensure_protobuf_wheel(root), wheel)
             mock_subprocess.run.assert_not_called()
 
-    @mock.patch.object(fint_build, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(build_lib, "subprocess", autospec=True, spec_set=True)
     def test_ensure_protobuf_wheel_fetches_on_demand(
         self, mock_subprocess: mock.Mock
     ) -> None:
@@ -2633,7 +2641,7 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
             jiri_bin.parent.mkdir(parents=True)
             jiri_bin.touch()
             jiri_bin.chmod(0o755)
-            wheel_dir = root / fint_build.PREBUILT_PROTOBUF_WHEEL_DIR
+            wheel_dir = root / build_lib.PREBUILT_PROTOBUF_WHEEL_DIR
             wheel = wheel_dir / "protobuf-7.35.1-py3-none-any.whl"
 
             def fake_run(
@@ -2644,12 +2652,12 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             mock_subprocess.run.side_effect = fake_run
-            self.assertEqual(fint_build._ensure_protobuf_wheel(root), wheel)
+            self.assertEqual(build_lib._ensure_protobuf_wheel(root), wheel)
             mock_subprocess.run.assert_called_once_with(
                 [
                     str(jiri_bin),
                     "fetch-package",
-                    str(fint_build.PREBUILT_PROTOBUF_WHEEL_DIR),
+                    str(build_lib.PREBUILT_PROTOBUF_WHEEL_DIR),
                 ],
                 cwd=root,
                 stdout=sys.stderr,
@@ -2660,7 +2668,146 @@ class ProtobufWheelDiscoveryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = pathlib.Path(tmp_dir)
             with self.assertRaises(FileNotFoundError):
-                fint_build._ensure_protobuf_wheel(root)
+                build_lib._ensure_protobuf_wheel(root)
+
+
+class TestFintBuildCliBootstrap(unittest.TestCase):
+    """Tests for CLI log prefix, lazy --help imports, and standalone execution."""
+
+    @staticmethod
+    def _isolated_python_env() -> dict[str, str]:
+        """Return an env without workspace or runfiles PYTHONPATH entries.
+
+        Under Bazel host_py_test, sys.executable is a compact
+        `python<X>.<Y>-real` binary whose stdlib lives in a sibling
+        `lib_python<X>.<Y>.zip`; keep only PYTHONHOME and that stdlib zip so
+        CPython starts without exposing workspace paths on sys.path.
+        """
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH")
+        }
+        py_path = pathlib.Path(sys.executable).absolute()
+        stdlib_zip = (
+            py_path.parent
+            / f"lib_python{sys.version_info.major}.{sys.version_info.minor}.zip"
+        )
+        if py_path.name.endswith("-real") and stdlib_zip.is_file():
+            env["PYTHONHOME"] = str(py_path.parent)
+            env["PYTHONPATH"] = str(stdlib_zip)
+        return env
+
+    def test_msg_and_ts_msg_preserve_fint_build_prefix(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        build_lib.msg("hello", file=out)
+        build_lib.ts_msg("detail", verbose=True, file=err)
+        self.assertEqual(out.getvalue(), "[fint_build.py] hello\n")
+        self.assertRegex(
+            err.getvalue(), r"^\[\d+\.\d{9}\] \[fint_build\.py\]: detail\n$"
+        )
+
+    def test_help_does_not_import_build_lib_or_protobuf(self) -> None:
+        self.assertIsNotNone(fint_build.__file__)
+        script_path = pathlib.Path(fint_build.__file__ or "").absolute()
+        code = (
+            "import contextlib, io, runpy, sys\n"
+            f"script = {str(script_path)!r}\n"
+            "sys.argv = [script, '--help']\n"
+            "buf = io.StringIO()\n"
+            "with contextlib.redirect_stdout(buf):\n"
+            "    try:\n"
+            "        runpy.run_path(script, run_name='__main__')\n"
+            "    except SystemExit as exc:\n"
+            "        assert exc.code == 0, f'unexpected exit code: {exc.code}'\n"
+            "    else:\n"
+            "        raise AssertionError('--help did not exit')\n"
+            "assert 'Python-based fint build command wrapper' in buf.getvalue()\n"
+            "for mod in ('tools.integration.fint.build_lib', 'build_lib', 'google.protobuf'):\n"
+            "    assert mod not in sys.modules, f'{mod} was imported eagerly'\n"
+        )
+        env = self._isolated_python_env()
+        with tempfile.TemporaryDirectory() as empty_cwd:
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", code],
+                cwd=empty_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+
+            direct = subprocess.run(
+                [sys.executable, "-S", str(script_path), "--help"],
+                cwd=empty_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                direct.returncode,
+                0,
+                f"direct --help failed:\nstdout={direct.stdout}\nstderr={direct.stderr}",
+            )
+            self.assertIn(
+                "Python-based fint build command wrapper", direct.stdout
+            )
+
+    def test_standalone_execution_without_pythonpath_resolves_repo_root(
+        self,
+    ) -> None:
+        self.assertIsNotNone(fint_build.__file__)
+        script_path = pathlib.Path(fint_build.__file__ or "").absolute()
+        with (
+            tempfile.TemporaryDirectory() as fake_root_str,
+            tempfile.TemporaryDirectory() as other_cwd,
+        ):
+            fake_root = pathlib.Path(fake_root_str)
+            (fake_root / ".jiri_manifest").write_text("")
+            fint_dir = fake_root / "tools" / "integration" / "fint"
+            fint_dir.mkdir(parents=True)
+            copied_script = fint_dir / "fint_build.py"
+            copied_script.write_text(script_path.read_text())
+            (fint_dir / "build_lib.py").write_text(
+                "import pathlib, sys, types\n"
+                "assert __name__ == 'tools.integration.fint.build_lib', __name__\n"
+                f"fuchsia_root = pathlib.Path({str(fake_root)!r})\n"
+                "assert str(fuchsia_root) in sys.path\n"
+                "def msg(text, file=sys.stdout):\n"
+                "    print(f'[fint_build.py] {text}', file=file)\n"
+                "def load_context_spec(_path):\n"
+                "    return types.SimpleNamespace(artifact_dir='stub/artifacts')\n"
+            )
+            env = self._isolated_python_env()
+            for cwd in (fake_root_str, other_cwd):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-S",
+                        str(copied_script),
+                        "--print-artifact-dir",
+                        "--context",
+                        "ctx.textproto",
+                    ],
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"standalone failed (cwd={cwd}):\nstdout={proc.stdout}\nstderr={proc.stderr}",
+                )
+                self.assertEqual(proc.stdout.strip(), "stub/artifacts")
 
 
 if __name__ == "__main__":

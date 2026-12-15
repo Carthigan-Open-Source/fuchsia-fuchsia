@@ -149,8 +149,8 @@ host_go_test(
 # Bazel-only: no GN consumers.
 # @bazel2gn:skip
 py_library(
-    name = "fint_build_lib",
-    srcs = ["fint_build.py"],
+    name = "build_lib",
+    srcs = ["build_lib.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//build/scripts:build_timeout",
@@ -159,9 +159,21 @@ py_library(
     ],
 )
 
-host_py_test(
-    name = "fint_build_test",
-    srcs = ["fint_build_test.py"],
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "fint_build",
+    srcs = ["fint_build.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":fint_build_lib"],
+    deps = [":build_lib"],
+)
+
+host_py_test(
+    name = "build_test",
+    srcs = ["build_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_lib",
+        ":fint_build",
+    ],
 )

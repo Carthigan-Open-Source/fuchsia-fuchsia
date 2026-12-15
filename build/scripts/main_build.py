@@ -116,7 +116,7 @@ GLOBAL_RESULTSTORE_CONFIG = pathlib.Path(".fx/config/resultstore")
 LOCAL_RESULTSTORE_CONFIG = pathlib.Path(".resultstore")
 # LINT.IfChange(ninja_build_trace_filename)
 NINJA_BUILD_TRACE_GZ = "ninja_build_trace.json.gz"
-# LINT.ThenChange(/tools/integration/fint/fint_build.py:ninja_build_trace_filename)
+# LINT.ThenChange(/tools/integration/fint/build_lib.py:ninja_build_trace_filename)
 # LINT.IfChange(host_tool_building_env)
 _HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
 # LINT.ThenChange(//tools/devshell/fx_cli/builder.py:host_tool_building_env)

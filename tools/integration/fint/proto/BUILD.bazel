@@ -19,7 +19,7 @@ exports_files(
     visibility = ["//tools/integration/fint:__pkg__"],
 )
 
-# Host-only Python library consumed on host by //tools/integration/fint:fint_build_lib.
+# Host-only Python library consumed on host by //tools/integration/fint:build_lib.
 py_library(
     name = "proto",
     srcs = [
