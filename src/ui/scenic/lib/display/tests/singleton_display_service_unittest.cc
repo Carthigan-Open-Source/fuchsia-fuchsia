@@ -218,6 +218,18 @@ TEST_F(SingletonDisplayServiceTest, GetOwnershipEvent) {
   EXPECT_EQ(fsl::GetKoid(event->get()), fsl::GetKoid(display_->ownership_event().get()));
 }
 
+TEST_F(SingletonDisplayServiceTest, GetOwnershipEventDuplicationFailure) {
+  display_->set_ownership_event_for_testing(zx::event());
+
+  std::optional<zx::event> event;
+  singleton_->GetEvent(
+      [&](fuchsia_ui_composition_internal::DisplayOwnershipGetEventResponse response) {
+        event = std::move(response.ownership_event());
+      });
+  ASSERT_TRUE(event.has_value());
+  EXPECT_FALSE(event->is_valid());
+}
+
 TEST_F(SingletonDisplayServiceTest, InputOwnershipGetEventVirtcon) {
   auto request = fuchsia_ui_input_internal::InputOwnershipGetEventRequest(
       fuchsia_ui_input_internal::InputOwnershipTarget::WithVirtcon({}));

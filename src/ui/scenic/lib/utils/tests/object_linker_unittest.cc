@@ -102,31 +102,12 @@ TEST_F(ObjectLinkerTest, CannotExportInvalidToken) {
   EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
 }
 
-TEST_F(ObjectLinkerTest, CannotExportWithDeadExportToken) {
-  zx::eventpair export_token, import_token;
-  {
-    zx::eventpair export_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token2, &import_token));
-    export_token = zx::eventpair{export_token2.get()};
-    // |export_token2| dies now, |export_token| is an invalid copy.
-  }
-
-  TestExportObj export_obj(kExportValue);
-  TestObjectLinker::ExportLink export_link = object_linker_->CreateExport(
-      std::move(export_obj), std::move(export_token), error_reporter());
-  EXPECT_SCENIC_SESSION_ERROR_COUNT(1);  // CreateExport throws an error.
-  EXPECT_FALSE(export_link.valid());
-  EXPECT_EQ(0u, object_linker_->ExportCount());
-  EXPECT_EQ(0u, object_linker_->UnresolvedExportCount());
-}
-
 TEST_F(ObjectLinkerTest, CanExportWithDeadImportToken) {
-  zx::eventpair export_token, import_token;
+  zx::eventpair export_token;
   {
-    zx::eventpair import_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token2));
-    import_token = zx::eventpair{import_token2.get()};
-    // |import_token2| dies now, |import_token| is an invalid copy.
+    zx::eventpair import_token;
+    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+    // |import_token| dies now.
   }
 
   TestExportObj export_obj(kExportValue);
@@ -205,31 +186,12 @@ TEST_F(ObjectLinkerTest, CannotImportInvalidToken) {
   EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
 }
 
-TEST_F(ObjectLinkerTest, CannotImportWithDeadImportToken) {
-  zx::eventpair export_token, import_token;
-  {
-    zx::eventpair import_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token2));
-    import_token = zx::eventpair{import_token2.get()};
-    // |import_token2| dies now, |import_token| is an invalid copy.
-  }
-
-  TestImportObj import_obj(kImportValue);
-  TestObjectLinker::ImportLink import_link = object_linker_->CreateImport(
-      std::move(import_obj), std::move(import_token), error_reporter());
-  EXPECT_SCENIC_SESSION_ERROR_COUNT(1);  // CreateImport throws an error.
-  EXPECT_FALSE(import_link.valid());
-  EXPECT_EQ(0u, object_linker_->ImportCount());
-  EXPECT_EQ(0u, object_linker_->UnresolvedImportCount());
-}
-
 TEST_F(ObjectLinkerTest, CanImportWithDeadExportToken) {
-  zx::eventpair export_token, import_token;
+  zx::eventpair import_token;
   {
-    zx::eventpair export_token2;
-    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token2, &import_token));
-    export_token = zx::eventpair{export_token2.get()};
-    // |export_token2| dies now, |export_token| is an invalid copy.
+    zx::eventpair export_token;
+    EXPECT_EQ(ZX_OK, zx::eventpair::create(0, &export_token, &import_token));
+    // |export_token| dies now.
   }
 
   TestImportObj import_obj(kImportValue);

@@ -62,7 +62,8 @@ void SingletonDisplayService::GetEvent(
                 "Bad constant");
 
   zx::event dup;
-  if (display_->ownership_event().duplicate(ZX_RIGHTS_BASIC, &dup) != ZX_OK) {
+  if (!display_->ownership_event().is_valid() ||
+      display_->ownership_event().duplicate(ZX_RIGHTS_BASIC, &dup) != ZX_OK) {
     FX_LOGS(ERROR) << "Display ownership event duplication error.";
     callback(zx::event());
   } else {
@@ -120,9 +121,12 @@ void SingletonDisplayService::GetEvent(
       break;
     case fuchsia_ui_input_internal::InputOwnershipTarget::Tag::kViewRef: {
       const auto& view_ref = request.target().view_ref().value();
+      if (!view_ref.reference().is_valid()) {
+        callback(ZX_OK, fit::error(fuchsia_ui_input_internal::InputOwnershipError::kUnknownView));
+        return;
+      }
       zx_signals_t observed = 0;
-      if (view_ref.reference().is_valid() &&
-          view_ref.reference().wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time(0), &observed) ==
+      if (view_ref.reference().wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time(0), &observed) ==
               ZX_OK &&
           (observed & ZX_EVENTPAIR_PEER_CLOSED)) {
         callback(ZX_OK, fit::error(fuchsia_ui_input_internal::InputOwnershipError::kUnknownView));
@@ -150,8 +154,10 @@ void SingletonDisplayService::GetEvent(
   // ZX_RIGHTS_BASIC grants read-only access (TRANSFER, DUPLICATE, WAIT, INSPECT)
   // while intentionally omitting ZX_RIGHT_SIGNAL so clients cannot signal ownership themselves.
   zx::event dup;
-  if (zx_status_t status = display_->ownership_event().duplicate(ZX_RIGHTS_BASIC, &dup);
-      status != ZX_OK) {
+  const zx_status_t status = display_->ownership_event().is_valid()
+                                 ? display_->ownership_event().duplicate(ZX_RIGHTS_BASIC, &dup)
+                                 : ZX_ERR_BAD_HANDLE;
+  if (status != ZX_OK) {
     FX_LOGS(ERROR) << "Failed to duplicate ownership event: " << zx_status_get_string(status);
     callback(status, std::nullopt);
     return;
