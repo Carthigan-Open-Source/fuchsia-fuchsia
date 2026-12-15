@@ -77,6 +77,43 @@ root:
     call_manager:
         manager_connection_id
         connected: (true / false)
+    audio_controller:
+      input:
+        driver:
+          path
+          connected: (true / false)
+        is_input: true
+        dai_formats:
+          0
+        pcm_formats:
+          0
+        configured_format:
+          dai
+          pcm
+        started
+        device:
+          name
+          unique_id
+          manufacturer
+          product
+      output:
+        driver:
+          path
+          connected: (true / false)
+        is_input: false
+        dai_formats:
+          0
+        pcm_formats:
+          0
+        configured_format:
+          dai
+          pcm
+        started
+        device:
+          name
+          unique_id
+          manufacturer
+          product
     peers:
       peer_0:
         task:
@@ -134,3 +171,6 @@ root:
                 started_at
 
 ```
+
+`audio_controller` is present when using DAI audio offload. Under each device, `configured_format`
+appears once a format is configured, and `device` is present while audio is started.

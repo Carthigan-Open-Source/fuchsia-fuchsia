@@ -72,6 +72,7 @@ impl Inspect for &mut Hfp {
         self.inspect_node.iattach(parent, name.as_ref())?;
         self.config.iattach(self.inspect_node.node(), "audio_gateway_feature_support")?;
         self.call_manager.iattach(self.inspect_node.node(), "call_manager")?;
+        self.audio.lock().attach_inspect(self.inspect_node.node(), "audio_controller")?;
         self.inspect_node.autoconnect.set(self.connection_behavior.autoconnect);
         Ok(())
     }
@@ -954,6 +955,83 @@ mod tests {
                 },
                 autoconnect: true,
                 peers: {},
+            }
+        });
+    }
+
+    #[derive(Default)]
+    struct InspectAudioControl {
+        inner: audio::TestControl,
+        inspect_node: inspect::Node,
+    }
+
+    impl audio::Control for InspectAudioControl {
+        fn connect(&mut self, id: PeerId, supported_codecs: &[bt_hfp::codec_id::CodecId]) {
+            self.inner.connect(id, supported_codecs);
+        }
+
+        fn disconnect(&mut self, id: PeerId) {
+            self.inner.disconnect(id);
+        }
+
+        fn start(
+            &mut self,
+            id: PeerId,
+            connection: sco::Connection,
+            codec: bt_hfp::codec_id::CodecId,
+        ) -> Result<(), audio::Error> {
+            self.inner.start(id, connection, codec)
+        }
+
+        fn stop(&mut self, id: PeerId) -> Result<(), audio::Error> {
+            self.inner.stop(id)
+        }
+
+        fn take_events(&self) -> futures::stream::BoxStream<'static, audio::ControlEvent> {
+            self.inner.take_events()
+        }
+
+        fn failed_request(&self, request: audio::ControlEvent, error: audio::Error) {
+            self.inner.failed_request(request, error);
+        }
+
+        fn attach_inspect(
+            &mut self,
+            parent: &inspect::Node,
+            name: &str,
+        ) -> Result<(), AttachError> {
+            self.inspect_node = parent.create_child(name);
+            self.inspect_node.record_bool("attached", true);
+            Ok(())
+        }
+    }
+
+    #[fuchsia::test]
+    async fn attaches_audio_controller_inspect() {
+        let inspector = inspect::Inspector::default();
+        let (profile, profile_svc, _server) = setup_profile_and_test_server();
+        let (_tx, rx1) = mpsc::channel(1);
+        let (_, rx2) = mpsc::channel(1);
+        let sco_connector = sco::Connector::build(profile_svc.clone(), HashSet::new());
+
+        let mut hfp = Hfp::new(
+            profile,
+            profile_svc,
+            None,
+            Box::new(InspectAudioControl::default()),
+            bt_hfp::a2dp::Control::default(),
+            rx1,
+            AudioGatewayFeatureSupport::default(),
+            sco_connector,
+            rx2,
+        );
+
+        hfp.iattach(inspector.root(), "hfp").expect("can attach inspect");
+        assert_data_tree!(inspector, root: {
+            hfp: contains {
+                audio_controller: {
+                    attached: true,
+                },
             }
         });
     }

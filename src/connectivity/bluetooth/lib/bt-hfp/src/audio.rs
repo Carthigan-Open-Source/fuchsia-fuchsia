@@ -3,15 +3,14 @@
 // found in the LICENSE file.
 
 use anyhow::{Context, format_err};
+use fidl_fuchsia_audio_device as audio_device;
+use fidl_fuchsia_bluetooth_bredr as bredr;
+use fidl_fuchsia_media as media;
 use fuchsia_bluetooth::types::{PeerId, Uuid};
 use futures::stream::BoxStream;
 use std::collections::HashSet;
 use std::str::FromStr;
 use thiserror::Error;
-use {
-    fidl_fuchsia_audio_device as audio_device, fidl_fuchsia_bluetooth_bredr as bredr,
-    fidl_fuchsia_media as media,
-};
 
 use crate::codec_id::CodecId;
 use crate::sco;
@@ -133,6 +132,15 @@ pub trait Control: Send {
     /// `request` should be the request that failed.  If a request was not made by this audio
     /// control the failure shall be ignored.
     fn failed_request(&self, request: ControlEvent, error: Error);
+
+    /// Attach inspect state for this audio control under `parent[name]`.
+    fn attach_inspect(
+        &mut self,
+        _parent: &fuchsia_inspect::Node,
+        _name: &str,
+    ) -> Result<(), fuchsia_inspect_derive::AttachError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
