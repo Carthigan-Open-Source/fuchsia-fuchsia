@@ -44,7 +44,7 @@ template("idk_prebuild_manifest") {
   #   atom_deps (list[string])
   #     List of labels to direct atom dependencies for the current atom.
   #     Supported only for the following library types: bind, C++ prebuilt,
-  #     C++ source, Dart, FIDL.
+  #     C++ source, FIDL.
   #
   #   category (string)
   #     Describes the availability of the element. See sdk_atom.gni.
@@ -52,8 +52,8 @@ template("idk_prebuild_manifest") {
   #   idk_name (string)
   #     Name of the atom in the IDK (e.g. "magma_common"). For example, the
   #     library name or package distribution name.
-  #     Supported only for packages and bind, C++ prebuilt, C++ source, Dart,
-  #     and FIDL libraries.
+  #     Supported only for packages and bind, C++ prebuilt, C++ source, and
+  #     FIDL libraries.
   #     Names must be unique across the IDK for a given `atom_type`. In some
   #     cases, where the `meta_dest` values do not collide because the atom
   #     types use different base paths, atoms of different types can share the

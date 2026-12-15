@@ -6,7 +6,6 @@ import("//build/dart/dart.gni")
 import("//build/dart/dart_package_config.gni")
 import("//build/dart/toolchain.gni")
 import("//build/json/validate_json.gni")
-import("//build/sdk/sdk_atom.gni")
 import("//build/toolchain/concurrent_jobs.gni")
 
 # Defines a Dart library
@@ -63,14 +62,6 @@ import("//build/toolchain/concurrent_jobs.gni")
 #   absolutely necessary.
 #   disable_source_verification (optional)
 #     Prevents source verification from being run on this target.
-#
-#   sdk_category (optional)
-#     Publication level of the library in SDKs.
-#     See //build/sdk/sdk_atom.gni.
-#
-#   sdk_area (optional)
-#     [string] The API area responsible for maintaining this library.
-#     See //build/sdk/sdk_atom.gni.
 #
 #   extra_sources (optional)
 #     Additional sources to consider for analysis.
@@ -338,83 +329,6 @@ if (current_toolchain == dart_toolchain) {
       metadata = _metadata
       forward_variables_from(invoker, [ "testonly" ])
     }
-
-    ################################################
-    # SDK support
-    #
-
-    if (defined(invoker.sdk_category)) {
-      assert(
-          defined(invoker.package_name),
-          "Dart libraries published in SDKs must have an explicit package name")
-
-      assert(
-          !defined(invoker.extra_sources),
-          "Extra sources can not be included in SDKs: put them in source_dir")
-
-      # Dependencies that should normally be included in any SDK containing this
-      # target.
-      sdk_deps = []
-
-      # Path to Dart manifest files for third-party dependencies.
-      third_party_pubspecs = []
-
-      local_deps = filter_exclude(_dart_deps, [ "//third_party/*" ])
-      third_party_deps = filter_include(_dart_deps, [ "//third_party/*" ])
-      foreach(dep, local_deps) {
-        sdk_dep = "${dep}_sdk"
-        sdk_deps += [ sdk_dep ]
-      }
-      foreach(dep, third_party_deps) {
-        path = get_label_info(dep, "dir")
-        third_party_pubspecs += [ "$path/pubspec.yaml" ]
-      }
-
-      file_base = "dart/${invoker.package_name}"
-
-      sdk_sources = []
-      sdk_source_mappings = []
-      foreach(source, rebased_sources) {
-        relative_source = rebase_path(source, source_dir, root_build_dir)
-        dest = "$file_base/lib/$relative_source"
-        sdk_sources += [ dest ]
-        sdk_source_mappings += [
-          {
-            source = "${source_dir}/${relative_source}"
-            dest = dest
-          },
-        ]
-      }
-
-      sdk_atom("${target_name}_sdk") {
-        forward_variables_from(invoker, [ "sdk_area" ])
-
-        id = "sdk://dart/${invoker.package_name}"
-        idk_name = package_name
-
-        category = invoker.sdk_category
-
-        meta = {
-          source_prebuild_info = {
-            file_base = file_base
-            sources = sdk_sources
-            third_party_specs =
-                rebase_path(third_party_pubspecs, root_build_dir)
-            null_safe = defined(invoker.null_safe) && invoker.null_safe
-          }
-          dest = "$file_base/meta.json"
-          type = "dart_library"
-        }
-
-        deps = sdk_deps
-
-        if (defined(invoker.non_dart_deps)) {
-          non_sdk_deps += invoker.non_dart_deps
-        }
-
-        files = sdk_source_mappings
-      }
-    }
   }
 } else {  # Not the Dart toolchain.
   template("dart_library") {
@@ -423,21 +337,6 @@ if (current_toolchain == dart_toolchain) {
       not_needed(invoker, "*")
 
       public_deps = [ ":$target_name($dart_toolchain)" ]
-
-      # Ignore the Dart libraries that are only present in private versions of
-      # the SDK as they don't have the same versioning constraints.
-      is_vendor_google_library =
-          string_replace(target_out_dir, "/vendor/google", "") != target_out_dir
-
-      # Ensure that 'dart_library()' targets specifying an SDK category are
-      # included in the allowlist. The allowlist target's `visibility` list
-      # ensures that the target using this template is in the allowlist.
-      if (!is_vendor_google_library && defined(invoker.sdk_category)) {
-        assert(
-            invoker.sdk_category == "partner",
-            "Create a separate allowlist when adding support for other categories.")
-        deps = [ "//build/sdk:partner_idk_source_sets_allowlist" ]
-      }
     }
   }
 }

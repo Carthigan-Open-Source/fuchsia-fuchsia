@@ -196,7 +196,6 @@ pub enum ElementType {
     CcSourceLibrary,
     CompanionHostTool,
     Config,
-    DartLibrary,
     Data,
     Documentation,
     FfxTool,

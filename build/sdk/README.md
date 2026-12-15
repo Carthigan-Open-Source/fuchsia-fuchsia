@@ -110,7 +110,6 @@ their code in an SDK:
 - [`sdk_host_tool`](/build/sdk/sdk_host_tool.gni)
 
 Some language-specific targets are also SDK-ready:
-- [`dart_library`](/build/dart/dart_library.gni)
 - [`fidl_library`](/build/fidl/fidl_library.gni)
 - [`go_binary`](/build/go/go_binary.gni)
 

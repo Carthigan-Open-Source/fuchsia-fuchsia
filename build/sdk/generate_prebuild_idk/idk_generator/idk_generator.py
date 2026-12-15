@@ -40,7 +40,6 @@ sys.path.insert(0, str(_SCRIPT_DIR.parent))
 # For yaml.
 sys.path.insert(0, str(_FUCHSIA_ROOT_DIR / "third_party/pyyaml/src/lib"))
 import generate_version_history  # noqa: E402
-import yaml  # noqa: E402
 from cpp import check_for_missing_runtime_deps  # noqa: E402
 from sdk_common import MinimalAtom, Validator  # noqa: E402
 
@@ -428,7 +427,6 @@ class PrebuildMap(object):
             "cc_prebuilt_library": self._meta_for_cc_prebuilt_library,
             "cc_source_library": self._meta_for_cc_source_library,
             "companion_host_tool": self._meta_for_companion_host_tool,
-            "dart_library": self._meta_for_dart_library,
             "experimental_python_e2e_test": self._meta_for_experimental_python_e2e_test,
             "ffx_tool": self._meta_for_ffx_tool,
             "host_tool": self._meta_for_host_tool,
@@ -787,65 +785,6 @@ class PrebuildMap(object):
         result["files"] = [files[0]] + sorted(files[1:])
 
         return self.GetMetaResult(result, additional_atom_files, {}, set())
-
-    def _meta_for_dart_library(self, info: AtomInfo) -> GetMetaResult:
-        prebuild = info["prebuild_info"]
-
-        # The list of packages that should be pulled from a Flutter SDK instead of pub.
-        FLUTTER_PACKAGES = [
-            "flutter",
-            "flutter_driver",
-            "flutter_test",
-            "flutter_tools",
-        ]
-
-        additional_files_read: set[str] = set()
-        third_party_deps: list[object] = []
-        for spec_file in prebuild["third_party_specs"]:
-            spec_file_path = os.path.normpath(self._build_dir / spec_file)
-            additional_files_read.add(str(spec_file))
-            with open(spec_file_path) as spec_f:
-                manifest: dict[str, T.Any] = yaml.safe_load(
-                    spec_f
-                )  # pyright: ignore[reportAssignmentType]
-                name = manifest["name"]
-                dep = {
-                    "name": name,
-                }
-                if name in FLUTTER_PACKAGES:
-                    dep["version"] = "flutter_sdk"
-                else:
-                    if "version" not in manifest:
-                        raise Exception(
-                            "%s does not specify a version." % spec_file
-                        )
-                    dep["version"] = manifest["version"]
-                third_party_deps.append(dep)
-
-        dart_deps = []
-        fidl_deps = []
-        for dep_label in info.get("atom_deps", []):
-            dep_label = self.resolve_label(dep_label)
-            dep_info = self._labels_map[dep_label]
-            if dep_info["atom_type"] == "dart_library":
-                dep_name = dep_info["idk_name"]
-                dart_deps.append(dep_name)
-            elif dep_info["atom_type"] == "fidl_library":
-                dep_name = dep_info["idk_name"]
-                fidl_deps.append(dep_name)
-
-        result = {
-            "type": "dart_library",
-            "name": info["idk_name"],
-            "root": prebuild["file_base"],
-            "sources": prebuild["sources"],
-            "deps": dart_deps,
-            "fidl_deps": fidl_deps,
-            "third_party_deps": third_party_deps,
-        }
-        if prebuild["null_safe"]:
-            result["dart_library_null_safe"] = True
-        return self.GetMetaResult(result, {}, {}, additional_files_read)
 
     def _meta_for_experimental_python_e2e_test(
         self, info: AtomInfo

@@ -91,7 +91,6 @@ UnmergeableAtomType = Literal[
     "cc_source_library",
     "component_manifest",
     "config",
-    "dart_library",
     "documentation",
     "experimental_python_e2e_test",
     "fidl_library",
@@ -241,7 +240,6 @@ class PartialIDK:
             found_any = True
         elif "sources" in atom_meta:
             assert atom_type in [
-                "dart_library",
                 "cc_source_library",
                 "fidl_library",
                 "bind_library",
