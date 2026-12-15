@@ -71,6 +71,7 @@ driver_component(
     component_name = "nand",
     dml = ":nand-dml",
     visibility = [
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
         "//src/devices/nand/drivers/ram-nand:__pkg__",
         "//zircon/system/ulib/sysconfig-client/test:__pkg__",
     ],

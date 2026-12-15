@@ -104,6 +104,7 @@ fuchsia_driver_component("nand-component") {
   dml_label = ":nand-dml"
   visibility = [
     ":*",
+    "//src/devices/block/drivers/ftl/tests:*",
     "//src/devices/nand/drivers/ram-nand:*",
     "//zircon/system/ulib/sysconfig-client/test:*",
   ]

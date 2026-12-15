@@ -1,0 +1,212 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "shared",
+    srcs = [
+        "ftl-shell.cc",
+        "ndm-ram-driver.cc",
+    ],
+    hdrs = [
+        "ftl-shell.h",
+        "ndm-ram-driver.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    visibility = [
+        "//src/storage/lib/ftl/test:__pkg__",
+        "//src/storage/volume_image/ftl:__pkg__",
+    ],
+    deps = [
+        "//src/storage/lib/ftl",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "ftl-test-bin",
+    srcs = [
+        "block_device_test.cc",
+        "driver-test.cc",
+        "ftl-test.cc",
+        "metrics_test.cc",
+        "nand_driver_test.cc",
+        "nand_operation_test.cc",
+        "oob_doubler_test.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "ftl-test",
+    # For `#include "block_device.h"` and the other FTL driver headers.
+    includes = [".."],
+    deps = [
+        ":shared",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/block/drivers/ftl:common",
+        "//src/devices/testing/mock-ddk",
+        "//src/storage/lib/block_client/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "ftl-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ftl-test-bin"],
+)
+
+fx_cc_test_binary(
+    name = "ftl-integration",
+    srcs = [
+        "ftl_integration_test.cc",
+        "ftl_test_observer.cc",
+        "ftl_test_observer.h",
+        "integration_main.cc",
+        "launch.cc",
+        "launch.h",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "ftl-integration-test",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/testing/driver-integration-test-shim",
+        "//src/storage/lib/ramdevice_client/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "ftl-integration-packaged",
+    testonly = True,
+    binary = ":ftl-integration",
+    binary_name = "ftl-integration-test",
+    install_root = "test/",
+)
+
+# Only used by the Bazel fx_package below (skipped by bazel2gn).
+# @bazel2gn:skip
+fx_packaged_binary(
+    name = "blktest-packaged",
+    testonly = True,
+    binary = "//src/devices/block/bin/blktest",
+    binary_name = "blktest",
+)
+
+# Only used by the Bazel fx_package below (skipped by bazel2gn).
+# @bazel2gn:skip
+fx_packaged_binary(
+    name = "iochk-packaged",
+    testonly = True,
+    binary = "//src/devices/block/bin/iochk",
+    binary_name = "iochk",
+)
+
+fx_component_manifest(
+    name = "ftl-integration-test-manifest",
+    testonly = True,
+    component_name = "ftl-integration-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/ftl-integration-test.cml",
+)
+
+fx_test_component(
+    name = "ftl-integration-test-component",
+    compiled_manifest = ":ftl-integration-test-manifest",
+    deps = [":ftl-integration-packaged"],
+)
+
+# DRIVER_TEST_REALM_COMPONENTS, DRIVER_TEST_REALM_RESOURCES, and
+# test-fshost components cannot be translated by bazel2gn; the GN test
+# component and package are kept above the sentinel.
+# @bazel2gn:skip
+fx_package(
+    name = "ftl-integration-package",
+    package_name = "ftl-integration",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        # Other components/binaries we depend on.
+        "//src/devices/block/drivers/ftl:ftl-component",
+        "//src/devices/board/drivers/integration-test",
+        "//src/devices/bus/drivers/platform",
+        "//src/devices/misc/drivers/test",
+        "//src/devices/nand/drivers/nand:nand-component",
+        "//src/devices/nand/drivers/ram-nand",
+        "//src/devices/tests/sysdev",
+        # Runtime components required by driver-integration-test-shim's
+        # IsolatedDevmgr (mirrors //src/storage/fshost/testing:defs.bzl).
+        "//src/storage/fshost/testing:test-fshost.comp",
+        "//src/storage/fshost/testing:test-fshost.config",
+        "//src/storage/fshost/testing:gpt_component",
+        "//src/storage/fshost/testing:memfs_component",
+        "//src/storage/fshost/testing:fxfs_crypt",
+        "//src/storage/fxfs:fxfs_component",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES + [
+        ":blktest-packaged",
+        ":iochk-packaged",
+    ],
+    test_components = [":ftl-integration-test-component"],
+)
+
+fx_test(
+    name = "ftl-integration-test",
+    # Raising log severity limit to allow for NDM init errors which are truly
+    # bad in actual devices, but when init'ing a new device, it is fine.
+    max_log_severity = "ERROR",
+    package = ":ftl-integration-package",
+)

@@ -93,6 +93,7 @@ driver_component(
     name = "ftl-component",
     component_name = "ftl",
     dml = ":ftl-dml",
+    visibility = ["//src/devices/block/drivers/ftl/tests:__pkg__"],
     deps = [
         ":ftl-driver",
         ":ftl_bind",

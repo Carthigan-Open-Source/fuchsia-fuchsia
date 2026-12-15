@@ -130,6 +130,10 @@ fuchsia_cc_driver("ftl-driver") {
 fuchsia_driver_component("ftl-component") {
   component_name = "ftl"
   dml_label = ":ftl-dml"
+  visibility = [
+    ":*",
+    "//src/devices/block/drivers/ftl/tests:*",
+  ]
   deps = [
     ":ftl-driver",
     ":ftl_bind",
