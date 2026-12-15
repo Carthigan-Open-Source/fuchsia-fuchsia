@@ -53,8 +53,8 @@ pub enum A2dpSourceFlushTimeout {
     /// Disable automatic flushing (packets are sent as non-flushable).
     Disabled,
     /// Set the automatic flush timeout in milliseconds (1..=1279, matching
-    /// `MAX_SOURCE_FLUSH_TIMEOUT_MS` in `bt-a2dp/src/config.rs` per Core Spec Vol 4, Part E,
-    /// Sec 7.3.30).
+    /// `MAX_SOURCE_FLUSH_TIMEOUT_MS` in `bt-a2dp/src/config.rs` per Core Spec v7.0, Vol 4, Part E,
+    /// Section 7.3.30).
     Configured(#[schemars(range(max = 1279))] NonZeroU16),
 }
 

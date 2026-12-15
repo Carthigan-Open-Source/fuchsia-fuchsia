@@ -15,8 +15,8 @@ use assembly_config_schema::platform_settings::bluetooth_config::{
 use assembly_config_schema::platform_settings::media_config::{AudioConfig, PlatformMediaConfig};
 
 fn a2dp_source_flush_timeout_config(a2dp: &A2dpConfigEnabled) -> anyhow::Result<Config> {
-    // Matches MAX_SOURCE_FLUSH_TIMEOUT_MS in bt-a2dp/src/config.rs (Core Spec Vol 4, Part E,
-    // Sec 7.3.30).
+    // Matches MAX_SOURCE_FLUSH_TIMEOUT_MS in bt-a2dp/src/config.rs (Core Spec v7.0, Vol 4, Part E,
+    // Section 7.3.30).
     const MAX_A2DP_SOURCE_FLUSH_TIMEOUT_MS: u16 = 1279;
     if !a2dp.source_enabled() && a2dp.source_flush_timeout != A2dpSourceFlushTimeout::Default {
         return Err(format_err!(
