@@ -182,6 +182,7 @@ impl NetdeviceWorker {
             max_rolling_capture_buffer_size: _,
             tcp_gro_enabled: _,
             tcp_gso_enabled: _,
+            udp_gro_enabled: _,
         } = &ctx.bindings_ctx().config;
         let watch_rx_leases = *suspend_enabled;
         let (session, task) = device
@@ -262,12 +263,11 @@ impl NetdeviceWorker {
             // significant problem since ports are seldom added or removed.
             let state = state.lock().await;
             let mut rx_buffers = ShortCircuit::new(rx_buffers.map(build_gro_input));
-            let Settings { tcp, udp: _, interface_defaults: _, icmp: _, device: _, ip: _ } =
+            let Settings { tcp, udp, interface_defaults: _, icmp: _, device: _, ip: _ } =
                 &ctx.bindings_ctx().settings;
             let enabled_gro_protocols = GroTransportProtocolConfig {
                 tcp: tcp.read().gro_enabled,
-                // TODO(https://fxbug.dev/555942793): Support configuring UDP GRO.
-                udp: false,
+                udp: udp.read().gro_enabled,
             };
             let mut gro =
                 gro_storage.coalesce(&mut rx_buffers, enabled_gro_protocols, gro_counters);

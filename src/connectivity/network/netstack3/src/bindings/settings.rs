@@ -333,7 +333,7 @@ impl Settings {
         Self {
             interface_defaults: SynchronizedWriterRcu::new(InterfaceConfig::new(interface)),
             tcp: SynchronizedWriterRcu::new(default_tcp_settings(config)),
-            udp: Default::default(),
+            udp: SynchronizedWriterRcu::new(default_udp_settings(config)),
             icmp: Default::default(),
             device: Default::default(),
             ip: Default::default(),
@@ -349,6 +349,7 @@ fn default_tcp_settings(config: &GlobalConfig) -> TcpSettings {
         max_rolling_capture_buffer_size: _,
         tcp_gro_enabled,
         tcp_gso_enabled,
+        udp_gro_enabled: _,
     } = config;
     static ZIRCON_SOCKET_BUFFER_SIZE: Lazy<NonZeroUsize> = Lazy::new(|| {
         let (local, _peer) = zx::Socket::create_stream();
@@ -401,19 +402,28 @@ fn default_dgram_sndbuf_sizes() -> BufferSizeSettings<PositiveIsize> {
     .unwrap()
 }
 
+fn default_udp_settings(config: &GlobalConfig) -> UdpSettings {
+    let GlobalConfig {
+        suspend_enabled: _,
+        sampled_stats_enabled: _,
+        multi_vmo: _,
+        max_rolling_capture_buffer_size: _,
+        tcp_gro_enabled: _,
+        tcp_gso_enabled: _,
+        udp_gro_enabled,
+    } = config;
+    UdpSettings {
+        send_buffer: default_dgram_sndbuf_sizes(),
+        receive_buffer: default_dgram_rcvbuf_sizes(),
+        gro_enabled: *udp_gro_enabled,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct UdpSettings {
     pub(crate) send_buffer: BufferSizeSettings<PositiveIsize>,
     pub(crate) receive_buffer: BufferSizeSettings<NonZeroUsize>,
-}
-
-impl Default for UdpSettings {
-    fn default() -> Self {
-        Self {
-            send_buffer: default_dgram_sndbuf_sizes(),
-            receive_buffer: default_dgram_rcvbuf_sizes(),
-        }
-    }
+    pub(crate) gro_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -561,5 +571,15 @@ mod tests {
             &GlobalConfig { tcp_gso_enabled, ..Default::default() },
         );
         assert_eq!(settings.tcp.read().gso_enabled, tcp_gso_enabled);
+    }
+
+    #[test_case(false)]
+    #[test_case(true)]
+    fn default_udp_settings_gro_enabled(udp_gro_enabled: bool) {
+        let settings = Settings::new(
+            &InterfaceConfigDefaults { opaque_iids: false },
+            &GlobalConfig { udp_gro_enabled, ..Default::default() },
+        );
+        assert_eq!(settings.udp.read().gro_enabled, udp_gro_enabled);
     }
 }

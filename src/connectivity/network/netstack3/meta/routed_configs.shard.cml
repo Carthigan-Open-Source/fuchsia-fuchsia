@@ -98,6 +98,17 @@
             default: false,
         },
         {
+            // Whether to enable UDP Generic Receive Offload (GRO).
+            // TODO(https://fxbug.dev/596163273): Remove this flag when enabled by
+            // default.
+            config: "fuchsia.netstack3.UdpGroEnabled",
+            from: "parent/netstack3-config",
+            key: "udp_gro_enabled",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
             config: "fuchsia.power.SuspendEnabled",
             key: "suspend_enabled",
             type: "bool",

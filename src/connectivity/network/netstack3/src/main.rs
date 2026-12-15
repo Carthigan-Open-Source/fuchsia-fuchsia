@@ -45,6 +45,7 @@ pub fn main() {
         max_rolling_capture_buffer_size,
         tcp_gro_enabled,
         tcp_gso_enabled,
+        udp_gro_enabled,
         redact_network_identifiers,
     } = &config;
     let num_threads = NonZeroU8::new(*num_threads).expect("invalid 0 thread count value");
@@ -130,6 +131,7 @@ pub fn main() {
             max_rolling_capture_buffer_size: *max_rolling_capture_buffer_size,
             tcp_gro_enabled: *tcp_gro_enabled,
             tcp_gso_enabled: *tcp_gso_enabled,
+            udp_gro_enabled: *udp_gro_enabled,
         },
         &InterfaceConfigDefaults { opaque_iids: *opaque_iids },
     );
