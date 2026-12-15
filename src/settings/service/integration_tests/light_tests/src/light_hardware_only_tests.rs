@@ -4,7 +4,7 @@
 
 use fidl_fuchsia_settings::{LightError, LightGroup, LightState, LightType, LightValue};
 use fidl_fuchsia_ui_types::ColorRgb;
-use light_realm::{assert_fidl_light_group_eq, assert_lights_eq, HardwareLight, LightRealm};
+use light_realm::{HardwareLight, LightRealm, assert_fidl_light_group_eq, assert_lights_eq};
 use std::collections::HashMap;
 
 const LIGHT_NAME_1: &str = "light_name_1";
@@ -308,6 +308,41 @@ async fn test_set_invalid_rgb_values() {
         .await
         .expect("set returns");
     assert_eq!(result, Err(LightError::InvalidValue));
+
+    let _ = realm.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_set_invalid_brightness_values() {
+    let realm = LightRealm::create_realm(get_test_hardware_lights())
+        .await
+        .expect("realm should be created");
+    let light_proxy = LightRealm::connect_to_light_marker(&realm);
+
+    for invalid in [-0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = light_proxy
+            .set_light_group_values(
+                LIGHT_NAME_1,
+                &[LightState {
+                    value: Some(LightValue::Brightness(invalid)),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .expect("set returns");
+        assert_eq!(result, Err(LightError::InvalidValue));
+    }
+
+    for valid in [0.0, 1.0] {
+        let result = light_proxy
+            .set_light_group_values(
+                LIGHT_NAME_1,
+                &[LightState { value: Some(LightValue::Brightness(valid)), ..Default::default() }],
+            )
+            .await
+            .expect("set returns");
+        assert_eq!(result, Ok(()));
+    }
 
     let _ = realm.destroy().await;
 }
