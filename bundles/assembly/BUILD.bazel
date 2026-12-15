@@ -1380,7 +1380,7 @@ assembly_input_bundle(
         "userdebug",
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:clock_development_tools.bootfs_files_package",
+    bootfs_files_package = "//src/devices/clock/bin/clock:bootfs",
 )
 
 # Includes the CLIs necessary for the Fuchsia installer.

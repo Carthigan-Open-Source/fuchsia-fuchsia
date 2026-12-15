@@ -5,6 +5,14 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -64,4 +72,26 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "clkctl-test",
     unit_tests = [":clkctl-test-bin"],
+)
+
+fx_packaged_binary(
+    name = "clock_packaged",
+    binary = ":clock",
+    binary_name = "clock",
+)
+
+fx_packaged_binary(
+    name = "clkctl_packaged",
+    binary = ":clkctl",
+    binary_name = "clkctl",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "clock_development_tools.bootfs_files_package",
+    resources = [
+        ":clkctl_packaged",
+        ":clock_packaged",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

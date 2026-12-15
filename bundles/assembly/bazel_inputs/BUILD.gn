@@ -495,16 +495,7 @@ group("sl4f") {
 }
 
 group("clock_development_tools") {
-  deps = [ ":clock_development_tools.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("clock_development_tools.bootfs_files_package") {
-  deps = [ "//src/devices/clock/bin/clock:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "clock_development_tools.bootfs_files_package.bazel_input") {
-  package = ":clock_development_tools.bootfs_files_package"
+  deps = []
 }
 
 group("partitioning_tools") {
