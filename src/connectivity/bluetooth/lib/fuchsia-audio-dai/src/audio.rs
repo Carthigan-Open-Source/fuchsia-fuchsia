@@ -7,6 +7,8 @@ use fidl::prelude::*;
 use fidl_fuchsia_hardware_audio::*;
 use fidl_fuchsia_media as media;
 use fuchsia_async as fasync;
+use fuchsia_inspect as inspect;
+use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::StreamExt;
 use futures::future::MaybeDone;
 use log::info;
@@ -14,6 +16,7 @@ use std::sync::Arc;
 
 use crate::DigitalAudioInterface;
 use crate::driver::{dai_format_supporting_pcm_format, ensure_pcm_format_is_supported};
+use crate::inspect::{DaiDeviceInspect, StartedGuard};
 
 pub struct DaiAudioDevice {
     /// Shared reference to the DigitalAudioInterface this device will run on.
@@ -27,6 +30,21 @@ pub struct DaiAudioDevice {
     dai_formats: Vec<DaiSupportedFormats>,
     pcm_formats: Vec<SupportedFormats>,
     config_stream_task: MaybeDone<fasync::Task<Result<(), Error>>>,
+    inspect: DaiDeviceInspect,
+}
+
+impl Inspect for &mut DaiAudioDevice {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect.attach(
+            &self.dai,
+            self.is_input,
+            &self.dai_formats,
+            &self.pcm_formats,
+            self.configured_formats.as_ref(),
+            parent,
+            name,
+        )
+    }
 }
 
 impl DaiAudioDevice {
@@ -47,6 +65,7 @@ impl DaiAudioDevice {
             dai_formats,
             pcm_formats,
             config_stream_task: MaybeDone::Gone,
+            inspect: DaiDeviceInspect::default(),
         })
     }
 
@@ -54,6 +73,7 @@ impl DaiAudioDevice {
         let dai_format = dai_format_supporting_pcm_format(&self.dai_formats, &pcm_format)?;
         ensure_pcm_format_is_supported(&self.pcm_formats[..], &pcm_format)?;
         self.configured_formats = Some((dai_format, pcm_format));
+        self.inspect.record_configured_format(&dai_format, &pcm_format);
         Ok(())
     }
 
@@ -77,6 +97,14 @@ impl DaiAudioDevice {
             self.configured_formats.clone().ok_or_else(|| format_err!("formats not configured"))?;
         let (client, request_stream) =
             fidl::endpoints::create_request_stream::<StreamConfigMarker>();
+        proxy.add_device_by_channel(name, self.is_input, client)?;
+        let inspect_guard = self.inspect.record_started(
+            fasync::MonotonicInstant::now(),
+            name,
+            id,
+            manufacturer,
+            product,
+        );
         self.config_stream_task =
             futures::future::maybe_done(fasync::Task::spawn(process_audio_requests(
                 request_stream,
@@ -86,8 +114,9 @@ impl DaiAudioDevice {
                 id,
                 manufacturer.to_string(),
                 product.to_string(),
+                inspect_guard,
             )));
-        Ok(proxy.add_device_by_channel(name, self.is_input, client)?)
+        Ok(())
     }
 
     pub fn dai_formats(&self) -> &Vec<DaiSupportedFormats> {
@@ -98,6 +127,7 @@ impl DaiAudioDevice {
     /// can be started again with the same parameters.
     pub fn stop(&mut self) {
         self.config_stream_task = MaybeDone::Gone;
+        self.inspect.record_stopped();
     }
 }
 
@@ -111,6 +141,7 @@ async fn process_audio_requests(
     unique_id: [u8; 16],
     manufacturer: String,
     product: String,
+    inspect_guard: StartedGuard,
 ) -> Result<(), Error> {
     let dai_props = dai.properties().await?;
     let attributes =
@@ -203,11 +234,13 @@ async fn process_audio_requests(
         }
     }
     info!(target: "dai_audio_device", "audio request stream processing ending");
+    drop(inspect_guard);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_media::{AudioDeviceEnumeratorMarker, AudioDeviceEnumeratorRequest};
     use fixture::fixture;
     use futures::Future;
@@ -448,5 +481,357 @@ mod tests {
                 .poll(&mut Context::from_waker(&std::task::Waker::noop()))
                 .is_pending()
         );
+    }
+
+    const EXPECTED_DAI_SUPPORTED: &str = "rates: [8000, 16000, 32000, 48000, 96000] Hz, formats: [signed], bits/sample: [16], bits/slot: [16], channels: [1], frame_formats: [TDM1]";
+    const EXPECTED_PCM_SUPPORTED: &str = "rates: [8000, 16000, 32000, 48000, 96000] Hz, formats: [signed], valid_bits: [16], bytes/sample: [2], channels: [1]";
+    const EXPECTED_DEVICE_ID_HEX: &str = "000102030405060708090a0b0c0d0e0f";
+
+    #[track_caller]
+    fn run_to_completion<F: Future>(exec: &mut fasync::TestExecutor, fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        match exec.run_until_stalled(&mut fut) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("future stalled unexpectedly"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn inspect_lifecycle_config_start_stop_restart() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_234_567));
+        let inspector = inspect::Inspector::default();
+
+        let (dai, _handle) = test_digital_audio_interface(true);
+        let mut device =
+            run_to_completion(&mut exec, DaiAudioDevice::build(dai)).expect("builds okay");
+        device.iattach(inspector.root(), "dai_audio_device").expect("attaches inspect");
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                started: 0i64,
+            }
+        });
+
+        device.config(SUPPORTED_PCM_FORMAT).expect("config succeeds");
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "16000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "16000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 0i64,
+            }
+        });
+
+        // Failed config leaves configured_format untouched.
+        let _ = device.config(UNSUPPORTED_PCM_FORMAT).expect_err("unsupported format");
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: contains {
+                configured_format: {
+                    dai: "16000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "16000 Hz, 16-bit signed, 1 channel",
+                },
+            }
+        });
+
+        // Reconfiguring updates configured_format in place.
+        let updated_pcm = PcmFormat { frame_rate: 8000, ..SUPPORTED_PCM_FORMAT };
+        device.config(updated_pcm).expect("reconfig succeeds");
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: contains {
+                configured_format: {
+                    dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "8000 Hz, 16-bit signed, 1 channel",
+                },
+            }
+        });
+
+        let (proxy, mut requests) =
+            fidl::endpoints::create_proxy_and_stream::<AudioDeviceEnumeratorMarker>();
+        device
+            .start(
+                proxy.clone(),
+                TEST_DEVICE_NAME,
+                *TEST_DEVICE_ID,
+                TEST_MANUFACTURER,
+                TEST_PRODUCT,
+            )
+            .expect("starts okay");
+        let _stream = match run_to_completion(&mut exec, requests.next()) {
+            Some(Ok(AudioDeviceEnumeratorRequest::AddDeviceByChannel { channel, .. })) => {
+                channel.into_proxy()
+            }
+            other => panic!("Expected AddDeviceByChannel, got {other:?}"),
+        };
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "8000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 1_234_567i64,
+                device: {
+                    name: TEST_DEVICE_NAME,
+                    unique_id: EXPECTED_DEVICE_ID_HEX,
+                    manufacturer: TEST_MANUFACTURER,
+                    product: TEST_PRODUCT,
+                },
+            }
+        });
+
+        device.stop();
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "8000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "8000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 0i64,
+            }
+        });
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000));
+        let restart_id = [0xff; 16];
+        device.start(proxy, "Restarted", restart_id, "Acme", "Headset").expect("restarts okay");
+        let _stream2 = match run_to_completion(&mut exec, requests.next()) {
+            Some(Ok(AudioDeviceEnumeratorRequest::AddDeviceByChannel { channel, .. })) => {
+                channel.into_proxy()
+            }
+            other => panic!("Expected AddDeviceByChannel, got {other:?}"),
+        };
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: contains {
+                started: 5_000_000i64,
+                device: {
+                    name: "Restarted",
+                    unique_id: "ffffffffffffffffffffffffffffffff",
+                    manufacturer: "Acme",
+                    product: "Headset",
+                },
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    fn inspect_resets_when_stream_config_closes_unexpectedly() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000));
+        let inspector = inspect::Inspector::default();
+
+        let (dai, _handle) = test_digital_audio_interface(false);
+        let mut device =
+            run_to_completion(&mut exec, DaiAudioDevice::build(dai)).expect("builds okay");
+        device.iattach(inspector.root(), "dai_audio_device").expect("attaches inspect");
+        device.config(SUPPORTED_PCM_FORMAT).expect("config succeeds");
+
+        let (proxy, mut requests) =
+            fidl::endpoints::create_proxy_and_stream::<AudioDeviceEnumeratorMarker>();
+        device
+            .start(proxy, TEST_DEVICE_NAME, *TEST_DEVICE_ID, TEST_MANUFACTURER, TEST_PRODUCT)
+            .expect("starts okay");
+        let stream = match run_to_completion(&mut exec, requests.next()) {
+            Some(Ok(AudioDeviceEnumeratorRequest::AddDeviceByChannel { channel, .. })) => {
+                channel.into_proxy()
+            }
+            other => panic!("Expected AddDeviceByChannel, got {other:?}"),
+        };
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: contains {
+                is_input: false,
+                started: 2_000_000i64,
+                device: {
+                    name: TEST_DEVICE_NAME,
+                    unique_id: EXPECTED_DEVICE_ID_HEX,
+                    manufacturer: TEST_MANUFACTURER,
+                    product: TEST_PRODUCT,
+                },
+            }
+        });
+
+        // Closing the StreamConfig channel ends process_audio_requests without calling stop().
+        drop(stream);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: false,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "16000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "16000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 0i64,
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    fn inspect_attach_after_config_and_start() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(3_333_000));
+        let inspector = inspect::Inspector::default();
+
+        let (dai, _handle) = test_digital_audio_interface(true);
+        let mut device =
+            run_to_completion(&mut exec, DaiAudioDevice::build(dai)).expect("builds okay");
+        device.config(SUPPORTED_PCM_FORMAT).expect("config succeeds");
+
+        let (proxy, mut requests) =
+            fidl::endpoints::create_proxy_and_stream::<AudioDeviceEnumeratorMarker>();
+        device
+            .start(proxy, TEST_DEVICE_NAME, *TEST_DEVICE_ID, TEST_MANUFACTURER, TEST_PRODUCT)
+            .expect("starts okay");
+        let stream = match run_to_completion(&mut exec, requests.next()) {
+            Some(Ok(AudioDeviceEnumeratorRequest::AddDeviceByChannel { channel, .. })) => {
+                channel.into_proxy()
+            }
+            other => panic!("Expected AddDeviceByChannel, got {other:?}"),
+        };
+
+        // Attach inspect only after both config() and start() have run.
+        device.iattach(inspector.root(), "dai_audio_device").expect("attaches inspect");
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "16000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "16000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 3_333_000i64,
+                device: {
+                    name: TEST_DEVICE_NAME,
+                    unique_id: EXPECTED_DEVICE_ID_HEX,
+                    manufacturer: TEST_MANUFACTURER,
+                    product: TEST_PRODUCT,
+                },
+            }
+        });
+
+        // Closing the channel after late attachment still clears started and device.
+        drop(stream);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                configured_format: {
+                    dai: "16000 Hz, 16-bit signed, 1 channel (mask 0x1), TDM1",
+                    pcm: "16000 Hz, 16-bit signed, 1 channel",
+                },
+                started: 0i64,
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    fn inspect_not_started_when_unconfigured() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(4_000_000));
+        let inspector = inspect::Inspector::default();
+
+        let (dai, _handle) = test_digital_audio_interface(true);
+        let mut device =
+            run_to_completion(&mut exec, DaiAudioDevice::build(dai)).expect("builds okay");
+        device.iattach(inspector.root(), "dai_audio_device").expect("attaches inspect");
+
+        let (proxy, _requests) =
+            fidl::endpoints::create_proxy_and_stream::<AudioDeviceEnumeratorMarker>();
+
+        let _ = device
+            .start(proxy, TEST_DEVICE_NAME, *TEST_DEVICE_ID, TEST_MANUFACTURER, TEST_PRODUCT)
+            .expect_err("unconfigured device fails start");
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            dai_audio_device: {
+                driver: {
+                    path: "",
+                    connected: true,
+                },
+                is_input: true,
+                dai_formats: {
+                    "0": EXPECTED_DAI_SUPPORTED,
+                },
+                pcm_formats: {
+                    "0": EXPECTED_PCM_SUPPORTED,
+                },
+                started: 0i64,
+            }
+        });
     }
 }
