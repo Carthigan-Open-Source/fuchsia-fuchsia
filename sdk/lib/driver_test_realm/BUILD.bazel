@@ -350,6 +350,8 @@ expect_includes(
         "//examples/drivers/driver_test_realm/non_hermetic/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
         "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",
+        "//sdk/lib/driver_test_realm/platform:__pkg__",
+        "//sdk/lib/driver_test_realm/simple:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/ddk-fallback-test-v2:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
