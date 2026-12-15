@@ -38,7 +38,6 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 	testrunnerconstants "go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
-	"golang.org/x/sync/errgroup"
 )
 
 type MockTarget struct {
@@ -196,7 +195,17 @@ func (s *syncBuffer) String() string {
 	return s.buf.String()
 }
 
-func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFunc, eg *errgroup.Group, baseTargets []targets.Base, fuchsiaTargets []targets.FuchsiaTarget, primaryTarget targets.FuchsiaTarget, pkgSrv *botanist.PackageServer, testsPath string, experiments botanist.Experiments) {
+func runTestStages(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	r *RunCommand,
+	baseTargets []targets.Base,
+	fuchsiaTargets []targets.FuchsiaTarget,
+	primaryTarget targets.FuchsiaTarget,
+	pkgSrv *botanist.PackageServer,
+	testsPath string,
+	experiments botanist.Experiments,
+) error {
 	rs := &runSession{
 		session:         botanist.NewSession(),
 		baseTargets:     baseTargets,
@@ -207,9 +216,7 @@ func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFun
 		cancel:          cancel,
 		experiments:     experiments,
 	}
-	eg.Go(func() error {
-		return r.runStages(ctx, rs, r.testStages(rs, testsPath))
-	})
+	return r.runStages(ctx, rs, r.testStages(rs, testsPath))
 }
 
 func TestStartFFXMonitor(t *testing.T) {
@@ -248,7 +255,6 @@ func TestStartFFXMonitor(t *testing.T) {
 		productBundles:    "test-bundles",
 		productBundleName: "test-bundle-name",
 	}
-	eg, ctx := errgroup.WithContext(ctx)
 	cancel := func() {}
 
 	// Set test out dir env var because StartFFXMonitor uses it
@@ -270,11 +276,7 @@ func TestStartFFXMonitor(t *testing.T) {
 		t.Fatalf("failed to write initial summary.json: %v", err)
 	}
 
-	// Run dispatchTests
-	cmd.dispatchTests(ctx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", experiments)
-
-	// Wait for goroutines to complete
-	_ = eg.Wait()
+	_ = runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", experiments)
 
 	wOut.Close()
 	outBytes, _ := io.ReadAll(rOut)
@@ -417,14 +419,12 @@ fi
 				productBundleName:     "test-bundle-name",
 				ffxMonitorExitTimeout: tc.timeout,
 			}
-			eg, ctx := errgroup.WithContext(logCtx)
-			cmd.dispatchTests(ctx, func() {}, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", make(botanist.Experiments))
-			_ = eg.Wait()
+			_ = runTestStages(logCtx, func() {}, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "invalid-tests-path", make(botanist.Experiments))
 
 			if tc.markerFile != "" {
 				got, err := os.ReadFile(filepath.Join(tmpDir, tc.markerFile))
 				if err != nil || string(got) != "flushed" {
-					t.Fatalf("expected monitor flush marker before dispatchTests returned, got %q (err=%v)", string(got), err)
+					t.Fatalf("expected monitor flush marker before runTestStages returned, got %q (err=%v)", string(got), err)
 				}
 			}
 
@@ -903,12 +903,10 @@ func TestDispatchTestsSerialDiagnosticsOnSSHFailure(t *testing.T) {
 			logCtx := logger.WithLogger(t.Context(), logger.NewLogger(logger.InfoLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""))
 			ctx, cancel := context.WithCancel(logCtx)
 			defer cancel()
-			eg, egCtx := errgroup.WithContext(ctx)
 
-			cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
-			err = eg.Wait()
+			err = runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
 			if err == nil {
-				t.Fatal("expected dispatchTests to return an error")
+				t.Fatal("expected runTestStages to return an error")
 			}
 			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
@@ -961,16 +959,14 @@ func TestDispatchTestsWrapsPackageRepoSetupError(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, pkgSrv, "tests.json", make(botanist.Experiments))
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, pkgSrv, "tests.json", make(botanist.Experiments))
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when AddPackageRepository returns an error")
+			t.Fatal("expected runTestStages to fail when AddPackageRepository returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 		if !errors.Is(err, repoErr) {
 			t.Errorf("expected error to wrap %v, got %v", repoErr, err)
@@ -990,16 +986,14 @@ func TestDispatchTestsWrapsPackageRepoSetupError(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when setupFFXPackageServer returns an error")
+			t.Fatal("expected runTestStages to fail when setupFFXPackageServer returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 	})
 
@@ -1024,16 +1018,14 @@ esac
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		eg, egCtx := errgroup.WithContext(ctx)
 
-		cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
-		err := eg.Wait()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", experiments)
 		if err == nil {
-			t.Fatal("expected dispatchTests to fail when AddFFXPackageRepository returns an error")
+			t.Fatal("expected runTestStages to fail when AddFFXPackageRepository returns an error")
 		}
 		wantPrefix := constants.PackageRepoSetupErrorMsg + ": "
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
-			t.Errorf("dispatchTests error = %q, want prefix %q", err.Error(), wantPrefix)
+			t.Errorf("runTestStages error = %q, want prefix %q", err.Error(), wantPrefix)
 		}
 		if !errors.Is(err, repoErr) {
 			t.Errorf("expected error to wrap %v, got %v", repoErr, err)
@@ -1141,7 +1133,7 @@ func TestExecuteSkipSetupLogsSkippedPhases(t *testing.T) {
 	}
 }
 
-func TestDispatchTestsBootTestLogsSkippedConnectivity(t *testing.T) {
+func TestTestStagesBootTestLogsSkippedConnectivity(t *testing.T) {
 	logCtx, logBuf := newBotanistLoggerCtx(t)
 
 	target := newFFXTarget(t, t.TempDir(), "#!/bin/sh\nexit 0\n", ffxutil.UseFFXStrict)
@@ -1154,17 +1146,15 @@ func TestDispatchTestsBootTestLogsSkippedConnectivity(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(logCtx)
 	defer cancel()
-	eg, egCtx := errgroup.WithContext(ctx)
 
 	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
-	cmd.dispatchTests(egCtx, cancel, eg, []targets.Base{target}, []targets.FuchsiaTarget{target}, target, nil, testsPath, make(botanist.Experiments))
-	err := eg.Wait()
+	err := runTestStages(ctx, cancel, cmd, []targets.Base{target}, []targets.FuchsiaTarget{target}, target, nil, testsPath, make(botanist.Experiments))
 	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("cmd.dispatchTests(...) = %v, want os.ErrNotExist from testrunner", err)
+		t.Fatalf("runTestStages(...) = %v, want os.ErrNotExist from testrunner", err)
 	}
 	var pErr *botanist.PhaseError
 	if !errors.As(err, &pErr) || pErr.Phase() != botanist.PhaseTestExecution {
-		t.Errorf("cmd.dispatchTests(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
+		t.Errorf("runTestStages(...) = %v, want *botanist.PhaseError(%v)", err, botanist.PhaseTestExecution)
 	}
 
 	logOutput := logBuf.String()
@@ -1676,12 +1666,11 @@ func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	eg, egCtx := errgroup.WithContext(ctx)
 
-	cmd.dispatchTests(
-		egCtx,
+	_ = runTestStages(
+		ctx,
 		cancel,
-		eg,
+		cmd,
 		[]targets.Base{target},
 		[]targets.FuchsiaTarget{target},
 		target,
@@ -1689,7 +1678,6 @@ func TestDispatchTestsCreatesTestbedConfigAfterTargetSetup(t *testing.T) {
 		filepath.Join(tmpDir, "nonexistent-tests.json"),
 		make(botanist.Experiments),
 	)
-	_ = eg.Wait()
 
 	if sshCallsDuringTestConfig == 0 {
 		t.Error("expected SSH connection setup to run before TestConfig")
@@ -2042,11 +2030,10 @@ fi
 				productBundles:    "test-bundles",
 				productBundleName: "test-bundle-name",
 			}
-			eg, ctx := errgroup.WithContext(t.Context())
-			cmd.dispatchTests(
-				ctx,
+			_ = runTestStages(
+				t.Context(),
 				func() {},
-				eg,
+				cmd,
 				[]targets.Base{target},
 				[]targets.FuchsiaTarget{target},
 				target,
@@ -2054,7 +2041,6 @@ fi
 				filepath.Join(tmpDir, "nonexistent-tests.json"),
 				experiments,
 			)
-			_ = eg.Wait()
 
 			if len(cmd.testrunnerOptions.TestbedConfig) != 1 {
 				t.Fatalf("len(TestbedConfig) = %d, want 1", len(cmd.testrunnerOptions.TestbedConfig))
