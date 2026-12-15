@@ -83,7 +83,7 @@ fn convert_snapshot_to_node_hierarchy(
 ) -> Result<DiagnosticsHierarchy, fuchsia_inspect::reader::ReaderError> {
     match snapshot {
         ReadSnapshot::Single(snapshot) => Ok(PartialNodeHierarchy::try_from(snapshot)?.into()),
-        ReadSnapshot::Tree(snapshot_tree) => snapshot_tree.try_into(),
+        ReadSnapshot::Tree(hierarchy) => Ok(hierarchy),
     }
 }
 

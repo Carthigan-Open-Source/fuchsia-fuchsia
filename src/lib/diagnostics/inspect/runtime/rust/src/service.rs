@@ -247,11 +247,9 @@ mod tests {
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
     use fuchsia_inspect::hierarchy::{HierarchyMatcher, MissingValueReason};
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
-    use fuchsia_inspect::reader::snapshot::SnapshotTree;
-    #[cfg(fuchsia_api_level_at_least = "HEAD")]
     use fuchsia_inspect::reader::{
         BlobFilter, BlobMatcher, DiagnosticsHierarchy, PartialNodeHierarchy, ReaderError, read,
-        read_with_timeout,
+        read_with_timeout, read_with_timeout_and_blob_filter,
     };
     #[cfg(fuchsia_api_level_less_than = "HEAD")]
     use fuchsia_inspect::reader::{DiagnosticsHierarchy, PartialNodeHierarchy, read_with_timeout};
@@ -699,15 +697,13 @@ mod tests {
             TreeServerSendPreference::Live,
         ] {
             let (_server, tree_proxy) = spawn_server_proxy(inspector.clone(), pref);
-            let unfiltered_hierarchy: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::AllowAll,
-                )
-                .await?
-                .try_into()?;
+            let unfiltered_hierarchy = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::AllowAll,
+            )
+            .await?;
             assert!(unfiltered_hierarchy.missing.is_empty());
             assert_data_tree!(unfiltered_hierarchy, root: {
                 count: 7i64,
@@ -736,15 +732,13 @@ mod tests {
 
             // With no allowlist matchers (`BlobFilter::IntersectAllowLists(&[])`), all external
             // blobs are skipped pre-fetch (matching `BlobFilter::DenyAll`).
-            let empty_intersect: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::IntersectAllowLists(&[]),
-                )
-                .await?
-                .try_into()?;
+            let empty_intersect = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::IntersectAllowLists(&[]),
+            )
+            .await?;
             assert!(empty_intersect.missing.is_empty());
             assert_data_tree!(empty_intersect, root: {
                 count: 7i64,
@@ -778,18 +772,16 @@ mod tests {
             //   pre-fetch.
             // - Non-blob properties (`count`) and lazy child nodes (`lazy`) are still loaded
             //   because `BlobFilter` applies only to external blob links.
-            let filtered: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::IntersectAllowLists(&[
-                        BlobMatcher::from(&allowlist),
-                        BlobMatcher(&client_matcher),
-                    ]),
-                )
-                .await?
-                .try_into()?;
+            let filtered = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::IntersectAllowLists(&[
+                    BlobMatcher::from(&allowlist),
+                    BlobMatcher(&client_matcher),
+                ]),
+            )
+            .await?;
             assert!(filtered.missing.is_empty());
             assert_data_tree!(filtered, root: {
                 count: 7i64,
@@ -815,15 +807,13 @@ mod tests {
 
             // `BlobFilter::DenyAll` skips all external blobs (`events`, `power/ring`, and
             // `lazy/lazy_blob`) pre-fetch while preserving regular nodes and properties.
-            let no_blobs: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::DenyAll,
-                )
-                .await?
-                .try_into()?;
+            let no_blobs = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::DenyAll,
+            )
+            .await?;
             assert!(no_blobs.missing.is_empty());
             assert_data_tree!(no_blobs, root: {
                 count: 7i64,
@@ -869,15 +859,13 @@ mod tests {
 
             // When `events` is selected (`BlobFilter::AllowAll`), `OpenBlobChild` hits the active
             // write lock and records `MissingValueReason::LinkParseFailure` on `missing`.
-            let unfiltered_hierarchy: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::AllowAll,
-                )
-                .await?
-                .try_into()?;
+            let unfiltered_hierarchy = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::AllowAll,
+            )
+            .await?;
             assert_eq!(unfiltered_hierarchy.missing.len(), 1);
             assert_eq!(unfiltered_hierarchy.missing[0].name, "events");
             assert_eq!(
@@ -893,15 +881,13 @@ mod tests {
             // When `events` is excluded by `BlobFilter::IntersectAllowLists` or
             // `BlobFilter::DenyAll`, it is skipped before sending `OpenBlobChild` and `missing`
             // remains empty.
-            let filtered: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::IntersectAllowLists(&[BlobMatcher(&matcher)]),
-                )
-                .await?
-                .try_into()?;
+            let filtered = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::IntersectAllowLists(&[BlobMatcher(&matcher)]),
+            )
+            .await?;
             assert!(filtered.missing.is_empty());
             assert_data_tree!(filtered, root: {
                 power: {
@@ -909,15 +895,13 @@ mod tests {
                 },
             });
 
-            let no_blobs: DiagnosticsHierarchy =
-                SnapshotTree::try_from_with_timeout_and_blob_filter(
-                    &tree_proxy,
-                    Duration::from_secs(5),
-                    &UintProperty::default(),
-                    BlobFilter::DenyAll,
-                )
-                .await?
-                .try_into()?;
+            let no_blobs = read_with_timeout_and_blob_filter(
+                &tree_proxy,
+                Duration::from_secs(5),
+                &UintProperty::default(),
+                BlobFilter::DenyAll,
+            )
+            .await?;
             assert!(no_blobs.missing.is_empty());
             assert_data_tree!(no_blobs, root: {
                 power: {},

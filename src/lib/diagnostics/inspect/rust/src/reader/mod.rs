@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 pub use crate::reader::blob_children_reader::{BlobFilter, BlobMatcher};
 pub use crate::reader::error::ReaderError;
 pub use crate::reader::readable_tree::ReadableTree;
-pub use crate::reader::tree_reader::{read, read_with_timeout};
+pub use crate::reader::tree_reader::{read, read_with_timeout, read_with_timeout_and_blob_filter};
 pub use diagnostics_hierarchy::{ArrayContent, ArrayFormat, DiagnosticsHierarchy, Property};
 pub use inspect_format::LinkNodeDisposition;
 
