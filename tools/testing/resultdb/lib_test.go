@@ -7,6 +7,7 @@ package resultdb
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2249,6 +2250,24 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 			t.Errorf("expected TestIdStructured to be nil when cases exist, got: %+v", res.TestIdStructured)
 		}
 	})
+
+	t.Run("caseless skipped test has nil TestIdStructured", func(t *testing.T) {
+		detail := &runtests.TestDetails{
+			Name:      "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			Status:    runtests.TestSkipped,
+			StartTime: time.Now(),
+		}
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.TestId != detail.Name {
+			t.Errorf("TestId diff: got %q, want %q", res.TestId, detail.Name)
+		}
+		if res.TestIdStructured != nil {
+			t.Errorf("expected TestIdStructured to be nil for caseless skipped test, got: %+v", res.TestIdStructured)
+		}
+	})
 }
 
 func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing.T) {
@@ -2553,143 +2572,6 @@ func TestDetermineScheme(t *testing.T) {
 				t.Errorf("DetermineScheme() = %q, want %q", got, tc.wantScheme)
 			}
 		})
-	}
-}
-
-func TestParentInvocationLevelArtifacts(t *testing.T) {
-	tempDir := t.TempDir()
-	logFile := filepath.Join(tempDir, "syslog.txt")
-	if err := os.WriteFile(logFile, []byte("syslog"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	artifacts := parentInvocationLevelArtifacts(tempDir, []string{"syslog.txt"})
-	if _, ok := artifacts["parent/syslog.txt"]; !ok {
-		t.Errorf("expected key parent/syslog.txt, got keys %v", artifacts)
-	}
-}
-
-func TestTestToUploadRequests(t *testing.T) {
-	outputRoot := t.TempDir()
-	detail := &runtests.TestDetails{
-		Name:      "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm",
-		Status:    runtests.TestSuccess,
-		StartTime: time.Now(),
-		TestResult: runtests.TestResult{
-			Cases: []runtests.TestCaseResult{
-				{
-					SuiteName: "MySuite",
-					CaseName:  "MyCase",
-					Status:    runtests.TestSuccess,
-					Format:    "Rust",
-				},
-				{
-					SuiteName: "MySuite",
-					CaseName:  "MyExoneratedCase",
-					Status:    runtests.TestExonerated,
-					Format:    "Rust",
-				},
-			},
-		},
-	}
-
-	reqs, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
-	if err != nil {
-		t.Fatalf("TestToUploadRequests failed: %v", err)
-	}
-	if len(skipped) != 0 {
-		t.Errorf("Unexpected skipped tests: %v", skipped)
-	}
-	if len(reqs) != 2 {
-		t.Fatalf("Got %d upload requests, want 2 (results + exonerations)", len(reqs))
-	}
-
-	if reqs[0].Endpoint != "ReportTestResults" {
-		t.Errorf("reqs[0].Endpoint = %q, want ReportTestResults", reqs[0].Endpoint)
-	}
-	var testResultsReq sinkpb.ReportTestResultsRequest
-	if err := protojson.Unmarshal(reqs[0].Data, &testResultsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportTestResultsRequest: %v", err)
-	}
-	if len(testResultsReq.TestResults) != 3 {
-		// 2 test cases + 1 suite-level test detail (suite-level results are omitted in stacked CL per b/527958757)
-		t.Errorf("Got %d test results in request, want 3", len(testResultsReq.TestResults))
-	}
-
-	if reqs[1].Endpoint != "ReportTestExonerations" {
-		t.Errorf("reqs[1].Endpoint = %q, want ReportTestExonerations", reqs[1].Endpoint)
-	}
-	var testExonerationsReq sinkpb.ReportTestExonerationsRequest
-	if err := protojson.Unmarshal(reqs[1].Data, &testExonerationsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportTestExonerationsRequest: %v", err)
-	}
-	if len(testExonerationsReq.TestExonerations) != 1 {
-		t.Errorf("Got %d test exonerations in request, want 1", len(testExonerationsReq.TestExonerations))
-	}
-
-	// 2. With OutputFiles: sub-invocation-level artifacts request is appended.
-	outputDir := "my_output_dir"
-	if err := os.MkdirAll(filepath.Join(outputRoot, outputDir), 0755); err != nil {
-		t.Fatal(err)
-	}
-	logFile := filepath.Join(outputRoot, outputDir, "stdout-and-stderr.txt")
-	if err := os.WriteFile(logFile, []byte("log content"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	detail.OutputDir = outputDir
-	detail.OutputFiles = []string{"stdout-and-stderr.txt"}
-
-	reqsWithArtifacts, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, nil)
-	if err != nil {
-		t.Fatalf("TestToUploadRequests with artifacts failed: %v", err)
-	}
-	if len(skipped) != 0 {
-		t.Errorf("Unexpected skipped tests: %v", skipped)
-	}
-	if len(reqsWithArtifacts) != 3 {
-		t.Fatalf("Got %d upload requests, want 3 (results + exonerations + artifacts)", len(reqsWithArtifacts))
-	}
-	if reqsWithArtifacts[2].Endpoint != "ReportInvocationLevelArtifacts" {
-		t.Errorf("reqsWithArtifacts[2].Endpoint = %q, want ReportInvocationLevelArtifacts", reqsWithArtifacts[2].Endpoint)
-	}
-	var invArtifactsReq sinkpb.ReportInvocationLevelArtifactsRequest
-	if err := protojson.Unmarshal(reqsWithArtifacts[2].Data, &invArtifactsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %v", err)
-	}
-	if len(invArtifactsReq.Artifacts) != 1 {
-		t.Errorf("Got %d artifacts in request, want 1", len(invArtifactsReq.Artifacts))
-	}
-	if artifact, ok := invArtifactsReq.Artifacts["stdout-and-stderr.txt"]; !ok {
-		t.Errorf("Artifact stdout-and-stderr.txt not found in request: %+v", invArtifactsReq.Artifacts)
-	} else if artifact.GetFilePath() != logFile {
-		t.Errorf("Artifact FilePath = %q, want %q", artifact.GetFilePath(), logFile)
-	}
-
-	// 3. With parent invocation artifacts: sub-invocation includes artifacts with "parent/" prefix.
-	parentLogFile := filepath.Join(outputRoot, "infra_and_test_std_and_klog.txt")
-	if err := os.WriteFile(parentLogFile, []byte("parent log content"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	reqsWithParent, skipped, err := TestToUploadRequests(detail, []*resultpb.StringPair{}, outputRoot, []string{"infra_and_test_std_and_klog.txt"})
-	if err != nil {
-		t.Fatalf("TestToUploadRequests with parent artifacts failed: %v", err)
-	}
-	if len(skipped) != 0 {
-		t.Errorf("Unexpected skipped tests: %v", skipped)
-	}
-	if len(reqsWithParent) != 3 {
-		t.Fatalf("Got %d upload requests, want 3", len(reqsWithParent))
-	}
-	var parentInvArtifactsReq sinkpb.ReportInvocationLevelArtifactsRequest
-	if err := protojson.Unmarshal(reqsWithParent[2].Data, &parentInvArtifactsReq); err != nil {
-		t.Fatalf("Failed to unmarshal ReportInvocationLevelArtifactsRequest: %v", err)
-	}
-	if len(parentInvArtifactsReq.Artifacts) != 2 {
-		t.Errorf("Got %d artifacts in request, want 2", len(parentInvArtifactsReq.Artifacts))
-	}
-	if artifact, ok := parentInvArtifactsReq.Artifacts["parent/infra_and_test_std_and_klog.txt"]; !ok {
-		t.Errorf("parent/infra_and_test_std_and_klog.txt not found in request: %+v", parentInvArtifactsReq.Artifacts)
-	} else if artifact.GetFilePath() != parentLogFile {
-		t.Errorf("parent artifact FilePath = %q, want %q", artifact.GetFilePath(), parentLogFile)
 	}
 }
 
@@ -3078,4 +2960,596 @@ func TestBundledStructuredIdentifiersAndLimits(t *testing.T) {
 	if got := countEscapedBytes(`a#b!c:d\e`); got != 13 {
 		t.Errorf("countEscapedBytes = %d, want 13", got)
 	}
+}
+
+func TestSuiteArtifactName(t *testing.T) {
+	testCases := []struct {
+		name       string
+		testName   string
+		runIdx     int
+		outputFile string
+		want       string
+	}{
+		{
+			name:       "non-fuchsia.com host",
+			testName:   "fuchsia-pkg://other.host/short#meta/test.cm",
+			runIdx:     0,
+			outputFile: "suite.log",
+			want:       "other.host/short_meta/test.cm/suite.log",
+		},
+		{
+			name:       "host run 0",
+			testName:   "host_x64/go_test",
+			runIdx:     0,
+			outputFile: "suite.log",
+			want:       "host_x64/go_test/suite.log",
+		},
+		{
+			name:       "host repeat run",
+			testName:   "host_x64/go_test",
+			runIdx:     1,
+			outputFile: "suite.log",
+			want:       "run_1/host_x64/go_test/suite.log",
+		},
+		{
+			name:       "truncated long package and file",
+			testName:   "fuchsia-pkg://fuchsia.com/" + strings.Repeat("p", 160) + "#meta/" + strings.Repeat("c", 160) + ".cm",
+			runIdx:     0,
+			outputFile: "/dir/" + strings.Repeat("f", 120) + ".log",
+			want:       "fuchsia.com/" + strings.Repeat("p", 160) + "_meta/" + strings.Repeat("c", 69) + "_52f11802",
+		},
+		{
+			name:       "truncated repeat run",
+			testName:   "host_x64/go_test",
+			runIdx:     2,
+			outputFile: "/dir/" + strings.Repeat("f", 240) + ".log",
+			want:       "run_2/host_x64/go_test/dir/" + strings.Repeat("f", 220) + "_6b0f95f9",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := suiteArtifactName(tc.testName, tc.runIdx, tc.outputFile); got != tc.want {
+				t.Errorf("suiteArtifactName(%q, %d, %q) = %q (len=%d), want %q (len=%d)", tc.testName, tc.runIdx, tc.outputFile, got, len(got), tc.want, len(tc.want))
+			}
+		})
+	}
+}
+
+type decodedUploads struct {
+	results             []*sinkpb.TestResult
+	exonerations        []*sinkpb.TestExoneration
+	resultBatchSizes    []int
+	exonBatchSizes      []int
+	artifactKeysPerLine [][]string
+	artifacts           map[string]*sinkpb.Artifact
+}
+
+func writeTestFile(t testing.TB, root, relPath, content string) string {
+	t.Helper()
+	fullPath := filepath.Join(root, relPath)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return fullPath
+}
+
+func writeSummary(t testing.TB, dir, name string, tests []runtests.TestDetails) string {
+	t.Helper()
+	b, err := json.Marshal(runtests.TestSummary{Tests: tests})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeTestFile(t, dir, name, string(b))
+}
+
+func suiteWithLog(name string, status runtests.TestStatus, suite, caseName, format string) runtests.TestDetails {
+	return runtests.TestDetails{
+		Name:   name,
+		Status: status,
+		TestResult: runtests.TestResult{
+			OutputDir:   "suite_out",
+			OutputFiles: []string{"suite.log"},
+			Cases:       []runtests.TestCaseResult{{SuiteName: suite, CaseName: caseName, Status: status, Format: format}},
+		},
+	}
+}
+
+func readUploadRequests(t testing.TB, filePath string) []UploadRequest {
+	t.Helper()
+	f, err := os.Open(filePath)
+	if err != nil {
+		t.Fatalf("open %s: %v", filePath, err)
+	}
+	defer f.Close()
+	var reqs []UploadRequest
+	for dec := json.NewDecoder(f); dec.More(); {
+		var req UploadRequest
+		if err := dec.Decode(&req); err != nil {
+			t.Fatalf("decode %s: %v", filePath, err)
+		}
+		reqs = append(reqs, req)
+	}
+	return reqs
+}
+
+func decodeUploadRequests(t testing.TB, reqs []UploadRequest) decodedUploads {
+	t.Helper()
+	out := decodedUploads{
+		artifacts: make(map[string]*sinkpb.Artifact),
+	}
+	for _, req := range reqs {
+		var lineKeys []string
+		switch req.Endpoint {
+		case "ReportTestResults":
+			var r sinkpb.ReportTestResultsRequest
+			if err := protojson.Unmarshal(req.Data, &r); err != nil {
+				t.Fatal(err)
+			}
+			out.resultBatchSizes = append(out.resultBatchSizes, len(r.TestResults))
+			out.results = append(out.results, r.TestResults...)
+		case "ReportTestExonerations":
+			var e sinkpb.ReportTestExonerationsRequest
+			if err := protojson.Unmarshal(req.Data, &e); err != nil {
+				t.Fatal(err)
+			}
+			out.exonBatchSizes = append(out.exonBatchSizes, len(e.TestExonerations))
+			out.exonerations = append(out.exonerations, e.TestExonerations...)
+		case "ReportInvocationLevelArtifacts":
+			var invReq sinkpb.ReportInvocationLevelArtifactsRequest
+			if err := protojson.Unmarshal(req.Data, &invReq); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range invReq.Artifacts {
+				lineKeys = append(lineKeys, k)
+				out.artifacts[k] = v
+			}
+			sort.Strings(lineKeys)
+		}
+		out.artifactKeysPerLine = append(out.artifactKeysPerLine, lineKeys)
+	}
+	return out
+}
+
+func readArtifactKeysPerLine(t testing.TB, filePath string) [][]string {
+	t.Helper()
+	return decodeUploadRequests(t, readUploadRequests(t, filePath)).artifactKeysPerLine
+}
+
+func indexBatchesByTarget(batches []SubInvocationBatch) ([]SubInvocationTarget, map[SubInvocationTarget]string) {
+	byTarget := make(map[SubInvocationTarget]string, len(batches))
+	targets := make([]SubInvocationTarget, 0, len(batches))
+	for _, b := range batches {
+		byTarget[b.Target] = b.FilePath
+		targets = append(targets, b.Target)
+	}
+	return targets, byTarget
+}
+
+func decodedTestIDs(results []*sinkpb.TestResult) []string {
+	ids := make([]string, 0, len(results))
+	for _, r := range results {
+		ids = append(ids, r.TestId)
+	}
+	return ids
+}
+
+func TestTestToUploadRequests(t *testing.T) {
+	suiteDetail := func(status runtests.TestStatus) *runtests.TestDetails {
+		return &runtests.TestDetails{
+			Name:      "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm",
+			Status:    status,
+			StartTime: time.Now(),
+			TestResult: runtests.TestResult{
+				OutputDir:   "my_output_dir",
+				OutputFiles: []string{"stdout-and-stderr.txt"},
+				Cases:       []runtests.TestCaseResult{{SuiteName: "MySuite", CaseName: "MyCase", Status: runtests.TestSuccess, Format: "Rust"}},
+			},
+		}
+	}
+
+	t.Run("passing suite artifact", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		logFile := writeTestFile(t, outputRoot, filepath.Join("my_output_dir", "stdout-and-stderr.txt"), "log content")
+
+		detail := suiteDetail(runtests.TestSuccess)
+		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, 0)
+		if err != nil || len(skipped) != 0 {
+			t.Fatalf("testToUploadRequests(passing) = skipped:%v err:%v", skipped, err)
+		}
+		artifacts := decodeUploadRequests(t, reqs).artifacts
+		if art, ok := artifacts["fuchsia.com/my-pkg_meta/my-test.cm/stdout-and-stderr.txt"]; !ok || art.GetFilePath() != logFile {
+			t.Errorf("passing suite artifacts = %+v, want suite log %q", artifacts, logFile)
+		}
+	})
+
+	t.Run("repeat failing suite artifact", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		logFile := writeTestFile(t, outputRoot, filepath.Join("my_output_dir", "stdout-and-stderr.txt"), "log content")
+
+		detail := suiteDetail(runtests.TestFailure)
+		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, 1)
+		if err != nil || len(skipped) != 0 {
+			t.Fatalf("testToUploadRequests(failing) = skipped:%v err:%v", skipped, err)
+		}
+		artifacts := decodeUploadRequests(t, reqs).artifacts
+		if art, ok := artifacts["run_1/fuchsia.com/my-pkg_meta/my-test.cm/stdout-and-stderr.txt"]; !ok || art.GetFilePath() != logFile {
+			t.Errorf("repeat failing suite artifacts = %+v, want run_1/ suite log %q", artifacts, logFile)
+		}
+	})
+
+	t.Run("oversized skipped test name", func(t *testing.T) {
+		longName := strings.Repeat("a", MaxTestIDLength+1)
+		detail := &runtests.TestDetails{Name: longName, Status: runtests.TestFailure}
+		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), 0)
+		if err != nil || len(reqs) != 0 || !cmp.Equal(skipped, []string{longName}) {
+			t.Errorf("skipped long test got reqs=%d skipped=%v err=%v", len(reqs), skipped, err)
+		}
+	})
+
+	t.Run("batches results and exonerations over MaxBatchSize", func(t *testing.T) {
+		cases := make([]runtests.TestCaseResult, MaxBatchSize*2+10)
+		for i := range cases {
+			cases[i] = runtests.TestCaseResult{
+				DisplayName: fmt.Sprintf("suite/case_%d", i),
+				SuiteName:   "suite",
+				CaseName:    fmt.Sprintf("case_%d", i),
+				Status:      runtests.TestExonerated,
+				Format:      "Rust",
+			}
+		}
+		detail := &runtests.TestDetails{
+			Name:       "host_x64/multiplied_test",
+			Status:     runtests.TestFailure,
+			StartTime:  time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{Cases: cases},
+		}
+		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), 0)
+		if err != nil || len(skipped) != 0 {
+			t.Fatalf("batch testToUploadRequests = skipped:%v err:%v", skipped, err)
+		}
+		decoded := decodeUploadRequests(t, reqs)
+		if diff := cmp.Diff(decoded.resultBatchSizes, []int{MaxBatchSize, MaxBatchSize, 11}); diff != "" {
+			t.Errorf("result batch sizes diff (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(decoded.exonBatchSizes, []int{MaxBatchSize, MaxBatchSize, 10}); diff != "" {
+			t.Errorf("exoneration batch sizes diff (-got +want):\n%s", diff)
+		}
+	})
+}
+
+func TestPartitionSummarySubInvocations(t *testing.T) {
+	var (
+		goTarget    = SubInvocationTarget{ModuleName: "host_x64/Go", ModuleScheme: bundledFuchsiaScheme}
+		rustTarget  = SubInvocationTarget{ModuleName: "fuchsia-pkg/Rust", ModuleScheme: bundledFuchsiaScheme}
+		gtestTarget = SubInvocationTarget{ModuleName: "fuchsia-pkg/GoogleTest", ModuleScheme: bundledFuchsiaScheme}
+		flatTarget  = SubInvocationTarget{ModuleName: "host_x64/flat", ModuleScheme: "flat"}
+	)
+
+	t.Run("partitions interleaved targets and bulk-skipped parent batch", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		writeTestFile(t, outputRoot, filepath.Join("suite_out", "suite.log"), "suite")
+
+		s1 := writeSummary(t, outputRoot, "s1.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/go_suite", runtests.TestSuccess, "", "TestGo", "Go"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm", runtests.TestSuccess, "ModA", "c1", "Rust"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm", runtests.TestSuccess, "Suite", "Ok", "GoogleTest"),
+			{Name: "fuchsia-pkg://fuchsia.com/skipped#meta/sk.cm", Status: runtests.TestSkipped},
+		})
+		s2 := writeSummary(t, outputRoot, "s2.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/go_suite", runtests.TestFailure, "", "TestGo", "Go"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm", runtests.TestInfraFailure, "ModB", "c2", "Rust"),
+			{Name: "host_x64/single_pass", Status: runtests.TestSuccess},
+			{Name: "host_x64/single_fail", Status: runtests.TestFailure},
+		})
+
+		t.Setenv("TMPDIR", t.TempDir())
+		batches, hasOversized, err := PartitionSummarySubInvocations([]string{s1, s2}, nil, outputRoot, nil)
+		if err != nil || hasOversized {
+			t.Fatalf("PartitionSummarySubInvocations = hasOversized:%v err:%v", hasOversized, err)
+		}
+
+		targets, byTarget := indexBatchesByTarget(batches)
+		wantTargets := []SubInvocationTarget{{}, gtestTarget, rustTarget, goTarget, flatTarget}
+		if diff := cmp.Diff(targets, wantTargets); diff != "" {
+			t.Fatalf("partitioned targets diff (-got +want):\n%s", diff)
+		}
+
+		bulkReqs := readUploadRequests(t, byTarget[SubInvocationTarget{}])
+		if len(bulkReqs) != 1 || bulkReqs[0].Endpoint != "ReportTestResults" {
+			t.Fatalf("bulkReqs = %+v, want single ReportTestResults line", bulkReqs)
+		}
+		bulk := decodeUploadRequests(t, bulkReqs)
+		if diff := cmp.Diff(bulk.artifactKeysPerLine, [][]string{nil}); diff != "" {
+			t.Errorf("bulk skipped artifact keys diff (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(decodedTestIDs(bulk.results), []string{"fuchsia-pkg://fuchsia.com/skipped#meta/sk.cm"}); diff != "" {
+			t.Errorf("bulkTestIDs diff (-got +want):\n%s", diff)
+		}
+
+		wantTestIDs := map[SubInvocationTarget][]string{
+			gtestTarget: {
+				"fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm/Suite:Ok",
+				"fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm",
+			},
+			rustTarget: {
+				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm/ModA:c1",
+				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm",
+				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm/ModB:c2",
+				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm",
+			},
+			goTarget: {
+				"host_x64/go_suite/:TestGo",
+				"host_x64/go_suite",
+				"host_x64/go_suite/:TestGo",
+				"host_x64/go_suite",
+			},
+			flatTarget: {
+				"host_x64/single_pass",
+				"host_x64/single_fail",
+			},
+		}
+		for target, want := range wantTestIDs {
+			got := decodedTestIDs(decodeUploadRequests(t, readUploadRequests(t, byTarget[target])).results)
+			if diff := cmp.Diff(got, want); diff != "" {
+				t.Errorf("target %+v test IDs diff (-got +want):\n%s", target, diff)
+			}
+		}
+	})
+
+	t.Run("prefixes repeat suite run artifacts across summaries", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		writeTestFile(t, outputRoot, filepath.Join("suite_out", "suite.log"), "suite")
+
+		s1 := writeSummary(t, outputRoot, "s1.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/go_suite", runtests.TestSuccess, "", "TestGo", "Go"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm", runtests.TestSuccess, "ModA", "c1", "Rust"),
+		})
+		s2 := writeSummary(t, outputRoot, "s2.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/go_suite", runtests.TestFailure, "", "TestGo", "Go"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm", runtests.TestInfraFailure, "ModB", "c2", "Rust"),
+			suiteWithLog("host_x64/go_suite", runtests.TestFailure, "", "TestGo", "Go"),
+		})
+
+		t.Setenv("TMPDIR", t.TempDir())
+		batches, hasOversized, err := PartitionSummarySubInvocations([]string{s1, s2}, nil, outputRoot, nil)
+		if err != nil || hasOversized {
+			t.Fatalf("PartitionSummarySubInvocations = hasOversized:%v err:%v", hasOversized, err)
+		}
+
+		_, byTarget := indexBatchesByTarget(batches)
+		if diff := cmp.Diff(readArtifactKeysPerLine(t, byTarget[goTarget]), [][]string{
+			nil,
+			{"host_x64/go_suite/suite.log"},
+			nil,
+			{"run_1/host_x64/go_suite/suite.log"},
+			nil,
+			{"run_2/host_x64/go_suite/suite.log"},
+		}); diff != "" {
+			t.Errorf("go_suite artifact keys diff (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(readArtifactKeysPerLine(t, byTarget[rustTarget]), [][]string{
+			nil,
+			{"fuchsia.com/pkg-r_meta/r1.cm/suite.log"},
+			nil,
+			{"fuchsia.com/pkg-r_meta/r2.cm/suite.log"},
+		}); diff != "" {
+			t.Errorf("rust artifact keys diff (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("attaches parent artifacts only to failing sub-invocations", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		writeTestFile(t, outputRoot, "infra_and_test_std_and_klog.txt", "parent")
+		writeTestFile(t, outputRoot, filepath.Join("suite_out", "suite.log"), "suite")
+
+		abortTarget := SubInvocationTarget{ModuleName: "abort_dir/flat", ModuleScheme: "flat"}
+		summary := writeSummary(t, outputRoot, "summary.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/go_suite", runtests.TestSuccess, "", "TestGo", "Go"),
+			suiteWithLog("host_x64/go_suite", runtests.TestFailure, "", "TestGo", "Go"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm", runtests.TestSuccess, "ModA", "c1", "Rust"),
+			suiteWithLog("fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm", runtests.TestInfraFailure, "ModB", "c2", "Rust"),
+			{
+				Name:   "fuchsia-pkg://fuchsia.com/pkg-r#meta/r3.cm",
+				Status: runtests.TestInfraFailure,
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{{SuiteName: "ModC", CaseName: "c3", Status: runtests.TestInfraFailure, Format: "Rust"}},
+				},
+			},
+			suiteWithLog("fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm", runtests.TestSuccess, "Suite", "Ok", "GoogleTest"),
+			{Name: "host_x64/single_pass", Status: runtests.TestSuccess},
+			{Name: "host_x64/single_fail", Status: runtests.TestFailure},
+			{Name: "abort_dir/single_abort", Status: runtests.TestAborted},
+			{Name: "fuchsia-pkg://fuchsia.com/skipped#meta/sk.cm", Status: runtests.TestSkipped},
+		})
+
+		t.Setenv("TMPDIR", t.TempDir())
+		batches, hasOversized, err := PartitionSummarySubInvocations(
+			[]string{summary},
+			nil,
+			outputRoot,
+			InvocationLevelArtifacts(outputRoot, []string{"infra_and_test_std_and_klog.txt"}),
+		)
+		if err != nil || hasOversized {
+			t.Fatalf("PartitionSummarySubInvocations = hasOversized:%v err:%v", hasOversized, err)
+		}
+
+		_, byTarget := indexBatchesByTarget(batches)
+		wantArtifacts := map[SubInvocationTarget][][]string{
+			goTarget: {
+				nil,
+				{"host_x64/go_suite/suite.log"},
+				nil,
+				{"run_1/host_x64/go_suite/suite.log"},
+				{"parent/infra_and_test_std_and_klog.txt"},
+			},
+			rustTarget: {
+				nil,
+				{"fuchsia.com/pkg-r_meta/r1.cm/suite.log"},
+				nil,
+				{"fuchsia.com/pkg-r_meta/r2.cm/suite.log"},
+				nil,
+				{"parent/infra_and_test_std_and_klog.txt"},
+			},
+			gtestTarget: {
+				nil,
+				{"fuchsia.com/gtest-ok_meta/ok.cm/suite.log"},
+			},
+			flatTarget: {
+				nil,
+				nil,
+				{"parent/infra_and_test_std_and_klog.txt"},
+			},
+			abortTarget: {
+				nil,
+				{"parent/infra_and_test_std_and_klog.txt"},
+			},
+			{}: {
+				nil,
+			},
+		}
+		for target, want := range wantArtifacts {
+			if diff := cmp.Diff(readArtifactKeysPerLine(t, byTarget[target]), want); diff != "" {
+				t.Errorf("target %+v artifact keys diff (-got +want):\n%s", target, diff)
+			}
+		}
+	})
+
+	t.Run("disambiguates suffix and normalized prefix collisions", func(t *testing.T) {
+		outputRoot := t.TempDir()
+		writeTestFile(t, outputRoot, filepath.Join("suite_out", "suite.log"), "suite")
+
+		summaryFile := writeSummary(t, outputRoot, "summary.json", []runtests.TestDetails{
+			suiteWithLog("host_x64/foo", runtests.TestSuccess, "", "TestFoo1", "Go"),
+			suiteWithLog("host_x64/foo", runtests.TestSuccess, "", "TestFoo2", "Go"),
+			suiteWithLog("host_x64/foo_1", runtests.TestSuccess, "", "TestFooSibling", "Go"),
+			suiteWithLog("host_x64/same:name", runtests.TestSuccess, "", "TestNorm1", "Go"),
+			suiteWithLog("host_x64/same?name", runtests.TestSuccess, "", "TestNorm2", "Go"),
+		})
+
+		t.Setenv("TMPDIR", t.TempDir())
+		batches, hasOversized, err := PartitionSummarySubInvocations(
+			[]string{summaryFile},
+			nil,
+			outputRoot,
+			nil,
+		)
+		if err != nil || hasOversized || len(batches) != 1 {
+			t.Fatalf("PartitionSummarySubInvocations = batches:%v hasOversized:%v err:%v", batches, hasOversized, err)
+		}
+		if diff := cmp.Diff(readArtifactKeysPerLine(t, batches[0].FilePath), [][]string{
+			nil,
+			{"host_x64/foo/suite.log"},
+			nil,
+			{"run_1/host_x64/foo/suite.log"},
+			nil,
+			{"host_x64/foo_1/suite.log"},
+			nil,
+			{"host_x64/same_name/suite.log"},
+			nil,
+			{"run_1/host_x64/same_name/suite.log"},
+		}); diff != "" {
+			t.Errorf("collision artifact keys diff (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("bulk skipped batching and oversized skip names", func(t *testing.T) {
+		tests := make([]runtests.TestDetails, 0, MaxBatchSize+8)
+		wantBulkIDs := make([]string, 0, MaxBatchSize+5)
+		for i := 0; i < MaxBatchSize+5; i++ {
+			name := fmt.Sprintf("fuchsia-pkg://fuchsia.com/pkg#meta/skipped_%d.cm", i)
+			tests = append(tests, runtests.TestDetails{Name: name, Status: runtests.TestSkipped})
+			wantBulkIDs = append(wantBulkIDs, name)
+		}
+		longSkippedName := strings.Repeat("s", MaxTestIDLength+1)
+		tests = append(tests,
+			runtests.TestDetails{Name: longSkippedName, Status: runtests.TestSkipped},
+			runtests.TestDetails{Name: "host_x64/exec_caseless", Status: runtests.TestSuccess},
+			runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/my-pkg#meta/skipped-with-cases.cm",
+				Status: runtests.TestSkipped,
+				TestResult: runtests.TestResult{
+					Cases: []runtests.TestCaseResult{{CaseName: "CaseSkipped", Status: runtests.TestSkipped, Format: "flat"}},
+				},
+			},
+		)
+		summaryFile := writeSummary(t, t.TempDir(), "summary.json", tests)
+
+		t.Setenv("TMPDIR", t.TempDir())
+		batches, hasOversized, err := PartitionSummarySubInvocations(
+			[]string{summaryFile},
+			nil,
+			t.TempDir(),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("PartitionSummarySubInvocations failed: %v", err)
+		}
+		if !hasOversized {
+			t.Errorf("hasOversized = false, want true")
+		}
+		targets, byTarget := indexBatchesByTarget(batches)
+		wantTargets := []SubInvocationTarget{
+			{},
+			{ModuleName: "fuchsia-pkg/undefined", ModuleScheme: bundledFuchsiaScheme},
+			flatTarget,
+		}
+		if diff := cmp.Diff(targets, wantTargets); diff != "" {
+			t.Fatalf("targets diff (-got +want):\n%s", diff)
+		}
+
+		bulkReqs := readUploadRequests(t, byTarget[SubInvocationTarget{}])
+		for _, req := range bulkReqs {
+			if req.Endpoint != "ReportTestResults" {
+				t.Errorf("endpoint = %q, want ReportTestResults", req.Endpoint)
+			}
+		}
+		bulk := decodeUploadRequests(t, bulkReqs)
+		for _, tr := range bulk.results {
+			if tr.TestIdStructured != nil {
+				t.Errorf("bulk skipped test %q TestIdStructured = %v, want nil", tr.TestId, tr.TestIdStructured)
+			}
+			if tr.StatusV2 != resultpb.TestResult_SKIPPED {
+				t.Errorf("bulk skipped test %q StatusV2 = %v, want SKIPPED", tr.TestId, tr.StatusV2)
+			}
+		}
+		if diff := cmp.Diff(bulk.resultBatchSizes, []int{MaxBatchSize, 5}); diff != "" {
+			t.Errorf("bulkBatchSizes diff (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(decodedTestIDs(bulk.results), wantBulkIDs); diff != "" {
+			t.Errorf("gotBulkIDs diff (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("cleans up temp files on error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		outputRoot := t.TempDir()
+		goodSummary := writeSummary(t, outputRoot, "good.json", []runtests.TestDetails{
+			{Name: "host_x64/fail", Status: runtests.TestFailure},
+			{Name: "fuchsia-pkg://fuchsia.com/skipped#meta/sk.cm", Status: runtests.TestSkipped},
+		})
+		badSummary := writeTestFile(t, outputRoot, "bad.json", "{not json")
+
+		// Mid-scan summary error after creating a batch temp file.
+		batches, hasOversized, err := PartitionSummarySubInvocations(
+			[]string{goodSummary, badSummary},
+			nil,
+			outputRoot,
+			nil,
+		)
+		if err == nil || batches != nil || hasOversized {
+			t.Fatalf("got batches=%v hasOversized=%v err=%v, want nil, false, non-nil error", batches, hasOversized, err)
+		}
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected empty temp dir after summary error, got %d entries", len(entries))
+		}
+	})
 }
