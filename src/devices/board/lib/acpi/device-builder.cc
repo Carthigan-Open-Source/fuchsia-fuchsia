@@ -8,6 +8,9 @@
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
 
+#include <algorithm>
+#include <string_view>
+
 #include <bind/fuchsia/acpi/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/pci/cpp/bind.h>
@@ -69,6 +72,15 @@ ddk::BindRule MakeAcceptBindRule(zx_device_str_prop_t str_prop) {
 
 }  // namespace
 
+void DeviceBuilder::AddStrPropIfAbsent(OwnedStringProp prop) {
+  const std::string_view key = prop.key;
+  const bool exists = std::ranges::any_of(
+      str_props_, [key](const OwnedStringProp& existing) { return key == existing.key; });
+  if (!exists) {
+    str_props_.emplace_back(std::move(prop));
+  }
+}
+
 acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* manager,
                                               GatherResourcesCallback callback) {
   if (!handle_ || !parent_) {
@@ -88,7 +100,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
         ACPI_HANDLE bus_parent = nullptr;
         BusType type = BusType::kUnknown;
         DeviceChildEntry entry;
-        const char* bus_id_prop;
+        const char* bus_id_prop = nullptr;
         if (resource_is_spi(res)) {
           type = BusType::kSpi;
           auto result = resource_parse_spi(acpi, handle_, res, &bus_parent);
@@ -98,7 +110,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
           }
           entry = result.value();
           bus_id_prop = bind_fuchsia::ID;
-          str_props_.emplace_back(OwnedStringProp(bind_fuchsia::NAME, "spi"));
+          AddStrPropIfAbsent(OwnedStringProp(bind_fuchsia::NAME, "spi"));
         } else if (resource_is_i2c(res)) {
           type = BusType::kI2c;
           auto result = resource_parse_i2c(acpi, handle_, res, &bus_parent);
@@ -108,7 +120,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
           }
           entry = result.value();
           bus_id_prop = bind_fuchsia::ID;
-          str_props_.emplace_back(OwnedStringProp(bind_fuchsia::NAME, "i2c"));
+          AddStrPropIfAbsent(OwnedStringProp(bind_fuchsia::NAME, "i2c"));
         } else if (resource_is_irq(res)) {
           irq_count_++;
         }
@@ -117,7 +129,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
           size_t bus_index = callback(bus_parent, type, entry);
           DeviceBuilder* b = manager->LookupDevice(bus_parent);
           buses_.emplace_back(b, bus_index);
-          str_props_.emplace_back(OwnedStringProp(bus_id_prop, b->GetBusId()));
+          AddStrPropIfAbsent(OwnedStringProp(bus_id_prop, b->GetBusId()));
           has_address_ = true;
         }
         return acpi::ok();
@@ -142,7 +154,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
       uint32_t bus_id = parent_->GetBusId();
       uint32_t device = (info->Address & (0xffff0000)) >> 16;
       uint32_t func = info->Address & 0x0000ffff;
-      str_props_.emplace_back(
+      AddStrPropIfAbsent(
           OwnedStringProp(bind_fuchsia_pci::TOPO, PackPciBindTopo(bus_id, device, func)));
       // Should we buses_.emplace_back() here? The PCI bus driver currently publishes PCI
       // composites, so having a device on a PCI bus that uses other buses resources can't be
@@ -158,7 +170,7 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
     if (!strcmp(info->HardwareId.String, kDeviceTreeLinkID)) {
       has_devicetree_cid = CheckForDeviceTreeCompatible(acpi);
     } else {
-      str_props_.emplace_back(OwnedStringProp(bind_fuchsia_acpi::HID, info->HardwareId.String));
+      AddStrPropIfAbsent(OwnedStringProp(bind_fuchsia_acpi::HID, info->HardwareId.String));
     }
   }
 
@@ -168,14 +180,14 @@ acpi::status<> DeviceBuilder::GatherResources(acpi::Acpi* acpi, acpi::Manager* m
       has_devicetree_cid = CheckForDeviceTreeCompatible(acpi);
     } else {
       // We only expose the first CID.
-      str_props_.emplace_back(OwnedStringProp(bind_fuchsia_acpi::FIRST_CID, first.String));
+      AddStrPropIfAbsent(OwnedStringProp(bind_fuchsia_acpi::FIRST_CID, first.String));
     }
   }
 
   // If our parent has a bus type, and we have an address on that bus, then we'll expose it in our
   // bind properties.
   if (parent_->GetBusType() != BusType::kUnknown && has_address_) {
-    str_props_.emplace_back(OwnedStringProp(bind_fuchsia_acpi::BUS_TYPE, parent_->GetBusType()));
+    AddStrPropIfAbsent(OwnedStringProp(bind_fuchsia_acpi::BUS_TYPE, parent_->GetBusType()));
   }
   if (result.status_value() == AE_NOT_FOUND) {
     return acpi::ok();
@@ -241,7 +253,7 @@ zx::result<zx_device_t*> DeviceBuilder::Build(acpi::Manager* manager,
 #endif
   }
 
-  auto status = BuildComposite(manager, str_props_for_ddkadd, device_dispatcher);
+  auto status = BuildComposite(manager, device_dispatcher);
   if (status.is_error()) {
     zxlogf(WARNING, "failed to publish composite acpi device '%s-composite': %d", name(),
            status.error_value());
@@ -305,7 +317,6 @@ zx::result<BusMetadata> DeviceBuilder::GetMetadata() {
 }
 
 zx::result<> DeviceBuilder::BuildComposite(acpi::Manager* manager,
-                                           std::vector<zx_device_str_prop_t>& str_props,
                                            async_dispatcher_t* device_dispatcher) {
   if (parent_->GetBusType() == BusType::kPci) {
     // If a device is on a PCI bus, the PCI bus driver will publish a composite device, so we
@@ -314,9 +325,6 @@ zx::result<> DeviceBuilder::BuildComposite(acpi::Manager* manager,
   }
 
   auto [acpi_bind_rules, acpi_properties] = GetFragmentBindRulesAndPropertiesForSelf();
-  for (const auto& str_prop : str_props) {
-    acpi_properties.emplace_back(MakeProperty(str_prop));
-  }
   auto composite_node_spec = ddk::CompositeNodeSpec(acpi_bind_rules, acpi_properties);
 
   // Generate composite node spec parent for every device we use.
@@ -499,7 +507,7 @@ bool DeviceBuilder::CheckForDeviceTreeCompatible(acpi::Acpi* acpi) {
     }
 
     if (!strcmp("compatible", key->String.Pointer) && value->Type == ACPI_TYPE_STRING) {
-      str_props_.emplace_back(OwnedStringProp{"fuchsia.acpi.FIRST_CID", value->String.Pointer});
+      AddStrPropIfAbsent(OwnedStringProp{"fuchsia.acpi.FIRST_CID", value->String.Pointer});
       return true;
     }
   }
