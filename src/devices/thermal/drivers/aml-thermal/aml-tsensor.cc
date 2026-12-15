@@ -34,10 +34,13 @@ constexpr int32_t kCalD_ = 9411;
 }  // namespace
 
 zx_status_t AmlTSensor::NotifyThermalDaemon() {
+  if (!port_.is_valid()) {
+    return ZX_ERR_BAD_HANDLE;
+  }
   zx_port_packet_t thermal_port_packet = {};
   thermal_port_packet.key = current_trip_idx_;
   thermal_port_packet.type = ZX_PKT_TYPE_USER;
-  return zx_port_queue(port_, &thermal_port_packet);
+  return port_.queue(&thermal_port_packet);
 }
 
 void AmlTSensor::UpdateRiseThresholdIrq(uint32_t irq) {
@@ -96,6 +99,9 @@ int AmlTSensor::TripPointIrqHandler() {
   }
 
   while (running_.load()) {
+    if (!tsensor_irq_.is_valid()) {
+      return ZX_ERR_BAD_HANDLE;
+    }
     status = tsensor_irq_.wait(nullptr);
     if (status != ZX_OK) {
       return status;
@@ -345,7 +351,16 @@ void AmlTSensor::SetRebootTemperatureCelsius(float temp_c) {
 }
 
 zx_status_t AmlTSensor::GetStateChangePort(zx_handle_t* port) {
-  return zx_handle_duplicate(port_, ZX_RIGHT_SAME_RIGHTS, port);
+  if (!port_.is_valid()) {
+    return ZX_ERR_BAD_HANDLE;
+  }
+  zx::port dup;
+  zx_status_t status = port_.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
+  if (status != ZX_OK) {
+    return status;
+  }
+  *port = dup.release();
+  return ZX_OK;
 }
 
 zx_status_t AmlTSensor::Create(zx_device_t* parent,
@@ -415,7 +430,7 @@ zx_status_t AmlTSensor::InitSensor(fuchsia_hardware_thermal::ThermalDeviceInfo t
       .WriteTo(&*sensor_base_mmio_);
 
   // Create a port to send messages to thermal daemon.
-  zx_status_t status = zx_port_create(0, &port_);
+  zx_status_t status = zx::port::create(0, &port_);
   if (status != ZX_OK) {
     zxlogf(ERROR, "aml-tsensor: Unable to create port");
     return status;
@@ -435,7 +450,9 @@ AmlTSensor::~AmlTSensor() {
   running_.store(false);
 
   // Unblock the IRQ thread which might be waiting on the IRQ object.
-  tsensor_irq_.destroy();
+  if (tsensor_irq_.is_valid()) {
+    tsensor_irq_.destroy();
+  }
 
   // Wait for the IRQ thread to join.
   thrd_join(irq_thread_, NULL);
