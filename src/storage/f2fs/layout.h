@@ -330,6 +330,45 @@ inline bool IsValidInlineLayout(const Inode &inode) {
   return true;
 }
 
+// The size of the inline area of |inode| in bytes. |inode| should have a valid inline layout.
+inline uint32_t MaxInlineData(const Inode &inode) {
+  uint16_t extra_isize = 0;
+  uint16_t inline_xattr_isize = 0;
+
+  if ((inode.i_inline & kInlineXattr) || (inode.i_inline & kInlineDentry)) {
+    inline_xattr_isize = kInlineXattrAddrs;
+  }
+  if (inode.i_inline & kExtraAttr) {
+    extra_isize = inode.i_extra_isize;
+    if (inode.i_inline & kInlineXattr) {
+      inline_xattr_isize = inode.i_inline_xattr_size;
+    }
+  }
+
+  return sizeof(uint32_t) *
+         (kAddrsPerInode - (extra_isize / sizeof(uint32_t)) - inline_xattr_isize - 1);
+}
+
+// An inode keeps inline data only when its size fits in the inline area. This mirrors
+// f2fs_sanity_check_inline_data() that Linux f2fs runs when it loads an inode, which does not
+// check an inode that has blocks. |inode| should have a valid inline layout.
+inline bool IsValidInlineData(const Inode &inode) {
+  if (!(inode.i_inline & kInlineData)) {
+    return true;
+  }
+  // |i_blocks| counts the inode block and the xattr block.
+  bool has_blocks = inode.i_blocks > (inode.i_xattr_nid ? 2U : 1U);
+  for (const Le32 &nid : inode.i_nid) {
+    has_blocks |= nid != 0;
+  }
+  if (!has_blocks && inode.i_size > MaxInlineData(inode)) {
+    FX_LOGS(WARNING) << "inode keeps inline data, and its size " << inode.i_size
+                     << " is bigger than the inline area of " << MaxInlineData(inode) << " bytes";
+    return false;
+  }
+  return true;
+}
+
 struct DirectNode {
   Le32 addr[kAddrsPerBlock];  // array of data block address
 } __attribute__((packed));

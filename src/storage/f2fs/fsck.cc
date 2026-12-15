@@ -17,23 +17,6 @@
 
 namespace f2fs {
 namespace {
-uint32_t MaxInlineData(const Inode &inode) {
-  uint16_t extra_isize = 0;
-  uint16_t inline_xattr_isize = 0;
-
-  if (inode.i_inline & kExtraAttr) {
-    extra_isize = inode.i_extra_isize;
-    if (inode.i_inline & kInlineXattr) {
-      inline_xattr_isize = inode.i_inline_xattr_size;
-    }
-  } else if ((inode.i_inline & kInlineXattr) || (inode.i_inline & kInlineDentry)) {
-    inline_xattr_isize = kInlineXattrAddrs;
-  }
-
-  return sizeof(uint32_t) *
-         (kAddrsPerInode - extra_isize / sizeof(uint32_t) - inline_xattr_isize - 1);
-}
-
 size_t MaxInlineDentry(const Inode &inode) {
   return GetBitSize(MaxInlineData(inode)) / (GetBitSize(kSizeOfDirEntry + kDentrySlotLen) + 1);
 }
@@ -218,6 +201,10 @@ zx_status_t FsckWorker::ValidateNodeBlock(const Node &node_block, NodeInfo node_
     // The inline layout decides which entries of |i_addr| the traversal reads.
     if (!IsValidInlineLayout(node_block.i)) {
       FX_LOGS(ERROR) << "\tino[0x" << std::hex << node_info.ino << "] has an invalid inline layout";
+      return ZX_ERR_INTERNAL;
+    }
+    if (!IsValidInlineData(node_block.i)) {
+      FX_LOGS(ERROR) << "\tino[0x" << std::hex << node_info.ino << "] should not have inline data";
       return ZX_ERR_INTERNAL;
     }
 

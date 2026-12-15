@@ -412,7 +412,9 @@ zx_status_t File::ConvertInlineData() {
 
   if (TestFlag(InodeInfoFlag::kDataExist)) {
     page.WaitOnWriteback();
-    page->Write(ipage.GetAddress<uint8_t>() + InlineDataOffset(), 0, GetSize());
+    // An inode that has blocks can have a size bigger than the inline area.
+    page->Write(ipage.GetAddress<uint8_t>() + InlineDataOffset(), 0,
+                std::min(GetSize(), MaxInlineData()));
     page.SetDirty();
 
     (*dnode_page).WaitOnWriteback();
@@ -434,10 +436,11 @@ zx_status_t File::TruncateInline(size_t len) {
 
   inline_page.WaitOnWriteback();
 
-  size_t size = GetSize();
-  size_t size_diff = (len > size) ? (len - size) : (size - len);
-  size_t offset = InlineDataOffset() + ((len > size) ? size : len);
-  inline_page.Zero(offset, offset + size_diff);
+  // An inode that has blocks can have a size bigger than the inline area.
+  const size_t size = GetSize();
+  const size_t start = std::min({len, size, MaxInlineData()});
+  const size_t end = std::min(std::max(len, size), MaxInlineData());
+  inline_page.Zero(InlineDataOffset() + start, InlineDataOffset() + end);
 
   if (len == 0) {
     ClearFlag(InodeInfoFlag::kDataExist);

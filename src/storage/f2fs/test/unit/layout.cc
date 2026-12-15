@@ -110,5 +110,16 @@ TEST(SummaryBlockTest, JournalEntryCount) {
   ASSERT_FALSE(block->HasValidSitJournal());
 }
 
+TEST(InodeTest, MaxInlineData) {
+  BlockBuffer<Node> node;
+  Inode &inode = node->i;
+  // An inode with inline dentries has the address entries for inline xattrs, with extra attributes
+  // too.
+  inode.i_inline = kExtraAttr | kInlineDentry;
+  inode.i_extra_isize = 3 * sizeof(uint32_t);
+  ASSERT_EQ(MaxInlineData(inode),
+            sizeof(uint32_t) * (kAddrsPerInode - 3 - kInlineXattrAddrs - kInlineStartOffset));
+}
+
 }  // namespace
 }  // namespace f2fs
