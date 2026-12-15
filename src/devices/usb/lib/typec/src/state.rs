@@ -176,22 +176,6 @@ impl HoldReason {
     }
 }
 
-/// Whether `Disabled` came from a client request or stuck-source self-disable recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DisableOrigin {
-    Client,
-    VbusSourceStuck,
-}
-
-impl DisableOrigin {
-    pub(crate) const fn should_recover(self, source_enabled: bool) -> bool {
-        match self {
-            Self::VbusSourceStuck => true,
-            Self::Client => source_enabled,
-        }
-    }
-}
-
 /// Inspect label describing why the port is disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisabledReasonLabel {
@@ -215,9 +199,8 @@ pub(crate) struct Machine {
     /// Most recent `CC_STATUS` sample; use [`Self::visible_cc_status`] to report `Open` while
     /// disabled.
     pub(crate) cc_status: CcStatus,
-    /// Disabled origin (`Some` iff the port is `Disabled`).
-    disabled: Option<DisableOrigin>,
-    /// Why the port is disabled, emitted as Inspect `disabled_reason` while disabled.
+    /// Why the port is disabled (`Some` iff the port is `Disabled`), emitted as Inspect
+    /// `disabled_reason`.
     pub(crate) disabled_reason: Option<DisabledReasonLabel>,
     /// Current connection lifecycle phase; [`Self::typec_state`] projects it onto [`TypecState`].
     phase: Phase,
@@ -255,7 +238,6 @@ impl Machine {
     pub(crate) const fn new() -> Self {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
-            disabled: None,
             disabled_reason: None,
             phase: Phase::Unattached(PowerRole::Sink),
             sink_debug_accessory_mode: false,
@@ -272,7 +254,7 @@ impl Machine {
 
     /// Projects current phase and disabled state onto the public [`TypecState`].
     pub(crate) const fn typec_state(&self) -> TypecState {
-        if self.disabled.is_some() {
+        if self.disabled_reason.is_some() {
             return TypecState::Disabled;
         }
         match self.phase {
@@ -330,11 +312,7 @@ impl Machine {
     }
 
     pub(crate) const fn is_disabled(&self) -> bool {
-        self.disabled.is_some()
-    }
-
-    pub(crate) const fn disabled_origin(&self) -> Option<DisableOrigin> {
-        self.disabled
+        self.disabled_reason.is_some()
     }
 
     /// Plug orientation when attached to a standard single-pin Source partner (`SNK.Rp` on one CC
@@ -411,7 +389,7 @@ impl Machine {
     /// or `AttachWait.SRC` other than a hold for an unsupported accessory, prior VBUS fault, failed
     /// disable, or discharge timeout.
     pub(crate) const fn has_faultable_source_session(&self) -> bool {
-        if self.disabled.is_some() {
+        if self.is_disabled() {
             return false;
         }
         match self.phase {
@@ -451,7 +429,7 @@ impl Machine {
     /// Returns `true` while a Sink partner is held in `AttachWait.SNK` until its terminations
     /// change.
     pub(crate) const fn is_held_sink(&self) -> bool {
-        self.disabled.is_none()
+        !self.is_disabled()
             && matches!(
                 self.phase,
                 Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::Held(..) }
@@ -460,7 +438,7 @@ impl Machine {
 
     /// Returns the externally visible `CC_STATUS` (`Open` while disabled).
     pub(crate) fn visible_cc_status(&self) -> CcStatus {
-        if self.disabled.is_some() { CcStatus::default() } else { self.cc_status }
+        if self.is_disabled() { CcStatus::default() } else { self.cc_status }
     }
 
     /// Returns the [`DebounceDirection`] of an uncommitted debounce phase in [`Self::phase`].
@@ -543,7 +521,7 @@ impl Machine {
 
     /// Returns the `CC_STATUS` that drives [`Self::orientation`] and [`Self::accessory`].
     fn active_cc(&self) -> Option<CcStatus> {
-        if self.disabled.is_some() {
+        if self.is_disabled() {
             return None;
         }
         match self.phase {
@@ -587,15 +565,19 @@ impl Machine {
     /// §4.5.2.3). `None` unless attached as a Sink.
     pub(crate) fn sink_rp_level(&self) -> Option<RpValue> {
         match self.phase {
-            Phase::AttachedSnk { rp, .. } if self.disabled.is_none() => Some(rp),
+            Phase::AttachedSnk { rp, .. } if !self.is_disabled() => Some(rp),
             _ => None,
         }
     }
 
-    /// Increments `attach_count` (and `try_snk_sink_count` when attaching as Sink from `Try.SNK`)
-    /// and clears consecutive discharge timeouts once `on_partner_attached` succeeds.
+    /// Increments `attach_count` (plus `source_attach_count` for Source attaches and
+    /// `try_snk_sink_count` when attaching as Sink from `Try.SNK`) and clears consecutive discharge
+    /// timeouts once `on_partner_attached` succeeds.
     pub(crate) fn record_attached(&mut self) {
         self.telemetry.attach_count += 1;
+        if matches!(self.phase, Phase::AttachedSrc { .. }) {
+            self.telemetry.source_attach_count += 1;
+        }
         if std::mem::take(&mut self.try_snk_sink_committed) {
             self.telemetry.try_snk_sink_count += 1;
         }
@@ -620,7 +602,7 @@ impl Machine {
             (PowerRole::Sink, Phase::AttachedSnk { .. })
                 | (PowerRole::Source, Phase::AttachedSrc { .. })
         );
-        if is_attached_in_role && self.disabled.is_none() {
+        if is_attached_in_role && !self.is_disabled() {
             self.set_phase(Phase::AttachWait {
                 role,
                 stage: AttachWaitStage::Held(HoldReason::AttachFailed),
@@ -652,7 +634,7 @@ impl Machine {
     /// Leaves [`Phase::ErrorRecovery`] for `Unattached.SNK` if still enabled in `ErrorRecovery`,
     /// returning whether the phase changed.
     pub(crate) fn exit_error_recovery(&mut self) -> bool {
-        if self.disabled.is_some() || self.phase != Phase::ErrorRecovery {
+        if self.is_disabled() || self.phase != Phase::ErrorRecovery {
             return false;
         }
         self.set_phase(Phase::Unattached(PowerRole::Sink));
@@ -693,7 +675,7 @@ impl Machine {
         else {
             return None;
         };
-        if self.disabled.is_some()
+        if self.is_disabled()
             || self.classify(self.cc_status)
                 != Some(ClassifiedPartner { role: PowerRole::Source, attachable: true })
         {
@@ -710,7 +692,7 @@ impl Machine {
     /// Re-holds a partner still in `AttachWait.SRC` (`WaitingForVbus`) under `reason` if
     /// re-qualifying VBUS failed before transitioning out of `WaitingForVbus`.
     pub(crate) fn rehold_waiting_source(&mut self, reason: HoldReason) -> bool {
-        if self.disabled.is_none()
+        if !self.is_disabled()
             && self.phase
                 == (Phase::AttachWait {
                     role: PowerRole::Source,
@@ -780,41 +762,33 @@ impl Machine {
         }
     }
 
-    /// Enters `Disabled` with `origin`, returning `true` if previously enabled.
-    pub(crate) fn enter_disabled(&mut self, origin: DisableOrigin) -> bool {
-        if self.disabled.is_some() {
+    /// Enters `Disabled` with `reason`, returning `true` if previously enabled.
+    pub(crate) fn enter_disabled(&mut self, reason: DisabledReasonLabel) -> bool {
+        if self.disabled_reason.is_some() {
             return false;
         }
         self.cancel_debounce();
         self.consecutive_discharge_timeouts = 0;
         self.try_snk_state = TrySnkState::Ready;
-        self.disabled = Some(origin);
-        self.disabled_reason = Some(match origin {
-            DisableOrigin::Client => DisabledReasonLabel::Requested,
-            DisableOrigin::VbusSourceStuck => DisabledReasonLabel::VbusSourceStuck,
-        });
+        self.disabled_reason = Some(reason);
         true
     }
 
     /// Exits `Disabled`, returning `true` if previously disabled.
     pub(crate) fn exit_disabled(&mut self) -> bool {
-        if self.disabled.take().is_none() {
+        if self.disabled_reason.take().is_none() {
             return false;
         }
-        self.disabled_reason = None;
         self.consecutive_discharge_timeouts = 0;
         true
     }
 
     #[cfg(test)]
     pub(crate) fn set_disabled(&mut self, disabled: bool) -> bool {
-        if disabled { self.enter_disabled(DisableOrigin::Client) } else { self.exit_disabled() }
-    }
-
-    /// Records client disable intent on an already-disabled port.
-    pub(crate) fn set_disabled_origin_client(&mut self) {
-        if self.disabled.is_some() {
-            self.disabled = Some(DisableOrigin::Client);
+        if disabled {
+            self.enter_disabled(DisabledReasonLabel::Requested)
+        } else {
+            self.exit_disabled()
         }
     }
 
@@ -872,7 +846,7 @@ impl Machine {
     /// Returns `true` when the current [`Phase`] ignores `event` without updating
     /// [`Self::cc_status`] or touching any running debounce timer.
     const fn ignores_event(&self, event: Event) -> bool {
-        if self.disabled.is_some() || matches!(self.phase, Phase::ErrorRecovery) {
+        if self.is_disabled() || matches!(self.phase, Phase::ErrorRecovery) {
             return true;
         }
         if matches!(self.phase, Phase::TrySnk { stage: TrySnkStage::WaitingDrpTry, .. })
@@ -1407,7 +1381,7 @@ impl Machine {
 
     /// Returns the [`VbusAction`] that VBUS change notifications should run in the current phase.
     pub(crate) const fn vbus_action(&self) -> VbusAction {
-        if self.disabled.is_some() {
+        if self.is_disabled() {
             return VbusAction::NoTransition;
         }
         match self.phase {
@@ -1484,7 +1458,7 @@ impl Machine {
         allow_immediate_sink_attach: bool,
         now: zx::BootInstant,
     ) -> Step {
-        if self.disabled.is_some() {
+        if self.is_disabled() {
             return Step::Absorbed;
         }
         if allow_immediate_sink_attach
@@ -1574,7 +1548,7 @@ impl Machine {
     /// Returns `true` while the port is waiting in an unheld `AttachWait.SRC` or `TryWait.SRC`
     /// whose `vSafe0V` wait is bounded by `discharge_timeout`.
     pub(crate) const fn needs_vsafe0v_bound(&self) -> bool {
-        self.disabled.is_none()
+        !self.is_disabled()
             && !self.is_partner_held()
             && matches!(
                 self.phase,
@@ -1592,7 +1566,7 @@ impl Machine {
     /// decaying toward `vSafe0V`).
     pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
         matches!(self.phase, Phase::Unattached(_))
-            || (self.disabled.is_none()
+            || (!self.is_disabled()
                 && matches!(
                     self.phase,
                     Phase::AttachWait { role: PowerRole::Source, .. }
@@ -1604,7 +1578,7 @@ impl Machine {
     /// Returns `true` when the current phase must not keep VBUS discharge armed and is not
     /// debouncing a disconnect back to `Unattached`.
     pub(crate) const fn should_retry_failed_disarm(&self) -> bool {
-        self.disabled.is_none()
+        !self.is_disabled()
             && !self.allows_vsafe0v_disarm()
             && !matches!(self.uncommitted_debounce_direction(), Some(DebounceDirection::Disconnect))
     }
@@ -1751,6 +1725,8 @@ pub(crate) struct Telemetry {
     pub(crate) last_updated_time: zx::BootInstant,
     /// Committed `Attached.*` transitions.
     pub(crate) attach_count: u64,
+    /// Committed Source attaches (`Attached.SRC`).
+    pub(crate) source_attach_count: u64,
     /// Confirmed detaches from `Attached.*`.
     pub(crate) disconnect_count: u64,
     /// Debounce timers cancelled or superseded before committing.
@@ -1795,6 +1771,7 @@ impl Telemetry {
         Self {
             last_updated_time: zx::BootInstant::ZERO,
             attach_count: 0,
+            source_attach_count: 0,
             disconnect_count: 0,
             debounce_cancelled_count: 0,
             rp_change_count: 0,

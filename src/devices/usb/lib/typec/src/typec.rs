@@ -101,10 +101,11 @@ pub trait PortController: Send + Sync + 'static {
     /// §4.4.8): starts autonomous toggling for a DRP `ROLE_CONTROL`, and restarts detection for a
     /// fixed role (TCPCI Table 4-27).
     ///
-    /// [`PortType::Drp`] drivers **must** override this method: the default `Ok(())` no-op is
-    /// valid only for fixed-role controllers that present static terminations directly without a
-    /// start command, and would leave DRP toggling stopped. [`TypecPort`] calls this (retrying
-    /// once on error) on entering `Unattached` after presenting its terminations.
+    /// TCPCI drivers (both [`PortType::Drp`] toggling and fixed-role restart per TCPCI Rev 2.0 Ver
+    /// 1.3 §4.4.8 Table 4-27) **must** override this method; only non-TCPCI fixed-role controllers
+    /// that restart detection directly on static terminations can inherit the `Ok(())` default.
+    /// [`TypecPort`] calls this (retrying once on error) on entering `Unattached` after presenting
+    /// its terminations.
     fn look_for_connection(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
@@ -139,9 +140,8 @@ pub trait PortController: Send + Sync + 'static {
     /// failed Source attach, on [`TypecExt::handle_vbus_fault`], on
     /// [`TypecExt::handle_source_supply_lost`], on disable, on a port-type change, and on reset
     /// recovery. If a cut fails, [`TypecPort`] disables the port via
-    /// [`DisableReason::VbusSourceStuck`] and retries stopping sourcing on alerts,
-    /// [`TypecExt::set_enabled`], or [`crate::RecoveryConfig`] recovery. Defaults to refusing to
-    /// source VBUS.
+    /// [`DisableReason::VbusSourceStuck`] and retries stopping sourcing on alerts, resets, or
+    /// [`TypecExt::set_enabled`]. Defaults to refusing to source VBUS.
     fn write_vbus_source(&self, enable: bool) -> impl Future<Output = Result<()>> + Send {
         async move {
             if enable { Err(anyhow::anyhow!("sourcing VBUS is not supported")) } else { Ok(()) }
@@ -495,7 +495,7 @@ pub trait TypecExt: Typec {
     /// [`PortController::write_vbus_source`] to stop or confirm VBUS sourcing off failed.
     /// [`TypecPort`] keeps this true in `Attached.SRC` and false elsewhere, unless a failed cut
     /// left VBUS on, in which case the port is disabled via [`DisableReason::VbusSourceStuck`] until
-    /// [`TypecExt::set_enabled`], alerts, or [`crate::RecoveryConfig`] recovery can stop it.
+    /// [`TypecExt::set_enabled`], alerts, or resets can stop it.
     fn is_vbus_source_enabled(&self) -> bool {
         self.typec().state.lock().runner.hw.is_source_enabled()
     }
@@ -556,8 +556,8 @@ pub trait TypecExt: Typec {
     /// 2. Cuts any sourced VBUS, arms `write_vbus_discharge(true)` when tearing down an
     ///    `Attached.SRC` session if VBUS sourcing stopped, and detaches any attached partner via
     ///    [`Typec::on_partner_detached`]. If cutting sourced VBUS fails, disabling continues with
-    ///    [`DisableReason::VbusSourceStuck`] so `Rp` is removed from CC and alerts, repeated
-    ///    `set_enabled(false)`, or [`crate::RecoveryConfig`] recovery retry cutting it.
+    ///    [`DisableReason::VbusSourceStuck`] so `Rp` is removed from CC and alerts, resets, or
+    ///    repeated `set_enabled` retry cutting it.
     /// 3. Closes the sink path unconditionally via `write_vbus_sink(false)` (retrying once on a
     ///    transient error; if both writes fail, `set_enabled(false)` still finishes
     ///    `on_port_disabled` and returns `Err`, retried by a subsequent `set_enabled(false)` or
@@ -567,17 +567,14 @@ pub trait TypecExt: Typec {
     /// 4. Invokes [`Typec::on_port_disabled`].
     ///
     /// Enabling runs in order:
-    /// 1. Holds CC open for any remaining `tErrorRecovery` (100ms default, 25ms minimum in Table
-    ///    4-34, §4.5.2.2.1) using a non-blocking hold timer while keeping `is_disabled() == true`
-    ///    and freeing the actor so [`Self::set_enabled`]`(false)` (which fails the pending enable),
-    ///    [`Self::recover_from_reset`] (which refreshes the hold), VBUS alerts, and discharge
-    ///    timers run immediately. [`Self::handle_cc_status`] drops immediately when synced and not
-    ///    sourcing VBUS.
-    /// 2. Cuts any stuck VBUS source (bleeding residual voltage if needed), returning `Err` and
-    ///    incrementing `enable_failure_count` while staying disabled (without invoking
-    ///    [`Typec::on_port_enabling`] or a second [`Typec::on_port_disabled`]) if stopping VBUS
-    ///    fails; otherwise invokes [`Typec::on_port_enabling`].
-    /// 3. Restores the [`PortType`]'s `ROLE_CONTROL` (staying disabled via
+    /// 1. Cuts any boot-unknown or stuck VBUS source (bleeding residual voltage and starting
+    ///    `vSafe0V` monitoring when a known source stops), returning `Err` and incrementing
+    ///    `enable_failure_count` if cutting fails.
+    /// 2. Holds CC open for any remaining `tErrorRecovery` (100ms default, 25ms minimum in Table
+    ///    4-34, §4.5.2.2.1) with a non-blocking timer while keeping `is_disabled() == true` so
+    ///    disable calls, reset recovery (which refreshes the hold), VBUS/CC alerts, and discharge
+    ///    timers execute without waiting behind the hold.
+    /// 3. Invokes [`Typec::on_port_enabling`] and restores `ROLE_CONTROL` (staying disabled via
     ///    [`Typec::on_port_disabled`] and leaving [`Self::is_role_control_synced`] as `false` on
     ///    `Err`).
     /// 4. Invokes [`Typec::on_unattached`], starts connection detection, and re-samples

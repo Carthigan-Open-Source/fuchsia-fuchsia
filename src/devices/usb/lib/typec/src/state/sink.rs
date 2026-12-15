@@ -34,7 +34,7 @@ impl Machine {
     /// overwriting [`Self::cc_status`]: drops a pending Sink `Rp` rise to `Steady` and commits
     /// `floor` on a pending fall so `tSinkAdj` is not delayed.
     pub(crate) fn settle_rp_debounce_read_error(&mut self) -> Step {
-        if self.disabled.is_some() {
+        if self.is_disabled() {
             return Step::Absorbed;
         }
         match self.phase {

@@ -14,6 +14,7 @@ const INSPECTOR_PROP_CC2_STATE: &str = "cc2_state";
 const INSPECTOR_PROP_TYPEC_STATE: &str = "typec_state";
 const INSPECTOR_PROP_ACTIVE_DEBOUNCE_DIRECTION: &str = "active_debounce_direction";
 const INSPECTOR_PROP_ATTACH_COUNT: &str = "attach_count";
+const INSPECTOR_PROP_SOURCE_ATTACH_COUNT: &str = "source_attach_count";
 const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
 const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
@@ -104,6 +105,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
     let telemetry = &machine.telemetry;
     for (name, count) in [
         (INSPECTOR_PROP_ATTACH_COUNT, telemetry.attach_count),
+        (INSPECTOR_PROP_SOURCE_ATTACH_COUNT, telemetry.source_attach_count),
         (INSPECTOR_PROP_DISCONNECT_COUNT, telemetry.disconnect_count),
         (INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT, telemetry.debounce_cancelled_count),
         (INSPECTOR_PROP_RP_CHANGE_COUNT, telemetry.rp_change_count),

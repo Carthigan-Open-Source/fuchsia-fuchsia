@@ -3,16 +3,14 @@
 // found in the LICENSE file.
 
 //! Source VBUS fault/supply-loss teardown, stuck-source self-disable, `AttachWait.SRC` /
-//! `TryWait.SRC` `vSafe0V` bounding, `ErrorRecovery`, and bounded self-disable recovery.
+//! `TryWait.SRC` `vSafe0V` bounding, and `ErrorRecovery`.
 
-use crate::actor::{BackoffKind, CcSampleMode, PortActor, TimerKind};
+use crate::actor::{CcSampleMode, PortActor, TimerKind};
 use crate::cc::{PowerRole, RoleControl};
 use crate::port::TypecState;
 use crate::power::{DesiredHw, RoleSync, RoleTarget, Target};
 use crate::runner::{DetectOpts, STUCK_VBUS_DISABLED_ERR};
-use crate::state::{
-    DebounceTimer, DisableOrigin, DisabledReasonLabel, HoldReason, Machine, VbusAction,
-};
+use crate::state::{DebounceTimer, DisabledReasonLabel, HoldReason, Machine, VbusAction};
 use crate::typec::{DisableReason, Typec, TypecExt};
 use anyhow::Result;
 use fuchsia_async as fasync;
@@ -39,6 +37,15 @@ pub(crate) enum SourceTeardown {
     SupplyLost,
 }
 
+/// Why [`PortActor::enter_error_recovery`] was entered (controls log severity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorRecoveryReason {
+    /// VBUS failed to reach `vSafe0V` before `discharge_timeout` / `tBulkDischarge`.
+    DischargeTimeout,
+    /// Runtime `set_port_type` tore down an incompatible active session.
+    PortTypeChange,
+}
+
 impl<T: Typec> PortActor<'_, T> {
     /// Cuts a stuck VBUS source while the port is `Disabled`, arming residual VBUS discharge +
     /// `vSafe0V` monitoring when cutting succeeds.
@@ -54,24 +61,13 @@ impl<T: Typec> PortActor<'_, T> {
     /// Disables the port because VBUS it sourced could not be cut (R2.5 §4.5.2.2.9.2). No state may
     /// drive VBUS, but `Disabled` presents high-impedance CC and never looks for a connection
     /// (§4.5.2.2.1.1), and `AttachWait.SRC` may exit to it when VBUS stays up (§4.5.2.2.8.2). The
-    /// port stays disabled until [`TypecExt::set_enabled`]`(true)` (or opt-in recovery) stops
+    /// port stays disabled until [`crate::TypecExt::set_enabled`]`(true)`, alerts, or resets stop
     /// sourcing. Callers have already detached any partner.
     pub(crate) async fn disable_while_sourcing(self, detached_partner: bool) {
-        self.disable_while_sourcing_with_origin(detached_partner, DisableOrigin::VbusSourceStuck)
-            .await;
-    }
-
-    /// Disables the port with `origin` because VBUS sourcing could not be stopped.
-    pub(crate) async fn disable_while_sourcing_with_origin(
-        self,
-        detached_partner: bool,
-        origin: DisableOrigin,
-    ) {
         log::error!("VBUS sourcing could not be stopped; disabling the port");
         self.state().machine.telemetry.vbus_source_stuck_count += 1;
         self.enter_disabled_hw(
             DisableReason::VbusSourceStuck { detached_partner },
-            origin,
             "while VBUS sourcing is stuck",
         )
         .await;
@@ -98,67 +94,19 @@ impl<T: Typec> PortActor<'_, T> {
         Ok(())
     }
 
-    /// Enters `Disabled` with `origin`: cancels pending debounce timers, forces `ROLE_CONTROL`
-    /// open (R2.5 §4.5.2.2.1.1), closes the sink path, schedules bounded recovery if configured,
-    /// and reports `reason` through [`Typec::on_port_disabled`].
-    async fn enter_disabled_hw(self, reason: DisableReason, origin: DisableOrigin, context: &str) {
+    /// Enters `Disabled` with `DisabledReasonLabel::VbusSourceStuck`: cancels pending debounce timers,
+    /// forces `ROLE_CONTROL` open (R2.5 §4.5.2.2.1.1), closes the sink path, and reports `reason`
+    /// through [`Typec::on_port_disabled`].
+    async fn enter_disabled_hw(self, reason: DisableReason, context: &str) {
         {
             let mut state = self.state();
-            state.enter_disabled(origin);
+            state.enter_disabled(DisabledReasonLabel::VbusSourceStuck);
             state.machine.disabled_reason = Some(DisabledReasonLabel::VbusSourceStuck);
             state.reset_connection();
             state.runner.disabled_at = Some(fasync::BootInstant::now());
         }
         let _ = self.force_open_role(true, context).await;
-        self.maybe_arm_backoff();
         self.on_port_disabled(reason, self.wake_lease).await;
-    }
-
-    /// Retries recovering a stuck VBUS source with bounded exponential backoff; when disabled by
-    /// [`DisableOrigin::Client`], only retries cutting a stuck VBUS source and keeps the port
-    /// `Disabled`.
-    pub(crate) async fn handle_self_disable_recovery(self, attempt: u8) {
-        let Some(origin) = ({
-            let state = self.state();
-            state.can_retry_self_disable().then(|| state.machine.disabled_origin()).flatten()
-        }) else {
-            return;
-        };
-        match origin {
-            DisableOrigin::Client => {
-                if !self
-                    .try_cut_stuck_vbus_while_disabled("after self-disable recovery VBUS cut")
-                    .await
-                    && self.is_backoff_exhausted(BackoffKind::SelfDisable)
-                {
-                    log::error!(
-                        "VBUS sourcing remained stuck after {attempt} recovery attempts while disabled"
-                    );
-                }
-            }
-            DisableOrigin::VbusSourceStuck => {
-                if self.is_vbus_source_enabled()
-                    && !self
-                        .try_cut_stuck_vbus_while_disabled("after self-disable recovery VBUS cut")
-                        .await
-                {
-                    if self.is_backoff_exhausted(BackoffKind::SelfDisable) {
-                        log::error!(
-                            "VBUS sourcing remained stuck after {attempt} self-disable recovery attempts"
-                        );
-                    }
-                    return;
-                }
-                if let Err(e) = self.enable_port_from_recovery().await
-                    && self.is_disabled()
-                    && self.is_backoff_exhausted(BackoffKind::SelfDisable)
-                {
-                    log::warn!(
-                        "Port remained disabled after {attempt} self-disable recovery attempts: {e:?}"
-                    );
-                }
-            }
-        }
     }
 
     /// Bounds an unheld `AttachWait.SRC` or `TryWait.SRC` whose VBUS rose above `vSafe0V` after
@@ -236,14 +184,18 @@ impl<T: Typec> PortActor<'_, T> {
                 "VBUS stayed above vSafe0V after ErrorRecovery; holding partner until unplug"
             );
         } else {
-            let _ = self.enter_error_recovery(false).await;
+            let _ = self.enter_error_recovery(false, ErrorRecoveryReason::DischargeTimeout).await;
         }
     }
 
     /// Starts `ErrorRecovery` (R2.5 §4.5.2.2.2): removes CC terminations and arms non-blocking
     /// [`TimerKind::ErrorRecovery`] for `tErrorRecovery` before entering `Unattached` (keeping any
     /// active residual VBUS discharge running).
-    pub(crate) async fn enter_error_recovery(self, resample: bool) -> Result<()> {
+    pub(crate) async fn enter_error_recovery(
+        self,
+        resample: bool,
+        reason: ErrorRecoveryReason,
+    ) -> Result<()> {
         let error_recovery = self.port().config.error_recovery;
         {
             let mut state = self.state();
@@ -256,7 +208,14 @@ impl<T: Typec> PortActor<'_, T> {
             state.clear_unarmed_discharge_timer();
             state.runner.error_recovery_resample = resample;
         }
-        log::warn!("Entering ErrorRecovery");
+        match reason {
+            ErrorRecoveryReason::DischargeTimeout => {
+                log::warn!("Entering ErrorRecovery (discharge timeout)");
+            }
+            ErrorRecoveryReason::PortTypeChange => {
+                log::info!("Entering ErrorRecovery (port type change)");
+            }
+        }
         debug_assert!(!self.is_vbus_source_enabled());
         let role_res = self.force_open_role(false, "for ErrorRecovery").await;
         let finish_res = if error_recovery > zx::BootDuration::ZERO {
