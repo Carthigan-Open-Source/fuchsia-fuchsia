@@ -40,7 +40,7 @@ def tplink_archerc5(
 
     if channel.band == Band.BAND_2G:
         n_capabilities.append(capabilities.N_CAPABILITY_DSSS_CCK_40)
-        ac_capabilities = []
+        ac_capabilities: list[str] = []
         supported_rates = SupportedRates.CCK_AND_OFDM
         basic_rates = BasicRate.CCK_AND_OFDM
         preamble = True
@@ -113,7 +113,7 @@ def tplink_archerc7(
         supported_rates = SupportedRates.CCK_AND_OFDM
         basic_rates = BasicRate.CCK_AND_OFDM
         preamble = True
-        ac_capabilities = []
+        ac_capabilities: list[str] = []
     else:
         supported_rates = SupportedRates.OFDM
         basic_rates = BasicRate.OFDM_ONLY
@@ -199,7 +199,7 @@ def tplink_c1200(
         supported_rates = SupportedRates.CCK_AND_OFDM
         basic_rates = BasicRate.CCK_AND_OFDM
         preamble = True
-        ac_capabilities = []
+        ac_capabilities: list[str] = []
     else:
         supported_rates = SupportedRates.OFDM
         basic_rates = BasicRate.OFDM_ONLY

@@ -58,7 +58,7 @@ def netgear_r7000(
     if channel.band == Band.BAND_2G:
         basic_rates = BasicRate.CCK_AND_OFDM
         custom_hostapd_options["obss_interval"] = 300
-        ac_capabilities = []
+        ac_capabilities: list[str] = []
     else:
         basic_rates = BasicRate.OFDM_ONLY
 

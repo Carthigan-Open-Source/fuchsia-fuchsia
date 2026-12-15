@@ -39,10 +39,6 @@ py_library(
         "lib/uci_radio_options.py",
     ],
     imports = [".."],
-    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly errors in
-    # openwrt_access_point and remove "no-pyrefly". GN still type checks this
-    # library with mypy.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [
