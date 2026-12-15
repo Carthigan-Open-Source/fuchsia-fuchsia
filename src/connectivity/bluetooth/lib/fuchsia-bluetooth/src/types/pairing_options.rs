@@ -14,7 +14,7 @@ pub struct PairingOptions {
 }
 
 /// The security level required for this pairing - corresponds to the security
-/// levels defined in the Security Manager Protocol in Vol 3, Part H, Section 2.3.1
+/// levels defined in the Security Manager Protocol in Core Spec v7.0, Vol 3, Part H, Section 2.3.1
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SecurityLevel {
     /// Encrypted without MITM protection (unauthenticated)
@@ -25,7 +25,7 @@ pub enum SecurityLevel {
 }
 
 /// Bondable Mode - whether to accept bonding initiated by a remote peer
-/// As described in Core Spec v5.2 | Vol 3, Part C, Sec 4.3
+/// As described in Core Spec v5.2, Vol 3, Part C, Section 4.3
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BondableMode {
     Bondable,

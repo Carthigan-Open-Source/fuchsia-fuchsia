@@ -51,7 +51,7 @@ const TEST_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(
 /// Polling interval while waiting for `bt-snoop` discovery or Archivist Inspect publication.
 const POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(20);
 
-/// HCI UART (H4) packet indicator bytes (Core Spec Vol 4, Part A, Sec 2).
+/// HCI UART (H4) packet indicator bytes (Core Spec v7.0, Vol 4, Part A, Section 2).
 const H4_COMMAND: u8 = 0x01;
 const H4_ACL_DATA: u8 = 0x02;
 const H4_EVENT: u8 = 0x04;

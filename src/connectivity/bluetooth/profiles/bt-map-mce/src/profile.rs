@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use {fidl_fuchsia_bluetooth as fidl_bt, fidl_fuchsia_bluetooth_bredr as bredr};
 
 /// Arbitrary PSM value based on the dynamic range described in
-/// Bluetooth Core spec v5.3 Vol 3 Part A Section 4.2.
+/// Core Spec v5.3, Vol 3, Part A, Section 4.2.
 /// This PSM value will be used for MNS connection.
 /// All PSM values shall have the least significant bit of the most
 /// significant octet equal to 0 and the least significant bit of all
@@ -35,7 +35,7 @@ const ATTR_SUPPORTED_MESSAGE_TYPES: u16 = 0x0316;
 const ATTR_MAP_SUPPORTED_FEATURES: u16 = 0x0317;
 
 /// Human readable attribute for the service name.
-/// According to Core v5.3 vol. 3 part B section 5.1.8,
+/// According to Core Spec v5.3, Vol 3, Part B, Section 5.1.8,
 /// human readable attributes IDs are in the range 0x0100 to 0x01FF
 /// and from Assigned Numbers section 5.2, the ID offset for ServiceName is 0x0000.
 pub const ATTR_SERVICE_NAME: u16 = 0x100;

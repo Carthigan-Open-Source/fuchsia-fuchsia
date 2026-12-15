@@ -15,7 +15,7 @@ pub(crate) const DEFAULT_INITIATOR_DELAY: zx::MonotonicDuration =
     zx::MonotonicDuration::from_millis(500);
 pub(crate) const DEFAULT_SOURCE_FLUSH_TIMEOUT: zx::MonotonicDuration =
     bt_avdtp::StreamEndpoint::DEFAULT_SOURCE_FLUSH_TIMEOUT;
-/// Maximum BR/EDR automatic flush timeout in milliseconds (Core Spec Vol 4, Part E, Sec 7.3.30:
+/// Maximum BR/EDR automatic flush timeout in milliseconds (Core Spec v7.0, Vol 4, Part E, Section 7.3.30:
 /// `0x07FF` * 0.625 ms = 1279.375 ms, truncated).
 pub(crate) const MAX_SOURCE_FLUSH_TIMEOUT_MS: u32 = 1279;
 

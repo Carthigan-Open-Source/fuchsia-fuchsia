@@ -58,7 +58,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   }
 
   void ConfigureDefaultDescriptors(bool with_sco = true) {
-    // Configure the USB endpoint configuration from Core Spec v5.3, Vol 4, Part B, Sec 2.1.1.
+    // Configure the USB endpoint configuration from Core Spec v5.3, Vol 4, Part B, Section 2.1.1.
 
     // Interface 0 contains the bulk (ACL) and interrupt (HCI event) endpoints.
     // Endpoint indices are per direction (in/out).

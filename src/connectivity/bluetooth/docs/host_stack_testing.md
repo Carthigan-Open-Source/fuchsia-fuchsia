@@ -170,8 +170,8 @@ tests with simplified address behavior.
 ### Logical link control and adaption protocol (L2CAP)
 
 L2CAP provides "higher level protocol multiplexing, packet segmentation and
-reassembly, and the conveying of quality of service information." (Bluetooth
-Core Specification v5.2 Vol. 3 Part A).
+reassembly, and the conveying of quality of service information." (Core Spec
+v5.2, Vol 3, Part A).
 
 #### [FakeChannel](https://fuchsia.googlesource.com/fuchsia/+/f28eb81421883d215a654933acf69868dfc67295/src/connectivity/bluetooth/core/bt-host/l2cap/fake_channel.h)([Test](https://fuchsia.googlesource.com/fuchsia/+/f28eb81421883d215a654933acf69868dfc67295/src/connectivity/bluetooth/core/bt-host/l2cap/fake_channel_test.h))
 
@@ -224,8 +224,8 @@ procedures without an underlying production ATT implementation for unit tests.
 ### Security manager protocol (SMP)
 
 SM "defines the protocol and behavior to manage pairing, authentication, and
-encryption between LE-only or BR/EDR/LE devices." (Bluetooth Core Specification
-v5.2 Vol. 3 Part H).
+encryption between LE-only or BR/EDR/LE devices." (Core Spec v5.2, Vol 3,
+Part H).
 
 #### [FakeListener](https://fuchsia.googlesource.com/fuchsia/+/f28eb81421883d215a654933acf69868dfc67295/src/connectivity/bluetooth/core/bt-host/sm/fake_phase_listener.h)
 

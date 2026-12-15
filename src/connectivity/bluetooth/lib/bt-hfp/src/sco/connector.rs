@@ -59,8 +59,8 @@ pub(crate) fn parameter_sets_for_codec(
 ) -> Vec<bredr::ScoConnectionParameters> {
     use bredr::HfpParameterSet::*;
     // Parameter sets from the HFP Spec, Section 5.7
-    // Core spec 5.3 requires the air coding and io coding formats both be transparent or neither
-    // should be.
+    // Core Spec v5.3, Vol 4, Part E, Sections 7.1.45 and 7.1.46 require the air coding and io
+    // coding formats both be transparent or neither should be.
     // The parameter sets returned also meet this criteria.
     match codec_id {
         CodecId::MSBC => {

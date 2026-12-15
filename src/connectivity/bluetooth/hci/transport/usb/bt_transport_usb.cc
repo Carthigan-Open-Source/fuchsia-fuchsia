@@ -168,7 +168,7 @@ zx_status_t Device::Bind() {
   }
 
   // Interface 0 should contain the interrupt, bulk in, and bulk out endpoints.
-  // See Core Spec v5.3, Vol 4, Part B, Sec 2.1.1.
+  // See Core Spec v5.3, Vol 4, Part B, Section 2.1.1.
   usb_interface_descriptor_t* intf =
       usb_desc_iter_next_interface(&config_desc_iter, /*skip_alt=*/true);
 
@@ -218,7 +218,7 @@ zx_status_t Device::Bind() {
   }
 
   // If SCO is supported, interface 1 should contain the isoc in and isoc out endpoints. See Core
-  // Spec v5.3, Vol 4, Part B, Sec 2.1.1.
+  // Spec v5.3, Vol 4, Part B, Section 2.1.1.
   ReadIsocInterfaces(&config_desc_iter);
   if (!isoc_endp_descriptors_.empty()) {
     status = usb_set_interface(&usb, /*interface_number=*/1, kIsocAltSettingInactive);
@@ -1283,7 +1283,7 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
 
   // Only the settings for 1 voice channel are supported.
   // MSBC uses alt setting 1 because few controllers support alt setting 6.
-  // See Core Spec v5.3, Vol 4, Part B, Sec 2.1.1 for settings table.
+  // See Core Spec v5.3, Vol 4, Part B, Section 2.1.1 for settings table.
   if (coding_format == fhbt::ScoCodingFormat::kMsbc ||
       (sample_rate == fhbt::ScoSampleRate::kKhz8 && encoding == fhbt::ScoEncoding::kBits8)) {
     new_alt_setting = 1;
