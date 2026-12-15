@@ -25,4 +25,8 @@ py_library(
         "//src/tests/end_to_end/connectivity/bluetooth/profiles/le:__pkg__",
         "//src/tests/end_to_end/connectivity/bluetooth/smoke:__pkg__",
     ],
+    deps = [
+        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_python",
+        "//src/testing/end_to_end/honeydew",
+    ],
 )
