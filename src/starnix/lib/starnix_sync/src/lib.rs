@@ -16,6 +16,7 @@ mod object_waiter;
 mod port_event;
 mod rcu_lock;
 mod rw_seq_lock;
+mod stack_cleaner;
 mod thread_affinity;
 
 pub use atomic_time::*;

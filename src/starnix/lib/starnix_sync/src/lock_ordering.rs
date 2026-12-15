@@ -488,6 +488,7 @@ lock_ordering! {
     Terminal(ServiceWatcherInnerLock),
     Terminal(SignalActionsLock),
     Terminal(SocketStateLock),
+    Terminal(StackCleanerRegistryLock),
     Terminal(StarnixKernelWakeLeaseLock),
     Terminal(StubBytesFileStateLock),
     Terminal(SuspendHandlesLock),
