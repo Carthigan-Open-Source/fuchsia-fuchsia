@@ -83,6 +83,7 @@ fuchsia_board_input_bundle(
 board_input_bundle_from_fuchsia_platform(
     name = "platform_drivers",
     bootfs_driver_packages = [
+        "//src/devices/adc/drivers/aml-saradc:package",
         "//src/devices/board/drivers/vim3-dml:package",
     ],
     version = build_info_version,

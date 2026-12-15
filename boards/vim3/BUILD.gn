@@ -41,11 +41,6 @@ board_input_bundle("main_bundle") {
       driver_components = [ "meta/dwmac.cm" ]
     },
     {
-      package_target = "//src/devices/adc/drivers/aml-saradc:package"
-      package_set = "bootfs"
-      driver_components = [ "meta/aml-saradc.cm" ]
-    },
-    {
       package_target = "//src/devices/block/drivers/aml-sdmmc:package"
       package_set = "bootfs"
       driver_components = [ "meta/aml-sdmmc.cm" ]
@@ -204,7 +199,6 @@ group("vim3-release") {
     "//src/connectivity/ethernet/drivers/aml-ethernet:package-archive",
     "//src/connectivity/ethernet/drivers/dwmac:package-archive",
     "//src/connectivity/ethernet/drivers/realtek-8211f:package-archive",
-    "//src/devices/adc/drivers/aml-saradc:package-archive",
     "//src/devices/block/drivers/aml-sdmmc:package-archive",
     "//src/devices/clock/drivers/vim3-clk:bazel_package-archive",
     "//src/devices/cpu/drivers/aml-cpu:package-archive",
