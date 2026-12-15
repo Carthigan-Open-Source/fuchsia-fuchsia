@@ -208,3 +208,29 @@ func TestAllowlistCommand_Execute_UnknownLicenseName(t *testing.T) {
 		t.Errorf("Expected ExitFailure for unknown license name, got %v", status)
 	}
 }
+
+func TestReconstructCommand_AllowlistUsesOSRBBugPlaceholder(t *testing.T) {
+	got, misplaced := ReconstructCommand("allowlist add", []string{"GPL-2.0", "third_party/foo"}, []string{"LICENSE_NAME", "PROJECT_PATH"}, "", "")
+	if misplaced {
+		t.Errorf("expected misplaced=false, got true")
+	}
+	want := "fx check-licenses allowlist add -bug OSRB_BUG_ID GPL-2.0 third_party/foo"
+	if got != want {
+		t.Errorf("ReconstructCommand() = %q, want %q", got, want)
+	}
+}
+
+func TestAllowlistCommand_Execute_RejectsPlaceholderBugs(t *testing.T) {
+	tempDir := t.TempDir()
+	cmd := &AllowlistCommand{fuchsiaDir: tempDir}
+	ctx := context.Background()
+
+	for _, bug := range []string{"   ", "OSRB_BUG_ID", "BUG_ID", "TODO: fill me in"} {
+		f := flag.NewFlagSet("test_placeholder", flag.ContinueOnError)
+		cmd.SetFlags(f)
+		f.Parse([]string{"add", "-bug", bug, "GPL-2.0", "src/foo/bar"})
+		if status := cmd.Execute(ctx, f); status != subcommands.ExitUsageError {
+			t.Errorf("bug=%q: expected ExitUsageError, got %v", bug, status)
+		}
+	}
+}

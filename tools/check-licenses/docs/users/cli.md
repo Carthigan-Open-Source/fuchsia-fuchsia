@@ -102,6 +102,13 @@ Run the pipeline and automatically apply remediations across a subtree (default
 `//`): updates `README.fuchsia` / `NOTICE.fuchsia`, inserts missing first-party
 copyright headers, and writes policy exceptions / allowlist entries with a
 placeholder `TODO` bug string (does not handle `AllProjectsMustHaveAReadme`).
+Unreplaced `TODO` placeholders fail `validate` and SHAC. Any generated
+`allowed_licenses/` entry or `AllLicenseTextsMustBeRecognized` /
+`AllProjectsMustHaveALicense` exception requires OSRB approval (component
+`1477857`) before uploading or submitting; never replace its placeholder with a
+feature or bringup bug. When license or policy errors exist, prefer targeted
+commands (`fx check-licenses copyright add`, `fx check-licenses project update`)
+rather than `fix`.
 
 ```bash
 fx check-licenses fix [-fuchsia_dir <dir>] [path]
@@ -248,12 +255,17 @@ reconstructed command suggestion.
 Append a bug-tracked policy exception entry, routed automatically via
 `AssetRootFor` to the public or matching vendor overlay under
 `assets/configs/policy_exceptions/<CHECK_NAME>/<project>.json`.
+`AllLicenseTextsMustBeRecognized` and `AllProjectsMustHaveALicense` require
+OSRB approval (component `1477857`) before running this command.
 
 ```bash
 fx check-licenses policy add -bug <bug_id> [-desc <text>] <CHECK_NAME> <TARGET_PATH>
 ```
 
--   **`-bug <bug_id>`** (required): Tracking bug ID.
+-   **`-bug <bug_id>`** (required): Tracking bug ID (must be an approved OSRB
+    bug ID from component `1477857` for `AllLicenseTextsMustBeRecognized` and
+    `AllProjectsMustHaveALicense`; placeholder values such as `BUG_ID`,
+    `OSRB_BUG_ID`, and `TODO...` are rejected).
 -   **`-desc <text>`**: Human explanation (default:
     `"Auto-generated exception"`).
 -   **Valid `CHECK_NAME` values**: `AllLicenseTextsMustBeRecognized`,
@@ -263,15 +275,22 @@ fx check-licenses policy add -bug <bug_id> [-desc <text>] <CHECK_NAME> <TARGET_P
 
 ### `allowlist add`
 
-Append a bug-tracked license allowlist entry under
+Append an OSRB-approved license allowlist entry under
 `assets/configs/allowed_licenses/<Category>/<LICENSE_NAME>/<project>.json`.
-Fails if `LICENSE_NAME` has no known category directory yet (new licenses
-require OSRB review and manual directory placement first).
+You **must** obtain OSRB approval before running this command or creating any
+file under `allowed_licenses/` (see
+[OSRB Process](/docs/contribute/governance/policy/osrb-process.md) and the
+[OSRB template](https://issuetracker.google.com/issues/new?component=1477857&template=1911599)).
+Fails if `LICENSE_NAME` has no known category directory yet; do **not** bypass
+this check by manually creating `<Category>/<LICENSE_NAME>/` prior to OSRB
+approval.
 
 ```bash
-fx check-licenses allowlist add -bug <bug_id> [-desc <text>] <LICENSE_NAME> <PROJECT_PATH>
+fx check-licenses allowlist add -bug <osrb_bug_id> [-desc <text>] <LICENSE_NAME> <PROJECT_PATH>
 ```
 
--   **`-bug <bug_id>`** (required): OSRB approval bug ID.
--   **`-desc <text>`**: Human explanation (default:
-    `"Auto-generated allowlist entry"`).
+-   **`-bug <osrb_bug_id>`** (required): Approved OSRB bug ID (Buganizer
+    component `1477857`). General feature or bringup bugs are **not** valid, and
+    placeholder values (`OSRB_BUG_ID`, `BUG_ID`, `TODO...`) are rejected.
+-   **`-desc <text>`**: Human explanation summarizing the OSRB approval
+    (default: `"Auto-generated allowlist entry"`).

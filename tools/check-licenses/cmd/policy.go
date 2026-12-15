@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/subcommands"
 
+	"go.fuchsia.dev/fuchsia/tools/check-licenses/config"
 	"go.fuchsia.dev/fuchsia/tools/check-licenses/stages/validate"
 )
 
@@ -59,13 +60,19 @@ func (*PolicyAddCommand) Usage() string {
 	return `add -bug BUG_ID [-desc DESCRIPTION] CHECK_NAME TARGET_PATH:
   Adds a policy exception for the given project or file path.
 
+  Prerequisites:
+    AllLicenseTextsMustBeRecognized and AllProjectsMustHaveALicense exceptions
+    require OSRB approval (component 1477857) BEFORE running this command:
+      https://issuetracker.google.com/issues/new?component=1477857&template=1911599
+
   Flags:
-    -bug  Bug ID tracking this exception (Mandatory).
+    -bug  Bug ID tracking this exception (Mandatory; must be an approved OSRB
+          bug ID for AllLicenseTextsMustBeRecognized / AllProjectsMustHaveALicense).
     -desc Optional description for this exception.
 
   Examples:
-    fx check-licenses policy add -bug b/123 AllProjectsMustHaveALicense vendor/foo
-    fx check-licenses policy add -bug b/456 -desc "Custom exception" AllLicenseTextsMustBeRecognized third_party/bar/LICENSE
+    fx check-licenses policy add -bug 123456789 AllProjectsMustHaveALicense vendor/foo
+    fx check-licenses policy add -bug 123456789 -desc "OSRB-approved custom notice" AllLicenseTextsMustBeRecognized third_party/bar/LICENSE
 `
 }
 
@@ -86,8 +93,9 @@ func (p *PolicyAddCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...in
 		return subcommands.ExitUsageError
 	}
 
-	if p.bug == "" {
-		fmt.Fprintln(os.Stderr, "Error: the -bug flag is mandatory.")
+	p.bug = strings.TrimSpace(p.bug)
+	if err := config.ValidateBugID(p.bug); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid -bug flag (%v).\n", err)
 		return subcommands.ExitUsageError
 	}
 

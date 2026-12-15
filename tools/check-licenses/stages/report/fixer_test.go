@@ -5,6 +5,7 @@
 package report
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -121,4 +122,77 @@ func TestFixerRenderer_AllowlistFix(t *testing.T) {
 	if !strings.Contains(string(content), "GPL-2.0") || !strings.Contains(string(content), "third_party/some_lib") {
 		t.Errorf("Expected allowlist config file to reference license and project, got:\n%s", string(content))
 	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() failed: %v", err)
+	}
+	os.Stdout = w
+	fn()
+	w.Close()
+	os.Stdout = oldStdout
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	return buf.String()
+}
+
+func TestFixerRenderer_PrintSummary_SeparatesAllowlistAndPolicyExceptions(t *testing.T) {
+	tempDir := t.TempDir()
+
+	t.Run("policy exceptions only", func(t *testing.T) {
+		r := NewFixerRenderer(tempDir, config.NewMasterConfig(tempDir))
+		r.FixedCount["Policy Exceptions (Missing License)"] = []string{"third_party/foo"}
+		policyFile := filepath.Join(tempDir, "tools", "check-licenses", "assets", "configs", "policy_exceptions", "AllProjectsMustHaveALicense", "foo.json")
+		r.NewPolicyExceptionFiles = []string{policyFile}
+		out := captureStdout(t, r.PrintSummary)
+		if !strings.Contains(out, "Policy exceptions for unrecognized or missing licenses") {
+			t.Errorf("expected policy-exception warning, got:\n%s", out)
+		}
+		if strings.Contains(out, "Allowlist entries require OSRB approval") {
+			t.Errorf("did not expect allowlist-only warning when only policy exceptions were created, got:\n%s", out)
+		}
+		if !strings.Contains(out, "AllProjectsMustHaveALicense/foo.json") {
+			t.Errorf("expected policy file path in summary, got:\n%s", out)
+		}
+	})
+
+	t.Run("allowlist only", func(t *testing.T) {
+		r := NewFixerRenderer(tempDir, config.NewMasterConfig(tempDir))
+		r.FixedCount["Allowlist Entries (GPL-2.0)"] = []string{"third_party/bar"}
+		allowFile := filepath.Join(tempDir, "tools", "check-licenses", "assets", "configs", "allowed_licenses", "Restricted", "GPL-2.0", "bar.json")
+		r.NewAllowlistFiles = []string{allowFile}
+		out := captureStdout(t, r.PrintSummary)
+		if !strings.Contains(out, "Allowlist entries require OSRB approval") {
+			t.Errorf("expected allowlist OSRB warning, got:\n%s", out)
+		}
+		if strings.Contains(out, "Policy exceptions for unrecognized or missing licenses") {
+			t.Errorf("did not expect policy-exception warning when only allowlists were created, got:\n%s", out)
+		}
+		if !strings.Contains(out, "GPL-2.0/bar.json") {
+			t.Errorf("expected allowlist file path in summary, got:\n%s", out)
+		}
+	})
+
+	t.Run("both allowlist and policy exceptions", func(t *testing.T) {
+		r := NewFixerRenderer(tempDir, config.NewMasterConfig(tempDir))
+		r.FixedCount["Allowlist Entries (GPL-2.0)"] = []string{"third_party/bar"}
+		r.FixedCount["Policy Exceptions (Missing License)"] = []string{"third_party/foo"}
+		r.NewAllowlistFiles = []string{filepath.Join(tempDir, "allow.json")}
+		r.NewPolicyExceptionFiles = []string{filepath.Join(tempDir, "policy.json")}
+		out := captureStdout(t, r.PrintSummary)
+		for _, want := range []string{
+			"Allowlist entries require OSRB approval",
+			"Policy exceptions for unrecognized or missing licenses",
+			"allow.json",
+			"policy.json",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected summary to contain %q, got:\n%s", want, out)
+			}
+		}
+	})
 }

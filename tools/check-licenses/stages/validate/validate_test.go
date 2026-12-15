@@ -182,6 +182,11 @@ func TestValidator_Run(t *testing.T) {
 			if e.FilePath != filepath.Join(fuchsiaDir, "third_party", "bar", "LICENSE") {
 				t.Errorf("Unexpected unrecognized license error for file: %s", e.FilePath)
 			}
+			for _, want := range []string{"OSRB_BUG_ID", "component=1477857", "osrb-process"} {
+				if !strings.Contains(e.Issue, want) {
+					t.Errorf("Unrecognized license error must contain %q, got:\n%s", want, e.Issue)
+				}
+			}
 			hasUnrecognizedLicenseErr = true
 		}
 		if strings.Contains(e.Issue, "Missing Fuchsia copyright header") {
@@ -201,6 +206,16 @@ func TestValidator_Run(t *testing.T) {
 		if strings.Contains(e.Issue, "was not approved to use license pattern") {
 			if e.FilePath != filepath.Join(fuchsiaDir, "third_party", "bad_gpl", "LICENSE") {
 				t.Errorf("Unexpected unapproved pattern error for file: %s", e.FilePath)
+			}
+			for _, want := range []string{
+				"OSRB_BUG_ID",
+				"component=1477857",
+				"osrb-process",
+				"do NOT pass a",
+			} {
+				if !strings.Contains(e.Issue, want) {
+					t.Errorf("Unapproved license error must contain %q, got:\n%s", want, e.Issue)
+				}
 			}
 			hasUnapprovedPatternErr = true
 		}

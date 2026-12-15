@@ -29,11 +29,13 @@ const (
 // FixerRenderer is a Stage 6 renderer that mutates disk to automatically resolve
 // policy compliance errors emitted by Stage 5.
 type FixerRenderer struct {
-	FuchsiaDir     string
-	Config         *config.MasterConfig
-	FixedCount     map[string][]string
-	NewConfigFiles []string
-	mu             sync.Mutex
+	FuchsiaDir              string
+	Config                  *config.MasterConfig
+	FixedCount              map[string][]string
+	NewConfigFiles          []string
+	NewAllowlistFiles       []string
+	NewPolicyExceptionFiles []string
+	mu                      sync.Mutex
 }
 
 // NewFixerRenderer creates a new FixerRenderer.
@@ -75,6 +77,7 @@ func (r *FixerRenderer) applyFix(e pipeline.ComplianceError) {
 			r.FixedCount["Policy Exceptions (Missing License)"] = append(r.FixedCount["Policy Exceptions (Missing License)"], e.Project)
 			if path != "" {
 				r.NewConfigFiles = append(r.NewConfigFiles, path)
+				r.NewPolicyExceptionFiles = append(r.NewPolicyExceptionFiles, path)
 			}
 		}
 
@@ -85,6 +88,7 @@ func (r *FixerRenderer) applyFix(e pipeline.ComplianceError) {
 			r.FixedCount["Policy Exceptions (Unrecognized License)"] = append(r.FixedCount["Policy Exceptions (Unrecognized License)"], e.FilePath)
 			if path != "" {
 				r.NewConfigFiles = append(r.NewConfigFiles, path)
+				r.NewPolicyExceptionFiles = append(r.NewPolicyExceptionFiles, path)
 			}
 		}
 
@@ -95,6 +99,7 @@ func (r *FixerRenderer) applyFix(e pipeline.ComplianceError) {
 			r.FixedCount["Allowlist Entries ("+e.LicenseID+")"] = append(r.FixedCount["Allowlist Entries ("+e.LicenseID+")"], e.Project)
 			if path != "" {
 				r.NewConfigFiles = append(r.NewConfigFiles, path)
+				r.NewAllowlistFiles = append(r.NewAllowlistFiles, path)
 			}
 		}
 	}
@@ -166,17 +171,35 @@ func (r *FixerRenderer) PrintSummary() {
 		}
 	}
 
-	if len(r.NewConfigFiles) > 0 {
+	if len(r.NewAllowlistFiles) > 0 || len(r.NewPolicyExceptionFiles) > 0 {
 		fmt.Printf("\n⚠️  ACTION REQUIRED:\n")
-		fmt.Printf("You must file an OSRB bug for any newly added policy exceptions or allowlist entries.\n")
-		fmt.Printf("Please update the 'bug' field in these files:\n")
-		sort.Strings(r.NewConfigFiles)
-		for _, path := range r.NewConfigFiles {
-			rel, _ := filepath.Rel(r.FuchsiaDir, path)
-			if rel == "" {
-				rel = path
-			}
-			fmt.Printf("  - %s\n", rel)
+		if len(r.NewAllowlistFiles) > 0 {
+			fmt.Printf("Allowlist entries require OSRB approval (https://issuetracker.google.com/issues/new?component=1477857&template=1911599)\n")
+			fmt.Printf("before submitting (do NOT substitute a feature/bringup bug).\n")
+			fmt.Printf("Please update the 'bug' field in these files:\n")
+			r.printRelPaths(r.NewAllowlistFiles)
 		}
+		if len(r.NewPolicyExceptionFiles) > 0 {
+			if len(r.NewAllowlistFiles) > 0 {
+				fmt.Println()
+			}
+			fmt.Printf("Policy exceptions for unrecognized or missing licenses require OSRB approval\n")
+			fmt.Printf("(https://issuetracker.google.com/issues/new?component=1477857&template=1911599) before submitting;\n")
+			fmt.Printf("other policy exceptions require a real tracking bug (TODO placeholders fail validation).\n")
+			fmt.Printf("Please update the 'bug' field in these files:\n")
+			r.printRelPaths(r.NewPolicyExceptionFiles)
+		}
+	}
+}
+
+func (r *FixerRenderer) printRelPaths(paths []string) {
+	sorted := append([]string(nil), paths...)
+	sort.Strings(sorted)
+	for _, path := range sorted {
+		rel, _ := filepath.Rel(r.FuchsiaDir, path)
+		if rel == "" {
+			rel = path
+		}
+		fmt.Printf("  - %s\n", rel)
 	}
 }

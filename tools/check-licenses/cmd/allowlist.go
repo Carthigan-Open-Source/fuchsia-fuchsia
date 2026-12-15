@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/google/subcommands"
+
+	"go.fuchsia.dev/fuchsia/tools/check-licenses/config"
 )
 
 type AllowlistCommand struct {
@@ -52,21 +55,27 @@ type AllowlistAddCommand struct {
 func (*AllowlistAddCommand) Name() string     { return "add" }
 func (*AllowlistAddCommand) Synopsis() string { return "Add an allowed license entry." }
 func (*AllowlistAddCommand) Usage() string {
-	return `add -bug BUG_ID [-desc DESCRIPTION] LICENSE_NAME PROJECT_PATH:
-  Adds an allowed license exception for the given project path.
+	return `add -bug OSRB_BUG_ID [-desc DESCRIPTION] LICENSE_NAME PROJECT_PATH:
+  Adds an OSRB-approved license allowlist entry for the given project path.
+
+  Prerequisites:
+    You must obtain OSRB approval (component 1477857) BEFORE running this
+    command or adding files under assets/configs/allowed_licenses/.
+    Do NOT pass a general feature or bringup bug ID.
+    OSRB template: https://issuetracker.google.com/issues/new?component=1477857&template=1911599
 
   Flags:
-    -bug  Bug ID tracking this exception (Mandatory).
-    -desc Optional description for this exception.
+    -bug  Approved OSRB bug ID (Mandatory; must not be a feature/bringup bug).
+    -desc Optional description summarizing the OSRB approval.
 
   Examples:
-    fx check-licenses allowlist add -bug b/123 GPL-2.0 vendor/foo
+    fx check-licenses allowlist add -bug 123456789 -desc "OSRB-approved host tool" GPL-2.0 vendor/foo
 `
 }
 
 func (c *AllowlistAddCommand) SetFlags(f *flag.FlagSet) {
-	f.StringVar(&c.bug, "bug", "", "Bug ID tracking this exception (Mandatory).")
-	f.StringVar(&c.description, "desc", "Auto-generated allowlist entry", "Optional description for this exception.")
+	f.StringVar(&c.bug, "bug", "", "Approved OSRB bug ID tracking this allowlist entry (Mandatory; must not be a feature/bringup bug).")
+	f.StringVar(&c.description, "desc", "Auto-generated allowlist entry", "Optional description summarizing the OSRB approval.")
 }
 
 func (c *AllowlistAddCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...interface{}) subcommands.ExitStatus {
@@ -81,8 +90,9 @@ func (c *AllowlistAddCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ..
 		return subcommands.ExitUsageError
 	}
 
-	if c.bug == "" {
-		fmt.Fprintln(os.Stderr, "Error: the -bug flag is mandatory.")
+	c.bug = strings.TrimSpace(c.bug)
+	if err := config.ValidateBugID(c.bug); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: invalid -bug flag (%v); must be an approved OSRB bug ID (component 1477857).\n", err)
 		return subcommands.ExitUsageError
 	}
 

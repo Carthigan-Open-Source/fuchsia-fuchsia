@@ -62,6 +62,8 @@ func ReconstructCommand(commandPath string, args []string, placeholders []string
 	cmdBuilder.WriteString(fmt.Sprintf("fx check-licenses %s", commandPath))
 	if bugVal != "" {
 		cmdBuilder.WriteString(fmt.Sprintf(" -bug %s", bugVal))
+	} else if commandPath == "allowlist add" {
+		cmdBuilder.WriteString(" -bug OSRB_BUG_ID")
 	} else {
 		cmdBuilder.WriteString(" -bug BUG_ID")
 	}

@@ -84,25 +84,36 @@ the required Fuchsia copyright header.
     fx check-licenses copyright add //tools/foo/bar.go
     ```
 
--   **Record an OSRB-approved license allowlist entry** (flags must come before
-    positional arguments):
+-   **Record an OSRB-approved license allowlist entry** (obtain OSRB approval
+    first via the
+    [OSRB Process](/docs/contribute/governance/policy/osrb-process.md) and the
+    [OSRB Issue Tracker template](https://issuetracker.google.com/issues/new?component=1477857&template=1911599);
+    do **not** add an allowlist entry before OSRB approves, and do **not** pass
+    a general feature or bringup bug ID; flags must come before positional
+    arguments):
 
     ```bash
-    fx check-licenses allowlist add -bug <BUG_ID> -desc "<reason>" <SPDX_ID> <project_path>
+    fx check-licenses allowlist add -bug <OSRB_BUG_ID> -desc "<OSRB approval reason>" <SPDX_ID> <project_path>
     ```
 
 -   **Record a bug-tracked policy exception** (valid check names:
     `AllLicenseTextsMustBeRecognized`, `AllLicenseTypesMustBeRecognized`,
     `AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders`,
-    `AllProjectsMustHaveALicense`, `AllProjectsMustHaveAReadme`):
+    `AllProjectsMustHaveALicense`, `AllProjectsMustHaveAReadme`; obtain OSRB
+    approval in component `1477857` first for `AllLicenseTextsMustBeRecognized`
+    and `AllProjectsMustHaveALicense`):
 
     ```bash
     fx check-licenses policy add -bug <BUG_ID> -desc "<reason>" <CHECK_NAME> <target_path>
     ```
 
 -   **Auto-remediate across a subtree** (note: `fix` writes placeholder `TODO`
-    bug strings for new exceptions and allowlists; replace them with real OSRB
-    bugs before submitting):
+    bug strings for new exceptions and allowlists, which fail `validate` and
+    SHAC until replaced; prefer targeted commands like `copyright add` or
+    `project update` when license or policy errors exist, and obtain approved
+    OSRB bugs from component `1477857` for allowlists and
+    `AllLicenseTextsMustBeRecognized` / `AllProjectsMustHaveALicense`
+    exceptions before uploading or submitting):
 
     ```bash
     fx check-licenses fix //third_party/foo
