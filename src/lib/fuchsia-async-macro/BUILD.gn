@@ -33,6 +33,10 @@ rustc_macro("fuchsia-async-macro") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/lib/fuchsia-async:*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

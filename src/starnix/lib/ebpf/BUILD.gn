@@ -88,6 +88,13 @@ rustc_library("ebpf") {
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
   proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
+  visibility = [
+    ":*",
+    "//src/connectivity/network/lib/pcap:*",
+    "//src/connectivity/network/netstack3:*",
+    "//src/connectivity/network/testing/ebpf_test_util:*",
+    "//src/starnix/*",
+  ]
   deps = []
   deps += [
     ":ebpf_core",

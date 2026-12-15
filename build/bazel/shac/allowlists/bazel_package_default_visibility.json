@@ -234,43 +234,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/agents/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/analytics/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-async-macro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/lib/fuchsia-cprng/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fuchsia-lockfile/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/fxl/test/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/include_str_from_working_dir/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/versioning/version-history/rust/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/versioning/version-history/rust/data/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/lib/versioning/version-history/rust/proc-macro/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
@@ -287,30 +251,6 @@
         },
         {
             "path": "src/power/testing/fake-battery/tool/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/ebpf/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/filter_methods_macro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/magma/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/selinux/src/policy/derive_macros/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/starnix_sync/lock_ordering_macro/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/starnix/lib/virtgralloc/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {

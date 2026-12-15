@@ -32,6 +32,12 @@ rustc_macro("include_str_from_working_dir") {
   crate_name = "include_str_from_working_dir"
   edition = "2024"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/developer/ffx/config/macro/proc_macro:*",
+    "//src/lib/assembly/config_schema:*",
+    "//src/sys/pkg/bin/system-updater:*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

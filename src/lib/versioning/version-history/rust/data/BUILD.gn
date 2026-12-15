@@ -41,6 +41,19 @@ rustc_library("data") {
   edition = "2024"
   proc_macro_deps = [ "//src/lib/versioning/version-history/rust/proc-macro" ]
   rustflags = [ "-Dunused_results" ]
+  visibility = [
+    ":*",
+    "//src/developer/ffx/lib/target:*",
+    "//src/developer/ffx/lib/target_errors:*",
+    "//src/developer/ffx/lib/version:*",
+    "//src/developer/remote-control/runner:*",
+    "//src/lib/assembly/validate_package:*",
+    "//src/lib/fuchsia-component-test/realm_builder_server:*",
+    "//src/sys/component_manager/*",
+    "//src/sys/lib/fidl-fuchsia-component-abi-ext:*",
+    "//src/sys/pkg/lib/fuchsia-pkg:*",
+    "//src/sys/pkg/lib/package-tool:*",
+  ]
   with_unit_tests = true
   deps = [ "//src/lib/versioning/version-history/rust" ]
 }

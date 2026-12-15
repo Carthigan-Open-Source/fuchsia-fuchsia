@@ -48,6 +48,11 @@ if (is_host) {
     crate_name = "agents"
     edition = "2024"
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+      "//src/lib/analytics/rust:*",
+    ]
     with_unit_tests = true
   }
 }

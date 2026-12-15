@@ -35,5 +35,9 @@ rustc_library("virtgralloc") {
   crate_name = "virtgralloc"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
+  visibility = [
+    ":*",
+    "//src/starnix/modules/gralloc:*",
+  ]
   deps = [ "//third_party/rust_crates:zerocopy" ]
 }
