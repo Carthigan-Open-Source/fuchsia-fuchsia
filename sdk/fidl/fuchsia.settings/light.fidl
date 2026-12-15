@@ -120,3 +120,31 @@ closed protocol Light {
         state vector<LightState>:MAX;
     }) -> () error LightError;
 };
+
+/// Read-only access to light group state on the device.
+@available(added=NEXT)
+@discoverable(server="platform")
+open protocol LightWatcher {
+    /// Fetches information on the controllable light groups on the device.
+    /// Returns immediately on first call; subsequent calls return when the
+    /// value changes.
+    ///
+    /// If this call fails, it is considered a fatal error and the channel
+    /// will be closed.
+    flexible WatchLightGroups() -> (struct {
+        groups vector<LightGroup>:MAX;
+    });
+
+    /// Fetches information on an individual light group on the device with the
+    /// given name. Returns immediately on first call; subsequent calls return
+    /// when the value changes.
+    ///
+    /// If this call fails, it is considered a fatal error and the channel
+    /// will be closed. If the failure is due to an invalid light group name,
+    /// the channel will be closed with a NOT_FOUND epitaph.
+    flexible WatchLightGroup(struct {
+        name string:MAX_LIGHT_NAME_LENGTH;
+    }) -> (struct {
+        group LightGroup;
+    });
+};
