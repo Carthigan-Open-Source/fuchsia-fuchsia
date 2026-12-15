@@ -7445,7 +7445,6 @@ impl MemoryManager {
         released_mappings.finalize(state);
     }
 
-    #[cfg(test)]
     pub fn get_mapping_name(
         &self,
         addr: UserAddress,
@@ -7995,7 +7994,6 @@ mod tests {
     use crate::mm::syscalls::do_mmap;
     use crate::signals::compute_vdso_sigreturn_address;
     use crate::task::KernelFeatures;
-    use crate::task::syscalls::sys_prctl;
     use crate::testing::*;
     use crate::vfs::pseudo::dynamic_file::DynamicFileBuf;
     use crate::vfs::{
@@ -8008,10 +8006,9 @@ mod tests {
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::{UserCString, UserRef};
     use starnix_uapi::{
-        MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, PR_SET_VMA,
-        PR_SET_VMA_ANON_NAME, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+        MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
+        PROT_READ, PROT_WRITE,
     };
-    use std::ffi::CString;
     use test_case::test_case;
     use zerocopy::{FromBytes, Immutable, KnownLayout};
 
@@ -9844,23 +9841,15 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_set_vma_name() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-
+        spawn_kernel_and_run(async |current_task| {
             let vma_name = "vma name";
-            current_task.write_memory(name_addr, vma_name.as_bytes()).unwrap();
-
             let mapping_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
 
-            sys_prctl(
-                &mut current_task,
-                PR_SET_VMA,
-                PR_SET_VMA_ANON_NAME as u64,
-                mapping_addr.ptr() as u64,
-                *PAGE_SIZE,
-                name_addr.ptr() as u64,
-            )
-            .unwrap();
+            current_task
+                .mm()
+                .unwrap()
+                .set_mapping_name(mapping_addr, *PAGE_SIZE as usize, Some(vma_name.into()))
+                .unwrap();
 
             assert_eq!(
                 *current_task.mm().unwrap().get_mapping_name(mapping_addr).unwrap().unwrap(),
@@ -9872,12 +9861,7 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_set_vma_name_adjacent_mappings() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(name_addr, CString::new("foo").unwrap().as_bytes_with_nul())
-                .unwrap();
-
+        spawn_kernel_and_run(async |current_task| {
             let first_mapping_addr =
                 map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
             let second_mapping_addr = map_memory_with_flags(
@@ -9889,15 +9873,11 @@ mod tests {
 
             assert_eq!((first_mapping_addr + *PAGE_SIZE).unwrap(), second_mapping_addr);
 
-            sys_prctl(
-                &mut current_task,
-                PR_SET_VMA,
-                PR_SET_VMA_ANON_NAME as u64,
-                first_mapping_addr.ptr() as u64,
-                2 * *PAGE_SIZE,
-                name_addr.ptr() as u64,
-            )
-            .unwrap();
+            current_task
+                .mm()
+                .unwrap()
+                .set_mapping_name(first_mapping_addr, (2 * *PAGE_SIZE) as usize, Some("foo".into()))
+                .unwrap();
 
             {
                 let mm = current_task.mm().unwrap();
@@ -9916,12 +9896,7 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_set_vma_name_beyond_end() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(name_addr, CString::new("foo").unwrap().as_bytes_with_nul())
-                .unwrap();
-
+        spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
 
             let second_page = (mapping_addr + *PAGE_SIZE).unwrap();
@@ -9929,18 +9904,15 @@ mod tests {
 
             // This should fail with ENOMEM since it extends past the end of the mapping into unmapped memory.
             assert_eq!(
-                sys_prctl(
-                    &mut current_task,
-                    PR_SET_VMA,
-                    PR_SET_VMA_ANON_NAME as u64,
-                    mapping_addr.ptr() as u64,
-                    2 * *PAGE_SIZE,
-                    name_addr.ptr() as u64,
+                current_task.mm().unwrap().set_mapping_name(
+                    mapping_addr,
+                    (2 * *PAGE_SIZE) as usize,
+                    Some("foo".into()),
                 ),
                 error!(ENOMEM)
             );
 
-            // Despite returning an error, the prctl should still assign a name to the region at the start of the region.
+            // Despite returning an error, set_mapping_name should still assign a name to the region at the start of the region.
             {
                 let mm = current_task.mm().unwrap();
                 let state = mm.state.read();
@@ -9954,12 +9926,7 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_set_vma_name_before_start() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(name_addr, CString::new("foo").unwrap().as_bytes_with_nul())
-                .unwrap();
-
+        spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
 
             let second_page = (mapping_addr + *PAGE_SIZE).unwrap();
@@ -9967,13 +9934,10 @@ mod tests {
 
             // This should fail with ENOMEM since the start of the range is in unmapped memory.
             assert_eq!(
-                sys_prctl(
-                    &mut current_task,
-                    PR_SET_VMA,
-                    PR_SET_VMA_ANON_NAME as u64,
-                    mapping_addr.ptr() as u64,
-                    2 * *PAGE_SIZE,
-                    name_addr.ptr() as u64,
+                current_task.mm().unwrap().set_mapping_name(
+                    mapping_addr,
+                    (2 * *PAGE_SIZE) as usize,
+                    Some("foo".into()),
                 ),
                 error!(ENOMEM)
             );
@@ -9993,24 +9957,16 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_set_vma_name_partial() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(name_addr, CString::new("foo").unwrap().as_bytes_with_nul())
-                .unwrap();
-
+        spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), 3 * *PAGE_SIZE);
 
             assert_eq!(
-                sys_prctl(
-                    &mut current_task,
-                    PR_SET_VMA,
-                    PR_SET_VMA_ANON_NAME as u64,
-                    (mapping_addr + *PAGE_SIZE).unwrap().ptr() as u64,
-                    *PAGE_SIZE,
-                    name_addr.ptr() as u64,
+                current_task.mm().unwrap().set_mapping_name(
+                    (mapping_addr + *PAGE_SIZE).unwrap(),
+                    *PAGE_SIZE as usize,
+                    Some("foo".into()),
                 ),
-                Ok(starnix_syscalls::SUCCESS)
+                Ok(())
             );
 
             // This should split the mapping into 3 pieces with the second piece having the name "foo"
@@ -10035,24 +9991,16 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_preserve_name_snapshot() {
-        spawn_kernel_and_run(async |mut current_task| {
-            let name_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(name_addr, CString::new("foo").unwrap().as_bytes_with_nul())
-                .unwrap();
-
+        spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
 
             assert_eq!(
-                sys_prctl(
-                    &mut current_task,
-                    PR_SET_VMA,
-                    PR_SET_VMA_ANON_NAME as u64,
-                    mapping_addr.ptr() as u64,
-                    *PAGE_SIZE,
-                    name_addr.ptr() as u64,
+                current_task.mm().unwrap().set_mapping_name(
+                    mapping_addr,
+                    *PAGE_SIZE as usize,
+                    Some("foo".into()),
                 ),
-                Ok(starnix_syscalls::SUCCESS)
+                Ok(())
             );
 
             let target = current_task.clone_task_for_test(0, None);

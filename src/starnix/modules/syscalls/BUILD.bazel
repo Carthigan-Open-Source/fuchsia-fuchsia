@@ -26,6 +26,7 @@ rustc_library(
         "mm.rs",
         "reboot.rs",
         "signals.rs",
+        "task.rs",
     ],
     crate_name = "starnix_modules_syscalls",
     crate_root = "lib.rs",
@@ -48,6 +49,7 @@ rustc_library(
         "//src/starnix/lib/starnix_types",
         "//src/starnix/lib/starnix_uapi",
         "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
@@ -65,7 +67,11 @@ rustc_test(
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fuchsia",
-    ],
+        "//src/starnix/lib/starnix_task_command",
+    ] + select({
+        "@platforms//cpu:arm64": ["//src/starnix/lib/extended_pstate:lib"],
+        "//conditions:default": [],
+    }),
 )
 
 fx_packaged_binary(

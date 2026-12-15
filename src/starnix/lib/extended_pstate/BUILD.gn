@@ -88,6 +88,7 @@ rustc_library("lib") {
   visibility = [
     ":*",
     "//src/starnix/kernel/*",
+    "//src/starnix/modules/syscalls:*",
   ]
   deps = []
   deps += [ "//third_party/rust_crates:static_assertions" ]

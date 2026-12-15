@@ -3444,15 +3444,6 @@ mod test {
             let pg1 = child_task1.thread_group().pgid();
             let pg2 = child_task2.thread_group().pgid();
             assert_eq!(pg1, pg2);
-
-            assert_eq!(
-                crate::task::syscalls::sys_setpgid(&current_task, child_task1.pid.id, -1),
-                error!(EINVAL)
-            );
-            assert_eq!(
-                crate::task::syscalls::sys_setpgid(&current_task, child_task1.pid.id, 255),
-                error!(EPERM)
-            );
         })
         .await;
     }
