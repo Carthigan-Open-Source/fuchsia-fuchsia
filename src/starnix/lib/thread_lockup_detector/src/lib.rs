@@ -44,7 +44,11 @@ impl ThreadState {
         });
 
         let registered = RegisteredThread {
-            // SAFETY: The handle is valid as long as the thread is registered.
+            // SAFETY: `handle` comes from `zx_thread_self()` and stays valid until the thread
+            // exits. `ThreadState::drop` acquires `REGISTRY.write()` and removes this entry during
+            // TLS destruction before the thread exits, so the handle is valid whenever accessed
+            // under `REGISTRY.read()`. Any handle outliving `REGISTRY.read()` must be duplicated
+            // into an owned `zx::Thread`.
             thread: unsafe { zx::Unowned::from_raw_handle(handle) },
             koid,
             atomic: ptr,
@@ -83,9 +87,10 @@ thread_local! {
 }
 
 /// The information stored in the global registry for each tracked thread.
-#[derive(Clone)]
 struct RegisteredThread {
-    /// An unowned handle to the thread, used for inspection.
+    /// An unowned handle to the thread, valid only while the thread remains registered in
+    /// `REGISTRY` (i.e. while holding `REGISTRY.read()`). Callers needing a handle that outlives
+    /// `REGISTRY.read()` must duplicate it into an owned `zx::Thread`.
     thread: zx::Unowned<'static, zx::Thread>,
     /// The KOID of the thread.
     koid: zx::Koid,
@@ -125,9 +130,11 @@ unsafe impl Send for RegisteredThread {}
 // SAFETY: Same as above.
 unsafe impl Sync for RegisteredThread {}
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ThreadLockupInfo {
-    pub thread: zx::Unowned<'static, zx::Thread>,
+    /// An owned handle to the thread, duplicated while holding the registry read lock so it
+    /// remains valid even if the thread subsequently unregisters and exits.
+    pub thread: zx::Thread,
     pub koid: zx::Koid,
     /// When `get_long_running_threads` first observed the operation. The operation started at or
     /// before this time.
@@ -217,11 +224,9 @@ impl ThreadLockupDetector {
                 }
                 let start_time = entry.1;
                 if now - start_time >= threshold {
-                    Some(ThreadLockupInfo {
-                        thread: registered.thread.clone(),
-                        koid: registered.koid,
-                        start_time,
-                    })
+                    let thread =
+                        registered.thread.duplicate_handle(zx::Rights::SAME_RIGHTS).ok()?;
+                    Some(ThreadLockupInfo { thread, koid: registered.koid, start_time })
                 } else {
                     None
                 }
@@ -399,7 +404,7 @@ mod tests {
         }
 
         // Guard dropped.
-        assert!(get_long_running_koids().is_empty());
+        assert!(!get_long_running_koids().contains(&koid));
     }
 
     #[test]
@@ -412,7 +417,7 @@ mod tests {
         }
 
         // Guard dropped.
-        assert!(get_long_running_koids().is_empty());
+        assert!(!get_long_running_koids().contains(&koid));
     }
 
     #[test]
@@ -479,6 +484,51 @@ mod tests {
     }
 
     #[test]
+    fn test_returned_handle_remains_valid_after_thread_exits() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+
+        let worker = std::thread::Builder::new()
+            .name("lockup-exit-test".to_string())
+            .spawn(move || {
+                let _guard = ThreadLockupDetector::track();
+                let (koid, raw_handle) = fuchsia_runtime::with_thread_self(|thread| {
+                    (thread.koid().unwrap(), thread.raw_handle())
+                });
+                started_tx.send((koid, raw_handle)).unwrap();
+                exit_rx.recv().unwrap();
+            })
+            .unwrap();
+
+        let (worker_koid, worker_self_handle) = started_rx.recv().unwrap();
+        let info =
+            ThreadLockupDetector::get_long_running_threads(zx::MonotonicDuration::from_nanos(0))
+                .into_iter()
+                .find(|info| info.koid == worker_koid)
+                .expect("worker thread is tracked");
+
+        // The returned handle must be an independently owned duplicate, not the thread's own
+        // `zx_thread_self()` handle.
+        assert_ne!(info.thread.raw_handle(), worker_self_handle);
+        assert_eq!(info.thread.koid().unwrap(), worker_koid);
+        assert_eq!(info.thread.get_name().unwrap(), "lockup-exit-test");
+
+        // Allow the worker thread to unregister and exit while we still hold `ThreadLockupInfo`.
+        exit_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!REGISTRY.read().contains(&worker_koid));
+        assert!(!get_long_running_koids().contains(&worker_koid));
+
+        // The owned handle must stay valid after thread unregistration and termination.
+        info.thread
+            .wait_one(zx::Signals::THREAD_TERMINATED, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
+        assert_eq!(info.thread.koid().unwrap(), worker_koid);
+        assert_eq!(info.thread.info().unwrap().state, zx::ThreadState::Dead);
+    }
+
+    #[test]
     fn test_waiting_guard() {
         let koid = fuchsia_runtime::with_thread_self(|thread| thread.koid()).unwrap();
 
@@ -487,7 +537,7 @@ mod tests {
         {
             let _waiting_guard = ThreadLockupDetector::pause_tracking();
             // Operation stopped during wait.
-            assert!(get_long_running_koids().is_empty());
+            assert!(!get_long_running_koids().contains(&koid));
         }
 
         // Guard dropped, operation restarted.
