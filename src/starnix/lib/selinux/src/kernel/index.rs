@@ -233,14 +233,14 @@ impl PolicyIndex {
     }
 
     /// If there is a `genfscon` statement for the given filesystem type, returns the associated
-    /// [`SecurityContext`], taking the `node_path` and optional `class` into account.
+    /// [`SecurityContext`], taking the `node_path` and `class` into account.
     pub fn genfscon_label_for_fs_and_path(
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
-        class: Option<KernelClass>,
+        class: FileClass,
     ) -> Option<&SecurityContext> {
-        let node_path = if class == Some(FileClass::LnkFile.into())
+        let node_path = if class == FileClass::LnkFile
             && !self.policy.has_policycap(PolicyCap::GenfsSeclabelSymlinks)
         {
             // Symlinks receive the filesystem root label by default, rather than a label dependent on
@@ -251,7 +251,7 @@ impl PolicyIndex {
             node_path
         };
 
-        let class_id = class.and_then(|class| self.class(class.into())).map(|class| class.id());
+        let class_id = self.class(class.into()).map(|class| class.id());
         self.policy.genfscon_label_for_fs_and_path(fs_type, node_path, class_id)
     }
 

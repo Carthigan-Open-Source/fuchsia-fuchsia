@@ -222,13 +222,16 @@ pub(in crate::security) fn fs_node_init_with_dentry(
             }
         }
         FileSystemLabelingScheme::GenFsCon { .. } => {
+            let FsNodeClass::File(file_class) = fs_node_class else {
+                panic!("fs_node_init_with_dentry called on non-file-like class")
+            };
             let fs_type = fs.name();
             let sub_path = get_fs_relative_path(dir_entry.as_dir_entry());
             security_server
                 .genfscon_label_for_fs_and_path(
                     fs_type.into(),
                     sub_path.as_slice().into(),
-                    Some(fs_node_class.into()),
+                    file_class,
                 )
                 .map_err(|_| {
                     // Unmatched paths/classes return `InitialSid::Unlabeled`; this call only fails

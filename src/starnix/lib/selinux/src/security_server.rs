@@ -492,12 +492,10 @@ impl SecurityServer {
             // Look up the filesystem root using `dir` so classless `/` and `-d` root rules apply
             // while non-directory class-specific rules (such as `--`) are ignored, falling back
             // to `unlabeled` if no rule matches the root, matching Linux.
-            let genfscon_sid = if let Some(context) =
-                active_policy.parsed.genfscon_label_for_fs_and_path(
-                    fs_type,
-                    ROOT_PATH.into(),
-                    Some(FileClass::Dir.into()),
-                ) {
+            let genfscon_sid = if let Some(context) = active_policy
+                .parsed
+                .genfscon_label_for_fs_and_path(fs_type, ROOT_PATH.into(), FileClass::Dir)
+            {
                 resolve_sid(Cow::Borrowed(context))?
             } else {
                 InitialSid::Unlabeled.into()
@@ -550,7 +548,7 @@ impl SecurityServer {
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
-        class: Option<KernelClass>,
+        class: FileClass,
     ) -> Result<SecurityId, anyhow::Error> {
         self.compute_optional_sid(|_scope, active_policy| {
             Ok(active_policy
@@ -1885,11 +1883,7 @@ pub(crate) mod tests {
         }
 
         let sid = security_server
-            .genfscon_label_for_fs_and_path(
-                "fs_wc".into(),
-                "/typed/mynode".into(),
-                Some(FileClass::Dir.into()),
-            )
+            .genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::Dir)
             .expect("resolve wildcard genfscon label");
         assert_eq!(
             security_server.sid_to_security_context(sid).as_deref(),
@@ -1938,7 +1932,7 @@ pub(crate) mod tests {
                 .genfscon_label_for_fs_and_path(
                     "fs_root_file_only".into(),
                     "/".into(),
-                    Some(FileClass::Dir.into()),
+                    FileClass::Dir,
                 )
                 .expect("unmatched root dir falls back to unlabeled"),
             InitialSid::Unlabeled.into()
@@ -1947,7 +1941,7 @@ pub(crate) mod tests {
             .genfscon_label_for_fs_and_path(
                 "fs_root_file_only".into(),
                 "/file".into(),
-                Some(FileClass::File.into()),
+                FileClass::File,
             )
             .expect("matched file rule resolves");
         assert_eq!(

@@ -350,11 +350,7 @@ pub(in crate::security) fn check_container_namespace_access(
     // directories and their subdirectories without matching sibling paths sharing a string prefix.
     let lookup_path = format!("{path}/");
     let target_sid = security_server
-        .genfscon_label_for_fs_and_path(
-            "fuchsia_ns".into(),
-            lookup_path.as_bytes().into(),
-            Some(class.into()),
-        )
+        .genfscon_label_for_fs_and_path("fuchsia_ns".into(), lookup_path.as_bytes().into(), class)
         .unwrap_or_else(|_| InitialSid::Unlabeled.into());
     let audit_context = [current_task.into(), Auditable::Name(path.into())];
     check_permissions(

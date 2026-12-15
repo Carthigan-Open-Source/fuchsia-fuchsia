@@ -1373,11 +1373,7 @@ fn policy_genfscon_wildcard() {
 
     let index = PolicyIndex::new(policy).expect("build policy index");
     let dir_ctx = assert_no_alloc(|| {
-        index.genfscon_label_for_fs_and_path(
-            "fs_wc".into(),
-            "/typed/mynode".into(),
-            Some(FileClass::Dir.into()),
-        )
+        index.genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::Dir)
     })
     .unwrap();
     assert_eq!(
@@ -1388,7 +1384,7 @@ fn policy_genfscon_wildcard() {
         index.genfscon_label_for_fs_and_path(
             "fs_wc".into(),
             "/typed/mynode/leaf".into(),
-            Some(FileClass::File.into()),
+            FileClass::File,
         )
     })
     .unwrap();
@@ -1398,20 +1394,12 @@ fn policy_genfscon_wildcard() {
     );
     // An unmatched non-symlink class skips class-specific wildcard rules and falls back to root.
     let fifo_ctx = index
-        .genfscon_label_for_fs_and_path(
-            "fs_wc".into(),
-            "/typed/mynode".into(),
-            Some(FileClass::FifoFile.into()),
-        )
+        .genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::FifoFile)
         .unwrap();
     assert_eq!(index.serialize_security_context(fifo_ctx), b"system_u:object_r:fs_wc_root_t:s0");
     // Without `genfs_seclabel_symlinks`, symlinks receive the root label (`/*` matches `/`).
     let lnk_ctx = index
-        .genfscon_label_for_fs_and_path(
-            "fs_wc".into(),
-            "/typed/mynode".into(),
-            Some(FileClass::LnkFile.into()),
-        )
+        .genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::LnkFile)
         .unwrap();
     assert_eq!(index.serialize_security_context(lnk_ctx), b"system_u:object_r:fs_wc_root_t:s0");
 
@@ -1420,22 +1408,14 @@ fn policy_genfscon_wildcard() {
     let symlinks_index =
         PolicyIndex::new(policy_with_symlinks).expect("build policy index with symlinks");
     let matched_lnk_ctx = symlinks_index
-        .genfscon_label_for_fs_and_path(
-            "fs_wc".into(),
-            "/typed/mynode".into(),
-            Some(FileClass::LnkFile.into()),
-        )
+        .genfscon_label_for_fs_and_path("fs_wc".into(), "/typed/mynode".into(), FileClass::LnkFile)
         .unwrap();
     assert_eq!(
         symlinks_index.serialize_security_context(matched_lnk_ctx),
         b"system_u:object_r:fs_wc_typed_lnk_t:s0"
     );
     let unmatched_lnk_ctx = symlinks_index
-        .genfscon_label_for_fs_and_path(
-            "fs_wc".into(),
-            "/unmatched".into(),
-            Some(FileClass::LnkFile.into()),
-        )
+        .genfscon_label_for_fs_and_path("fs_wc".into(), "/unmatched".into(), FileClass::LnkFile)
         .unwrap();
     assert_eq!(
         symlinks_index.serialize_security_context(unmatched_lnk_ctx),
