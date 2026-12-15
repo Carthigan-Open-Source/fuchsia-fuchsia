@@ -6,6 +6,14 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "driver_entry_dfv2.cc",
+        "driver_test_gtest.cc",
+    ],
+    visibility = ["//src/graphics/drivers/msd-arm-mali:__pkg__"],
+)
+
 fx_cc_library(
     name = "src",
     srcs = [
