@@ -5,9 +5,5 @@
              path="third_party/gfxstream/src"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/hardware/google/gfxstream"
              revision="11901d271e607e6d5db3bda62d3bbb0573b8a04c"/>
-    <project name="third_party/android/platform/hardware/google/aemu"
-             path="third_party/gfxstream/aemu/src"
-             remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/hardware/google/aemu"
-             revision="16f431559c653dd248c05fcfeb95a7cf93c0e6a7"/>
   </projects>
 </manifest>
