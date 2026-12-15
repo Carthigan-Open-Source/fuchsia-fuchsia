@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "settings_realm_factory",
+    edition = "2024",
+    deps = [
+        "//sdk/ctf/tests/fidl/fuchsia.settings/testing/fidl:fuchsia.settings.test_rust",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//src/testing/realm_proxy",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "settings_realm_factory",
+)
+
+fx_component_manifest(
+    name = "realm-factory_manifest",
+    testonly = True,
+    component_name = "realm-factory",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/testing/realm_proxy:service/meta/realm_proxy.shard",
+    ],
+    manifest = "meta/settings-realm-factory.cml",
+)
+
+fx_component(
+    name = "realm-factory-component",
+    testonly = True,
+    compiled_manifest = ":realm-factory_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "realm-factory",
+    package_name = "fuchsia-settings-test-realm-factory",
+    testonly = True,
+    components = [
+        ":realm-factory-component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_v2",
+        "//src/sys/stash:stash_v2",
+    ],
+)
