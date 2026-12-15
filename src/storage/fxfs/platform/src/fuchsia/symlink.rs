@@ -414,7 +414,8 @@ impl FxNode for FxSymlink {
 
     fn set_parent(&self, _parent: Arc<FxDirectory>) {}
     fn open_count_add_one(&self) {
-        self.open_count.fetch_add(1, Ordering::Relaxed);
+        let old = self.open_count.fetch_add(1, Ordering::Relaxed);
+        assert!(old != TO_BE_PURGED && (old & !TO_BE_PURGED) != TO_BE_PURGED - 1);
     }
     fn open_count_sub_one(self: Arc<Self>) {
         let old = self.open_count.fetch_sub(1, Ordering::Relaxed);
