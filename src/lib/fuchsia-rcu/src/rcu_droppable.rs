@@ -10,6 +10,8 @@ unsafe impl<T: 'static> RcuDroppable for crate::rcu_ptr::RcuPtr<T> {}
 unsafe impl<T: RcuDroppable + Sync> RcuDroppable for crate::RcuDroppableArc<T> {}
 // SAFETY: RcuBox drops its inner type with rcu_drop which is safe if T: RcuDroppable
 unsafe impl<T: RcuDroppable + Sync> RcuDroppable for crate::RcuBox<T> {}
+// SAFETY: RcuByteSlice defers buffer reclamation via rcu_drop, which does not block.
+unsafe impl RcuDroppable for crate::RcuByteSlice {}
 // SAFETY: RcuOptionArc drops its inner type with rcu_drop which is safe if T: RcuDroppable
 unsafe impl<T: RcuDroppable + Sync> RcuDroppable for crate::RcuOptionArc<T> {}
 // SAFETY: RcuOptionBox drops its inner type with rcu_drop which is safe if T: RcuDroppable
