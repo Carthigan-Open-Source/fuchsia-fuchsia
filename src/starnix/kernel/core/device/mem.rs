@@ -321,12 +321,18 @@ impl FileOps for DevKmsg {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         let subscription = self.0.as_ref().expect("readable /dev/kmsg must have subscription");
-        file.blocking_op(current_task, FdEvents::POLLIN | FdEvents::POLLHUP, None, || {
-            match subscription.try_next()? {
-                Some(record) => data.write(&record.format_syslog_line()),
-                None => Ok(0),
-            }
-        })
+        let mut try_read = || match subscription.try_next()? {
+            Some(record) => data.write(&record.format_syslog_line()),
+            None => Ok(0),
+        };
+        // Check `NONBLOCK` directly and wait via `LogSubscription::blocking_op` rather than
+        // `file.blocking_op`, because `wait_async` masks `POLLHUP` from `poll`/`epoll` while
+        // blocking reads must still wake on `POLLHUP` when the Archivist stream closes.
+        if file.flags().contains(OpenFlags::NONBLOCK) {
+            try_read()
+        } else {
+            subscription.blocking_op(current_task, try_read)
+        }
     }
 
     fn write(
@@ -487,71 +493,187 @@ mod tests {
         })
         .await;
     }
-
-    #[::fuchsia::test]
-    async fn test_dev_kmsg_epoll_reports_pollin_on_buffered_error() {
-        use crate::task::syslog::test_support::{MockArchiveAccessor, MockSnapshotBatch};
-        use crate::vfs::EpollFileObject;
-        use crate::vfs::buffers::VecOutputBuffer;
-        use starnix_uapi::vfs::EpollEvent;
-
-        spawn_kernel_and_run(async |current_task| {
-            let _mock = MockArchiveAccessor::install_batches(
-                &current_task.kernel().syslog,
-                (0..16)
-                    .map(|_| {
-                        MockSnapshotBatch::ReaderError(fidl_fuchsia_diagnostics::ReaderError::Io)
-                    })
-                    .collect(),
-            );
-            let subscription =
-                LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
-                    .expect("subscribe");
-            let file = Anon::new_private_file(
-                current_task,
-                Box::new(DevKmsg(Some(subscription))),
-                OpenFlags::RDONLY | OpenFlags::NONBLOCK,
-                "[fuchsia:kmsg]",
-            );
-            let epoll_file = EpollFileObject::new_file(current_task);
-            let epoll = epoll_file.downcast_file::<EpollFileObject>().expect("epoll");
-            epoll
-                .add(current_task, &file, &epoll_file, EpollEvent::new(FdEvents::POLLIN, 1))
-                .expect("epoll_ctl ADD");
-
-            let events = epoll
-                .wait(
-                    current_task,
-                    1,
-                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
-                )
-                .expect("epoll_wait");
-            assert_eq!(events.len(), 1);
-            assert!(events[0].events().contains(FdEvents::POLLIN));
-
-            let mut buf = VecOutputBuffer::new(1024);
-            assert_eq!(file.read(current_task, &mut buf), error!(EIO));
-        })
-        .await;
-    }
 }
 
 #[cfg(test)]
 mod kmsg_tests {
-    use super::open_kmsg;
+    use super::{DevKmsg, open_kmsg};
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-    use crate::task::syslog::test_support::{MockArchiveAccessor, MockFxtRecord};
+    use crate::task::syslog::test_support::{
+        MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, wait_for_condition,
+    };
     use crate::task::{CurrentTask, EventHandler, Waiter};
     use crate::testing::{anon_test_file, spawn_kernel_and_run};
-    use crate::vfs::SeekTarget;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::{EpollFileObject, SeekTarget};
     use diagnostics_data::Severity;
+    use fidl::endpoints::RequestStream as _;
     use fidl_fuchsia_diagnostics as fdiagnostics;
     use futures::{FutureExt as _, StreamExt as _};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::error;
     use starnix_uapi::open_flags::OpenFlags;
-    use starnix_uapi::vfs::FdEvents;
+    use starnix_uapi::vfs::{EpollEvent, FdEvents};
+
+    #[::fuchsia::test]
+    async fn test_dev_kmsg_closed_stream_does_not_report_pollhup() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let root = current_task.fs().root();
+            let ops = open_kmsg(&current_task, DeviceId::KMSG, &root, OpenFlags::RDWR)
+                .expect("open_kmsg");
+            let file = anon_test_file(&current_task, ops, OpenFlags::RDWR);
+
+            let epoll_handle = EpollFileObject::new_file(&current_task);
+            let epoll = epoll_handle.downcast_file::<EpollFileObject>().expect("EpollFileObject");
+            epoll
+                .add(
+                    &current_task,
+                    &file,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::POLLHUP, 42),
+                )
+                .expect("epoll add /dev/kmsg");
+
+            // Spawn a blocking `read` and wait for it to park on `POLLHUP` before closing the
+            // stream so we verify `DevKmsg::read` wakes blocked readers on closure while
+            // `query_events` and `epoll` never observe `POLLHUP`.
+            let dev_kmsg = file.downcast_file::<DevKmsg>().expect("DevKmsg");
+            let base_waiters = dev_kmsg.0.as_ref().expect("subscription").waiter_count();
+            let read_file = file.clone();
+            let (read_join, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    read_file.read(worker_task, &mut VecOutputBuffer::new(128))
+                })
+                .build_with_sync_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                dev_kmsg.0.as_ref().expect("subscription").waiter_count() > base_waiters
+            });
+
+            mock.close_live();
+            assert_eq!(read_join().expect("read worker"), Ok(0));
+            assert_eq!(dev_kmsg.0.as_ref().expect("subscription").waiter_count(), base_waiters);
+            assert_eq!(file.query_events(&current_task), Ok(FdEvents::empty()));
+            assert!(
+                epoll
+                    .wait(&current_task, 1, zx::MonotonicInstant::ZERO)
+                    .expect("epoll after close")
+                    .is_empty()
+            );
+            file.update_file_flags(OpenFlags::NONBLOCK, OpenFlags::NONBLOCK);
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(128)), Ok(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dev_kmsg_epoll_reports_pollin_on_buffered_error() {
+        spawn_kernel_and_run(async |current_task| {
+            let _mock = MockArchiveAccessor::install_batches(
+                &current_task.kernel().syslog,
+                (0..16)
+                    .map(|_| MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io))
+                    .collect(),
+            );
+            let root = current_task.fs().root();
+            let flags = OpenFlags::RDONLY | OpenFlags::NONBLOCK;
+            let ops = open_kmsg(&current_task, DeviceId::KMSG, &root, flags).expect("open_kmsg");
+            let file = anon_test_file(&current_task, ops, flags);
+
+            let epoll_handle = EpollFileObject::new_file(&current_task);
+            let epoll = epoll_handle.downcast_file::<EpollFileObject>().expect("EpollFileObject");
+            epoll
+                .add(
+                    &current_task,
+                    &file,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::POLLHUP, 1),
+                )
+                .expect("epoll add /dev/kmsg");
+
+            let events = epoll
+                .wait(
+                    &current_task,
+                    1,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
+                )
+                .expect("epoll wait");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].events(), FdEvents::POLLIN);
+
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(1024)), error!(EIO));
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(1024)), Ok(0));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dev_kmsg_error_epitaph_reports_pollin_and_eio() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                |server_end| {
+                    async move {
+                        let _ = release_rx.await;
+                        server_end
+                            .into_stream()
+                            .control_handle()
+                            .shutdown_with_epitaph(zx::Status::INVALID_ARGS);
+                    }
+                    .boxed()
+                },
+            );
+
+            let root = current_task.fs().root();
+            let ops = open_kmsg(&current_task, DeviceId::KMSG, &root, OpenFlags::RDWR)
+                .expect("open_kmsg");
+            let file = anon_test_file(&current_task, ops, OpenFlags::RDWR);
+
+            let epoll_handle = EpollFileObject::new_file(&current_task);
+            let epoll = epoll_handle.downcast_file::<EpollFileObject>().expect("EpollFileObject");
+            epoll
+                .add(
+                    &current_task,
+                    &file,
+                    &epoll_handle,
+                    EpollEvent::new(FdEvents::POLLIN | FdEvents::POLLHUP, 99),
+                )
+                .expect("epoll add /dev/kmsg");
+            let _ = release_tx.send(());
+
+            // Error epitaph wakes epoll with `POLLIN` (without `POLLHUP`/`POLLERR`), returns a
+            // single-shot `EIO` from `read`, then transitions to clean EOF with no ready events.
+            let ready = epoll
+                .wait(
+                    &current_task,
+                    1,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
+                )
+                .expect("epoll wait");
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].data(), 99);
+            assert!(ready[0].events().contains(FdEvents::POLLIN));
+            assert!(!ready[0].events().intersects(FdEvents::POLLHUP | FdEvents::POLLERR));
+
+            let events = file.query_events(&current_task).expect("query_events");
+            assert!(events.contains(FdEvents::POLLIN));
+            assert!(!events.intersects(FdEvents::POLLHUP | FdEvents::POLLERR));
+
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(128)), error!(EIO));
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(128)), Ok(0));
+            assert_eq!(file.query_events(&current_task), Ok(FdEvents::empty()));
+            assert!(
+                epoll
+                    .wait(&current_task, 1, zx::MonotonicInstant::ZERO)
+                    .expect("epoll after eio")
+                    .is_empty()
+            );
+        })
+        .await;
+    }
 
     #[::fuchsia::test]
     async fn test_kmsg_wronly_does_not_connect_to_archivist() {

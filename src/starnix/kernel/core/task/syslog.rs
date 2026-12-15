@@ -159,34 +159,21 @@ impl GrantedSyslog<'_> {
         }
     }
 
+    /// Registers `waiter` for `events` on the kernel syslog stream, masking `POLLHUP` to match
+    /// Linux `/proc/kmsg` poll semantics. Blocking readers must call [`Self::blocking_read`] so
+    /// stream closure wakes them cleanly.
     pub fn wait(&self, waiter: &Waiter, events: FdEvents, handler: EventHandler) -> WaitCanceler {
         self.syscall_subscription.wait(waiter, events, handler)
     }
 
+    /// Blocks until a syslog record is read, the Archivist stream closes (`Ok(0)`), a stream error
+    /// is delivered (`Err(EIO)`), or `current_task` is interrupted.
     pub fn blocking_read(
         &self,
         current_task: &CurrentTask,
         out: &mut dyn OutputBuffer,
     ) -> Result<i32, Errno> {
-        match self.read(out) {
-            Err(errno) if errno == EAGAIN => {}
-            result => return result,
-        }
-        let waiter = Waiter::new();
-        loop {
-            let canceler =
-                self.wait(&waiter, FdEvents::POLLIN | FdEvents::POLLHUP, WaitCallback::none());
-            match self.read(out) {
-                Err(errno) if errno == EAGAIN => {}
-                result => {
-                    canceler.cancel();
-                    return result;
-                }
-            }
-            let wait_res = waiter.wait(current_task);
-            canceler.cancel();
-            wait_res?;
-        }
+        self.syscall_subscription.blocking_op(current_task, || self.read(out))
     }
 
     pub fn read_all(&self, kernel: &Kernel, out: &mut dyn OutputBuffer) -> Result<i32, Errno> {
@@ -206,7 +193,7 @@ impl GrantedSyslog<'_> {
     }
 
     /// Returns ready `FdEvents` on the kernel syslog stream without consuming queued records or
-    /// errors.
+    /// errors. Never reports `POLLHUP`.
     pub fn peek_events(&self) -> FdEvents {
         self.syscall_subscription.peek_events()
     }
@@ -332,13 +319,66 @@ impl Drop for LogSubscription {
 }
 
 impl LogSubscription {
+    /// Registers `waiter` for `events`, masking `POLLHUP` so `/proc/kmsg` and `/dev/kmsg` poll
+    /// loops (such as Android `logd`) do not spin when optional `ArchiveAccessor` is unavailable.
+    ///
+    /// Blocking readers must use [`Self::blocking_op`] to wake on stream closure.
     pub(crate) fn wait(
         &self,
         waiter: &Waiter,
         events: FdEvents,
         handler: EventHandler,
     ) -> WaitCanceler {
-        self.state.lock().waiters.wait_async_fd_events(waiter, events, handler)
+        let masked_events = events & !FdEvents::POLLHUP;
+        if masked_events.is_empty() {
+            return WaitCanceler::new_noop();
+        }
+        let handler = match handler {
+            EventHandler::Enqueue { key, queue, sought_events } => EventHandler::Enqueue {
+                key,
+                queue,
+                sought_events: sought_events & !FdEvents::POLLHUP,
+            },
+            other => other,
+        };
+        self.state.lock().waiters.wait_async_fd_events(waiter, masked_events, handler)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.state.lock().waiters.len()
+    }
+
+    /// Retries `op` until it returns a result other than `EAGAIN`, waiting internally on
+    /// `POLLIN | POLLHUP` so blocking reads wake cleanly on stream closure even though
+    /// [`Self::wait`] masks `POLLHUP` from `poll`/`epoll`.
+    pub(crate) fn blocking_op<T>(
+        &self,
+        current_task: &CurrentTask,
+        mut op: impl FnMut() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        match op() {
+            Err(errno) if errno == EAGAIN => {}
+            result => return result,
+        }
+        let waiter = Waiter::new();
+        loop {
+            let canceler = self.state.lock().waiters.wait_async_fd_events(
+                &waiter,
+                FdEvents::POLLIN | FdEvents::POLLHUP,
+                WaitCallback::none(),
+            );
+            match op() {
+                Err(errno) if errno == EAGAIN => {}
+                result => {
+                    canceler.cancel();
+                    return result;
+                }
+            }
+            let wait_res = waiter.wait(current_task);
+            canceler.cancel();
+            wait_res?;
+        }
     }
 
     fn available(&self) -> Result<usize, Errno> {
@@ -351,6 +391,8 @@ impl LogSubscription {
     }
 
     /// Returns currently ready `FdEvents` without consuming queued records or errors.
+    ///
+    /// Never reports `POLLHUP` to match Linux `/proc/kmsg` and `/dev/kmsg` poll semantics.
     pub(crate) fn peek_events(&self) -> FdEvents {
         let guard = self.state.lock();
         if guard.live.is_some() { FdEvents::POLLIN } else { FdEvents::empty() }
@@ -462,10 +504,8 @@ impl LogSubscription {
                 if is_terminal {
                     guard.stream_closed = true;
                     guard.abort_handle = None;
-                    guard.waiters.notify_fd_events(FdEvents::POLLIN | FdEvents::POLLHUP);
-                } else {
-                    guard.waiters.notify_fd_events(FdEvents::POLLIN);
                 }
+                guard.waiters.notify_fd_events(FdEvents::POLLIN);
                 Poll::Ready(true)
             })
             .await;
@@ -1354,29 +1394,33 @@ pub(crate) mod test_support {
             }
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::test_support::{
-        MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, encode_fxt_record,
-        fxt_bytes_to_content, handle_wait_for_ready,
-    };
-    use super::*;
-    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::buffers::VecOutputBuffer;
-    use diagnostics_log_encoding::Record;
-    use fidl::endpoints::{ControlHandle as _, RequestStream as _};
-    use futures::StreamExt as _;
-
-    fn wait_for_condition(timeout: std::time::Duration, mut condition: impl FnMut() -> bool) {
+    pub(crate) fn wait_for_condition(
+        timeout: std::time::Duration,
+        mut condition: impl FnMut() -> bool,
+    ) {
         let deadline = std::time::Instant::now() + timeout;
         while !condition() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for test condition");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{
+        MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, encode_fxt_record,
+        fxt_bytes_to_content, handle_wait_for_ready, wait_for_condition,
+    };
+    use super::*;
+    use crate::task::ReadyItemKey;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::buffers::VecOutputBuffer;
+    use diagnostics_log_encoding::Record;
+    use fidl::endpoints::{ControlHandle as _, RequestStream as _};
+    use futures::StreamExt as _;
 
     #[test]
     fn test_result_buffer() {
@@ -1889,6 +1933,8 @@ mod tests {
             let _in_canceler = sub.wait(&in_waiter, FdEvents::POLLIN, EventHandler::None);
             let hup_waiter = Waiter::new();
             let _hup_canceler = sub.wait(&hup_waiter, FdEvents::POLLHUP, EventHandler::None);
+            // `POLLHUP`-only wait must short-circuit without inserting an unreachable waiter.
+            assert_eq!(sub.waiter_count(), 1);
 
             mock.push_live(MockFxtRecord::plain("live_before_close"));
             assert_eq!(
@@ -1903,16 +1949,22 @@ mod tests {
             assert!(record.message.ends_with(b"live_before_close"));
             assert_eq!(sub.try_next(), error!(EAGAIN));
 
+            // Arm a `POLLIN | POLLHUP` waiter right before closing the stream so we verify an
+            // active `sub.wait` registration does not wake on clean close.
+            let close_waiter = Waiter::new();
+            let _close_canceler =
+                sub.wait(&close_waiter, FdEvents::POLLIN | FdEvents::POLLHUP, EventHandler::None);
             mock.close_live();
-            assert_eq!(
-                hup_waiter.wait_until(
-                    &current_task,
-                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
-                ),
-                Ok(())
-            );
+            assert_eq!(sub.blocking_op(&current_task, || sub.try_next()), Ok(None));
             assert_eq!(sub.peek_events(), FdEvents::empty());
-            assert_eq!(sub.try_next(), Ok(None));
+            assert_eq!(
+                close_waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(
+                hup_waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
         })
         .await;
     }
@@ -1939,8 +1991,17 @@ mod tests {
 
             let sub = LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
                 .expect("new_async_snapshot_then_subscribe");
+            let ready_queue = Arc::new(LockDepMutex::new(VecDeque::new()));
             let in_waiter = Waiter::new();
-            let _in_canceler = sub.wait(&in_waiter, FdEvents::POLLIN, EventHandler::None);
+            let _in_canceler = sub.wait(
+                &in_waiter,
+                FdEvents::POLLIN | FdEvents::POLLHUP,
+                EventHandler::Enqueue {
+                    key: ReadyItemKey::Usize(0),
+                    queue: ready_queue.clone(),
+                    sought_events: FdEvents::POLLIN | FdEvents::POLLHUP,
+                },
+            );
             let hup_waiter = Waiter::new();
             let _hup_canceler = sub.wait(&hup_waiter, FdEvents::POLLHUP, EventHandler::None);
             let _ = release_tx.send(());
@@ -1952,19 +2013,19 @@ mod tests {
                 ),
                 Ok(())
             );
+            let ready_items = std::mem::take(&mut *ready_queue.lock());
+            assert_eq!(ready_items.len(), 1);
+            assert_eq!(ready_items[0].events, FdEvents::POLLIN);
             assert_eq!(sub.peek_events(), FdEvents::POLLIN);
             assert_eq!(sub.available(), error!(EIO));
             assert_eq!(sub.available(), error!(EIO));
             assert_eq!(sub.try_next(), error!(EIO));
-            assert_eq!(
-                hup_waiter.wait_until(
-                    &current_task,
-                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
-                ),
-                Ok(())
-            );
+            assert_eq!(sub.blocking_op(&current_task, || sub.try_next()), Ok(None));
             assert_eq!(sub.peek_events(), FdEvents::empty());
-            assert_eq!(sub.try_next(), Ok(None));
+            assert_eq!(
+                hup_waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
         })
         .await;
     }
