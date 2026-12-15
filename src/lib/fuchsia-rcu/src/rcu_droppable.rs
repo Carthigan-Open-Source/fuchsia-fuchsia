@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-pub use fuchsia_rcu_traits::RcuDroppable;
+pub use crate::RcuDroppable;
 
 // SAFETY: RcuPtr has a trivial drop and does not own or drop the pointee.
 unsafe impl<T: 'static> RcuDroppable for crate::rcu_ptr::RcuPtr<T> {}
@@ -60,6 +60,14 @@ mod tests {
         clock: zx::Clock<zx::BootTimeline, zx::MonotonicTimeline>,
     }
 
+    mod qualified_path_test {
+        // Verify deriving via the fully qualified macro path works without `RcuDroppable` in scope.
+        #[derive(fuchsia_rcu::RcuDroppable)]
+        pub struct QualifiedStruct {
+            _field: u32,
+        }
+    }
+
     fn assert_rcu_droppable<T: super::RcuDroppable>() {}
 
     #[test]
@@ -69,6 +77,7 @@ mod tests {
         assert_rcu_droppable::<NamedStruct<u32>>();
         assert_rcu_droppable::<TestEnum<u64>>();
         assert_rcu_droppable::<ComplexStruct>();
+        assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
         assert_rcu_droppable::<fuchsia_sync::Completion>();
         assert_rcu_droppable::<fuchsia_sync::Condvar>();
         assert_rcu_droppable::<zx::BootDuration>();

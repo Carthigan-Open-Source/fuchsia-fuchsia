@@ -14,15 +14,23 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate self as fuchsia_rcu_traits;
 
-pub use fuchsia_rcu_derive::RcuDroppable;
+pub use __private::RcuDroppable;
+pub use fuchsia_rcu_derive::RcuDroppableFromTraits as RcuDroppable;
 
-/// Marker trait for types that are safe to be dropped on the RCU worker / drop execution path.
-///
-/// # Safety
-/// Types implementing this trait MUST NOT have `Drop` side-effects that block or be time or
-/// thread-sensitive.
-pub unsafe trait RcuDroppable: Send + 'static {}
+// Isolates the trait from the derive macro re-export above so `fuchsia_rcu` can re-export the
+// trait without colliding with its own `RcuDroppable` derive macro in the macro namespace.
+#[doc(hidden)]
+pub mod __private {
+    /// Marker trait for types that are safe to be dropped on the RCU worker / drop execution path.
+    ///
+    /// # Safety
+    /// Types implementing this trait MUST NOT have `Drop` side-effects that block or be time or
+    /// thread-sensitive.
+    pub unsafe trait RcuDroppable: Send + 'static {}
+}
 
 macro_rules! impl_rcu_droppable {
     ($($t:ty),* $(,)?) => {
@@ -216,17 +224,71 @@ unsafe impl<T: Send + 'static, U: Send + 'static> RcuDroppable for zx::Duration<
 #[cfg(test)]
 mod tests {
     use crate::RcuDroppable;
+    use alloc::sync::Weak;
+    use core::marker::PhantomData;
 
     fn assert_rcu_droppable<T: RcuDroppable>() {}
+
+    struct NotRcuDroppable;
 
     #[derive(RcuDroppable)]
     struct UnitStruct;
 
+    #[derive(RcuDroppable)]
+    struct PhantomGeneric<T, S> {
+        _value: T,
+        _state: PhantomData<fn(&mut S)>,
+    }
+
+    #[derive(RcuDroppable)]
+    struct WeakGeneric<T> {
+        _weak: Weak<T>,
+    }
+
+    trait AssocTrait {
+        type Assoc;
+    }
+
+    struct NotRcuWithAssoc;
+    impl AssocTrait for NotRcuWithAssoc {
+        type Assoc = u32;
+    }
+
+    #[derive(RcuDroppable)]
+    struct AssocGeneric<T: AssocTrait> {
+        _assoc: T::Assoc,
+    }
+
+    #[derive(RcuDroppable)]
+    struct UnsizedTail<T: ?Sized> {
+        _head: u32,
+        _tail: T,
+    }
+
+    mod qualified_path_test {
+        // Verify deriving via the fully qualified macro path works without `RcuDroppable` in scope.
+        #[derive(fuchsia_rcu_traits::RcuDroppable)]
+        pub struct QualifiedStruct {
+            _field: u32,
+        }
+    }
+
     #[test]
     fn test_rcu_droppable_trait() {
+        #[derive(RcuDroppable)]
+        struct LocalStruct {
+            _field: u32,
+        }
+
         assert_rcu_droppable::<UnitStruct>();
+        assert_rcu_droppable::<LocalStruct>();
         assert_rcu_droppable::<bstr::BString>();
         assert_rcu_droppable::<rapidhash::fast::GlobalState>();
         assert_rcu_droppable::<rapidhash::fast::RandomState>();
+        assert_rcu_droppable::<PhantomGeneric<u32, NotRcuDroppable>>();
+        assert_rcu_droppable::<WeakGeneric<NotRcuDroppable>>();
+        assert_rcu_droppable::<AssocGeneric<NotRcuWithAssoc>>();
+        assert_rcu_droppable::<alloc::boxed::Box<UnsizedTail<[u8]>>>();
+        assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
     }
 }

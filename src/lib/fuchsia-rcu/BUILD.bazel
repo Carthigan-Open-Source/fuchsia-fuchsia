@@ -43,6 +43,12 @@ rustc_proc_macro(
     ],
 )
 
+host_rustc_test(
+    name = "fuchsia-rcu-derive_test",
+    crate = ":fuchsia-rcu-derive.actual",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
 rustc_library(
     name = "fuchsia-rcu-traits",
     srcs = ["traits/src/lib.rs"],
@@ -81,6 +87,9 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_features = ["rseq_backend"],
     edition = "2024",
+    proc_macro_deps = [
+        ":fuchsia-rcu-derive",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version = "0.1.0",
     visibility = [
@@ -123,6 +132,9 @@ rustc_library(
     srcs = _COMMON_SRCS,
     crate_name = "fuchsia_rcu",
     edition = "2024",
+    proc_macro_deps = [
+        ":fuchsia-rcu-derive",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     version = "0.1.0",
     visibility = [":__subpackages__"],

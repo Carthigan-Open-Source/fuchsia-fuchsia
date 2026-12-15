@@ -8,6 +8,7 @@ group("tests") {
   testonly = true
   deps = [
     ":fuchsia-rcu-atomic-tests-pkg",
+    ":fuchsia-rcu-derive_test($host_toolchain)",
     ":fuchsia-rcu-tests",
     ":fuchsia-rcu-traits_test($host_toolchain)",
   ]
@@ -100,6 +101,19 @@ rustc_macro("fuchsia-rcu-derive") {
     "//third_party/rust_crates:syn",
   ]
 }
+if (is_host) {
+  rustc_test("fuchsia-rcu-derive_test") {
+    sources = [ "macro/src/lib.rs" ]
+    source_root = "macro/src/lib.rs"
+    edition = "2024"
+    deps = [
+      "//third_party/rust_crates:proc-macro2",
+      "//third_party/rust_crates:quote",
+      "//third_party/rust_crates:syn",
+    ]
+    configs += [ "//build/config/rust:proc_macro_test" ]
+  }
+}
 
 rustc_library("fuchsia-rcu-traits") {
   sources = [ "traits/src/lib.rs" ]
@@ -147,6 +161,7 @@ if (is_fuchsia) {
     sources = _COMMON_SRCS
     features = [ "rseq_backend" ]
     edition = "2024"
+    proc_macro_deps = [ ":fuchsia-rcu-derive" ]
     version = "0.1.0"
     visibility = [
       "./*",
@@ -166,6 +181,7 @@ if (is_fuchsia) {
   rustc_test("fuchsia-rcu_test") {
     sources = _COMMON_SRCS
     edition = "2024"
+    proc_macro_deps = [ ":fuchsia-rcu-derive" ]
     deps = [
       ":fuchsia-rcu-traits",
       "//sdk/rust/zx",
@@ -181,6 +197,7 @@ if (is_fuchsia) {
     sources = _COMMON_SRCS
     crate_name = "fuchsia_rcu"
     edition = "2024"
+    proc_macro_deps = [ ":fuchsia-rcu-derive" ]
     version = "0.1.0"
     visibility = [ "./*" ]
     deps = [
@@ -194,6 +211,7 @@ if (is_fuchsia) {
   rustc_test("fuchsia-rcu-atomic-tests") {
     sources = _COMMON_SRCS
     edition = "2024"
+    proc_macro_deps = [ ":fuchsia-rcu-derive" ]
     deps = [
       ":fuchsia-rcu-traits",
       "//sdk/rust/zx",

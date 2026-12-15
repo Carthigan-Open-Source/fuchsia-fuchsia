@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg(test)]
+extern crate self as fuchsia_rcu;
+
 mod atomic_stack;
 mod rcu_arc;
 mod rcu_box;
@@ -16,7 +19,8 @@ mod rcu_weak;
 mod read_counters;
 mod state_machine;
 
-pub use fuchsia_rcu_traits::RcuDroppable;
+pub use fuchsia_rcu_derive::RcuDroppable;
+pub use fuchsia_rcu_traits::__private::RcuDroppable;
 pub use rcu_arc::RcuArc;
 pub use rcu_box::RcuBox;
 pub use rcu_droppable_arc::RcuDroppableArc;
