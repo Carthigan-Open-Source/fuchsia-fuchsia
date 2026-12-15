@@ -112,6 +112,14 @@
             dependency: "weak",
         },
         {
+            // Weak, because driver_manager depends on critical-services.
+            protocol: "fuchsia.driver.development.Manager",
+            from: "#driver_manager",
+            to: "#critical-services",
+            dependency: "weak",
+            source_availability: "unknown",
+        },
+        {
             directory: "dev-class",
             from: "#devfs-with-pkg",
             as: "input",

@@ -30,6 +30,11 @@
             availability: "optional",
         },
         {
+            // The storage stall watchdog probes drivers via RunHealthCheck before snapshotting.
+            protocol: "fuchsia.driver.development.Manager",
+            availability: "optional",
+        },
+        {
             config: "fuchsia.diagnostics.ExceptionHandlerAvailable",
             key: "exception_handler_available",
             type: "bool",
