@@ -7,18 +7,18 @@
 
 #include <fidl/fuchsia.hardware.bluetooth/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/default.h>
 #include <lib/async/cpp/sequence_checker.h>
 #include <lib/async/cpp/task.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/sync/completion.h>
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <vector>
 
-#include <ddktl/device.h>
 #include <usb/usb.h>
 
 #include "packet_reassembler.h"
@@ -57,48 +57,19 @@ class ScoConnectionServer : public fidl::Server<fuchsia_hardware_bluetooth::ScoC
   fidl::ServerBinding<fuchsia_hardware_bluetooth::ScoConnection> binding_;
 };
 
-// See ddk::Device in ddktl/device.h
-using DeviceType = ddk::Device<Device, ddk::GetProtocolable, ddk::Suspendable, ddk::Unbindable>;
-
 // This driver can be bound to devices requiring the ZX_PROTOCOL_BT_TRANSPORT protocol, but this
 // driver actually implements the ZX_PROTOCOL_BT_HCI protocol. Drivers that bind to
 // ZX_PROTOCOL_BT_HCI should never bind to this driver directly, but instead bind to a vendor
 // driver.
-//
-// BtHciProtocol is not a ddk::base_protocol because vendor drivers proxy requests to this driver.
-class Device final : public DeviceType,
+class Device final : public fdf::DriverBase2,
                      public fidl::Server<fuchsia_hardware_bluetooth::HciTransport>,
                      public fidl::Server<fuchsia_hardware_bluetooth::Snoop> {
  public:
-  // If |dispatcher| is non-null, it will be used instead of a new work thread.
-  // tests.
-  explicit Device(zx_device_t* parent, async_dispatcher_t* dispatcher);
+  Device();
 
-  // Static bind function for the ZIRCON_DRIVER() declaration. Binds a Device and passes ownership
-  // to the driver manager.
-  static zx_status_t Create(void* ctx, zx_device_t* parent);
-
-  // Constructor for tests to inject a dispatcher for the work thread.
-  static zx_status_t Create(zx_device_t* parent, async_dispatcher_t* dispatcher);
-
-  // Adds the device.
-  zx_status_t Bind();
-
-  // This is only for test purpose, mock_ddk doesn't provide a way for the test to connect to a fidl
-  // protocol exposed from the driver's outgoing directory.
-  // TODO(https://fxbug.dev/332333517): Remove this function after DFv2 migration.
-  void ConnectHciTransport(fidl::ServerEnd<fuchsia_hardware_bluetooth::HciTransport> server_end);
-
-  // This is only for test purpose, mock_ddk doesn't provide a way for the test to connect to a fidl
-  // protocol exposed from the driver's outgoing directory.
-  // TODO(https://fxbug.dev/332333517): Remove this function after DFv2 migration.
-  void ConnectSnoop(fidl::ServerEnd<fuchsia_hardware_bluetooth::Snoop> server_end);
-
-  // Methods required by DDK mixins:
-  zx_status_t DdkGetProtocol(uint32_t proto_id, void* out);
-  void DdkUnbind(ddk::UnbindTxn txn);
-  void DdkRelease();
-  void DdkSuspend(ddk::SuspendTxn txn);
+  // fdf::DriverBase2 overrides:
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
 
   // fuchsia_hardware_bluetooth::HciTransport protocol overrides.
   void Send(SendRequest& request, SendCompleter::Sync& completer) override;
@@ -155,8 +126,8 @@ class Device final : public DeviceType,
   void SnoopChannelWrite(enum SnoopPacketType type, bool is_received, const uint8_t* bytes,
                          size_t length) __TA_REQUIRES(dispatcher_checker_);
 
-  // Posts |task| to |dispatcher_| and skips execution if |*dispatcher_alive_| was cleared during
-  // DdkUnbind(). Safe to call from any thread.
+  // Posts |task| to |dispatcher()| and skips execution if |*dispatcher_alive_| was cleared during
+  // Stop(). Safe to call from any thread.
   template <typename Callable>
   void PostToDispatcher(Callable&& task);
 
@@ -169,7 +140,7 @@ class Device final : public DeviceType,
   void HciScoReadComplete(usb_request_t* req);
 
   // Called by |sco_reassembler_| when a packet is recombined. Marshals packet delivery onto
-  // |dispatcher_| without accessing |mutex_|-guarded state.
+  // |dispatcher()| without accessing |mutex_|-guarded state.
   void OnScoReassemblerPacket(cpp20::span<const uint8_t> packet);
 
   void HciScoWriteComplete(usb_request_t* req);
@@ -181,8 +152,7 @@ class Device final : public DeviceType,
   zx_status_t AllocBtUsbPackets(int limit, uint64_t data_size, uint8_t ep_address, size_t req_size,
                                 list_node_t* list);
 
-  // Called upon Bind failure.
-  void OnBindFailure(zx_status_t status, const char* msg);
+  void ReleaseFreeRequests();
 
   void HandleUsbResponseError(usb_request_t* req, const char* req_description)
       __TA_REQUIRES(mutex_);
@@ -191,17 +161,12 @@ class Device final : public DeviceType,
 
   usb_protocol_t usb_ __TA_GUARDED(mutex_);
 
-  std::optional<async::Loop> loop_;
-  // In production, this is the default FDF driver dispatcher. In tests, this is the test
-  // dispatcher. Immutable after construction.
-  async_dispatcher_t* const dispatcher_;
   async::synchronization_checker dispatcher_checker_;
 
-  // Accessed only on |dispatcher_| and cleared during DdkUnbind(). Tasks posted via
+  // Accessed only on |dispatcher()| and cleared during Stop(). Tasks posted via
   // PostToDispatcher() capture a copy of this shared_ptr and skip execution if
-  // |*dispatcher_alive_| is false so they never dereference |this| after release.
+  // |*dispatcher_alive_| is false so they never dereference |this| after Stop().
   const std::shared_ptr<bool> dispatcher_alive_ = std::make_shared<bool>(true);
-
   // Set during binding and never modified after.
   std::optional<usb_endpoint_descriptor_t> bulk_out_endp_desc_;
   std::optional<usb_endpoint_descriptor_t> bulk_in_endp_desc_;
@@ -247,7 +212,7 @@ class Device final : public DeviceType,
   // Whether or not we are being unbound.
   bool unbound_ __TA_GUARDED(pending_request_lock_) = false;
 
-  // Set to true when DdkAsyncRemove() has been called.
+  // Set to true when self-removal via take_node() has been requested.
   bool remove_requested_ __TA_GUARDED(dispatcher_checker_) = false;
 
   // Locked while sending a request, when handling a request callback, or when unbinding.
@@ -258,7 +223,7 @@ class Device final : public DeviceType,
   // may degrade performance).
   std::mutex pending_request_lock_ __TA_ACQUIRED_AFTER(mutex_);
 
-  std::optional<component::OutgoingDirectory> outgoing_ __TA_GUARDED(dispatcher_checker_);
+  compat::DeviceServer compat_server_;
 
   // When |snoop_seq_| - |acked_snoop_seq_| > |kSeqNumMaxDiff|, it means that the receiver of
   // snoop packets can't catch up the speed that the driver sends packets. Drop snoop packets if

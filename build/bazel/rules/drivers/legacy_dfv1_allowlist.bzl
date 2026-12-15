@@ -31,7 +31,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/camera/drivers/sensors/imx227",
     "//src/camera/drivers/usb_video",
     "//src/connectivity/bluetooth/hci/transport/uart/cpp",
-    "//src/connectivity/bluetooth/hci/transport/usb",
     "//src/connectivity/bluetooth/hci/vendor/atheros",
     "//src/connectivity/bluetooth/hci/vendor/broadcom",
     "//src/connectivity/bluetooth/hci/vendor/intel",

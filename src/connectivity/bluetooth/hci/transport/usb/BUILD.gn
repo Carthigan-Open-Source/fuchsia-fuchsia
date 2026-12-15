@@ -59,19 +59,16 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/fit",
     "//sdk/lib/stdcompat",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
-    "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
-    "//src/devices/usb/lib/usb",
-    "//src/lib/ddk",
-    "//src/lib/ddktl",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/lib/listnode",
-    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
   ]
@@ -84,7 +81,6 @@ fuchsia_cc_driver("bt-transport-usb-driver") {
   ]
   output_name = "bt-transport-usb"
   deps = [ ":common" ]
-  legacy = true
 }
 
 fuchsia_driver_component("bt-transport-usb") {
@@ -111,15 +107,14 @@ cc_test_executable("tests_executable") {
     "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
     "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fdio",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/runtime/testing/cpp",
+    "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fit",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
-    "//src/devices/testing/mock-ddk",
-    "//src/devices/usb/lib/usb",
     "//src/devices/usb/testing/descriptor-builder",
     "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/sync",
   ]

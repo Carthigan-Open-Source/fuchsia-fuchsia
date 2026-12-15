@@ -35,9 +35,6 @@ if (is_fuchsia) {
       "//src/connectivity/bluetooth/hci/transport/usb:*",
       "//src/devices/usb/lib/usb/tests:*",
     ]
-    public_deps = [
-      "//src/devices/usb/lib/usb",
-      "//src/devices/usb/lib/usb:descriptors",
-    ]
+    public_deps = [ "//src/devices/usb/lib/usb:descriptors" ]
   }
 }

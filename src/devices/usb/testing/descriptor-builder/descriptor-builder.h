@@ -8,7 +8,6 @@
 #include <vector>
 
 #include <usb/descriptors.h>
-#include <usb/usb.h>
 
 namespace usb {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -49,7 +48,9 @@ class EndpointBuilder {
     base_desc_.w_max_packet_size = max_packet_size;
   }
 
-  void AddSsCompanion(const usb_ss_ep_comp_descriptor_t& comp) { VectorAppend(descriptors_, comp); }
+  void AddSsCompanion(const usb_ss_ep_comp_descriptor_info_t& comp) {
+    VectorAppend(descriptors_, comp);
+  }
   void AddSsCompanion(const void* desc, size_t desc_length) {
     VectorAppend(descriptors_, desc, desc_length);
   }
@@ -71,7 +72,7 @@ class EndpointBuilder {
 
  private:
   std::vector<uint8_t> descriptors_;
-  usb_endpoint_descriptor_t base_desc_ = {};
+  usb_endpoint_info_descriptor_t base_desc_ = {};
 };
 
 class InterfaceBuilder {
@@ -103,7 +104,7 @@ class InterfaceBuilder {
 
  private:
   std::vector<uint8_t> descriptors_;
-  usb_interface_descriptor_t base_desc_ = {};
+  usb_interface_info_descriptor_t base_desc_ = {};
 };
 
 class ConfigurationBuilder {
@@ -123,8 +124,8 @@ class ConfigurationBuilder {
   }
   void AddInterface(void* interface_desc, size_t interface_desc_length) {
     VectorAppend(descriptors_, interface_desc, interface_desc_length);
-    usb_interface_descriptor_t* intf =
-        reinterpret_cast<usb_interface_descriptor_t*>(interface_desc);
+    usb_interface_info_descriptor_t* intf =
+        reinterpret_cast<usb_interface_info_descriptor_t*>(interface_desc);
     if (intf->b_alternate_setting == 0) {
       base_desc_.b_num_interfaces++;
     }
@@ -179,7 +180,7 @@ class DeviceDescriptorBuilder {
 
  private:
   std::vector<uint8_t> descriptors_;
-  usb_device_descriptor_t base_desc_ = {};
+  usb_device_descriptor_info_t base_desc_ = {};
 };
 }  // namespace usb
 #endif  // SRC_DEVICES_USB_TESTING_DESCRIPTOR_BUILDER_DESCRIPTOR_BUILDER_H_
