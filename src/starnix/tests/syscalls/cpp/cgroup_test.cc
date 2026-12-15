@@ -17,6 +17,8 @@
 
 #include <gtest/gtest.h>
 
+#include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/cgroup_test_base.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -119,6 +121,22 @@ class CgroupTest : public CgroupTestBase {
                                                            const std::string& line) {
     return CheckFileForLine(path, line, false);
   }
+  static testing::AssertionResult MoveProcToCgroup(const std::string& cgroup_path,
+                                                   pid_t pid = getpid()) {
+    if (!files::WriteFile(cgroup_path + "/" + PROCS_FILE, std::to_string(pid))) {
+      return testing::AssertionFailure()
+             << "Failed to move pid " << pid << " to " << cgroup_path << ": " << strerror(errno);
+    }
+    return testing::AssertionSuccess();
+  }
+
+  static testing::AssertionResult KillCgroup(const std::string& cgroup_path) {
+    if (!files::WriteFile(cgroup_path + "/" + KILL_FILE, "1")) {
+      return testing::AssertionFailure()
+             << "Failed to kill cgroup " << cgroup_path << ": " << strerror(errno);
+    }
+    return testing::AssertionSuccess();
+  }
 };
 
 TEST_F(CgroupTest, InterfaceFilesForRoot) { CheckInterfaceFilesExist(root_path(), true); }
@@ -206,24 +224,13 @@ TEST_F(CgroupTest, MoveProcessToCgroup) {
   ASSERT_TRUE(CreateCgroup(child_path));
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_NOT_POPULATED));
 
-  {
-    // Write pid to /child/cgroup.procs
-    fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
 
   ASSERT_TRUE(CheckFileDoesNotHaveLine(root_procs_path, pid_string));
   ASSERT_TRUE(CheckFileHasLine(child_procs_path, pid_string));
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_POPULATED));
 
-  {
-    // Write pid to /cgroup.procs
-    fbl::unique_fd procs_fd(open(root_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(procs_fd.is_valid());
-    EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 
   ASSERT_TRUE(CheckFileDoesNotHaveLine(child_procs_path, pid_string));
   ASSERT_TRUE(CheckFileHasLine(root_procs_path, pid_string));
@@ -231,13 +238,10 @@ TEST_F(CgroupTest, MoveProcessToCgroup) {
 }
 
 TEST_F(CgroupTest, EventsWithPopulatedChild) {
-  std::string root_procs_path = root_path() + "/" + PROCS_FILE;
   std::string child_path = root_path() + "/child";
   std::string child_events_path = child_path + "/" + EVENTS_FILE;
   std::string grandchild_path = child_path + "/grandchild";
-  std::string grandchild_procs_path = grandchild_path + "/" + PROCS_FILE;
   std::string grandchild_events_path = grandchild_path + "/" + EVENTS_FILE;
-  std::string pid_string = std::to_string(getpid());
 
   ASSERT_TRUE(CreateCgroup(child_path));
   ASSERT_TRUE(CreateCgroup(grandchild_path));
@@ -245,23 +249,12 @@ TEST_F(CgroupTest, EventsWithPopulatedChild) {
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_NOT_POPULATED));
   ASSERT_TRUE(CheckFileHasLine(grandchild_events_path, EVENTS_NOT_POPULATED));
 
-  {
-    // Write pid to /child/grandchild/cgroup.procs
-    fbl::unique_fd child_procs_fd(open(grandchild_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(grandchild_path));
 
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_POPULATED));
   ASSERT_TRUE(CheckFileHasLine(grandchild_events_path, EVENTS_POPULATED));
 
-  {
-    // Write pid to /cgroup.procs
-    fbl::unique_fd procs_fd(open(root_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(procs_fd.is_valid());
-    EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_NOT_POPULATED));
   ASSERT_TRUE(CheckFileHasLine(grandchild_events_path, EVENTS_NOT_POPULATED));
@@ -270,8 +263,6 @@ TEST_F(CgroupTest, EventsWithPopulatedChild) {
 TEST_F(CgroupTest, PollEvents) {
   std::string child_path = root_path() + "/child";
   std::string child_events_path = child_path + "/" + EVENTS_FILE;
-  std::string child_procs_path = child_path + "/" + PROCS_FILE;
-  std::string pid_string = std::to_string(getpid());
 
   ASSERT_TRUE(CreateCgroup(child_path));
 
@@ -282,9 +273,7 @@ TEST_F(CgroupTest, PollEvents) {
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_NOT_POPULATED));
 
   struct pollfd pfd = {.fd = events_fd.get(), .events = POLLPRI};
-  fbl::unique_fd procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-  ASSERT_TRUE(procs_fd.is_valid());
-  EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
 
   // After adding the process, poll should return with POLLPRI as populated changes to true.
   EXPECT_THAT(poll(&pfd, 1, -1), SyscallSucceedsWithValue(1));
@@ -294,10 +283,7 @@ TEST_F(CgroupTest, PollEvents) {
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_POPULATED));
 
   // Now remove the process from the cgroup.
-  std::string root_procs_path = root_path() + "/" + PROCS_FILE;
-  procs_fd.reset(open(root_procs_path.c_str(), O_WRONLY));
-  ASSERT_TRUE(procs_fd.is_valid());
-  EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 
   // Poll should return with POLLPRI as populated changes back to false.
   EXPECT_THAT(poll(&pfd, 1, -1), SyscallSucceedsWithValue(1));
@@ -308,27 +294,14 @@ TEST_F(CgroupTest, PollEvents) {
 }
 
 TEST_F(CgroupTest, UnlinkCgroupWithProcess) {
-  std::string root_procs_path = root_path() + "/" + PROCS_FILE;
   std::string child_path = root_path() + "/child";
-  std::string child_procs_path = child_path + "/" + PROCS_FILE;
-  std::string pid_string = std::to_string(getpid());
 
   ASSERT_TRUE(CreateCgroup(child_path));
-
-  {
-    fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
 
   ASSERT_THAT(rmdir(child_path.c_str()), SyscallFailsWithErrno(EBUSY));
 
-  {
-    fbl::unique_fd procs_fd(open(root_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(procs_fd.is_valid());
-    EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 }
 
 TEST_F(CgroupTest, UnlinkCgroupWithChildren) {
@@ -359,27 +332,20 @@ TEST_F(CgroupTest, EventsFileSeekable) {
 
 TEST_F(CgroupTest, KillEmptyCgroup) {
   std::string child_path = root_path() + "/child";
-  std::string child_kill_path = child_path + "/" + KILL_FILE;
 
   ASSERT_TRUE(CreateCgroup(child_path));
-
-  {
-    fbl::unique_fd child_kill_fd(open(child_kill_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_kill_fd.is_valid());
-    EXPECT_THAT(write(child_kill_fd.get(), "1", 1), SyscallSucceeds());
-  }
+  ASSERT_TRUE(KillCgroup(child_path));
 }
 
 TEST_F(CgroupTest, KillCgroupWithProcess) {
   std::string child_path = root_path() + "/child";
-  std::string child_procs_path = child_path + "/" + PROCS_FILE;
   std::string child_events_path = child_path + "/" + EVENTS_FILE;
-  std::string child_kill_path = child_path + "/" + KILL_FILE;
 
   ASSERT_TRUE(CreateCgroup(child_path));
 
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
   fork_helper.ExpectSignal(SIGKILL);
 
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {
@@ -389,22 +355,10 @@ TEST_F(CgroupTest, KillCgroupWithProcess) {
     }
   });
 
-  // Move forked child to /child/cgroup.procs
-  {
-    std::string pid_string = std::to_string(child_pid);
-    fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
-
+  ASSERT_TRUE(MoveProcToCgroup(child_path, child_pid));
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_POPULATED));
 
-  {
-    fbl::unique_fd child_kill_fd(open(child_kill_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_kill_fd.is_valid());
-    EXPECT_THAT(write(child_kill_fd.get(), "1", 1), SyscallSucceeds());
-  }
+  ASSERT_TRUE(KillCgroup(child_path));
 
   EXPECT_TRUE(fork_helper.WaitForChildren());
   ASSERT_TRUE(CheckFileHasLine(child_events_path, EVENTS_NOT_POPULATED));
@@ -413,15 +367,14 @@ TEST_F(CgroupTest, KillCgroupWithProcess) {
 TEST_F(CgroupTest, KillCgroupWithDescendant) {
   std::string child_path = root_path() + "/child";
   std::string grandchild_path = child_path + "/grandchild";
-  std::string grandchild_procs_path = grandchild_path + "/" + PROCS_FILE;
   std::string grandchild_events_path = grandchild_path + "/" + EVENTS_FILE;
-  std::string grandchild_kill_path = grandchild_path + "/" + KILL_FILE;
 
   ASSERT_TRUE(CreateCgroup(child_path));
   ASSERT_TRUE(CreateCgroup(grandchild_path));
 
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
   fork_helper.ExpectSignal(SIGKILL);
 
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {
@@ -431,65 +384,34 @@ TEST_F(CgroupTest, KillCgroupWithDescendant) {
     }
   });
 
-  // Move forked child to /child/grandchild/cgroup.procs
-  {
-    std::string pid_string = std::to_string(child_pid);
-    fbl::unique_fd child_procs_fd(open(grandchild_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
-
+  ASSERT_TRUE(MoveProcToCgroup(grandchild_path, child_pid));
   ASSERT_TRUE(CheckFileHasLine(grandchild_events_path, EVENTS_POPULATED));
 
-  {
-    fbl::unique_fd child_kill_fd(open(grandchild_kill_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_kill_fd.is_valid());
-    EXPECT_THAT(write(child_kill_fd.get(), "1", 1), SyscallSucceeds());
-  }
+  ASSERT_TRUE(KillCgroup(grandchild_path));
 
   EXPECT_TRUE(fork_helper.WaitForChildren());
   ASSERT_TRUE(CheckFileHasLine(grandchild_events_path, EVENTS_NOT_POPULATED));
 }
 
 TEST_F(CgroupTest, ProcfsCgroup) {
-  std::string root_procs_path = root_path() + "/" + PROCS_FILE;
   std::string child_path_from_root = "/child";
   std::string child_path = root_path() + child_path_from_root;
-  std::string child_procs_path = child_path + "/" + PROCS_FILE;
   std::string grandchild_path_from_root = child_path_from_root + "/grandchild";
   std::string grandchild_path = root_path() + grandchild_path_from_root;
-  std::string grandchild_procs_path = grandchild_path + "/" + PROCS_FILE;
   std::string procfs_cgroup_path = "/proc/self/cgroup";
-  std::string pid_string = std::to_string(getpid());
 
   ASSERT_TRUE(CheckFileHasLine(procfs_cgroup_path, PROC_CGROUP_PREFIX + std::string("/")));
 
   ASSERT_TRUE(CreateCgroup(child_path));
   ASSERT_TRUE(CreateCgroup(grandchild_path));
 
-  {
-    fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
-
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
   ASSERT_TRUE(CheckFileHasLine(procfs_cgroup_path, PROC_CGROUP_PREFIX + child_path_from_root));
 
-  {
-    fbl::unique_fd grandchild_procs_fd(open(grandchild_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(grandchild_procs_fd.is_valid());
-    EXPECT_THAT(write(grandchild_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
-
+  ASSERT_TRUE(MoveProcToCgroup(grandchild_path));
   ASSERT_TRUE(CheckFileHasLine(procfs_cgroup_path, PROC_CGROUP_PREFIX + grandchild_path_from_root));
-  {
-    fbl::unique_fd procs_fd(open(root_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(procs_fd.is_valid());
-    EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
-  }
+
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 }
 
 // `CgroupTest` mounts a cgroup2 during `SetUp()`. This test case mounts cgroup2 filesystem again at
@@ -523,20 +445,13 @@ TEST_F(CgroupTest, ForkedProcessInheritsCgroup) {
   // automatically added the cgroup
   std::string child_str = "/child";
   std::string child_path = root_path() + child_str;
-  std::string child_procs_path = child_path + "/" + PROCS_FILE;
   std::string procfs_cgroup_path = "/proc/self/cgroup";
   std::string procfs_cgroup_str = PROC_CGROUP_PREFIX + child_str;
-  std::string pid_string = std::to_string(getpid());
 
   ASSERT_TRUE(CreateCgroup(child_path));
 
   // Move current process to the child cgroup.
-  {
-    fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-    ASSERT_TRUE(child_procs_fd.is_valid());
-    EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-                SyscallSucceeds());
-  }
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
   ASSERT_TRUE(CheckFileHasLine(procfs_cgroup_path, procfs_cgroup_str));
 
   test_helper::ForkHelper fork_helper;
@@ -547,12 +462,8 @@ TEST_F(CgroupTest, ForkedProcessInheritsCgroup) {
   });
   EXPECT_TRUE(fork_helper.WaitForChildren());
 
-  {
-    // Move current process back to the root cgroup.
-    fbl::unique_fd procs_fd(open((root_path() + "/" + PROCS_FILE).c_str(), O_WRONLY));
-    ASSERT_TRUE(procs_fd.is_valid());
-    EXPECT_THAT(write(procs_fd.get(), pid_string.c_str(), pid_string.length()), SyscallSucceeds());
-  }
+  // Move current process back to the root cgroup.
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 }
 
 TEST_F(CgroupTest, NewDirectoryOwnedByCreator) {
@@ -569,15 +480,13 @@ TEST_F(CgroupTest, NewDirectoryOwnedByCreator) {
   fork_helper.OnlyWaitForForkedChildren();
 
   fork_helper.RunInForkedProcess([child_path]() {
-    // Drop privileges to UID 1000, GID 1000.
-    ASSERT_THAT(setgid(1000), SyscallSucceeds());
-    ASSERT_THAT(setuid(1000), SyscallSucceeds());
-
-    // Create the child cgroup.
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1000, 1000));
     ASSERT_THAT(mkdir(child_path.c_str(), 0777), SyscallSucceeds());
   });
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
+  auto cleanup_child =
+      fit::defer([&]() { EXPECT_THAT(rmdir(child_path.c_str()), SyscallSucceeds()); });
 
   // Verify that the new directory inherited the child creator's ownership.
   EXPECT_THAT(child_path, HasUidAndGid(1000u, 1000u));
@@ -585,9 +494,6 @@ TEST_F(CgroupTest, NewDirectoryOwnedByCreator) {
   // Verify that the prepopulated cgroup.procs also inherited the ownership.
   std::string procs_path = child_path + "/" + PROCS_FILE;
   EXPECT_THAT(procs_path, HasUidAndGid(1000u, 1000u));
-
-  // Clean up the child cgroup manually so that TearDown can clean up the parent.
-  EXPECT_THAT(rmdir(child_path.c_str()), SyscallSucceeds());
 }
 
 TEST_F(CgroupTest, ChownDirectoryDoesNotPropagate) {
@@ -719,9 +625,6 @@ TEST_F(CgroupTest, SubtreeControlErrors) {
 }
 
 TEST_F(CgroupTest, SubtreeControlNoInternalProcessConstraint) {
-  std::string root_procs_path = root_path() + "/" + PROCS_FILE;
-  std::string pid_string = std::to_string(getpid());
-
   RestoreSelfToRootOnTearDown();
   ASSERT_TRUE(EnableRootController("memory"));
 
@@ -729,16 +632,12 @@ TEST_F(CgroupTest, SubtreeControlNoInternalProcessConstraint) {
   std::string child_procs_path = child_path + "/" + PROCS_FILE;
   std::string child_subtree_path = child_path + "/" + SUBTREE_CONTROL_FILE;
   std::string grandchild_path = child_path + "/grandchild";
-  std::string grandchild_procs_path = grandchild_path + "/" + PROCS_FILE;
 
   ASSERT_TRUE(CreateCgroup(child_path));
   ASSERT_TRUE(CreateCgroup(grandchild_path));
 
   // Move current process into child.
-  fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
-  ASSERT_TRUE(child_procs_fd.is_valid());
-  ASSERT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-              SyscallSucceeds());
+  ASSERT_TRUE(MoveProcToCgroup(child_path));
 
   // Enabling subtree_control on a non-root cgroup with processes fails with EBUSY.
   fbl::unique_fd child_subtree_fd(open(child_subtree_path.c_str(), O_WRONLY));
@@ -746,24 +645,19 @@ TEST_F(CgroupTest, SubtreeControlNoInternalProcessConstraint) {
   EXPECT_THAT(write(child_subtree_fd.get(), "+memory", 7), SyscallFailsWithErrno(EBUSY));
 
   // Move current process back to root, then enable +memory on child.
-  fbl::unique_fd root_procs_fd(open(root_procs_path.c_str(), O_WRONLY));
-  ASSERT_TRUE(root_procs_fd.is_valid());
-  ASSERT_THAT(write(root_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-              SyscallSucceeds());
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
   ASSERT_THAT(write(child_subtree_fd.get(), "+memory", 7), SyscallSucceeds());
 
   // Moving a process into a non-root cgroup with active subtree_control fails with EBUSY.
+  std::string pid_string = std::to_string(getpid());
+  fbl::unique_fd child_procs_fd(open(child_procs_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(child_procs_fd.is_valid());
   EXPECT_THAT(write(child_procs_fd.get(), pid_string.c_str(), pid_string.length()),
               SyscallFailsWithErrno(EBUSY));
 
   // Moving the process into the leaf grandchild cgroup succeeds.
-  fbl::unique_fd grandchild_procs_fd(open(grandchild_procs_path.c_str(), O_WRONLY));
-  ASSERT_TRUE(grandchild_procs_fd.is_valid());
-  ASSERT_THAT(write(grandchild_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-              SyscallSucceeds());
-
-  ASSERT_THAT(write(root_procs_fd.get(), pid_string.c_str(), pid_string.length()),
-              SyscallSucceeds());
+  ASSERT_TRUE(MoveProcToCgroup(grandchild_path));
+  ASSERT_TRUE(MoveProcToCgroup(root_path()));
 }
 
 class CgroupV1Test : public ::testing::Test {
@@ -778,29 +672,26 @@ class CgroupV1Test : public ::testing::Test {
     if (!test_helper::HasSysAdmin()) {
       return;
     }
-    // If we moved tasks into our sub-cgroups, move ourselves back to the top-level system root
+    // If we moved tasks into our sub-cgroups, move ourselves back to the top-level root
     // so that our sub-cgroups can be cleanly deleted.
+    std::string pid_str = std::to_string(getpid());
     if (!system_cgroup_root_.empty()) {
-      std::string pid_str = std::to_string(getpid());
-      int fd = open((system_cgroup_root_ + "/tasks").c_str(), O_WRONLY);
-      if (fd >= 0) {
-        write(fd, pid_str.c_str(), pid_str.length());
-        close(fd);
-      } else {
-        fd = open((system_cgroup_root_ + "/cgroup.procs").c_str(), O_WRONLY);
-        if (fd >= 0) {
-          write(fd, pid_str.c_str(), pid_str.length());
-          close(fd);
-        }
+      if (!files::WriteFile(system_cgroup_root_ + "/tasks", pid_str)) {
+        files::WriteFile(system_cgroup_root_ + "/cgroup.procs", pid_str);
+      }
+    }
+    for (const auto& mountpoint : cgroup_mountpoints_) {
+      if (!files::WriteFile(mountpoint.path() + "/tasks", pid_str)) {
+        files::WriteFile(mountpoint.path() + "/cgroup.procs", pid_str);
       }
     }
 
     for (auto path = cgroup_paths_.rbegin(); path != cgroup_paths_.rend(); path++) {
-      ASSERT_THAT(rmdir(path->c_str()), SyscallSucceeds()) << "Could not delete " << *path << "";
+      EXPECT_THAT(rmdir(path->c_str()), SyscallSucceeds()) << "Could not delete " << *path << "";
     }
     for (auto mountpoint = cgroup_mountpoints_.rbegin(); mountpoint != cgroup_mountpoints_.rend();
          mountpoint++) {
-      ASSERT_THAT(umount((mountpoint->path()).c_str()), SyscallSucceeds());
+      EXPECT_THAT(umount((mountpoint->path()).c_str()), SyscallSucceeds());
     }
   }
 
@@ -898,7 +789,6 @@ TEST_F(CgroupV1Test, MoveTaskAndProcfs) {
   std::string root = MountCgroupV1("none,name=starnix_test");
   if (root.empty()) {
     GTEST_SKIP() << "cgroup v1 is unavailable on this Linux system";
-    return;
   }
   std::string child = root + "/child";
   CreateCgroup(child);
@@ -906,110 +796,78 @@ TEST_F(CgroupV1Test, MoveTaskAndProcfs) {
   std::string pid_str = std::to_string(getpid());
 
   // Move self to child cgroup.
-  std::ofstream tasks_file(child + "/tasks");
-  tasks_file << pid_str;
-  tasks_file.close();
+  ASSERT_TRUE(files::WriteFile(child + "/tasks", pid_str));
 
   // Check /proc/self/cgroup.
-  std::ifstream cgroup_file("/proc/self/cgroup");
-  std::string line;
-  bool found = false;
-  while (std::getline(cgroup_file, line)) {
-    if (line.find("/child") != std::string::npos) {
-      found = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found) << "Could not find /child cgroup entry in /proc/self/cgroup";
+  std::string cgroup_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/cgroup", &cgroup_contents));
+  EXPECT_NE(cgroup_contents.find("/child"), std::string::npos)
+      << "Could not find /child cgroup entry in /proc/self/cgroup:\n"
+      << cgroup_contents;
 
   // Move self back to root cgroup.
-  std::ofstream root_tasks_file(root + "/tasks");
-  root_tasks_file << pid_str;
-  root_tasks_file.close();
+  ASSERT_TRUE(files::WriteFile(root + "/tasks", pid_str));
 }
 
 TEST_F(CgroupV1Test, InvalidPidFails) {
   std::string root = MountCgroupV1("none,name=starnix_test");
   if (root.empty()) {
     GTEST_SKIP() << "cgroup v1 is unavailable on this Linux system";
-    return;
   }
 
-  int fd = open((root + "/tasks").c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  EXPECT_THAT(write(fd, "99999999\n", 9), SyscallFailsWithErrno(ESRCH));
-  close(fd);
+  fbl::unique_fd tasks_fd(open((root + "/tasks").c_str(), O_WRONLY));
+  ASSERT_TRUE(tasks_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(write(tasks_fd.get(), "99999999\n", 9), SyscallFailsWithErrno(ESRCH));
 
-  fd = open((root + "/cgroup.procs").c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  EXPECT_THAT(write(fd, "99999999\n", 9), SyscallFailsWithErrno(ESRCH));
-  close(fd);
+  fbl::unique_fd procs_fd(open((root + "/cgroup.procs").c_str(), O_WRONLY));
+  ASSERT_TRUE(procs_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(write(procs_fd.get(), "99999999\n", 9), SyscallFailsWithErrno(ESRCH));
 }
 
 TEST_F(CgroupV1Test, RmdirWithTasksFails) {
   std::string root = MountCgroupV1("none,name=starnix_test");
   if (root.empty()) {
     GTEST_SKIP() << "cgroup v1 is unavailable on this Linux system";
-    return;
   }
   std::string child = root + "/child";
   CreateCgroup(child);
 
   std::string pid_str = std::to_string(getpid());
-
-  int fd = open((child + "/tasks").c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  EXPECT_EQ(write(fd, pid_str.c_str(), pid_str.length()), static_cast<ssize_t>(pid_str.length()));
-  close(fd);
+  ASSERT_TRUE(files::WriteFile(child + "/tasks", pid_str));
 
   EXPECT_THAT(rmdir(child.c_str()), SyscallFailsWithErrno(EBUSY));
 
   // Move back to root so teardown can succeed.
-  fd = open((root + "/tasks").c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  EXPECT_EQ(write(fd, pid_str.c_str(), pid_str.length()), static_cast<ssize_t>(pid_str.length()));
-  close(fd);
+  ASSERT_TRUE(files::WriteFile(root + "/tasks", pid_str));
 }
 
 TEST_F(CgroupV1Test, MultiMountsWithDifferentNaming) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "requires CAP_SYS_ADMIN to mount cgroup";
-  }
-
   test_helper::ScopedTempDir mnt_foo;
   test_helper::ScopedTempDir mnt_bar;
 
-  std::string opt_foo = "none,name=hierarchy_foo";
-  std::string opt_bar = "none,name=hierarchy_bar";
-
   // 1. Mount hierarchy_foo.
-  EXPECT_THAT(mount("none", mnt_foo.path().c_str(), "cgroup", 0, opt_foo.c_str()),
-              SyscallSucceeds());
+  auto mount_foo = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "none", mnt_foo.path(), "cgroup", 0, "none,name=hierarchy_foo"));
 
   // 2. Mount hierarchy_bar.
-  EXPECT_THAT(mount("none", mnt_bar.path().c_str(), "cgroup", 0, opt_bar.c_str()),
-              SyscallSucceeds());
+  auto mount_bar = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "none", mnt_bar.path(), "cgroup", 0, "none,name=hierarchy_bar"));
 
   // 3. Verify distinctness: create a group in foo, ensure it does not appear in bar.
   std::string subgroup_foo = mnt_foo.path() + "/subgroup_only_in_foo";
-  EXPECT_THAT(mkdir(subgroup_foo.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(mkdir(subgroup_foo.c_str(), 0777), SyscallSucceeds());
+  auto cleanup_subgroup =
+      fit::defer([&]() { EXPECT_THAT(rmdir(subgroup_foo.c_str()), SyscallSucceeds()); });
 
   struct stat st;
   std::string should_not_exist_in_bar = mnt_bar.path() + "/subgroup_only_in_foo";
   EXPECT_THAT(stat(should_not_exist_in_bar.c_str(), &st), SyscallFailsWithErrno(ENOENT));
-
-  // Clean up subgroup in foo before umounting.
-  EXPECT_THAT(rmdir(subgroup_foo.c_str()), SyscallSucceeds());
-
-  umount(mnt_bar.path().c_str());
-  umount(mnt_foo.path().c_str());
 }
 
 TEST_F(CgroupV1Test, CpusetController) {
   std::string root = MountCgroupV1("cpuset");
   if (root.empty()) {
     GTEST_SKIP() << "cgroup v1 cpuset is unavailable on this Linux system";
-    return;
   }
 
   std::string cpuset_suffix = "/cpus";
@@ -1036,55 +894,35 @@ TEST_F(CgroupV1Test, CpusetController) {
   CreateCgroup(child);
   ASSERT_THAT(stat((child + cpuset_suffix).c_str(), &buffer), SyscallSucceeds());
 
-  // Write to child cpus.
-  std::ofstream child_cpus_file_write(child + cpuset_suffix);
-  child_cpus_file_write << "0";
-  child_cpus_file_write.close();
-
-  // Read back child cpus.
-  std::ifstream child_cpus_file_read(child + cpuset_suffix);
+  // Write to child cpus and read back.
+  ASSERT_TRUE(files::WriteFile(child + cpuset_suffix, "0"));
   std::string child_cpus_str;
-  std::getline(child_cpus_file_read, child_cpus_str);
-  child_cpus_file_read.close();
-  EXPECT_EQ(child_cpus_str, "0");
+  ASSERT_TRUE(files::ReadFileToString(child + cpuset_suffix, &child_cpus_str));
+  EXPECT_EQ(child_cpus_str, "0\n");
 
   // Write invalid CPU (assuming we don't have 9999 CPUs).
-  int fd = open((child + cpuset_suffix).c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  EXPECT_THAT(write(fd, "9999\n", 5), SyscallFailsWithErrno(ERANGE));
+  fbl::unique_fd fd(open((child + cpuset_suffix).c_str(), O_WRONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(write(fd.get(), "9999\n", 5), SyscallFailsWithErrno(ERANGE));
 
   // Write invalid CPU range where start > end.
-  EXPECT_THAT(write(fd, "2-1\n", 4), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(write(fd.get(), "2-1\n", 4), SyscallFailsWithErrno(EINVAL));
 
   // Write invalid CPU range where end is out of range.
-  EXPECT_THAT(write(fd, "0-9999\n", 7), SyscallFailsWithErrno(ERANGE));
-  close(fd);
+  EXPECT_THAT(write(fd.get(), "0-9999\n", 7), SyscallFailsWithErrno(ERANGE));
+  fd.reset();
 
   // Write valid range "0-0".
-  {
-    std::ofstream file(child + cpuset_suffix);
-    file << "0-0\n";
-  }
-  {
-    std::ifstream file(child + cpuset_suffix);
-    std::string val;
-    std::getline(file, val);
-    EXPECT_EQ(val, "0");
-  }
+  ASSERT_TRUE(files::WriteFile(child + cpuset_suffix, "0-0\n"));
+  ASSERT_TRUE(files::ReadFileToString(child + cpuset_suffix, &child_cpus_str));
+  EXPECT_EQ(child_cpus_str, "0\n");
 
   // Write valid multi-CPU range if system has multiple CPUs.
   long num_cpus = sysconf(_SC_NPROCESSORS_CONF);
   if (num_cpus >= 2) {
-    {
-      std::ofstream file(child + cpuset_suffix);
-      file << "0-1\n";
-    }
-    {
-      std::ifstream file(child + cpuset_suffix);
-      std::string val;
-      std::getline(file, val);
-      EXPECT_EQ(val, "0-1");
-    }
+    ASSERT_TRUE(files::WriteFile(child + cpuset_suffix, "0-1\n"));
+    ASSERT_TRUE(files::ReadFileToString(child + cpuset_suffix, &child_cpus_str));
+    EXPECT_EQ(child_cpus_str, "0-1\n");
   }
 }
 

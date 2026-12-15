@@ -3,12 +3,11 @@
 // found in the LICENSE file.
 
 #include <signal.h>
-#include <sys/wait.h>
 
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <string>
-#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -71,15 +70,15 @@ bool IsCgroupSelfFrozen(const std::string& cgroup_path) {
 }
 
 void FreezeCgroup(const std::string& cgroup_path) {
-  ASSERT_TRUE(files::WriteFile(freeze_path(cgroup_path), "1"));
+  EXPECT_TRUE(files::WriteFile(freeze_path(cgroup_path), "1"));
 }
 
 void ThawCgroup(const std::string& cgroup_path) {
-  ASSERT_TRUE(files::WriteFile(freeze_path(cgroup_path), "0"));
+  EXPECT_TRUE(files::WriteFile(freeze_path(cgroup_path), "0"));
 }
 
 void AddProcToCgroup(pid_t pid, const std::string& cgroup_path) {
-  ASSERT_TRUE(files::WriteFile(procs_path(cgroup_path), std::to_string(pid)));
+  EXPECT_TRUE(files::WriteFile(procs_path(cgroup_path), std::to_string(pid)));
 }
 
 void ChildWaitSignal(int signal, int times, pid_t parent_pid) {
@@ -89,7 +88,7 @@ void ChildWaitSignal(int signal, int times, pid_t parent_pid) {
 
   for (int i = 0; i < times; i++) {
     mask_helper.waitForSignal(signal);
-    kill(parent_pid, signal);
+    SAFE_SYSCALL(kill(parent_pid, signal));
   }
 }
 
@@ -100,24 +99,49 @@ class CgroupFreezerTest : public CgroupTestBase {
     if (IsSkipped()) {
       return;
     }
+    fork_helper_.emplace();
+    fork_helper_->KillChildrenOnDestroy();
+    mask_helper_.blockSignal(SIGUSR1);
     ASSERT_TRUE(CreateCgroup(test_cgroup_path()));
   }
 
   void TearDown() override {
-    // Kill any remaining child processes before removing their cgroups.
-    for (int pid : test_pids_) {
-      kill(pid, SIGKILL);
-      waitpid(pid, nullptr, 0);
-    }
+    // Kill and reap any remaining child processes before removing their cgroups.
+    fork_helper_.reset();
     CgroupTestBase::TearDown();
+  }
+
+  pid_t SpawnSignalEchoChild(int sig, int times) {
+    pid_t parent_pid = getpid();
+    return fork_helper_->RunInForkedProcess(
+        [parent_pid, sig, times] { ChildWaitSignal(sig, times, parent_pid); });
+  }
+
+  testing::AssertionResult ExpectSignalDelivered(pid_t child_pid, int sig = SIGUSR1) {
+    if (kill(child_pid, sig) != 0) {
+      return testing::AssertionFailure()
+             << "kill(" << child_pid << ", " << sig << ") failed: " << strerror(errno);
+    }
+    mask_helper_.waitForSignal(sig);
+    return testing::AssertionSuccess();
+  }
+
+  testing::AssertionResult ExpectSignalBlockedByFreeze(pid_t child_pid, int sig = SIGUSR1) {
+    if (kill(child_pid, sig) != 0) {
+      return testing::AssertionFailure()
+             << "kill(" << child_pid << ", " << sig << ") failed: " << strerror(errno);
+    }
+    if (mask_helper_.timedWaitForSignal(sig, 100) != -1 || errno != EAGAIN) {
+      return testing::AssertionFailure()
+             << "expected signal " << sig << " to be blocked by freeze (EAGAIN)";
+    }
+    return testing::AssertionSuccess();
   }
 
   std::string test_cgroup_path() const { return root_path() + "/test"; }
 
-  void AddTestPid(int pid) { test_pids_.push_back(pid); }
-
- private:
-  std::vector<int> test_pids_;
+  std::optional<test_helper::ForkHelper> fork_helper_;
+  test_helper::SignalMaskHelper mask_helper_;
 };
 
 TEST_F(CgroupFreezerTest, FreezeFileAccess) {
@@ -129,177 +153,116 @@ TEST_F(CgroupFreezerTest, FreezeFileAccess) {
 }
 
 TEST_F(CgroupFreezerTest, FreezeSingleProcess) {
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
-
-  // Set up a signal set to wait for SIGUSR1 which will be sent by the child process
-  test_helper::SignalMaskHelper mask_helper;
-  mask_helper.blockSignal(SIGUSR1);
-
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  AddTestPid(child_pid);
-
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 2);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
   AddProcToCgroup(child_pid, test_cgroup_path());
 
   // Send signal; child should receive it.
-  kill(child_pid, SIGUSR1);
-  mask_helper.waitForSignal(SIGUSR1);
+  ASSERT_TRUE(ExpectSignalDelivered(child_pid));
 
   FreezeCgroup(test_cgroup_path());
 
   // Send signal; frozen child should *not* receive it.
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid));
 
   ThawCgroup(test_cgroup_path());
 
   // Child will process the last signal after thawed.
-  mask_helper.waitForSignal(SIGUSR1);
+  mask_helper_.waitForSignal(SIGUSR1);
 
-  // Wait for the child process to terminate
-  EXPECT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_TRUE(fork_helper_->WaitForChildren());
 }
 
 TEST_F(CgroupFreezerTest, SIGKILLAfterFrozen) {
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
-
-  // Set up a signal set to wait for SIGUSR1 which will be sent by the child process
-  test_helper::SignalMaskHelper mask_helper;
-  mask_helper.blockSignal(SIGUSR1);
-
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  AddTestPid(child_pid);
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 2);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
 
   // Make sure the child starts running.
-  kill(child_pid, SIGUSR1);
-  mask_helper.waitForSignal(SIGUSR1);
+  ASSERT_TRUE(ExpectSignalDelivered(child_pid));
 
   AddProcToCgroup(child_pid, test_cgroup_path());
   FreezeCgroup(test_cgroup_path());
 
   // Send signal; frozen child should *not* receive it.
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid));
 
-  // Kill the child process without thawing
-  EXPECT_EQ(0, kill(child_pid, SIGKILL));
-  EXPECT_FALSE(fork_helper.WaitForChildren());
+  // Kill the child process without thawing.
+  EXPECT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+  EXPECT_FALSE(fork_helper_->WaitForChildren());
 }
 
 TEST_F(CgroupFreezerTest, AddProcAfterFrozen) {
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
-
-  // Set up a signal set to wait for SIGUSR1 which will be sent by the child process
-  test_helper::SignalMaskHelper mask_helper;
-  mask_helper.blockSignal(SIGUSR1);
-
   FreezeCgroup(test_cgroup_path());
 
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  AddTestPid(child_pid);
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 2);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
 
   // Make sure the child starts running.
-  kill(child_pid, SIGUSR1);
-  mask_helper.waitForSignal(SIGUSR1);
+  ASSERT_TRUE(ExpectSignalDelivered(child_pid));
 
   AddProcToCgroup(child_pid, test_cgroup_path());
 
   // Send signal; frozen child should *not* receive it.
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid));
 
   ThawCgroup(test_cgroup_path());
 
   // Child will process the last signal after thawed.
-  mask_helper.waitForSignal(SIGUSR1);
+  mask_helper_.waitForSignal(SIGUSR1);
 
-  // Wait for the child process to terminate
-  EXPECT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_TRUE(fork_helper_->WaitForChildren());
 }
 
 TEST_F(CgroupFreezerTest, AddProcAfterThawed) {
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
-
-  // Set up a signal set to wait for SIGUSR1 which will be sent by the child process
-  test_helper::SignalMaskHelper mask_helper;
-  mask_helper.blockSignal(SIGUSR1);
-
   FreezeCgroup(test_cgroup_path());
   ThawCgroup(test_cgroup_path());
 
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 1, parent_pid); });
-  AddTestPid(child_pid);
-
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 1);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
   AddProcToCgroup(child_pid, test_cgroup_path());
 
   // Send signal; child should receive it.
-  kill(child_pid, SIGUSR1);
-  mask_helper.waitForSignal(SIGUSR1);
+  ASSERT_TRUE(ExpectSignalDelivered(child_pid));
 
-  // Wait for the child process to terminate
-  EXPECT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_TRUE(fork_helper_->WaitForChildren());
 }
 
 TEST_F(CgroupFreezerTest, FreezeNestedCgroups) {
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
+  mask_helper_.blockSignal(SIGUSR2);
 
-  // There is no guaranteed order of SIGUSR1 and SIGUSR2 coming from descendant cgroups. Use two
-  // signal sets to catch accordingly.
-  test_helper::SignalMaskHelper mask_helper_1;
-  mask_helper_1.blockSignal(SIGUSR1);
-  test_helper::SignalMaskHelper mask_helper_2;
-  mask_helper_2.blockSignal(SIGUSR2);
-
-  // Freeze the parent
+  // Freeze the parent.
   FreezeCgroup(test_cgroup_path());
 
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 1, parent_pid); });
-  AddTestPid(child_pid);
-
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 1);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
   std::string child_cgroup = test_cgroup_path() + "/child";
   ASSERT_TRUE(CreateCgroup(child_cgroup));
   AddProcToCgroup(child_pid, child_cgroup);
 
-  pid_t grand_child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR2, 1, parent_pid); });
-  AddTestPid(grand_child_pid);
-
+  pid_t grand_child_pid = SpawnSignalEchoChild(SIGUSR2, 1);
+  ASSERT_THAT(grand_child_pid, SyscallSucceeds());
   std::string grand_child_cgroup = child_cgroup + "/grandchild";
   ASSERT_TRUE(CreateCgroup(grand_child_cgroup));
   AddProcToCgroup(grand_child_pid, grand_child_cgroup);
 
-  // Send signal; frozen child should *not* receive it.
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper_1.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  // Send signals; frozen child and grandchild should *not* receive them.
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid, SIGUSR1));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(grand_child_pid, SIGUSR2));
 
-  // Send signal; frozen grandchild should *not* receive it.
-  kill(grand_child_pid, SIGUSR2);
-  EXPECT_THAT(mask_helper_2.timedWaitForSignal(SIGUSR2, 100), SyscallFailsWithErrno(EAGAIN));
-
-  // Keep the child frozen, but thaw the parent
+  // Keep the child frozen, but thaw the parent.
   FreezeCgroup(child_cgroup);
   ThawCgroup(test_cgroup_path());
-  EXPECT_THAT(mask_helper_1.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
-  EXPECT_THAT(mask_helper_2.timedWaitForSignal(SIGUSR2, 100), SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(mask_helper_.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(mask_helper_.timedWaitForSignal(SIGUSR2, 100), SyscallFailsWithErrno(EAGAIN));
 
-  // Thaw the child cgroup
+  // Thaw the child cgroup.
   ThawCgroup(child_cgroup);
 
   // Child and grandchild will process the last signal after thawed.
-  mask_helper_1.waitForSignal(SIGUSR1);
-  mask_helper_2.waitForSignal(SIGUSR2);
+  mask_helper_.waitForSignal(SIGUSR1);
+  mask_helper_.waitForSignal(SIGUSR2);
 
-  // Wait for the child process to terminate
-  EXPECT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_TRUE(fork_helper_->WaitForChildren());
 }
 
 TEST_F(CgroupFreezerTest, CheckStateInEventsFile) {
@@ -417,11 +380,6 @@ TEST_F(CgroupFreezerTest, MoveProcess) {
   // them.  Signals sent to the child process should be blocked while it's in a frozen cgroup and
   // delivered once it's moved to a thawed cgroup.
 
-  pid_t parent_pid = getpid();
-  test_helper::ForkHelper fork_helper;
-  test_helper::SignalMaskHelper mask_helper;
-  mask_helper.blockSignal(SIGUSR1);
-
   std::string frozen_child1_cgroup = test_cgroup_path() + "/frozen_child_1";
   ASSERT_TRUE(CreateCgroup(frozen_child1_cgroup));
   FreezeCgroup(frozen_child1_cgroup);
@@ -429,26 +387,23 @@ TEST_F(CgroupFreezerTest, MoveProcess) {
   ASSERT_TRUE(CreateCgroup(frozen_child2_cgroup));
   FreezeCgroup(frozen_child2_cgroup);
 
-  pid_t child_pid =
-      fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  AddTestPid(child_pid);
+  pid_t child_pid = SpawnSignalEchoChild(SIGUSR1, 2);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
 
   AddProcToCgroup(child_pid, frozen_child1_cgroup);
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid));
 
-  // Put the child proc into the root cgroup
+  // Put the child proc into the root cgroup.
   AddProcToCgroup(child_pid, root_path());
-  mask_helper.waitForSignal(SIGUSR1);
+  mask_helper_.waitForSignal(SIGUSR1);
 
   AddProcToCgroup(child_pid, frozen_child2_cgroup);
-  kill(child_pid, SIGUSR1);
-  EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
+  ASSERT_TRUE(ExpectSignalBlockedByFreeze(child_pid));
 
   AddProcToCgroup(child_pid, test_cgroup_path());
-  mask_helper.waitForSignal(SIGUSR1);
+  mask_helper_.waitForSignal(SIGUSR1);
 
-  EXPECT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_TRUE(fork_helper_->WaitForChildren());
 }
 
 }  // namespace
