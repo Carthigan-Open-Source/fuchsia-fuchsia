@@ -5,8 +5,8 @@
 use crate::fs::{HidePid, ProcFs};
 use fuchsia_rcu::RcuReadScope;
 use starnix_core::mm::{
-    MemoryAccessor, MemoryAccessorExt, MemoryManager, MemoryStats, PAGE_SIZE, ProcMapsFile,
-    ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, StatsCacheMode,
+    MemoryAccessor, MemoryAccessorExt, MemoryManager, MemoryManagerState, MemoryStats, PAGE_SIZE,
+    ProcMapsFile, ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, StatsCacheMode,
 };
 use starnix_core::security;
 use starnix_core::task::{
@@ -369,8 +369,10 @@ impl FsNodeOps for TaskDirectoryNode {
             b"statm" => Box::new(StatmFile::new_node(target)),
             b"status" => Box::new(StatusFile::new_node(target)),
             b"cmdline" => Box::new(CmdlineFile::new_node(target)),
-            b"environ" => Box::new(EnvironFile::new_node(target)),
-            b"auxv" => Box::new(AuxvFile::new_node(target)),
+            b"environ" => {
+                Box::new(MmRangeFile::new_node(target, |s| (s.environ_start, s.environ_end)))
+            }
+            b"auxv" => Box::new(MmRangeFile::new_node(target, |s| (s.auxv_start, s.auxv_end))),
             b"comm" => Box::new(CommFile::new_node(target)),
             b"attr" => Box::new(AttrDirectory::new(target, self.attr_inode_range.clone())),
             b"ns" => Box::new(NsDirectory::new(target)),
@@ -1432,18 +1434,32 @@ impl DynamicFileSource for CgroupFile {
     }
 }
 
-fn fill_buf_from_addr_range(
-    task: &Task,
-    range_start: UserAddress,
-    range_end: UserAddress,
+fn fill_buf_from_mm_range(
+    mm: &MemoryManager,
+    range: impl FnOnce(&MemoryManagerState) -> (UserAddress, UserAddress),
     sink: &mut DynamicFileBuf,
 ) -> Result<(), Errno> {
-    #[allow(clippy::manual_saturating_arithmetic)]
-    let len = range_end.ptr().checked_sub(range_start.ptr()).unwrap_or(0);
+    let range = {
+        let mm_state = mm.state.read();
+        (!mm.is_torn_down()).then(|| range(&mm_state))
+    };
+    let Some((range_start, range_end)) = range else {
+        return Ok(());
+    };
+    let len = range_end.ptr().saturating_sub(range_start.ptr());
+    if len == 0 {
+        return Ok(());
+    }
     // NB: If this is exercised in a hot-path, we can plumb the reading task
     // (`CurrentTask`) here to perform a copy without going through the VMO when
     // unified aspaces is enabled.
-    let buf = task.read_memory_partial_to_vec(range_start, len)?;
+    let buf = match mm.read_memory_partial_to_vec(range_start, len) {
+        Ok(buf) => buf,
+        // A target may unmap its stack/env page or begin tearing down its address space
+        // concurrently. Treat unmapped ranges as EOF rather than surfacing `EFAULT`.
+        Err(e) if e == errno!(EFAULT) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     sink.write(&buf[..]);
     Ok(())
 }
@@ -1469,14 +1485,17 @@ impl DynamicFileSource for CmdlineFile {
             return Ok(());
         };
         // /proc/<pid>/cmdline is empty for kthreads.
-        let Ok(mm) = task.mm() else {
-            return Ok(());
+        let mm = task.mm().ok();
+        let result = if let Some(mm) = &mm {
+            fill_buf_from_mm_range(mm, |mm_state| (mm_state.argv_start, mm_state.argv_end), sink)
+        } else {
+            Ok(())
         };
-        let (start, end) = {
-            let mm_state = mm.state.read();
-            (mm_state.argv_start, mm_state.argv_end)
-        };
-        fill_buf_from_addr_range(&task, start, end, sink)
+        register_delayed_call(move |_| {
+            drop(mm);
+            drop(task);
+        });
+        result
     }
 }
 
@@ -1561,67 +1580,39 @@ where
     }
 }
 
-/// `EnvironFile` implements `proc/<pid>/environ` file.
+/// Implements `/proc/<pid>/environ` and `/proc/<pid>/auxv`, pinning `Weak<MemoryManager>` at
+/// `open` time and reading `[start, end)` selected from `MemoryManagerState`.
 #[derive(Clone)]
-pub struct EnvironFile {
-    target: TaskContainer,
+struct MmRangeFile {
+    mm: Weak<MemoryManager>,
+    range: fn(&MemoryManagerState) -> (UserAddress, UserAddress),
 }
-impl EnvironFile {
-    pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        let target_for_file = target.clone();
-        PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |_| {
-            DynamicFile::new(Self { target: target_for_file.clone() })
+
+impl MmRangeFile {
+    fn new_node(
+        target: TaskContainer,
+        range: fn(&MemoryManagerState) -> (UserAddress, UserAddress),
+    ) -> impl FsNodeOps {
+        PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |mm| {
+            DynamicFile::new(Self { mm, range })
         })
-    }
-}
-impl DynamicFileSource for EnvironFile {
-    fn generate(
-        &self,
-        _current_task: &CurrentTask,
-        sink: &mut DynamicFileBuf,
-    ) -> Result<(), Errno> {
-        let task = self.target.get_task()?;
-        // /proc/<pid>/environ is empty for kthreads.
-        let Ok(mm) = task.mm() else {
-            return Ok(());
-        };
-        let (start, end) = {
-            let mm_state = mm.state.read();
-            (mm_state.environ_start, mm_state.environ_end)
-        };
-        fill_buf_from_addr_range(&task, start, end, sink)
     }
 }
 
-/// `AuxvFile` implements `proc/<pid>/auxv` file.
-#[derive(Clone)]
-pub struct AuxvFile {
-    target: TaskContainer,
-}
-impl AuxvFile {
-    pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        let target_for_file = target.clone();
-        PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |_| {
-            DynamicFile::new(Self { target: target_for_file.clone() })
-        })
-    }
-}
-impl DynamicFileSource for AuxvFile {
+impl DynamicFileSource for MmRangeFile {
     fn generate(
         &self,
         _current_task: &CurrentTask,
         sink: &mut DynamicFileBuf,
     ) -> Result<(), Errno> {
-        let task = self.target.get_task()?;
-        // /proc/<pid>/auxv is empty for kthreads.
-        let Ok(mm) = task.mm() else {
+        // Empty for kthreads, after execve() (including while `ExecOldMappings` retains the
+        // torn-down `old_mm`), and once all tasks sharing this `mm` have exited.
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(());
         };
-        let (start, end) = {
-            let mm_state = mm.state.read();
-            (mm_state.auxv_start, mm_state.auxv_end)
-        };
-        fill_buf_from_addr_range(&task, start, end, sink)
+        let result = fill_buf_from_mm_range(&mm, self.range, sink);
+        register_delayed_call(move |_| drop(mm));
+        result
     }
 }
 
@@ -4808,6 +4799,404 @@ mod tests {
                         Ok(())
                     );
                 }
+            }
+        })
+        .await;
+    }
+
+    #[test_case("environ")]
+    #[test_case("auxv")]
+    #[::fuchsia::test]
+    async fn test_environ_and_auxv_pin_mm_across_exec(entry_name: &'static str) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let mut child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+            let child_tid = child.get_tid();
+
+            let set_entry_bytes = |task: &CurrentTask, bytes: &[u8]| {
+                let addr = map_memory_anywhere(task, *PAGE_SIZE);
+                let mm = task.mm().expect("task mm");
+                mm.write_memory(addr, bytes).expect("write entry bytes");
+                let mut mm_state = mm.state.write();
+                let end = (addr + bytes.len()).expect("entry end");
+                match entry_name {
+                    "environ" => {
+                        mm_state.environ_start = addr;
+                        mm_state.environ_end = end;
+                    }
+                    "auxv" => {
+                        mm_state.auxv_start = addr;
+                        mm_state.auxv_end = end;
+                    }
+                    _ => unreachable!(),
+                }
+            };
+
+            let read_all = |file: &FileHandle| -> Vec<u8> {
+                let mut buf = VecOutputBuffer::new(256);
+                let n = file.read(current_task, &mut buf).expect("read file");
+                buf.data()[..n].to_vec()
+            };
+
+            let pre_bytes = b"PRE_EXEC_DATA=1\0";
+            let post_bytes = b"POST_EXEC_DATA=2\0";
+            set_entry_bytes(&child, pre_bytes);
+
+            let pid_path = format!("/proc/{child_pid}/{entry_name}");
+            let tid_path = format!("/proc/{child_pid}/task/{child_tid}/{entry_name}");
+
+            let pinned_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open pinned");
+            let unread_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open unread");
+            let reread_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open reread");
+            let tid_file = current_task
+                .open_file(tid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open tid");
+
+            // Reading before exec returns the pre-exec data.
+            assert_eq!(read_all(&reread_file), pre_bytes);
+
+            // Replace the child's MemoryManager to simulate execve().
+            let old_weak_mm = Arc::downgrade(child.mm().expect("child mm"));
+            let exe_node = child.lookup_path_from_root("/".into()).expect("lookup root");
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                child.thread_group().root_vmar.unowned(),
+                child.mm().ok().cloned(),
+                exe_node,
+                &mut old_mappings,
+            )
+            .expect("exec child mm");
+            child.set_mm_for_test(new_mm);
+            set_entry_bytes(&child, post_bytes);
+
+            // While `old_mappings` still holds a strong `Arc<MemoryManager>` for the pre-exec
+            // address space (which `MemoryManager::exec()` has already marked torn down),
+            // `MmRangeFile::generate()` must ignore the torn-down `MemoryManager` and return EOF
+            // rather than `EFAULT` or post-exec data.
+            assert!(old_mappings.is_some());
+            assert!(old_weak_mm.upgrade().is_some_and(|mm| mm.is_torn_down()));
+            assert!(MemoryManager::upgrade_live(&old_weak_mm).is_none());
+            {
+                let old_mm = old_weak_mm.upgrade().expect("old_mm alive via old_mappings");
+                let range_fn: fn(&MemoryManagerState) -> (UserAddress, UserAddress) =
+                    match entry_name {
+                        "environ" => |state| (state.environ_start, state.environ_end),
+                        "auxv" => |state| (state.auxv_start, state.auxv_end),
+                        _ => unreachable!(),
+                    };
+                let mut sink = DynamicFileBuf::default();
+                fill_buf_from_mm_range(&old_mm, range_fn, &mut sink)
+                    .expect("fill_buf_from_mm_range on torn-down mm");
+                assert!(sink.is_empty());
+            }
+            assert!(read_all(&pinned_file).is_empty());
+
+            drop(old_mappings);
+            current_task.trigger_delayed_releaser();
+            assert!(old_weak_mm.upgrade().is_none());
+
+            // Pre-exec FDs must still return EOF and never expose post-exec data after
+            // `old_mappings` is dropped. (`reread_file` has a non-zero offset from its pre-exec
+            // read, so `seek(0)` resets its `DynamicFileState` and re-invokes `generate()`.)
+            assert!(read_all(&unread_file).is_empty());
+            reread_file.seek(current_task, SeekTarget::Set(0)).expect("seek reread");
+            assert!(read_all(&reread_file).is_empty());
+            assert!(read_all(&tid_file).is_empty());
+
+            // Freshly opened FDs see the post-exec data; hold separate FDs for zombie and reaped
+            // checks so each zero-byte read invokes `MmRangeFile::generate()`.
+            let post_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open post-exec");
+            assert_eq!(read_all(&post_file), post_bytes);
+            let zombie_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open zombie");
+            let reaped_file = current_task
+                .open_file(pid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open reaped");
+
+            // An open `/proc/<pid>/task/<worker_tid>/{environ,auxv}` FD must stay readable after
+            // `<worker_tid>` exits as long as the thread group's `MemoryManager` is still alive.
+            let worker =
+                child.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            let worker_tid = worker.get_tid();
+            let worker_tid_path = format!("/proc/{child_pid}/task/{worker_tid}/{entry_name}");
+            let worker_file = current_task
+                .open_file(worker_tid_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open worker tid");
+            assert_eq!(read_all(&worker_file), post_bytes);
+            worker.write().set_exiting(ExitStatus::Exit(0));
+            drop(worker);
+            worker_file.seek(current_task, SeekTarget::Set(0)).expect("seek after worker exit");
+            assert_eq!(read_all(&worker_file), post_bytes);
+
+            // Dropping `child` releases its `post_mm` reference and drains the current thread's
+            // delayed releaser in `CurrentTask::release()`, allowing `post_mm` to drop before
+            // asserting that unreaped zombie and reaped FDs observe EOF.
+            let post_weak_mm = Arc::downgrade(child.mm().expect("post mm"));
+            drop(child);
+            current_task.trigger_delayed_releaser();
+            assert!(post_weak_mm.upgrade().is_none());
+            assert!(read_all(&zombie_file).is_empty());
+            post_file.seek(current_task, SeekTarget::Set(0)).expect("seek zombie");
+            assert!(read_all(&post_file).is_empty());
+            worker_file.seek(current_task, SeekTarget::Set(0)).expect("seek worker zombie");
+            assert!(read_all(&worker_file).is_empty());
+
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                for zombie in current_task.thread_group().write().zombie_children.drain(..) {
+                    zombie.release(&mut pids);
+                }
+            }
+            assert!(read_all(&reaped_file).is_empty());
+        })
+        .await;
+    }
+
+    #[test_case("environ")]
+    #[test_case("auxv")]
+    #[test_case("cmdline")]
+    #[::fuchsia::test]
+    async fn test_mm_range_and_cmdline_unmapped_or_empty_range_returns_eof(
+        entry_name: &'static str,
+    ) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+            let addr = map_memory_anywhere(&child, *PAGE_SIZE);
+            let bytes = match entry_name {
+                "environ" => b"UNMAP_ENV=1\0".as_slice(),
+                "auxv" => b"UNMAP_AUXV_DATA\0".as_slice(),
+                "cmdline" => b"arg0\0arg1\0".as_slice(),
+                _ => unreachable!(),
+            };
+            let mm = child.mm().expect("child mm").clone();
+            mm.write_memory(addr, bytes).expect("write entry bytes");
+            let end = (addr + bytes.len()).expect("entry end");
+            {
+                let mut mm_state = mm.state.write();
+                match entry_name {
+                    "environ" => {
+                        mm_state.environ_start = addr;
+                        mm_state.environ_end = end;
+                    }
+                    "auxv" => {
+                        mm_state.auxv_start = addr;
+                        mm_state.auxv_end = end;
+                    }
+                    "cmdline" => {
+                        mm_state.argv_start = addr;
+                        mm_state.argv_end = end;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // Zero-length and inverted ranges return `Ok(())` without reading user memory.
+            let mut empty_sink = DynamicFileBuf::default();
+            fill_buf_from_mm_range(&mm, |_| (addr, addr), &mut empty_sink).expect("zero-len range");
+            assert!(empty_sink.is_empty());
+            fill_buf_from_mm_range(&mm, |_| (end, addr), &mut empty_sink).expect("inverted range");
+            assert!(empty_sink.is_empty());
+
+            let path = format!("/proc/{child_pid}/{entry_name}");
+            let fd = current_task.open_file(path.as_str().into(), OpenFlags::RDONLY).expect("open");
+            let mut buf = VecOutputBuffer::new(256);
+            let n = fd.read(current_task, &mut buf).expect("read before unmap");
+            assert_eq!(&buf.data()[..n], bytes);
+
+            // Unmap the backing page while the `MemoryManager` stays live and verify both direct
+            // `fill_buf_from_mm_range()` calls and procfs reads return `Ok(())` / EOF.
+            mm.unmap(addr, *PAGE_SIZE as usize).expect("unmap page");
+
+            let mut unmapped_sink = DynamicFileBuf::default();
+            fill_buf_from_mm_range(&mm, |_| (addr, end), &mut unmapped_sink)
+                .expect("unmapped range returns Ok(())");
+            assert!(unmapped_sink.is_empty());
+
+            fd.seek(current_task, SeekTarget::Set(0)).expect("seek after unmap");
+            let mut after_buf = VecOutputBuffer::new(256);
+            assert_eq!(fd.read(current_task, &mut after_buf).expect("read after unmap"), 0);
+
+            let fresh_fd = current_task
+                .open_file(path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open after unmap");
+            assert_eq!(fresh_fd.read(current_task, &mut after_buf).expect("fresh read"), 0);
+
+            current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_cmdline_and_mm_range_ignore_torn_down_mm_and_defer_drop() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let mut child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+
+            let set_argv = |task: &CurrentTask, bytes: &[u8]| {
+                let addr = map_memory_anywhere(task, *PAGE_SIZE);
+                let mm = task.mm().expect("task mm");
+                mm.write_memory(addr, bytes).expect("write argv");
+                let mut mm_state = mm.state.write();
+                mm_state.argv_start = addr;
+                mm_state.argv_end = (addr + bytes.len()).expect("argv end");
+            };
+
+            let read_all = |file: &FileHandle| -> Vec<u8> {
+                let mut buf = VecOutputBuffer::new(256);
+                let n = file.read(current_task, &mut buf).expect("read file");
+                buf.data()[..n].to_vec()
+            };
+
+            set_argv(&child, b"pre_arg0\0");
+            let cmdline_path = format!("/proc/{child_pid}/cmdline");
+            let cmdline_file = current_task
+                .open_file(cmdline_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open cmdline");
+            assert_eq!(read_all(&cmdline_file), b"pre_arg0\0");
+            let unread_cmdline_file = current_task
+                .open_file(cmdline_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open unread cmdline");
+
+            // Tear down `old_mm` via `MemoryManager::exec()` while `child` still references it
+            // in `running_state.mm`: `CmdlineFile::generate()` must re-check `mm.is_torn_down()`
+            // under `mm.state.read()` and return EOF.
+            let old_weak_mm = Arc::downgrade(child.mm().expect("old mm"));
+            let exe_node = child.lookup_path_from_root("/".into()).expect("lookup root");
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                child.thread_group().root_vmar.unowned(),
+                child.mm().ok().cloned(),
+                exe_node,
+                &mut old_mappings,
+            )
+            .expect("exec child mm");
+            assert!(old_weak_mm.upgrade().is_some_and(|mm| mm.is_torn_down()));
+            cmdline_file.seek(current_task, SeekTarget::Set(0)).expect("seek cmdline torn down");
+            assert!(read_all(&cmdline_file).is_empty());
+            assert!(read_all(&unread_cmdline_file).is_empty());
+
+            child.set_mm_for_test(new_mm);
+            drop(old_mappings);
+            current_task.trigger_delayed_releaser();
+            assert!(old_weak_mm.upgrade().is_none());
+
+            // A freshly opened `/proc/<pid>/cmdline` observes the post-exec `new_mm` `argv`.
+            set_argv(&child, b"post_arg0\0");
+            let post_cmdline_file = current_task
+                .open_file(cmdline_path.as_str().into(), OpenFlags::RDONLY)
+                .expect("open post cmdline");
+            assert_eq!(read_all(&post_cmdline_file), b"post_arg0\0");
+            drop(post_cmdline_file);
+            drop(cmdline_file);
+            drop(unread_cmdline_file);
+            drop(child);
+
+            // Verify reads of `cmdline` and `environ` defer dropping `Arc<MemoryManager>` (and
+            // `Arc<Task>` for `cmdline`) via `register_delayed_call` using separate targets,
+            // flushing open-time deferred drops before reading so `weak_mm` strictly verifies
+            // `generate()`.
+            for entry_name in ["cmdline", "environ"] {
+                let (info_tx, info_rx) = std::sync::mpsc::channel();
+                let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+                let (exited_tx, exited_rx) = std::sync::mpsc::channel::<()>();
+                let (target_thread, target_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |helper: &CurrentTask| {
+                        let target =
+                            create_task(&helper.kernel(), &format!("defer_mm_{entry_name}"));
+                        let addr = map_memory_anywhere(&target, *PAGE_SIZE);
+                        let mm = target.mm().expect("target mm");
+                        let bytes = match entry_name {
+                            "cmdline" => b"defer_arg0\0".as_slice(),
+                            "environ" => b"DEFER_ENV=1\0".as_slice(),
+                            _ => unreachable!(),
+                        };
+                        mm.write_memory(addr, bytes).expect("write target entry");
+                        let end = (addr + bytes.len()).expect("entry end");
+                        {
+                            let mut mm_state = mm.state.write();
+                            match entry_name {
+                                "cmdline" => {
+                                    mm_state.argv_start = addr;
+                                    mm_state.argv_end = end;
+                                }
+                                "environ" => {
+                                    mm_state.environ_start = addr;
+                                    mm_state.environ_end = end;
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let init_tg = target
+                            .kernel()
+                            .pids
+                            .get(1)
+                            .expect("pid 1")
+                            .get_thread_group()
+                            .expect("init tg");
+                        let target_pid = target.get_pid();
+                        let weak_mm = Arc::downgrade(mm);
+                        let weak_task = Arc::downgrade(&target.task);
+                        info_tx.send((target_pid, weak_mm, weak_task)).expect("send target info");
+                        exit_rx.recv().expect("wait for target exit");
+                        drop(target);
+                        {
+                            let mut pids = helper.kernel().pids.lock();
+                            for zombie in init_tg.write().zombie_children.drain(..) {
+                                zombie.release(&mut pids);
+                            }
+                        }
+                        exited_tx.send(()).expect("signal target exited");
+                    })
+                    .build_with_async_result();
+                current_task.kernel().kthreads.spawner().spawn_from_request(target_req);
+
+                let (target_pid, weak_mm, weak_task) = info_rx.recv().expect("recv target info");
+                let file = current_task
+                    .open_file(
+                        format!("/proc/{target_pid}/{entry_name}").as_str().into(),
+                        OpenFlags::RDONLY,
+                    )
+                    .expect("open target entry");
+                // Flush open-time delayed drops (such as `PtraceCheckedNode::create_file_ops`)
+                // before reading so `weak_mm` only measures `generate()`'s deferred drop.
+                current_task.trigger_delayed_releaser();
+
+                let expected = match entry_name {
+                    "cmdline" => b"defer_arg0\0".as_slice(),
+                    "environ" => b"DEFER_ENV=1\0".as_slice(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(read_all(&file), expected);
+                drop(file);
+
+                exit_tx.send(()).expect("signal target exit");
+                exited_rx.recv().expect("wait for target exit");
+                target_thread.await.expect("join target thread");
+
+                assert!(
+                    weak_mm.upgrade().is_some(),
+                    "deferred drop from {entry_name} read should keep MemoryManager alive until trigger_delayed_releaser"
+                );
+                if entry_name == "cmdline" {
+                    assert!(
+                        weak_task.upgrade().is_some(),
+                        "deferred drop from cmdline read should keep Task alive until trigger_delayed_releaser"
+                    );
+                }
+
+                current_task.trigger_delayed_releaser();
+                assert!(weak_mm.upgrade().is_none());
+                assert!(weak_task.upgrade().is_none());
             }
         })
         .await;

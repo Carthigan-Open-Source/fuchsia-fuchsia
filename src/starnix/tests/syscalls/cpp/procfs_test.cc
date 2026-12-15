@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -68,8 +69,102 @@ void AssertFsuidInProcfsStatus(uid_t fsuid) {
               testing::ContainsRegex(std::format("Uid:\t[0-9]+\t[0-9]+\t[0-9]+\t{}\n", fsuid)));
 }
 
-std::string GetExecChildBinaryPath() {
-  return test_helper::GetTestResourcePath("procfs_test_exec_child");
+std::string GetExecChildBinaryPath(std::string_view proc_path = ProcTestBase::kProc) {
+  std::string binary_path = test_helper::GetTestResourcePath("procfs_test_exec_child");
+  if (access(binary_path.c_str(), X_OK) == 0) {
+    return binary_path;
+  }
+  std::array<char, 4096> exe_buf = {};
+  std::string self_exe = std::string(proc_path) + "/self/exe";
+  ssize_t exe_len = readlink(self_exe.c_str(), exe_buf.data(), exe_buf.size() - 1);
+  if (exe_len > 0) {
+    std::string_view exe_view(exe_buf.data(), static_cast<size_t>(exe_len));
+    size_t slash = exe_view.rfind('/');
+    if (slash != std::string_view::npos) {
+      std::string sibling = std::string(exe_view.substr(0, slash + 1)) + "procfs_test_exec_child";
+      if (access(sibling.c_str(), X_OK) == 0) {
+        return sibling;
+      }
+    }
+  }
+  return binary_path;
+}
+
+testing::AssertionResult ReadExactFromFd(int fd, void* dst, size_t len) {
+  char* out = static_cast<char*>(dst);
+  size_t offset = 0;
+  while (offset < len) {
+    ssize_t n = HANDLE_EINTR(read(fd, out + offset, len - offset));
+    if (n < 0) {
+      return testing::AssertionFailure() << "read from fd failed: " << strerror(errno);
+    }
+    if (n == 0) {
+      return testing::AssertionFailure()
+             << "unexpected EOF reading from fd (got " << offset << " bytes)";
+    }
+    offset += static_cast<size_t>(n);
+  }
+  return testing::AssertionSuccess();
+}
+
+testing::AssertionResult WaitForChildPoke(int fd) {
+  char buf[5] = {};
+  testing::AssertionResult res = ReadExactFromFd(fd, buf, sizeof(buf));
+  if (!res) {
+    return res;
+  }
+  if (std::string_view(buf, sizeof(buf)) != std::string_view("poke", sizeof(buf))) {
+    return testing::AssertionFailure() << "unexpected child handshake bytes";
+  }
+  return testing::AssertionSuccess();
+}
+
+struct ProcfsExecChild {
+  pid_t pid = -1;
+  test_helper::ScopedPipe stdout_pipe;
+  test_helper::ScopedPipe stdin_pipe;
+};
+
+testing::AssertionResult SpawnProcfsExecChild(test_helper::ForkHelper& fork_helper,
+                                              std::string_view proc_path,
+                                              std::initializer_list<const char*> extra_args,
+                                              std::initializer_list<const char*> env,
+                                              ProcfsExecChild* child) {
+  std::string binary_path = GetExecChildBinaryPath(proc_path);
+  std::vector<char*> argv;
+  argv.reserve(extra_args.size() + 2);
+  argv.push_back(const_cast<char*>(binary_path.c_str()));
+  for (const char* arg : extra_args) {
+    argv.push_back(const_cast<char*>(arg));
+  }
+  argv.push_back(nullptr);
+
+  std::vector<char*> envp;
+  envp.reserve(env.size() + 1);
+  for (const char* entry : env) {
+    envp.push_back(const_cast<char*>(entry));
+  }
+  envp.push_back(nullptr);
+
+  child->pid = fork_helper.RunInForkedProcess([child, &binary_path, &argv, &envp] {
+    SAFE_SYSCALL(dup2(child->stdin_pipe.ReadSide().get(), STDIN_FILENO));
+    child->stdin_pipe.ReadSide().reset();
+    child->stdin_pipe.WriteSide().reset();
+    SAFE_SYSCALL(dup2(child->stdout_pipe.WriteSide().get(), STDOUT_FILENO));
+    child->stdout_pipe.ReadSide().reset();
+    child->stdout_pipe.WriteSide().reset();
+
+    SAFE_SYSCALL(execve(binary_path.c_str(), argv.data(), envp.data()));
+    _exit(EXIT_FAILURE);
+  });
+
+  child->stdin_pipe.ReadSide().reset();
+  child->stdout_pipe.WriteSide().reset();
+
+  if (child->pid < 0) {
+    return testing::AssertionFailure() << "RunInForkedProcess failed";
+  }
+  return WaitForChildPoke(child->stdout_pipe.ReadSide().get());
 }
 
 class ProcUptimeTest : public ProcTestBase {
@@ -2363,36 +2458,16 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
     GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
   }
 
+  static constexpr char kPreExecEnv[] = "PROC_MM_TEST_PRE_EXEC_ENV=1";
+  static constexpr char kPostExecEnv[] = "PROC_MM_TEST_POST_EXEC_ENV=1";
+
   test_helper::ForkHelper fork_helper;
-  test_helper::ScopedPipe child_stdout;
-  test_helper::ScopedPipe child_stdin;
-  test_helper::Rendezvous fork_ready = test_helper::MakeRendezvous();
-  test_helper::Rendezvous exec_ready = test_helper::MakeRendezvous();
-  pid_t child_pid = fork_helper.RunInForkedProcess(
-      [child_stdout = &child_stdout.WriteSide(), child_stdin = &child_stdin.ReadSide(),
-       fork_ready = std::move(fork_ready.poker),
-       exec_ready = std::move(exec_ready.holder)]() mutable {
-        // Inform the test that the fork succeeded.
-        fork_ready.poke();
-
-        // Use the pipes for stdin & stdout. Stderr remains unchanged, to allow error output.
-        SAFE_SYSCALL(dup2(child_stdin->get(), STDIN_FILENO));
-        child_stdin->reset();
-        SAFE_SYSCALL(dup2(child_stdout->get(), STDOUT_FILENO));
-        child_stdout->reset();
-
-        // Wait for the test to indicate that it's ready for the child to exec.
-        exec_ready.hold();
-
-        // exec the test binary.
-        std::string binary_path = GetExecChildBinaryPath();
-        char* const argv[] = {const_cast<char*>(binary_path.c_str()), nullptr};
-        SAFE_SYSCALL(execve(binary_path.c_str(), argv, nullptr));
-        _exit(EXIT_FAILURE);
-      });
-
-  // Wait for the child to indicate that it was forked.
-  fork_ready.holder.hold();
+  ProcfsExecChild child;
+  // Exec into the helper in `--reexec` mode with a non-empty pre-exec environment so
+  // `/proc/<pid>/environ` is populated even when the test runner starts with an empty envp.
+  ASSERT_TRUE(SpawnProcfsExecChild(fork_helper, proc_path(), {"--reexec", kPostExecEnv},
+                                   {kPreExecEnv}, &child));
+  const pid_t child_pid = child.pid;
 
   const std::string_view file_name = GetParam();
   const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
@@ -2434,10 +2509,18 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   };
 
   uintptr_t pre_vaddr = 0;
+  std::string initial_contents;
   if (is_offset_indexed) {
     std::optional<uintptr_t> vaddr = find_readable_vaddr();
     ASSERT_TRUE(vaddr.has_value());
     pre_vaddr = *vaddr;
+  } else {
+    ASSERT_TRUE(files::ReadFileToString(path, &initial_contents));
+    ASSERT_THAT(initial_contents.size(), testing::Gt(0u));
+    if (file_name == "environ") {
+      ASSERT_NE(initial_contents.find(kPreExecEnv), std::string::npos);
+      ASSERT_EQ(initial_contents.find(kPostExecEnv), std::string::npos);
+    }
   }
 
   // Open handles before exec:
@@ -2460,10 +2543,11 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   fbl::unique_fd tid_fd(SAFE_SYSCALL(open(tid_path.c_str(), O_RDONLY)));
   ASSERT_TRUE(tid_fd.is_valid());
 
-  // Trigger the exec and wait for the child to indicate that it's ready.
-  exec_ready.poker.poke();
-  test_helper::Rendezvous child_ready = test_helper::MakeRendezvous(std::move(child_stdout));
-  child_ready.holder.hold();
+  // Trigger the second execve (into post-exec env) and wait for the new image to start.
+  char trigger = 'g';
+  ASSERT_THAT(HANDLE_EINTR(write(child.stdin_pipe.WriteSide().get(), &trigger, 1)),
+              SyscallSucceedsWithValue(1));
+  ASSERT_TRUE(WaitForChildPoke(child.stdout_pipe.ReadSide().get()));
 
   uintptr_t post_vaddr = 0;
   if (is_offset_indexed) {
@@ -2472,7 +2556,7 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
     post_vaddr = *vaddr;
   }
 
-  // Verify that a freshly opened FD sees the new post-exec address space.
+  // Verify that a freshly opened FD sees the new post-exec image's data.
   fbl::unique_fd post_fd(SAFE_SYSCALL(open(path.c_str(), O_RDONLY)));
   ASSERT_TRUE(post_fd.is_valid());
   std::string post_exec_contents;
@@ -2483,6 +2567,12 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   }
   ASSERT_THAT(post_exec_contents.size(), testing::Gt(0u));
   post_fd.reset();
+  if (file_name == "environ") {
+    EXPECT_NE(post_exec_contents.find(kPostExecEnv), std::string::npos);
+    EXPECT_EQ(post_exec_contents.find(kPreExecEnv), std::string::npos);
+  } else if (file_name == "auxv") {
+    EXPECT_NE(post_exec_contents, initial_contents);
+  }
 
   auto check_pre_exec_fd = [&](int pre_fd) -> testing::AssertionResult {
     if (file_name == "smaps_rollup") {
@@ -2515,7 +2605,23 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
       return testing::AssertionFailure()
              << "ReadFileDescriptorToString failed: " << strerror(errno);
     }
-    if (!contents.empty()) {
+    if (contents == post_exec_contents) {
+      return testing::AssertionFailure()
+             << "pre-exec " << file_name << " matched post-exec contents (" << contents.size()
+             << " bytes)";
+    }
+    if (file_name == "auxv" && !test_helper::IsStarnix()) {
+      // On Linux, `auxv_read()` copies from `mm->saved_auxv` on the `mm_struct` pinned at open
+      // time without checking `mmget_not_zero()`, so it returns the pre-exec auxv rather than EOF.
+      // Starnix intentionally omits `mm->saved_auxv` caching and reads user memory from the pinned
+      // `MemoryManager`, which is torn down on `execve()` (matching `environ`, `maps`, and
+      // `smaps`).
+      if (contents != initial_contents) {
+        return testing::AssertionFailure()
+               << "expected pre-exec auxv on Linux, got size=" << contents.size()
+               << ", expected size=" << initial_contents.size();
+      }
+    } else if (!contents.empty()) {
       return testing::AssertionFailure()
              << "expected EOF after execve, got " << contents.size() << " bytes";
     }
@@ -2533,15 +2639,94 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   reread_fd.reset();
   tid_fd.reset();
 
-  // Let the child exit.
-  test_helper::Rendezvous child_exit = test_helper::MakeRendezvous(std::move(child_stdin));
-  child_exit.poker.poke();
+  // Close the write side of child's stdin to let the child exit.
+  child.stdin_pipe.WriteSide().reset();
 
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
 INSTANTIATE_TEST_SUITE_P(ProcMmTest, ProcMmTest,
-                         ::testing::Values("maps", "smaps", "smaps_rollup", "pagemap", "mem"),
+                         ::testing::Values("maps", "smaps", "smaps_rollup", "pagemap", "mem",
+                                           "environ", "auxv"),
+                         [](const auto& info) { return info.param; });
+
+class ProcMmWorkerExitTest : public ProcTestBase,
+                             public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(ProcMmWorkerExitTest, ReadWorkerFdAfterWorkerExit) {
+  static constexpr char kWorkerEnv[] = "PROC_MM_WORKER_EXIT_ENV=1";
+
+  test_helper::ForkHelper fork_helper;
+  ProcfsExecChild child;
+  ASSERT_TRUE(SpawnProcfsExecChild(fork_helper, proc_path(), {"--worker"}, {kWorkerEnv}, &child));
+  const pid_t child_pid = child.pid;
+
+  pid_t worker_tid = 0;
+  ASSERT_TRUE(ReadExactFromFd(child.stdout_pipe.ReadSide().get(), &worker_tid, sizeof(worker_tid)));
+  ASSERT_GT(worker_tid, 0);
+  ASSERT_NE(worker_tid, child_pid);
+
+  const std::string_view file_name = GetParam();
+  std::string pid_path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), child_pid, GetParam());
+  std::string worker_tid_dir =
+      fxl::StringPrintf("%s/%d/task/%d", proc_path().c_str(), child_pid, worker_tid);
+  std::string worker_file_path = fxl::StringPrintf("%s/%s", worker_tid_dir.c_str(), GetParam());
+
+  std::string expected_contents;
+  ASSERT_TRUE(files::ReadFileToString(pid_path, &expected_contents));
+  ASSERT_FALSE(expected_contents.empty());
+  if (file_name == "environ") {
+    EXPECT_NE(expected_contents.find(kWorkerEnv), std::string::npos);
+  }
+
+  fbl::unique_fd reread_worker_fd(SAFE_SYSCALL(open(worker_file_path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(reread_worker_fd.is_valid());
+  std::string before_exit_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(reread_worker_fd.get(), &before_exit_contents));
+  EXPECT_EQ(before_exit_contents, expected_contents);
+
+  fbl::unique_fd unread_worker_fd(SAFE_SYSCALL(open(worker_file_path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(unread_worker_fd.is_valid());
+
+  // Tell the worker thread to exit and wait until both pthread_join() completes and the worker
+  // entry disappears from `/proc/<pid>/task/<worker_tid>`.
+  char trigger = 'x';
+  ASSERT_THAT(HANDLE_EINTR(write(child.stdin_pipe.WriteSide().get(), &trigger, 1)),
+              SyscallSucceedsWithValue(1));
+
+  char done = 0;
+  ASSERT_TRUE(ReadExactFromFd(child.stdout_pipe.ReadSide().get(), &done, sizeof(done)));
+  ASSERT_EQ(done, 'd');
+
+  for (int attempt = 0; attempt < 30000 && access(worker_tid_dir.c_str(), F_OK) == 0; ++attempt) {
+    usleep(1000);
+  }
+  EXPECT_THAT(access(worker_tid_dir.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(open(worker_file_path.c_str(), O_RDONLY), SyscallFailsWithErrno(ENOENT));
+
+  // Verify the thread group is still alive and already-open worker descriptors keep reading the
+  // process `environ` / `auxv`.
+  std::string pid_dir = fxl::StringPrintf("%s/%d", proc_path().c_str(), child_pid);
+  ASSERT_THAT(access(pid_dir.c_str(), F_OK), SyscallSucceeds());
+
+  ASSERT_THAT(lseek(reread_worker_fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  std::string after_exit_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(reread_worker_fd.get(), &after_exit_contents));
+  EXPECT_EQ(after_exit_contents, expected_contents);
+
+  std::string unread_after_exit_contents;
+  ASSERT_TRUE(
+      files::ReadFileDescriptorToString(unread_worker_fd.get(), &unread_after_exit_contents));
+  EXPECT_EQ(unread_after_exit_contents, expected_contents);
+
+  reread_worker_fd.reset();
+  unread_worker_fd.reset();
+  child.stdin_pipe.WriteSide().reset();
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+INSTANTIATE_TEST_SUITE_P(ProcMmWorkerExitTest, ProcMmWorkerExitTest,
+                         ::testing::Values("environ", "auxv"),
                          [](const auto& info) { return info.param; });
 
 struct ProcfsAccessParam {
