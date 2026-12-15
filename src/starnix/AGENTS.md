@@ -52,3 +52,8 @@ notes.
   regenerate via `./src/starnix/lib/linux_uapi/generate.py` from the checkout
   root (see `src/starnix/lib/linux_uapi/README.md`), in a dedicated preliminary
   CL before consumer CLs.
+- **Target Linux `KERNEL_RELEASE`**: Starnix targets the Linux version in
+  `KERNEL_RELEASE` (`src/starnix/lib/starnix_uapi/src/version.rs`). When Linux
+  behavior changed across kernel versions, implement `KERNEL_RELEASE` semantics
+  by default rather than matching a newer host kernel, unless intentionally
+  adopting newer features (such as SEStarnix policy capabilities).
