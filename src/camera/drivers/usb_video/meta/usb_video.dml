@@ -21,6 +21,7 @@
     ],
     use: [
         { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.usb.UsbService" },
     ],
     expose: [
         {

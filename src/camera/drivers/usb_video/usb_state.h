@@ -5,14 +5,19 @@
 #ifndef SRC_CAMERA_DRIVERS_USB_VIDEO_USB_STATE_H_
 #define SRC_CAMERA_DRIVERS_USB_VIDEO_USB_STATE_H_
 
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <lib/fit/function.h>
+#include <lib/sync/cpp/completion.h>
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
-#include <usb/usb-request.h>
+#include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/usb.h>
 
 #include "src/camera/drivers/usb_video/descriptors.h"
@@ -20,6 +25,8 @@
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace camera::usb_video {
+
+struct UsbVideoTestPeer;
 
 // Information about the vendor and product that can be gleaned from the USB
 // descriptor.
@@ -31,35 +38,10 @@ struct UsbDeviceInfo {
   std::string serial_number;
 };
 
-// RAII wrapper around the usb_request_t
-class UsbRequest {
- public:
-  static zx::result<UsbRequest> Create(usb_protocol_t* usb, uint8_t ep_addr, uint64_t size);
-  UsbRequest(const UsbRequest& u) = delete;
-  UsbRequest(UsbRequest&& u) : req_(u.req_) { u.req_ = nullptr; }
-  ~UsbRequest();
-
-  usb_request_t* req() { return req_; }
-
- private:
-  explicit UsbRequest(usb_request_t* req) : req_(req) {}
-  usb_request_t* req_;
-};
-
-// UsbState handles the state machine for interacting with the usb camera.
-// It handles the validation and communication with the USB device
-// when selecting an available stream, and starting and stopping that stream.
-// UsbState communicates with the device through a banjo interface to parent usb device.
-// Since the parent device may operate on a separate dispatcher, UsbState may exhibit one
-// asynchronous behavior: the request callback passed as an argument to StartStreaming may
-// be called using a different dispatcher than the one that called StartStreaming.
-// All other functions of UsbState operate synchronously.
-//
-// The SetFormat function must be called successfully before a stream may be started or stopped.
-// In this case, a "stream" is defined as a series of calls to the request callback provided
-// by the StartStreaming function. Each call contains a usb_request_t, which points at a vmo with a
-// blob of data.  Concatenated together, these data blobs make up the data portion of a single
-// video frame.  The usb_header included in the usb_request_t contains information to indicate which
+// In this case, a "stream" is defined as a series of calls to the request
+// callback provided by the StartStreaming function. Each call contains the
+// completion status and payload bytes received from the USB endpoint.
+// The UVC payload header at the start of the payload bytes indicates which
 // video frame is being filled.
 // State machine for UsbState:
 //  STOPPED --- <SetFormat> ---> READY   <------
@@ -82,7 +64,16 @@ class UsbRequest {
 // READY when stopping is complete.
 class UsbState {
  public:
+  using RequestCompleteCallback = fit::function<void(std::vector<uint8_t> data)>;
+
   UsbState(usb_protocol_t usb, StreamingSetting settings);
+
+  // Connects |ep_| to the parent USB FIDL endpoint on |dispatcher|.
+  zx_status_t Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl,
+                   async_dispatcher_t* dispatcher) __TA_EXCLUDES(lock_);
+
+  // Closes the FIDL endpoint client and drains in-flight endpoint callbacks.
+  void Close() __TA_EXCLUDES(lock_);
 
   // Requests the device use the given format and frame descriptor,
   // then finds a streaming setting that supports the required
@@ -96,7 +87,7 @@ class UsbState {
   // Return: on success, returns the configuration that has been set.
   zx_status_t SetFormat(fuchsia::camera::VideoFormat video_format) __TA_EXCLUDES(lock_);
 
-  zx_status_t StartStreaming(fit::function<void(usb_request_t*)> req_callback) __TA_EXCLUDES(lock_);
+  zx_status_t StartStreaming(RequestCompleteCallback req_callback) __TA_EXCLUDES(lock_);
 
   zx_status_t StopStreaming() __TA_EXCLUDES(lock_);
 
@@ -141,14 +132,38 @@ class UsbState {
   ~UsbState();
 
  private:
-  // Populates the free_reqs_ list with usb requests of the specified size.
-  // Returns immediately if the list already contains large enough usb
-  // requests, otherwise frees existing requests before allocating new ones.
-  // The current streaming state must be StreamingState::STOPPED.
-  zx_status_t Allocate(uint64_t size, fdescriptor::EndpointType ep_type) __TA_REQUIRES(lock_);
+  friend class UsbVideoStream;
+  friend struct UsbVideoTestPeer;
 
-  // when we get a request, send it to the callback and put it back in the queue:
-  void RequestComplete(usb_request_t* req) __TA_EXCLUDES(lock_);
+  void set_on_in_flight_zero_for_test(fit::closure cb) __TA_EXCLUDES(lock_) {
+    fit::closure immediate;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (in_flight_requests_ == 0) {
+        immediate = std::move(cb);
+      } else {
+        on_in_flight_zero_for_test_ = std::move(cb);
+      }
+    }
+    if (immediate) {
+      immediate();
+    }
+  }
+
+  size_t in_flight_requests_for_test() const __TA_EXCLUDES(lock_) {
+    fbl::AutoLock lock(&lock_);
+    return in_flight_requests_;
+  }
+  // Allocates or reuses endpoint requests of the specified transfer size.
+  // The current streaming state must be StreamingState::STOPPED or READY.
+  zx_status_t Allocate(uint64_t size, fdescriptor::EndpointType ep_type) __TA_EXCLUDES(lock_);
+
+  static zx_status_t PrepareRequest(usb::FidlRequest& req, size_t transfer_size);
+
+  // Processes completed endpoint requests, invokes |req_callback_|, and
+  // re-queues requests while streaming.
+  void OnCompletion(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions)
+      __TA_EXCLUDES(lock_);
 
   enum class StreamingState {
     STOPPED,
@@ -161,15 +176,15 @@ class UsbState {
   // Threading concerns:
   // There are two dispatchers that alter the state of this class.
   // 1) The single-threaded fidl dispatcher started by UsbVideoStream.
-  //    This dispatcher may call all the public methods, three of which are not const:
-  //    SetFormat, StartStreaming, StopStreaming
-  //    Each of these changes the streaming_state_ and the request list.
-  // 2) The banjo interface to the usb stack.
-  //    This dispatcher may call RequestComplete, which changes the request list, and
-  //    accesses the streaming_state_
+  //    This dispatcher may call all the public methods, three of which are
+  //    not const: SetFormat, StartStreaming, StopStreaming.
+  //    Each of these changes the streaming_state_ and request tracking.
+  // 2) The FIDL endpoint dispatcher.
+  //    This dispatcher may call OnCompletion and the unbind handler, which
+  //    access streaming_state_ and request tracking.
   //
-  // Therefore, to prevent concurrent access, the lock_ mutex guards the request list and
-  // streaming_state_
+  // Therefore, to prevent concurrent access, the lock_ mutex guards
+  // streaming_state_, ep_unbound_, and request tracking.
   mutable fbl::Mutex lock_;
   usb_protocol_t usb_;
   uint8_t usb_ep_addr_ = 0;
@@ -188,11 +203,14 @@ class UsbState {
   // Size of underlying VMO backing the USB request.
   uint64_t allocated_req_size_ = 0;
   uint64_t send_req_size_ = 0;
-  const usb_request_complete_callback_t req_complete_callback_;
 
-  fit::function<void(usb_request_t*)> req_callback_ __TA_GUARDED(lock_);
-  std::vector<usb_request_t*> free_requests_ __TA_GUARDED(lock_);
-  std::vector<UsbRequest> allocated_requests_ __TA_GUARDED(lock_);
+  RequestCompleteCallback req_callback_ __TA_GUARDED(lock_);
+  size_t allocated_req_count_ __TA_GUARDED(lock_) = 0;
+  size_t in_flight_requests_ __TA_GUARDED(lock_) = 0;
+  bool ep_unbound_ __TA_GUARDED(lock_) = false;
+  libsync::Completion drain_completion_;
+  fit::closure on_in_flight_zero_for_test_ __TA_GUARDED(lock_);
+  usb::EndpointClient<UsbState> ep_;
 };
 
 }  // namespace camera::usb_video

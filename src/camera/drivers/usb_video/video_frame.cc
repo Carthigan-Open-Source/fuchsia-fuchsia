@@ -8,10 +8,9 @@
 #include <lib/fit/function.h>
 #include <lib/fzl/vmo-pool.h>
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
-
-#include <usb/usb-request.h>
-#include <usb/usb.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
@@ -46,34 +45,33 @@ zx::result<fuchsia::camera::FrameAvailableEvent> VideoFrame::Release() {
 }
 
 // static
-zx::result<VideoFrame::PayloadHeader> VideoFrame::PayloadHeader::ParseHeader(usb_request_t* req) {
-  if (req->response.status != ZX_OK) {
-    failure_count_++;
-    if (failure_count_ == 1 || (failure_count_) % 10 == 0) {
-      fdf::error("usb request failed {} times: {}", failure_count_.load(),
-                 zx_status_get_string(req->response.status));
-    }
-    return zx::error(req->response.status);
+zx::result<VideoFrame::PayloadHeader> VideoFrame::PayloadHeader::ParseHeader(
+    std::span<const uint8_t> data) {
+  if (data.size() < sizeof(usb_video_vs_payload_header)) {
+    fdf::error("got invalid header: data length {} < {}", data.size(),
+               sizeof(usb_video_vs_payload_header));
+    return zx::error(ZX_ERR_INTERNAL);
   }
   usb_video_vs_payload_header pheader;
-  size_t len = usb_request_copy_from(req, &pheader, sizeof(pheader), 0);
-  if (len != sizeof(usb_video_vs_payload_header) || pheader.bHeaderLength > req->response.actual) {
+  memcpy(&pheader, data.data(), sizeof(pheader));
+  if (pheader.bHeaderLength < sizeof(usb_video_vs_payload_header) ||
+      pheader.bHeaderLength > data.size()) {
     fdf::error("got invalid header bHeaderLength {} data length {}", pheader.bHeaderLength,
-               req->response.actual);
+               data.size());
     return zx::error(ZX_ERR_INTERNAL);
   }
   return zx::ok(PayloadHeader{.header = pheader});
 }
 
-bool VideoFrame::IsPayloadComplete(usb_request_t* req) {
+bool VideoFrame::IsPayloadComplete(size_t data_size) {
   if (usb_state_.EndpointType() == fdescriptor::EndpointType::kIsochronous) {
     return true;
   }
-  bulk_payload_bytes_ += req->response.actual;
+  bulk_payload_bytes_ += data_size;
   // A payload is complete when we've received enough bytes to reach the max
   // payload size, or fewer bytes than what we requested.
   if (bulk_payload_bytes_ >= usb_state_.MaxPayloadTransferSize() ||
-      req->response.actual < usb_state_.RequestSize()) {
+      data_size < usb_state_.RequestSize()) {
     bulk_payload_bytes_ = 0;
     return true;
   }
@@ -82,15 +80,15 @@ bool VideoFrame::IsPayloadComplete(usb_request_t* req) {
 
 // Extracts the payload data from the usb request response,
 // and stores it in the video buffer.
-zx_status_t VideoFrame::ProcessPayload(usb_request_t* req) {
+zx_status_t VideoFrame::ProcessPayload(std::span<const uint8_t> data) {
   // Empty responses should be ignored.
-  if (req->response.actual == 0 || req->response.status != ZX_OK) {
+  if (data.empty()) {
     return ZX_OK;
   }
   uint32_t header_offset = 0;
   // Read the header for the first request
   if (HasPayloadHeader()) {
-    auto header_result = PayloadHeader::ParseHeader(req);
+    auto header_result = PayloadHeader::ParseHeader(data);
     if (header_result.is_error()) {
       fdf::error("payload header has error");
       return ZX_ERR_INTERNAL;
@@ -114,31 +112,35 @@ zx_status_t VideoFrame::ProcessPayload(usb_request_t* req) {
     }
     fid_ = header_result->fid();  // set fid, if it is the first payload.
     header_offset = header_result->length();
-    ParseHeaderTimestamps(req);
+    ParseHeaderTimestamps(data);
   }
   zx_status_t status = ZX_ERR_INTERNAL;
   if (!error_) {
-    status = CopyData(req, header_offset);
+    status = CopyData(data, header_offset);
     if (status != ZX_OK) {
       error_ = true;  // Don't return yet, we may have just finished a frame.
     }
   }
-  if (IsPayloadComplete(req) && eof_ == true) {
+  if (IsPayloadComplete(data.size()) && eof_) {
     return ZX_ERR_STOP;
   }
   return status;
 }
 
-zx_status_t VideoFrame::CopyData(usb_request_t* req, uint32_t data_offset) {
+zx_status_t VideoFrame::CopyData(std::span<const uint8_t> data, uint32_t data_offset) {
   if (!buffer_.valid()) {
     // There was no space in the video buffer when the frame's first payload
     // header was parsed.
     return ZX_ERR_BAD_STATE;
   }
+  if (data.size() < data_offset) {
+    error_ = true;
+    return ZX_ERR_IO_INVALID;
+  }
 
   // Copy the data into the video buffer.
-  uint32_t data_size = static_cast<uint32_t>(req->response.actual) - data_offset;
-  if (bytes_ + data_size > usb_state_.MaxFrameSize()) {
+  uint32_t data_size = static_cast<uint32_t>(data.size()) - data_offset;
+  if (bytes_ > usb_state_.MaxFrameSize() || data_size > usb_state_.MaxFrameSize() - bytes_) {
     fdf::error("invalid data size {}, cur frame bytes {}, frame size {}", data_size, bytes_,
                usb_state_.MaxFrameSize());
     error_ = true;
@@ -154,9 +156,10 @@ zx_status_t VideoFrame::CopyData(usb_request_t* req, uint32_t data_offset) {
     return ZX_ERR_BUFFER_TOO_SMALL;
   }
 
-  uint8_t* dst = reinterpret_cast<uint8_t*>(buffer_.virtual_address()) + bytes_;
-  // TODO(https://fxbug.dev/42142159): Decide what to do here
-  [[maybe_unused]] auto copy_result = usb_request_copy_from(req, dst, data_size, data_offset);
+  if (data_size > 0) {
+    uint8_t* dst = reinterpret_cast<uint8_t*>(buffer_.virtual_address()) + bytes_;
+    memcpy(dst, data.data() + data_offset, data_size);
+  }
 
   bytes_ += data_size;
   return ZX_OK;
@@ -166,11 +169,13 @@ static inline double device_clock_to_ms(uint32_t clock_reading, uint32_t clock_f
   return clock_frequency_hz != 0 ? clock_reading * 1000.0 / clock_frequency_hz : 0;
 }
 
-void VideoFrame::ParseHeaderTimestamps(usb_request_t* req) {
+void VideoFrame::ParseHeaderTimestamps(std::span<const uint8_t> data) {
   // TODO(jocelyndang): handle other formats, the timestamp offset is variable.
   usb_video_vs_uncompressed_payload_header header = {};
-  [[maybe_unused]] auto result =
-      usb_request_copy_from(req, &header, sizeof(usb_video_vs_uncompressed_payload_header), 0);
+  const size_t to_copy = std::min(data.size(), sizeof(header));
+  if (to_copy > 0) {
+    memcpy(&header, data.data(), to_copy);
+  }
 
   // PTS should stay the same for payloads of the same frame,
   // but it's probably not a critical error if they're different.

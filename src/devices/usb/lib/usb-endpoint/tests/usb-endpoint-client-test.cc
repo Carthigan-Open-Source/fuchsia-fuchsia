@@ -181,6 +181,70 @@ TEST_F(UsbEndpointClientTest, VmoIdRequests) {
   RequestTest(kRequestCount);
 }
 
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsEmptyPoolSucceeds) {
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_EQ(client_->GetInFlightCount(), 0u);
+  EXPECT_TRUE(client_->RequestsFull());
+  EXPECT_TRUE(client_->RequestsEmpty());
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsDeletesAllFreeAndUpdatesTotalCount) {
+  const size_t kVmoSize = 32;
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(3);
+  ASSERT_EQ(client_->AddRequests(3, kVmoSize), 3u);
+  EXPECT_EQ(client_->GetTotalCount(), 3u);
+  EXPECT_TRUE(client_->RequestsFull());
+
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(3);
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 0u);
+  EXPECT_EQ(client_->GetInFlightCount(), 0u);
+  EXPECT_TRUE(client_->RequestsFull());
+  EXPECT_TRUE(client_->RequestsEmpty());
+
+  // Verify the pool remains reusable after deleting all free requests.
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(2);
+  ASSERT_EQ(client_->AddRequests(2, kVmoSize), 2u);
+  EXPECT_EQ(client_->GetTotalCount(), 2u);
+  EXPECT_TRUE(client_->RequestsFull());
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(2);
+}
+
+TEST_F(UsbEndpointClientTest, DeleteFreeRequestsPreservesInFlightRequests) {
+  const size_t kVmoSize = 32;
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(3);
+  ASSERT_EQ(client_->AddRequests(3, kVmoSize), 3u);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  ASSERT_TRUE(client_->QueueRequest(std::move(*req)).ok());
+  EXPECT_EQ(client_->GetInFlightCount(), 1u);
+
+  // Only the 2 free requests should be deleted; the 1 in-flight stays intact.
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(2);
+  EXPECT_OK(client_->DeleteFreeRequests());
+  EXPECT_EQ(client_->GetTotalCount(), 1u);
+  EXPECT_EQ(client_->GetInFlightCount(), 1u);
+  EXPECT_TRUE(client_->RequestsEmpty());
+  EXPECT_FALSE(client_->GetRequest().has_value());
+  EXPECT_FALSE(client_->RequestsFull());
+
+  libsync::Completion completed;
+  set_on_completion([&](std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
+    ASSERT_EQ(completions.size(), 1u);
+    client_->PutRequest(usb::FidlRequest(std::move(*completions[0].request())));
+    completed.Signal();
+  });
+  server_->fake_endpoint(kEpAddr).RequestComplete(ZX_OK, 0);
+  completed.Wait();
+
+  EXPECT_EQ(client_->GetTotalCount(), 1u);
+  EXPECT_EQ(client_->GetInFlightCount(), 0u);
+  EXPECT_TRUE(client_->RequestsFull());
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
+}
+
 TEST_F(UsbEndpointClientTest, Copy) {
   const size_t kVmoSize = 32;
 

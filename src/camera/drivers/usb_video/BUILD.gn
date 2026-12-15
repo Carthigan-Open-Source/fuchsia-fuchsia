@@ -71,7 +71,6 @@ source_set("lib") {
   deps = [
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
     "//sdk/lib/driver/logging/cpp",
-    "//src/lib/listnode",
     "//zircon/system/ulib/affine",
     "//zircon/system/ulib/zircon-internal",
   ]
@@ -81,6 +80,7 @@ source_set("lib") {
     "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
     "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -89,8 +89,10 @@ source_set("lib") {
     "//sdk/lib/driver/component/cpp",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb:video",
+    "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/sysmem-version",
   ]
 }
@@ -123,6 +125,7 @@ cc_test_executable("usb_video_test_bin") {
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb:video",
+    "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/zx",

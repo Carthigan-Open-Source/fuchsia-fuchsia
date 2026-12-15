@@ -10,8 +10,8 @@
 #include <lib/fzl/vmo-pool.h>
 
 #include <memory>
+#include <span>
 
-#include <usb/usb-request.h>
 #include <usb/usb.h>
 
 #include "src/camera/drivers/usb_video/usb_state.h"
@@ -47,7 +47,7 @@ class VideoFrame {
   //                 this request.  Release() can now be called.
   //   ZX_ERR_NEXT - If the video frame has already been completed.
   //                 A new video frame should be created, and the
-  //                 usb_request given should be passed to the new
+  //                 payload data given should be passed to the new
   //                 frame.
   //   ZX_OK       - The data in the request was added to the frame.
   //   Other Errors- There is an error with the request or the frame.
@@ -55,13 +55,13 @@ class VideoFrame {
   //                 will have errors, it is still necessary to wait until
   //                 a new frame is started. The error flag will be set
   //                 for this frame when Release is called.
-  zx_status_t ProcessPayload(usb_request_t* req);
+  zx_status_t ProcessPayload(std::span<const uint8_t> data);
 
   uint32_t FrameNumber() const { return frame_number_; }
 
  private:
   struct PayloadHeader {
-    static zx::result<PayloadHeader> ParseHeader(usb_request_t* req);
+    static zx::result<PayloadHeader> ParseHeader(std::span<const uint8_t> data);
 
     uint32_t length() const { return header.bHeaderLength; }
     uint8_t fid() const { return header.bmHeaderInfo & fdescriptor::kVideoVsPayloadHeaderFid; }
@@ -76,11 +76,11 @@ class VideoFrame {
            bulk_payload_bytes_ == 0;
   }
 
-  bool IsPayloadComplete(usb_request_t* req);
+  bool IsPayloadComplete(size_t data_size);
 
-  zx_status_t CopyData(usb_request_t* req, uint32_t data_offset);
+  zx_status_t CopyData(std::span<const uint8_t> data, uint32_t data_offset);
 
-  void ParseHeaderTimestamps(usb_request_t* req);
+  void ParseHeaderTimestamps(std::span<const uint8_t> data);
 
   fzl::VmoPool::Buffer buffer_;
   // Reference to the usb state. Assumed to be valid for the lifetime of the frame.
@@ -108,10 +108,10 @@ class VideoFrame {
   uint32_t pts_ = 0;
   // Source time clock value for when the first video data of a
   // video frame is put on the USB bus.
-  uint32_t stc_;
+  uint32_t stc_ = 0;
   // The USB frame number at the time that STC was sampled.
   // The largest value can have 11 bits set before wrapping around to zero.
-  uint16_t device_sof_;
+  uint16_t device_sof_ = 0;
 
   // This is the 64 bit incremental frame number at the time the first
   // payload was received by the USB video driver.
@@ -120,16 +120,13 @@ class VideoFrame {
 
   // The time at the midpoint of the capture operation, with respect
   // to the monotonic clock.
-  zx_time_t capture_time_;
+  zx_time_t capture_time_ = 0;
 
   // Bulk transfer specific fields.
   // Total bytes received so far for the current payload, including headers.
   // A bulk payload may be split across multiple usb requests,
   // whereas for isochronous it is always one payload per usb request.
   uint64_t bulk_payload_bytes_ = 0;
-
-  // Counts the number of bad requests we have seen, for logging purposes.
-  static inline std::atomic<uint64_t> failure_count_ = 0;
 };
 
 }  // namespace camera::usb_video

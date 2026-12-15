@@ -122,6 +122,10 @@ class UsbVideoIntegrationTest : public ::testing::Test {
   }
 
   fidl::SyncClient<fuchsia_camera::Control>& control() { return control_; }
+  usb_virtual::BusLauncher& bus() {
+    ZX_ASSERT(bus_.has_value());
+    return *bus_;
+  }
 
  private:
   std::optional<usb_virtual::BusLauncher> bus_;
@@ -238,6 +242,56 @@ TEST_F(UsbVideoIntegrationTest, EndToEndFrameStreaming) {
               ZX_OK);
     EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
   }
+}
+
+TEST_F(UsbVideoIntegrationTest, MidStreamDisconnectDoesNotHang) {
+  auto fmt_res = control()->GetFormats({0});
+  ASSERT_TRUE(fmt_res.is_ok()) << fmt_res.error_value().FormatDescription();
+  ASSERT_EQ(fmt_res->status(), ZX_OK);
+  ASSERT_EQ(fmt_res->formats().size(), 1u);
+  const auto& format = fmt_res->formats()[0].format();
+
+  fuchsia_sysmem::BufferCollectionInfo buffer_collection;
+  constexpr uint32_t kBufferCount = 3;
+  buffer_collection.buffer_count(kBufferCount);
+  buffer_collection.vmo_size(kMaxVideoFrameSize);
+  buffer_collection.format().image(format);
+
+  std::vector<zx::vmo> vmos;
+  for (uint32_t i = 0; i < kBufferCount; ++i) {
+    zx::vmo vmo;
+    ASSERT_EQ(zx::vmo::create(kMaxVideoFrameSize, 0, &vmo), ZX_OK);
+    zx::vmo dup;
+    ASSERT_EQ(vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup), ZX_OK);
+    vmos.push_back(std::move(dup));
+    buffer_collection.vmos()[i] = std::move(vmo);
+  }
+
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+
+  fuchsia_camera::FrameRate frame_rate(10000000, kFrameInterval);
+  zx::result stream_endpoints = fidl::CreateEndpoints<fuchsia_camera::Stream>();
+  ASSERT_OK(stream_endpoints);
+  auto create_status =
+      control()->CreateStream({std::move(buffer_collection), frame_rate,
+                               std::move(stream_endpoints->server), std::move(server_token)});
+  ASSERT_TRUE(create_status.is_ok()) << create_status.error_value().FormatDescription();
+
+  fidl::SyncClient<fuchsia_camera::Stream> stream(std::move(stream_endpoints->client));
+  auto start_status = stream->Start();
+  ASSERT_TRUE(start_status.is_ok()) << start_status.error_value().FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(VerifyAndConsumeFrames(stream, vmos, 1));
+
+  // Physically disconnect the virtual USB bus mid-stream and verify clean
+  // driver teardown without hanging.
+  ASSERT_OK(bus().Disconnect());
+
+  zx_signals_t observed = 0;
+  ASSERT_EQ(client_token.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed),
+            ZX_OK);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
+  stream = {};
 }
 
 }  // namespace

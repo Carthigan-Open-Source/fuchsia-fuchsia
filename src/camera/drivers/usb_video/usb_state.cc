@@ -11,13 +11,12 @@
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
+#include <span>
 
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
-#include <usb/usb-request.h>
 #include <usb/usb.h>
-
-#include "src/lib/listnode/listnode.h"
 
 namespace camera::usb_video {
 
@@ -141,6 +140,21 @@ zx::result<usb_video_vc_probe_and_commit_controls> ProbeAndCommit(usb_protocol_t
   return zx::ok(result);
 }
 
+usb::EndpointType ToUsbEndpointType(fdescriptor::EndpointType ep_type) {
+  switch (ep_type) {
+    case fdescriptor::EndpointType::kControl:
+      return usb::EndpointType::CONTROL;
+    case fdescriptor::EndpointType::kBulk:
+      return usb::EndpointType::BULK;
+    case fdescriptor::EndpointType::kIsochronous:
+      return usb::EndpointType::ISOCHRONOUS;
+    case fdescriptor::EndpointType::kInterrupt:
+      return usb::EndpointType::INTERRUPT;
+    default:
+      return usb::EndpointType::UNKNOWN;
+  }
+}
+
 }  // namespace
 
 // static
@@ -156,27 +170,6 @@ std::string UsbState::State2String(UsbState::StreamingState state) {
       return "STOPPING";
   }
   return "INVALID STATE";
-}
-
-//  static
-zx::result<UsbRequest> UsbRequest::Create(usb_protocol_t* usb, uint8_t ep_addr, uint64_t size) {
-  uint64_t parent_req_size = usb_get_request_size(usb);
-  if (!parent_req_size) {
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-  usb_request_t* req;
-  auto status = usb_request_alloc(&req, size, ep_addr, parent_req_size);
-  if (status != ZX_OK) {
-    fdf::error("usb_request_alloc failed: {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
-  return zx::ok(UsbRequest(req));
-}
-
-UsbRequest::~UsbRequest() {
-  if (req_) {
-    usb_request_release(req_);
-  }
 }
 
 const UsbDeviceInfo UsbState::GetDeviceInfo() const {
@@ -209,16 +202,43 @@ UsbState::UsbState(usb_protocol_t usb, StreamingSetting settings)
       iface_num_(settings.vs_interface.b_interface_number),
       dev_clock_frequency_hz_(settings.hw_clock_frequency),
       streaming_settings_(std::move(settings)),
-      req_complete_callback_({
-          .callback =
-              [](void* ctx, usb_request_t* request) {
-                ZX_DEBUG_ASSERT(ctx != nullptr);
-                reinterpret_cast<UsbState*>(ctx)->RequestComplete(request);
-              },
-          .ctx = this,
-      }) {}
+      ep_(ToUsbEndpointType(streaming_settings_.endpoint_settings.empty()
+                                ? fdescriptor::EndpointType::kBulk
+                                : streaming_settings_.endpoint_settings[0].ep_type),
+          this, std::mem_fn(&UsbState::OnCompletion)) {}
 
-zx_status_t UsbState::StartStreaming(fit::function<void(usb_request_t*)> req_callback) {
+zx_status_t UsbState::Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl,
+                           async_dispatcher_t* dispatcher) {
+  zx_status_t status = ep_.Init(usb_ep_addr_, usb_fidl, dispatcher);
+  if (status != ZX_OK) {
+    return status;
+  }
+  ep_.SetOnUnbind([this](fidl::UnbindInfo info) {
+    fbl::AutoLock lock(&lock_);
+    if (streaming_state_ == StreamingState::STREAMING ||
+        (info.status() != ZX_ERR_PEER_CLOSED && info.status() != ZX_ERR_CANCELED &&
+         info.status() != ZX_OK)) {
+      fdf::warn("USB endpoint unbound: {}", info.FormatDescription());
+    }
+    ep_unbound_ = true;
+    drain_completion_.Signal();
+  });
+  return ZX_OK;
+}
+
+void UsbState::Close() { ep_.Close(); }
+
+zx_status_t UsbState::PrepareRequest(usb::FidlRequest& req, size_t transfer_size) {
+  req.clear_buffers();
+  auto& data = req->data();
+  if (!data.has_value() || data->empty()) {
+    return ZX_ERR_INTERNAL;
+  }
+  data->at(0).size(transfer_size);
+  return ZX_OK;
+}
+
+zx_status_t UsbState::StartStreaming(RequestCompleteCallback req_callback) {
   fbl::AutoLock lock(&lock_);
   // We should never receive commands while in the STOPPING state.
   // We consider it an error to call StartStreaming while already streaming.
@@ -232,22 +252,73 @@ zx_status_t UsbState::StartStreaming(fit::function<void(usb_request_t*)> req_cal
     }
     return ZX_ERR_BAD_STATE;
   }
+  if (ep_unbound_) {
+    fdf::error("Cannot start streaming: USB endpoint is unbound.");
+    return ZX_ERR_BAD_STATE;
+  }
+  if (in_flight_requests_ != 0) {
+    fdf::error("Cannot start streaming with {} in-flight requests.", in_flight_requests_);
+    return ZX_ERR_BAD_STATE;
+  }
+  if (allocated_req_count_ == 0) {
+    fdf::error("Cannot start streaming: no allocated requests.");
+    return ZX_ERR_BAD_STATE;
+  }
+
   fdf::debug("UsbVideoStream::usb_set_interface");
   zx_status_t status = usb_set_interface(&usb_, iface_num_, alt_setting_);
   if (status != ZX_OK) {
     return status;
   }
-  req_callback_ = std::move(req_callback);
-  ZX_DEBUG_ASSERT(free_requests_.size() == allocated_requests_.size());
-  while (free_requests_.size()) {
-    usb_request_queue(&usb_, free_requests_.back(), &req_complete_callback_);
-    free_requests_.pop_back();
+
+  std::vector<usb::FidlRequest> reqs;
+  reqs.reserve(allocated_req_count_);
+  auto return_reqs = [&] {
+    for (auto& r : reqs) {
+      ep_.PutRequest(std::move(r));
+    }
+    usb_set_interface(&usb_, iface_num_, 0);
+  };
+  for (size_t i = 0; i < allocated_req_count_; ++i) {
+    std::optional<usb::FidlRequest> req = ep_.GetRequest();
+    if (!req.has_value()) {
+      fdf::error("Missing free USB request ({}/{})", i, allocated_req_count_);
+      return_reqs();
+      return ZX_ERR_BAD_STATE;
+    }
+    zx_status_t prep_status = PrepareRequest(*req, send_req_size_);
+    if (prep_status == ZX_OK) {
+      // Flush/invalidate initial IN buffers once before queuing; subsequent
+      // CachedCopyFrom calls in OnCompletion invalidate read ranges.
+      prep_status = req->CacheFlushInvalidate(ep_.GetMapped());
+    }
+    if (prep_status != ZX_OK) {
+      fdf::error("PrepareRequest failed: {}", zx_status_get_string(prep_status));
+      ep_.PutRequest(std::move(*req));
+      return_reqs();
+      return prep_status;
+    }
+    reqs.push_back(std::move(*req));
   }
+
+  req_callback_ = std::move(req_callback);
   streaming_state_ = StreamingState::STREAMING;
+  in_flight_requests_ = reqs.size();
+
+  fidl::OneWayStatus queue_status = ep_.QueueRequests(std::move(reqs));
+  if (!queue_status.ok()) {
+    fdf::error("Failed to queue USB requests: {}", queue_status.FormatDescription());
+    in_flight_requests_ = 0;
+    streaming_state_ = StreamingState::READY;
+    req_callback_ = nullptr;
+    usb_set_interface(&usb_, iface_num_, 0);
+    return queue_status.status();
+  }
   return ZX_OK;
 }
 
 zx_status_t UsbState::StopStreaming() {
+  bool need_cancel = false;
   {
     fbl::AutoLock lock(&lock_);
     if (streaming_state_ != StreamingState::STREAMING) {
@@ -261,99 +332,182 @@ zx_status_t UsbState::StopStreaming() {
       return ZX_ERR_BAD_STATE;
     }
     // We can now assume that our current state is STREAMING.
-    // Set the temporary state STOPPING.  This should prevent any other changes to state.
+    // Set the temporary state STOPPING to prevent concurrent state changes.
     streaming_state_ = StreamingState::STOPPING;
-  }  // Release lock b/c usb_cancel_all calls all callbacks synchronously
-  // Calling cancel all here to flush out all the requests we have queued.
-  usb_cancel_all(&usb_, usb_ep_addr_);
+    need_cancel = (in_flight_requests_ > 0 && !ep_unbound_);
+    if (need_cancel) {
+      drain_completion_.Reset();
+    }
+  }  // Release lock before blocking on CancelAll and completion drain.
 
-  fbl::AutoLock lock(&lock_);
-  ZX_ASSERT_MSG(streaming_state_ == StreamingState::STOPPING,
-                "Error: The streaming state changed unexpectedly from STOPPING during "
-                "StopStreaming()");
-  zx_status_t status = ZX_OK;
-  if (free_requests_.size() != allocated_requests_.size()) {
-    fdf::error("Canceling the stream did not drain all the remaining requests.");
-    // Not much to do at this point.  Perhaps reset the usb in a more drastic manner?
-    // At the very least, return an error to indicate something went wrong.
-    status = ZX_ERR_INTERNAL;
-  } else {
-    fdf::debug("setting video buffer as stopped");
+  zx_status_t cancel_status = ZX_OK;
+  std::string cancel_err_desc;
+  bool endpoint_gone = false;
+  if (need_cancel) {
+    auto cancel_res = ep_.client().wire_sync()->CancelAll();
+    if (cancel_res.ok() && cancel_res->is_ok()) {
+      drain_completion_.Wait();
+    } else if (!cancel_res.ok()) {
+      endpoint_gone = true;
+      cancel_err_desc = cancel_res.FormatDescription();
+    } else if (cancel_res->error_value() == ZX_ERR_IO_NOT_PRESENT) {
+      endpoint_gone = true;
+      cancel_err_desc = "ZX_ERR_IO_NOT_PRESENT";
+    } else {
+      cancel_status = cancel_res->error_value();
+    }
   }
 
-  streaming_state_ = StreamingState::READY;
-  usb_set_interface(&usb_, iface_num_, 0);
-  return status;
+  fit::closure zero_cb;
+  {
+    fbl::AutoLock lock(&lock_);
+    ZX_ASSERT_MSG(streaming_state_ == StreamingState::STOPPING,
+                  "Error: The streaming state changed unexpectedly from STOPPING during "
+                  "StopStreaming()");
+    req_callback_ = nullptr;
+    streaming_state_ = StreamingState::READY;
+    if (in_flight_requests_ > 0) {
+      if (ep_unbound_ || endpoint_gone) {
+        fdf::warn("Endpoint gone ({}) with {} in-flight requests; resetting count.",
+                  cancel_err_desc.empty() ? "unbound" : cancel_err_desc, in_flight_requests_);
+        in_flight_requests_ = 0;
+        ep_unbound_ = true;
+        zero_cb = std::move(on_in_flight_zero_for_test_);
+      } else {
+        fdf::warn("CancelAll failed ({}) with {} in-flight requests remaining.",
+                  zx_status_get_string(cancel_status), in_flight_requests_);
+        usb_set_interface(&usb_, iface_num_, 0);
+        return cancel_status != ZX_OK ? cancel_status : ZX_ERR_INTERNAL;
+      }
+    } else {
+      fdf::debug("setting video buffer as stopped");
+    }
+
+    usb_set_interface(&usb_, iface_num_, 0);
+  }
+  if (zero_cb) {
+    zero_cb();
+  }
+  return ZX_OK;
 }
 
 UsbState::~UsbState() {}
 
 zx_status_t UsbState::Allocate(uint64_t size, fdescriptor::EndpointType ep_type) {
-  if (streaming_state_ != StreamingState::STOPPED && streaming_state_ != StreamingState::READY) {
-    fdf::error("Failed to allocate usb requests because state != STOPPED or READY");
-    return ZX_ERR_BAD_STATE;
-  }
   if (size == 0) {
     return ZX_ERR_INVALID_ARGS;
   }
-  send_req_size_ = size;
-  if (size <= allocated_req_size_) {
-    fdf::debug("reusing allocated usb requests. had {}, needed {}", allocated_req_size_, size);
-    // Can reuse existing usb requests.  Update the length field to the current size:
-    for (UsbRequest& req : allocated_requests_) {
-      req.req()->header.length = send_req_size_;
+  const uint64_t req_size = size;
+  bool need_delete = false;
+  {
+    fbl::AutoLock lock(&lock_);
+    if (streaming_state_ != StreamingState::STOPPED && streaming_state_ != StreamingState::READY) {
+      fdf::error("Failed to allocate usb requests because state != STOPPED or READY");
+      return ZX_ERR_BAD_STATE;
+    }
+    if (ep_unbound_) {
+      fdf::error("Failed to allocate usb requests: USB endpoint is unbound.");
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
+    if (in_flight_requests_ > 0) {
+      fdf::error("Failed to allocate usb requests with {} in-flight requests.",
+                 in_flight_requests_);
+      return ZX_ERR_BAD_STATE;
+    }
+    if (allocated_req_size_ >= req_size) {
+      send_req_size_ = req_size;
+      fdf::debug("reusing allocated usb requests. had {}, needed {}", allocated_req_size_,
+                 req_size);
+      return ZX_OK;
     }
 
-    return ZX_OK;
-  }
-  // Need to allocate new usb requests, release any existing ones.
-
-  ZX_DEBUG_ASSERT(free_requests_.size() == allocated_requests_.size());
-  allocated_requests_.clear();
-  free_requests_.clear();
-  // If we are doing isochronous streaming, we can prevent multiple re-allocations by just
-  // allocating to the maximum request size.  This won't usually cause unnecessary memory
-  // allocation because the requests are actually backed by vmos that are rounded up to
-  // the page size.  Also this is what the previous version of the driver did...
-
-  // So, if this is the first time allocating requests for an isochronous stream, allocate
-  // the maximum bandwidth instead.
-  if ((ep_type == fdescriptor::EndpointType::kIsochronous) && (allocated_req_size_ == 0)) {
-    for (const auto& setting : streaming_settings_.endpoint_settings) {
-      if (setting.isoc_bandwidth > size) {
-        size = setting.isoc_bandwidth;
+    // Allocate to the maximum isochronous bandwidth on first allocation to
+    // avoid re-allocating across alternate settings.
+    if ((ep_type == fdescriptor::EndpointType::kIsochronous) && (allocated_req_size_ == 0)) {
+      for (const auto& setting : streaming_settings_.endpoint_settings) {
+        if (setting.isoc_bandwidth > size) {
+          size = setting.isoc_bandwidth;
+        }
       }
+    }
+
+    if (allocated_req_count_ > 0) {
+      need_delete = true;
+      allocated_req_count_ = 0;
+      allocated_req_size_ = 0;
+      send_req_size_ = 0;
+    }
+  }  // Release lock before blocking on synchronous endpoint FIDL calls.
+
+  // Delete any existing pooled requests when growing bulk request buffers.
+  if (need_delete) {
+    zx_status_t del_status = ep_.DeleteFreeRequests();
+    if (del_status != ZX_OK) {
+      fdf::warn("DeleteFreeRequests failed: {}", zx_status_get_string(del_status));
     }
   }
 
   fdf::debug("allocating {} usb requests of size {}", MAX_OUTSTANDING_REQS, size);
-
-  for (uint32_t i = 0; i < MAX_OUTSTANDING_REQS; i++) {
-    zx::result<UsbRequest> req_or = UsbRequest::Create(&usb_, usb_ep_addr_, size);
-    if (req_or.is_error()) {
-      fdf::error("usb_request_alloc failed: {}", req_or);
-      allocated_requests_.clear();
-      return req_or.error_value();
+  size_t added = ep_.AddRequests(MAX_OUTSTANDING_REQS, size);
+  if (added != MAX_OUTSTANDING_REQS) {
+    fdf::error("ep_.AddRequests({}, {}) only added {}", MAX_OUTSTANDING_REQS, size, added);
+    zx_status_t del_status = ep_.DeleteFreeRequests();
+    if (del_status != ZX_OK) {
+      fdf::warn("DeleteFreeRequests rollback failed: {}", zx_status_get_string(del_status));
     }
-    allocated_requests_.push_back(std::move(*req_or));
-    free_requests_.push_back(allocated_requests_.back().req());
-    fdf::debug("adding allocated requests... {} ", allocated_requests_.size());
+    fbl::AutoLock lock(&lock_);
+    allocated_req_count_ = 0;
+    allocated_req_size_ = 0;
+    return ZX_ERR_NO_MEMORY;
   }
-  allocated_req_size_ = size;
+
+  bool unbound_during_alloc = false;
+  {
+    fbl::AutoLock lock(&lock_);
+    if (ep_unbound_) {
+      unbound_during_alloc = true;
+      allocated_req_count_ = 0;
+      allocated_req_size_ = 0;
+      send_req_size_ = 0;
+    } else {
+      allocated_req_size_ = size;
+      allocated_req_count_ = added;
+      send_req_size_ = req_size;
+    }
+  }
+  if (unbound_during_alloc) {
+    fdf::error("Failed to allocate usb requests: USB endpoint unbound during allocation.");
+    zx_status_t del_status = ep_.DeleteFreeRequests();
+    if (del_status != ZX_OK) {
+      fdf::warn("DeleteFreeRequests cleanup after unbind failed: {}",
+                zx_status_get_string(del_status));
+    }
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
   return ZX_OK;
 }
 
 zx_status_t UsbState::SetFormat(fuchsia::camera::VideoFormat video_format) {
-  fbl::AutoLock lock(&lock_);
-  // We should never receive commands while in the STOPPING state.
-  if (streaming_state_ == StreamingState::STOPPING) {
-    fdf::error("SetFormat called while while UsbState is in temporary Stopping state.");
-    return ZX_ERR_BAD_STATE;
-  }
-  // We do not allow changing formats while streaming.
-  if (streaming_state_ == StreamingState::STREAMING) {
-    fdf::error("cannot set video format while streaming is not stopped");
-    return ZX_ERR_BAD_STATE;
+  {
+    fbl::AutoLock lock(&lock_);
+    // We should never receive commands while in the STOPPING state.
+    if (streaming_state_ == StreamingState::STOPPING) {
+      fdf::error("SetFormat called while while UsbState is in temporary Stopping state.");
+      return ZX_ERR_BAD_STATE;
+    }
+    // We do not allow changing formats while streaming.
+    if (streaming_state_ == StreamingState::STREAMING) {
+      fdf::error("cannot set video format while streaming is not stopped");
+      return ZX_ERR_BAD_STATE;
+    }
+    if (ep_unbound_) {
+      fdf::error("cannot set video format while USB endpoint is unbound.");
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
+    if (in_flight_requests_ > 0) {
+      fdf::error("cannot set video format with {} in-flight requests.", in_flight_requests_);
+      return ZX_ERR_BAD_STATE;
+    }
   }
   // Convert from the client's video format proto to the device driver format
   // and frame descriptors.
@@ -394,45 +548,139 @@ zx_status_t UsbState::SetFormat(fuchsia::camera::VideoFormat video_format) {
 
   uint64_t allocate_req_size = best_setting->isoc_bandwidth;
   if (best_setting->ep_type == fdescriptor::EndpointType::kBulk) {
-    allocate_req_size =
-        std::min(usb_get_max_transfer_size(&usb_, usb_ep_addr_),
-                 static_cast<uint64_t>(negotiation_result->dwMaxPayloadTransferSize));
+    // Cap bulk per-request buffers to 512 KiB so 8 outstanding requests fit
+    // within EndpointServer::RegisterVmos's 4 MiB per-endpoint quota.
+    constexpr uint64_t kMaxBulkReqSize = 512ULL * 1024;
+    allocate_req_size = std::min(
+        {usb_get_max_transfer_size(&usb_, usb_ep_addr_),
+         static_cast<uint64_t>(negotiation_result->dwMaxPayloadTransferSize), kMaxBulkReqSize});
   }
   auto status = Allocate(allocate_req_size, best_setting->ep_type);
   if (status == ZX_OK) {
-    // We're now configured for a specific setting, save that:
-    alt_setting_ = best_setting->alt_setting;
-    negotiation_result_ = *negotiation_result;
-    ep_type_ = best_setting->ep_type;
+    bool unbound = false;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (ep_unbound_) {
+        unbound = true;
+        allocated_req_count_ = 0;
+        allocated_req_size_ = 0;
+        send_req_size_ = 0;
+      } else {
+        // We're now configured for a specific setting, save that:
+        alt_setting_ = best_setting->alt_setting;
+        negotiation_result_ = *negotiation_result;
+        ep_type_ = best_setting->ep_type;
 
-    // dwClockFrequency is an optional field of the negotiation.
-    // Use it if present.
-    if (negotiation_result->dwClockFrequency != 0) {
-      dev_clock_frequency_hz_ = negotiation_result->dwClockFrequency;
+        // dwClockFrequency is an optional field of the negotiation.
+        // Use it if present.
+        if (negotiation_result->dwClockFrequency != 0) {
+          dev_clock_frequency_hz_ = negotiation_result->dwClockFrequency;
+        }
+        streaming_state_ = StreamingState::READY;
+      }
     }
-    streaming_state_ = StreamingState::READY;
+    if (unbound) {
+      fdf::error("cannot set video format while USB endpoint is unbound.");
+      zx_status_t del_status = ep_.DeleteFreeRequests();
+      if (del_status != ZX_OK) {
+        fdf::warn("DeleteFreeRequests cleanup after unbind failed: {}",
+                  zx_status_get_string(del_status));
+      }
+      return ZX_ERR_IO_NOT_PRESENT;
+    }
   }
   return status;
 }
 
-// when we get a request, send it to the callback and put it back in the queue:
-void UsbState::RequestComplete(usb_request_t* req) {
-  fbl::AutoLock lock(&lock_);
-  // Check if we are in the stopping state.  If so, do not send updates or re-queue
-  // the requests.
-  if (streaming_state_ == StreamingState::STOPPING) {
-    fdf::debug("RequestComplete: status: {}", zx_status_get_string(req->response.status));
-    free_requests_.push_back(req);
-    fdf::debug("Draining requests: {} / {}", free_requests_.size(), allocated_requests_.size());
-  } else {
-    // The only other legal state is to be currently streaming.
-    ZX_ASSERT_MSG(streaming_state_ == StreamingState::STREAMING,
-                  "Received request callback, but stream was not running! "
-                  "Something is wrong with the state machine!!");
-    // We call the callback while holding the lock. We therefore place the restriction that
-    // none of our methods can be called from within this callback.
-    req_callback_(req);
-    usb_request_queue(&usb_, req, &req_complete_callback_);
+void UsbState::OnCompletion(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
+  fit::closure zero_cb;
+  {
+    fbl::AutoLock lock(&lock_);
+    std::vector<usb::FidlRequest> to_requeue;
+    to_requeue.reserve(completions.size());
+
+    for (auto& completion : completions) {
+      auto& opt_req = completion.request();
+      if (!opt_req.has_value()) {
+        fdf::warn("USB completion missing request (status={}).",
+                  zx_status_get_string(completion.status().value_or(ZX_ERR_INTERNAL)));
+        if (in_flight_requests_ > 0) {
+          --in_flight_requests_;
+        }
+        if (streaming_state_ == StreamingState::STOPPING && in_flight_requests_ == 0) {
+          drain_completion_.Signal();
+        }
+        continue;
+      }
+      usb::FidlRequest req(std::move(*opt_req));
+      zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+      size_t actual = completion.transfer_size().value_or(0);
+
+      if (streaming_state_ != StreamingState::STREAMING) {
+        ep_.PutRequest(std::move(req));
+        if (in_flight_requests_ > 0) {
+          --in_flight_requests_;
+        }
+        if (streaming_state_ == StreamingState::STOPPING && in_flight_requests_ == 0) {
+          drain_completion_.Signal();
+        }
+        continue;
+      }
+
+      if (status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+          status == ZX_ERR_BAD_STATE || status == ZX_ERR_IO_REFUSED || ep_unbound_) {
+        ep_.PutRequest(std::move(req));
+        if (in_flight_requests_ > 0) {
+          --in_flight_requests_;
+        }
+        continue;
+      }
+
+      if (status == ZX_OK && actual > 0) {
+        if (actual > send_req_size_ || actual > req.length()) {
+          fdf::error("USB completion transfer_size {} exceeds bounds (send_size={}, req_len={})",
+                     actual, send_req_size_, req.length());
+        } else {
+          std::vector<uint8_t> data(actual);
+          auto copy_res = req.CachedCopyFrom(0, std::span<uint8_t>(data), ep_.GetMapped());
+          if (copy_res.is_error()) {
+            fdf::error("CachedCopyFrom failed: {}", copy_res.status_string());
+          } else if (size_t copied = std::accumulate(copy_res->begin(), copy_res->end(), size_t{0});
+                     copied != actual) {
+            fdf::error("CachedCopyFrom short copy: copied {} != actual {}", copied, actual);
+          } else if (req_callback_) {
+            req_callback_(std::move(data));
+          }
+        }
+      }
+
+      zx_status_t prep_status = PrepareRequest(req, send_req_size_);
+      if (prep_status != ZX_OK) {
+        fdf::error("PrepareRequest failed: {}", zx_status_get_string(prep_status));
+        ep_.PutRequest(std::move(req));
+        if (in_flight_requests_ > 0) {
+          --in_flight_requests_;
+        }
+      } else {
+        to_requeue.push_back(std::move(req));
+      }
+    }
+
+    if (!to_requeue.empty()) {
+      size_t count = to_requeue.size();
+      fidl::OneWayStatus q_status = ep_.QueueRequests(std::move(to_requeue));
+      if (!q_status.ok()) {
+        fdf::error("Failed to re-queue USB requests: {}", q_status.FormatDescription());
+        in_flight_requests_ = (in_flight_requests_ >= count) ? (in_flight_requests_ - count) : 0;
+      }
+    }
+
+    if (in_flight_requests_ == 0) {
+      zero_cb = std::move(on_in_flight_zero_for_test_);
+    }
+  }
+  if (zero_cb) {
+    zero_cb();
   }
 }
 

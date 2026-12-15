@@ -51,6 +51,10 @@ class EndpointClientBase {
   std::optional<usb::FidlRequest> GetRequest() { return free_reqs_.Get(); }
   void PutRequest(usb::FidlRequest&& request) { free_reqs_.Put(std::move(request)); }
 
+  // Unmaps and unregisters all free requests in `free_reqs_` in batches,
+  // leaving any in-flight requests untouched.
+  zx_status_t DeleteFreeRequests() __TA_EXCLUDES(mutex_);
+
   // Queues `requests` on the endpoint via the wire client. All requests must originate from
   // `GetRequest()`, because if `client_` is unbound or the one-way FIDL send fails, all requests
   // are returned to `free_reqs_` via `PutRequest()`. Callers managing their own non-pool requests
@@ -184,6 +188,9 @@ class EndpointClientBase {
   // Removes the mapping of |buffer|'s VMO from |vmo_mapped_addrs_|. The VMO is unmapped once every
   // usb::MappedVmo previously returned for it by get_mapped() has also been released.
   zx_status_t Unmap(const fuchsia_hardware_usb_request::BufferRegion& buffer) __TA_REQUIRES(mutex_);
+
+  // Unregisters |vmo_ids| in batches of up to kVmoVectorMax.
+  zx_status_t UnregisterVmoIdsLocked(std::vector<uint64_t>& vmo_ids) __TA_REQUIRES(mutex_);
 
   // Gets the mapping of |vmo_id|. The returned usb::MappedVmo::owner keeps the VMO mapped while it
   // is held.

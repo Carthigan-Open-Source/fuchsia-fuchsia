@@ -30,17 +30,12 @@ struct EndpointClientBase::MappedVmoEntry {
 };
 
 EndpointClientBase::~EndpointClientBase() {
+  if (zx_status_t status = DeleteFreeRequests(); status != ZX_OK) {
+    FDF_LOG(ERROR, "Could not delete free requests %d", status);
+  }
   std::map<uint64_t, std::shared_ptr<MappedVmoEntry>> vmo_mapped_addrs;
   {
     std::scoped_lock lock(mutex_);
-    // Note that VMOs should be unpinned when returned from drivers!
-    while (auto req = free_reqs_.Remove()) {
-      auto status = DeleteRequest(std::move(*req));
-      if (status != ZX_OK) {
-        FDF_LOG(ERROR, "Could not delete request %d", status);
-      }
-    }
-
     // Unmap all remaining buffers. These entries should only exist due to outstanding
     // usb requests that we will no longer need to access after this endpoint client is
     // destructed anyways.
@@ -101,6 +96,35 @@ fidl::OneWayStatus EndpointClientBase::QueueRequests(std::span<usb::FidlRequest>
   return QueueRequests(wire_reqs);
 }
 
+zx_status_t EndpointClientBase::UnregisterVmoIdsLocked(std::vector<uint64_t>& vmo_ids) {
+  if (vmo_ids.empty()) {
+    return ZX_OK;
+  }
+
+  zx_status_t ret_status = ZX_OK;
+  constexpr size_t kMaxChunk = fuchsia_hardware_usb_endpoint::kVmoVectorMax;
+  for (size_t offset = 0; offset < vmo_ids.size(); offset += kMaxChunk) {
+    const size_t count = std::min(kMaxChunk, vmo_ids.size() - offset);
+    fidl::WireResult result = client_.wire_sync()->UnregisterVmos(
+        fidl::VectorView<uint64_t>::FromExternal(vmo_ids.data() + offset, count));
+    if (!result.ok()) {
+      FDF_LOG(ERROR, "Failed to unregister vmo %s", result.FormatDescription().c_str());
+      return result.status();
+    }
+    if (result->failed_vmo_ids.size() != result->errors.size()) {
+      FDF_LOG(ERROR, "Inconsistent failed vmo ids and errors");
+      return ZX_ERR_INTERNAL;
+    }
+    for (size_t i = 0; i < result->failed_vmo_ids.size(); i++) {
+      zx_status_t status = result->errors.at(i);
+      FDF_LOG(ERROR, "Failed to unregister vmo %lu: %s", result->failed_vmo_ids.at(i),
+              zx_status_get_string(status));
+      ret_status = status;
+    }
+  }
+  return ret_status;
+}
+
 zx_status_t EndpointClientBase::DeleteRequest(usb::FidlRequest&& request) {
   zx_status_t ret_status = ZX_OK;
   std::vector<uint64_t> vmo_ids;
@@ -118,26 +142,33 @@ zx_status_t EndpointClientBase::DeleteRequest(usb::FidlRequest&& request) {
     }
   }
 
-  if (!vmo_ids.empty()) {
-    fidl::WireResult result = client_.wire_sync()->UnregisterVmos(
-        fidl::VectorView<uint64_t>::FromExternal(vmo_ids.data(), vmo_ids.size()));
-    if (!result.ok()) {
-      FDF_LOG(ERROR, "Failed to unregister vmo %s", result.FormatDescription().c_str());
-      return result.status();
+  zx_status_t unreg_status = UnregisterVmoIdsLocked(vmo_ids);
+  return unreg_status != ZX_OK ? unreg_status : ret_status;
+}
+
+zx_status_t EndpointClientBase::DeleteFreeRequests() {
+  std::scoped_lock lock(mutex_);
+  zx_status_t ret_status = ZX_OK;
+  std::vector<uint64_t> vmo_ids;
+  while (std::optional<usb::FidlRequest> req = free_reqs_.Remove()) {
+    auto& data = req.value()->data();
+    if (!data.has_value()) {
+      continue;
     }
-    if (result->failed_vmo_ids.size() != result->errors.size()) {
-      FDF_LOG(ERROR, "Inconsistent failed vmo ids and errors");
-      return ZX_ERR_INTERNAL;
-    }
-    for (size_t i = 0; i < result->failed_vmo_ids.size(); i++) {
-      zx_status_t status = result->errors.at(i);
-      FDF_LOG(ERROR, "Failed to unregister vmo %lu: %s", result->failed_vmo_ids.at(i),
-              zx_status_get_string(status));
-      ret_status = status;
+    for (auto& d : *data) {
+      auto status = Unmap(d);
+      if (status != ZX_OK) {
+        FDF_LOG(ERROR, "Could not unmap buffer region %d", status);
+        ret_status = status;
+      }
+      if (d.vmo_id().has_value()) {
+        vmo_ids.push_back(*d.vmo_id());
+      }
     }
   }
 
-  return ret_status;
+  zx_status_t unreg_status = UnregisterVmoIdsLocked(vmo_ids);
+  return unreg_status != ZX_OK ? unreg_status : ret_status;
 }
 
 zx_status_t EndpointClientBase::UnmapFreeRequestsLocked() {
