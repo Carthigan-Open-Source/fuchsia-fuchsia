@@ -90,33 +90,14 @@ def _refresh_auth(
     gcloud_args: Sequence[str],
 ) -> None:
     try:
-        resolved_auth = auth_env.resolve_and_cache_auth_type(
-            fuchsia_dir, env=active_env
-        )
-        out_dir = fuchsia_dir / "out"
-        auth_env.ensure_credentials(
-            resolved_auth,
-            out_dir=out_dir,
+        auth_env.refresh_rbe_credentials_env(
+            fuchsia_dir,
+            active_env,
             quota_project=quota_project,
             gcloud_args=gcloud_args,
-            env=active_env,
-        )
-        creds_path = auth_env.resolve_credentials_file(
-            resolved_auth,
-            auth_env.AuthType.NONE,
-            out_dir=out_dir.resolve(),
-            rbe_quota_project=quota_project,
-            env=active_env,
         )
     except (RuntimeError, ValueError) as err:
         raise ReclientE2eError("Failed to authenticate for reclient.") from err
-
-    if creds_path is not None:
-        active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(
-            creds_path
-        )
-    else:
-        active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
 
 
 def _run_pool_probes(

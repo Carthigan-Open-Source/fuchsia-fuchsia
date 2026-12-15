@@ -185,6 +185,49 @@ def ensure_credentials(
     raise ValueError(f"Unhandled authentication type: {auth_type!r}")
 
 
+def refresh_rbe_credentials_env(
+    fuchsia_dir: Path,
+    active_env: dict[str, str],
+    *,
+    quota_project: str | None = None,
+    gcloud_args: Sequence[str] = (),
+) -> AuthType:
+    """Resolves RBE auth, ensures credentials, and updates ADC env in place.
+
+    Args:
+        fuchsia_dir: Root directory of the Fuchsia checkout.
+        active_env: Mutable environment dictionary to update with isolated
+            `GOOGLE_APPLICATION_CREDENTIALS` (or remove if none applies).
+        quota_project: Optional GCP quota project ID for ADC isolation.
+        gcloud_args: Extra flags forwarded to `gcloud` during authentication.
+
+    Returns:
+        The resolved `AuthType`.
+    """
+    resolved_auth = resolve_and_cache_auth_type(fuchsia_dir, env=active_env)
+    out_dir = fuchsia_dir / "out"
+    creds_path = ensure_credentials(
+        resolved_auth,
+        out_dir=out_dir,
+        quota_project=quota_project,
+        gcloud_args=gcloud_args,
+        env=active_env,
+    )
+    if creds_path is None:
+        creds_path = resolve_credentials_file(
+            resolved_auth,
+            AuthType.NONE,
+            out_dir=out_dir.resolve(),
+            rbe_quota_project=quota_project,
+            env=active_env,
+        )
+    if creds_path is not None:
+        active_env[ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(creds_path)
+    else:
+        active_env.pop(ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
+    return resolved_auth
+
+
 def reclient_credshelper_path(fuchsia_dir: Path, host_tag: str) -> Path:
     """Returns the canonical path to the prebuilt reclient credshelper binary."""
     return (

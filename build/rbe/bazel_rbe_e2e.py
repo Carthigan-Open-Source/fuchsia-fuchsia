@@ -188,34 +188,15 @@ def _run_single_bazel_attempt(
         active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
     else:
         try:
-            resolved_auth = auth_env.resolve_and_cache_auth_type(
-                fuchsia_dir, env=active_env
-            )
-            out_dir = fuchsia_dir / "out"
-            auth_env.ensure_credentials(
-                resolved_auth,
-                out_dir=out_dir,
+            resolved_auth = auth_env.refresh_rbe_credentials_env(
+                fuchsia_dir,
+                active_env,
                 quota_project=profile.quota_project,
                 gcloud_args=gcloud_args,
-                env=active_env,
-            )
-            creds_path = auth_env.resolve_credentials_file(
-                resolved_auth,
-                auth_env.AuthType.NONE,
-                out_dir=out_dir.resolve(),
-                rbe_quota_project=profile.quota_project,
-                env=active_env,
             )
         except (RuntimeError, ValueError) as err:
             print(str(err), file=sys.stderr)
             return False
-
-        if creds_path is not None:
-            active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(
-                creds_path
-            )
-        else:
-            active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
 
     bazel_test_dir = fuchsia_dir / _BAZEL_TEST_SUBDIR
     if not _setup_bazel_workspace(fuchsia_dir, bazel_test_dir, active_env):

@@ -38,7 +38,9 @@ class BazelRbeE2eTest(unittest.TestCase):
         autospec=True,
         return_value=None,
     )
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
+    @mock.patch.object(
+        auth_env, "ensure_credentials", autospec=True, return_value=None
+    )
     @mock.patch.object(
         auth_env,
         "resolve_and_cache_auth_type",
@@ -90,7 +92,9 @@ class BazelRbeE2eTest(unittest.TestCase):
         autospec=True,
         return_value=pathlib.Path("/tmp/isolated_adc.json"),
     )
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
+    @mock.patch.object(
+        auth_env, "ensure_credentials", autospec=True, return_value=None
+    )
     @mock.patch.object(
         auth_env,
         "resolve_and_cache_auth_type",
@@ -150,7 +154,9 @@ class BazelRbeE2eTest(unittest.TestCase):
     @mock.patch.object(
         auth_env, "resolve_credentials_file", autospec=True, return_value=None
     )
-    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
+    @mock.patch.object(
+        auth_env, "ensure_credentials", autospec=True, return_value=None
+    )
     @mock.patch.object(
         auth_env,
         "resolve_and_cache_auth_type",

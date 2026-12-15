@@ -892,5 +892,132 @@ class ResolveRbeAuthEnvTest(unittest.TestCase):
         )
 
 
+class RefreshRbeCredentialsEnvTest(unittest.TestCase):
+    @mock.patch.object(auth_env, "resolve_credentials_file", autospec=True)
+    @mock.patch.object(
+        auth_env,
+        "ensure_credentials",
+        autospec=True,
+        return_value=Path(
+            "/fake/fuchsia/out/application_default_credentials.json"
+        ),
+    )
+    @mock.patch.object(
+        auth_env,
+        "resolve_and_cache_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.OAUTH,
+    )
+    def test_uses_isolated_path_from_ensure_credentials_over_stale_env(
+        self,
+        mock_resolve_auth: mock.Mock,
+        mock_ensure: mock.Mock,
+        mock_resolve_creds: mock.Mock,
+    ) -> None:
+        active_env: dict[str, str] = {
+            auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/stale/expired_adc.json",
+        }
+        fuchsia_dir = Path("/fake/fuchsia")
+        resolved = auth_env.refresh_rbe_credentials_env(
+            fuchsia_dir,
+            active_env,
+            quota_project="test-proj",
+            gcloud_args=("--no-browser",),
+        )
+        self.assertEqual(resolved, auth_env.AuthType.OAUTH)
+        self.assertEqual(
+            active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS],
+            "/fake/fuchsia/out/application_default_credentials.json",
+        )
+        mock_resolve_auth.assert_called_once_with(fuchsia_dir, env=active_env)
+        mock_ensure.assert_called_once_with(
+            auth_env.AuthType.OAUTH,
+            out_dir=fuchsia_dir / "out",
+            quota_project="test-proj",
+            gcloud_args=("--no-browser",),
+            env=active_env,
+        )
+        mock_resolve_creds.assert_not_called()
+
+    @mock.patch.object(
+        auth_env,
+        "resolve_credentials_file",
+        autospec=True,
+        return_value=Path("/tmp/isolated_adc.json"),
+    )
+    @mock.patch.object(
+        auth_env, "ensure_credentials", autospec=True, return_value=None
+    )
+    @mock.patch.object(
+        auth_env,
+        "resolve_and_cache_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.OAUTH,
+    )
+    def test_falls_back_to_resolve_credentials_file_when_ensure_returns_none(
+        self,
+        mock_resolve_auth: mock.Mock,
+        mock_ensure: mock.Mock,
+        mock_resolve_creds: mock.Mock,
+    ) -> None:
+        active_env: dict[str, str] = {"EXISTING": "1"}
+        fuchsia_dir = Path("/fake/fuchsia")
+        resolved = auth_env.refresh_rbe_credentials_env(
+            fuchsia_dir,
+            active_env,
+            quota_project="test-proj",
+            gcloud_args=("--no-browser",),
+        )
+        self.assertEqual(resolved, auth_env.AuthType.OAUTH)
+        self.assertEqual(
+            active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS],
+            "/tmp/isolated_adc.json",
+        )
+        mock_resolve_auth.assert_called_once_with(fuchsia_dir, env=active_env)
+        mock_ensure.assert_called_once_with(
+            auth_env.AuthType.OAUTH,
+            out_dir=fuchsia_dir / "out",
+            quota_project="test-proj",
+            gcloud_args=("--no-browser",),
+            env=active_env,
+        )
+        mock_resolve_creds.assert_called_once_with(
+            auth_env.AuthType.OAUTH,
+            auth_env.AuthType.NONE,
+            out_dir=(fuchsia_dir / "out").resolve(),
+            rbe_quota_project="test-proj",
+            env=active_env,
+        )
+
+    @mock.patch.object(
+        auth_env, "resolve_credentials_file", autospec=True, return_value=None
+    )
+    @mock.patch.object(
+        auth_env, "ensure_credentials", autospec=True, return_value=None
+    )
+    @mock.patch.object(
+        auth_env,
+        "resolve_and_cache_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.LOAS,
+    )
+    def test_clears_stale_credentials_path_when_none_resolved(
+        self,
+        _mock_resolve_auth: mock.Mock,
+        _mock_ensure: mock.Mock,
+        _mock_resolve_creds: mock.Mock,
+    ) -> None:
+        active_env = {
+            auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/stale/adc.json",
+        }
+        resolved = auth_env.refresh_rbe_credentials_env(
+            Path("/fake/fuchsia"), active_env
+        )
+        self.assertEqual(resolved, auth_env.AuthType.LOAS)
+        self.assertNotIn(
+            auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, active_env
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
