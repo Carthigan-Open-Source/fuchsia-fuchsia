@@ -1356,10 +1356,7 @@ group("fonts") {
 }
 
 group("fonts_hermetic") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:provider.package",
-    "//bundles/assembly/bazel_inputs/src/fonts/asset_providers:server.package",
-  ]
+  deps = []
 }
 
 group("tee_manager") {
