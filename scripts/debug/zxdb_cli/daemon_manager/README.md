@@ -7,9 +7,10 @@ the lifecycle of background `zxdb-daemon` processes.
 
 - **Subprocess Lifecycle Management**: Spawns `zxdb-daemon` using a
   platform-specific command-line wrapper (`FxCmd`).
-- **Startup Synchronization**: Block-waits for daemon readiness via an
-  inherited pipe file descriptor (`--ready-fd`), guarding against premature
-  crashes and startup timeouts.
+- **Startup Synchronization**: Waits for daemon readiness via a per-invocation
+  named FIFO (`--ready-fifo`) inside a mode-0700 temporary directory under the
+  runtime base directory, guarding against premature crashes and startup
+  timeouts even when `fx` wrappers close inherited file descriptors.
 - **Unix Domain Socket (UDS) Connectivity**: Passing `session_id` selects a
   build-scoped socket
   `<runtime_dir>/<build_dir_hash>/<session_id>/daemon.sock`. Omitting

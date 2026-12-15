@@ -182,6 +182,32 @@ class TestSessionResolution(unittest.TestCase):
                 pathlib.Path(f"/tmp/zxdb-cli-{os.getuid()}"),
             )
 
+    def test_get_runtime_base_dir_ensure_exists(self) -> None:
+        """Verifies ensure_exists creates a mode-0700 base dir and rejects symlinks."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+            tmp_root = pathlib.Path(tmp_dir)
+            xdg_root = tmp_root / "xdg"
+            xdg_root.mkdir(mode=0o700)
+            with mock.patch.dict(
+                os.environ, {"XDG_RUNTIME_DIR": str(xdg_root)}, clear=True
+            ):
+                base_dir = session.get_runtime_base_dir(ensure_exists=True)
+                self.assertEqual(base_dir, xdg_root / "zxdb-cli")
+                st = os.lstat(base_dir)
+                self.assertTrue(stat.S_ISDIR(st.st_mode))
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+
+            real_target = tmp_root / "real_target"
+            real_target.mkdir()
+            bad_xdg = tmp_root / "bad_xdg"
+            bad_xdg.mkdir(mode=0o700)
+            (bad_xdg / "zxdb-cli").symlink_to(real_target)
+            with mock.patch.dict(
+                os.environ, {"XDG_RUNTIME_DIR": str(bad_xdg)}, clear=True
+            ):
+                with self.assertRaises(PermissionError):
+                    session.get_runtime_base_dir(ensure_exists=True)
+
     def test_tmp_runtime_dir_rejects_symlink_and_wrong_owner(self) -> None:
         """Verifies write-path checks reject symlinks, wrong UIDs, and group/other bits."""
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:

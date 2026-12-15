@@ -9,6 +9,7 @@ import logging
 import os
 import pathlib
 import signal
+import stat
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from typing import Any, Final, final
 
@@ -310,7 +311,10 @@ class Daemon:
         port: int | None,
         ready_fd: int | None = None,
         session_id: str | None = None,
+        ready_fifo: pathlib.Path | None = None,
     ) -> None:
+        if ready_fd is not None and ready_fifo is not None:
+            raise ValueError("Cannot specify both ready_fd and ready_fifo.")
         self.registry = CommandHandlerRegistry()
         self.dap_client = ZxdbDapClient()
         self.background_tasks: set[asyncio.Task[Any]] = set()
@@ -358,6 +362,7 @@ class Daemon:
         self._shutdown_signals_registered = False
         self.target_repo = TargetRepoManager(self.stop_event)
         self.ready_fd = ready_fd
+        self.ready_fifo = ready_fifo
         normalized_session_id = session.normalize_session_id(session_id)
         self.session_id: str | None = normalized_session_id
         self.socket_path: pathlib.Path
@@ -798,6 +803,41 @@ class Daemon:
         )
         return server
 
+    def _notify_ready(self) -> None:
+        if self.ready_fifo is not None:
+            self._notify_ready_fifo()
+            return
+        if self.ready_fd is not None:
+            self._notify_ready_fd()
+
+    def _notify_ready_fifo(self) -> None:
+        assert self.ready_fifo is not None
+        fd: int | None = None
+        try:
+            if not stat.S_ISFIFO(os.lstat(self.ready_fifo).st_mode):
+                logger.warning(
+                    "Refusing to write readiness signal to non-FIFO %s",
+                    self.ready_fifo,
+                )
+                return
+            fd = os.open(
+                self.ready_fifo,
+                os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                logger.warning(
+                    "Refusing to write readiness signal to non-FIFO %s",
+                    self.ready_fifo,
+                )
+                return
+            os.write(fd, b"1")
+        except OSError as e:
+            print(f"Failed to write to ready-fifo: {e}")
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     def _notify_ready_fd(self) -> None:
         if self.ready_fd is None:
             return
@@ -918,7 +958,7 @@ class Daemon:
                 loop.add_signal_handler(sig, handler)
                 registered_signals.append(sig)
             self._shutdown_signals_registered = True
-            self._notify_ready_fd()
+            self._notify_ready()
 
             # Wait for stop event (sent by handle_stop)
             await self.stop_event.wait()

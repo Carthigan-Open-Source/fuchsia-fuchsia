@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import os
+import pathlib
 import tempfile
 import unittest
 from unittest import mock
@@ -21,6 +22,7 @@ class TestDaemonMain(helpers.DaemonTestCase):
         self.assertEqual(daemon.socket_path, constants.UDS_PATH)
         self.assertIsNone(daemon.port)
         self.assertIsNone(daemon.ready_fd)
+        self.assertIsNone(daemon.ready_fifo)
 
     def test_create_daemon_blank_session_id_uses_uds_path_fallback(
         self,
@@ -52,6 +54,7 @@ class TestDaemonMain(helpers.DaemonTestCase):
                 self.assertEqual(os.environ["ZXDB_CLI_RUNTIME_DIR"], tmp_dir)
                 self.assertEqual(daemon.port, 15678)
                 self.assertEqual(daemon.ready_fd, 7)
+                self.assertIsNone(daemon.ready_fifo)
                 self.assertEqual(daemon.session_id, "-lead-sess")
                 self.assertEqual(
                     daemon.socket_path,
@@ -68,12 +71,25 @@ class TestDaemonMain(helpers.DaemonTestCase):
             session.get_daemon_socket_path("sess-1"),
         )
 
+    def test_create_daemon_ready_fifo(self) -> None:
+        daemon = daemon_main._create_daemon(
+            ("--ready-fifo=/tmp/zxdb-ready-test/ready.fifo",)
+        )
+        self.assertIsNone(daemon.ready_fd)
+        self.assertEqual(
+            daemon.ready_fifo,
+            pathlib.Path("/tmp/zxdb-ready-test/ready.fifo"),
+        )
+
     def test_create_daemon_rejects_invalid_args_without_mutating_env(
         self,
     ) -> None:
         for invalid_argv in (
             ("--runtime-dir", ""),
             ("--runtime-dir", "   "),
+            ("--ready-fifo", ""),
+            ("--ready-fifo", "   "),
+            ("--ready-fd", "7", "--ready-fifo", "/tmp/ready.fifo"),
             ("--session-id", "default"),
             ("--session-id", "."),
             ("--runtime-dir", "/tmp/rt"),

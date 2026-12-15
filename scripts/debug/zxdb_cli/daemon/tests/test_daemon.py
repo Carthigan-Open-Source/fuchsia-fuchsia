@@ -546,7 +546,7 @@ class TestDaemonCore(DaemonTestCase):
         ready_event = asyncio.Event()
         with mock.patch.object(
             daemon,
-            "_notify_ready_fd",
+            "_notify_ready",
             autospec=True,
             side_effect=ready_event.set,
         ):
@@ -1693,7 +1693,7 @@ class TestDaemonCore(DaemonTestCase):
             events, ("unlink", "close", "shutdown_complete", "wait_closed")
         )
 
-    async def test_run_registers_signal_handlers_before_notifying_ready_fd(
+    async def test_run_registers_signal_handlers_before_notifying_ready(
         self,
     ) -> None:
         self._setup_run_server_mocks()
@@ -1711,7 +1711,7 @@ class TestDaemonCore(DaemonTestCase):
         daemon = Daemon(port=15678)
 
         def record_notify() -> None:
-            events.append("notify_ready_fd")
+            events.append("notify_ready")
             daemon.stop_event.set()
 
         with mock.patch.object(
@@ -1720,7 +1720,7 @@ class TestDaemonCore(DaemonTestCase):
             autospec=True,
             side_effect=record_add_signal_handler,
         ), mock.patch.object(
-            daemon, "_notify_ready_fd", autospec=True, side_effect=record_notify
+            daemon, "_notify_ready", autospec=True, side_effect=record_notify
         ):
             self.assertEqual(
                 await asyncio.wait_for(daemon.run(), timeout=1.0), 0
@@ -1732,7 +1732,7 @@ class TestDaemonCore(DaemonTestCase):
                 f"signal:{signal.SIGINT}",
                 f"signal:{signal.SIGTERM}",
                 f"signal:{signal.SIGUSR1}",
-                "notify_ready_fd",
+                "notify_ready",
             ),
         )
 
@@ -2239,6 +2239,99 @@ class TestDaemonCore(DaemonTestCase):
                 if not run_task.done():
                     await asyncio.wait_for(run_task, timeout=5.0)
 
+            self.assertEqual(run_task.result(), 0)
+            self.assertFalse(daemon.socket_path.exists())
+            self.assertFalse(daemon.socket_path.parent.exists())
+
+    def test_init_rejects_both_ready_fd_and_ready_fifo(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "Cannot specify both ready_fd and ready_fifo"
+        ):
+            Daemon(
+                port=15678,
+                ready_fd=5,
+                ready_fifo=pathlib.Path("/tmp/ready.fifo"),
+            )
+
+    def test_notify_ready_fifo_guards_and_writes_signal(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
+            tmp_root = pathlib.Path(tmp_dir)
+            fifo_path = tmp_root / "ready.fifo"
+            os.mkfifo(fifo_path, 0o600)
+
+            # No reader attached -> O_NONBLOCK hits ENXIO without blocking.
+            Daemon(port=15678, ready_fifo=fifo_path)._notify_ready()
+
+            # Reader attached -> writes b"1".
+            read_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                Daemon(port=15678, ready_fifo=fifo_path)._notify_ready()
+                self.assertEqual(os.read(read_fd, 1), b"1")
+            finally:
+                os.close(read_fd)
+
+            # Regular file -> refused without modifying contents.
+            regular_file = tmp_root / "regular.txt"
+            regular_file.write_bytes(b"keep")
+            with self.assertLogs(daemon_mod.logger, level="WARNING"):
+                Daemon(port=15678, ready_fifo=regular_file)._notify_ready()
+            self.assertEqual(regular_file.read_bytes(), b"keep")
+
+            # Symlink to a FIFO -> refused via lstat / O_NOFOLLOW.
+            symlink_fifo = tmp_root / "link.fifo"
+            symlink_fifo.symlink_to(fifo_path)
+            read_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                with self.assertLogs(daemon_mod.logger, level="WARNING"):
+                    Daemon(port=15678, ready_fifo=symlink_fifo)._notify_ready()
+                with self.assertRaises(BlockingIOError):
+                    os.read(read_fd, 1)
+            finally:
+                os.close(read_fd)
+
+    async def test_run_signals_readiness_via_ready_fifo(self) -> None:
+        sock_dir = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        fifo_path = pathlib.Path(sock_dir) / "ready.fifo"
+        os.mkfifo(fifo_path, 0o600)
+        read_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future[bytes] = loop.create_future()
+
+        def on_ready() -> None:
+            try:
+                data = os.read(read_fd, 1)
+            except BlockingIOError:
+                return
+            if not ready_fut.done():
+                ready_fut.set_result(data)
+            loop.remove_reader(read_fd)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZXDB_CLI_RUNTIME_DIR": sock_dir,
+                "FUCHSIA_BUILD_DIR_FROM_FX": "/out/default",
+            },
+            clear=True,
+        ):
+            daemon = Daemon(
+                port=15678, ready_fifo=fifo_path, session_id="real-fifo"
+            )
+            run_task = asyncio.create_task(daemon.run())
+            loop.add_reader(read_fd, on_ready)
+            try:
+                self.assertEqual(
+                    await asyncio.wait_for(ready_fut, timeout=5.0), b"1"
+                )
+                self.assertTrue(
+                    stat.S_ISSOCK(os.lstat(daemon.socket_path).st_mode)
+                )
+            finally:
+                loop.remove_reader(read_fd)
+                os.close(read_fd)
+                daemon.stop_event.set()
+                if not run_task.done():
+                    await asyncio.wait_for(run_task, timeout=5.0)
             self.assertEqual(run_task.result(), 0)
             self.assertFalse(daemon.socket_path.exists())
             self.assertFalse(daemon.socket_path.parent.exists())
