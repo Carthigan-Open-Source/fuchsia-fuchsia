@@ -260,6 +260,26 @@ impl MessageData for Arc<VmsplicePayload> {
         }
     }
 
+    fn consume(&mut self, mut count: usize) -> bool {
+        let mut segments = self.segments.lock();
+        let mut drop_count = 0;
+        for segment in segments.iter_mut() {
+            if count >= segment.length {
+                count -= segment.length;
+                drop_count += 1;
+            } else {
+                if count != 0 {
+                    *segment = segment
+                        .split_off(count)
+                        .expect("count < segment.length cannot overflow UserAddress");
+                }
+                break;
+            }
+        }
+        segments.drain(..drop_count);
+        !segments.is_empty()
+    }
+
     fn truncate(&mut self, mut limit: usize) {
         let mut segments = self.segments.lock();
 
@@ -1033,6 +1053,148 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, errno!(ENOMEM));
             assert!(!zero_called);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn consume_updates_segments_in_place_without_reregistering() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(*PAGE_SIZE).unwrap()));
+            let data: Vec<u8> = (0u8..32).collect();
+            memory.write(&data, 0).unwrap();
+
+            let mut payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: data.len(),
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+
+            // `consume(0)` is a no-op on non-empty payloads.
+            assert!(payload.consume(0));
+            assert_eq!(payload.len(), data.len());
+
+            assert!(payload.consume(10));
+            assert_eq!(payload.len(), 22);
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+            let mut got = VecOutputBuffer::new(22);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &data[10..]);
+
+            // Over-length consumption empties the payload cleanly.
+            assert!(!payload.consume(100));
+            assert_eq!(payload.len(), 0);
+            assert!(!payload.consume(0));
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn consume_multi_segment_and_subsequent_unmap_and_remap_align() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let page_len = page_size as usize;
+            let mm = current_task.mm().unwrap();
+
+            // Part 1: Partial unmap splits a 3-page payload into multiple segments; consuming across
+            // the first segment boundary drops the leading segment while keeping the tail aligned
+            // for a subsequent `handle_unmapping`.
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(3 * page_size).unwrap()));
+            let page0 = vec![0x11u8; page_len];
+            let page1 = vec![0x22u8; page_len];
+            let page2: Vec<u8> = (0..page_len).map(|i| (i % 251) as u8).collect();
+            memory.write(&page0, 0).unwrap();
+            memory.write(&page1, page_size).unwrap();
+            memory.write(&page2, 2 * page_size).unwrap();
+
+            let mut payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: 3 * page_len,
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            // Unmap the middle page to split into 3 segments: [page0, snapshotted page1, page2].
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(
+                    &memory,
+                    &(UserAddress::from(page_size)..UserAddress::from(2 * page_size)),
+                )
+                .unwrap();
+            assert_eq!(payload.segments.lock().len(), 3);
+
+            // Consume all of page0 + page1 + 64 bytes of page2 (drop_count = 2, 1 segment remains).
+            assert!(payload.consume(2 * page_len + 64));
+            assert_eq!(payload.segments.lock().len(), 1);
+            assert_eq!(payload.len(), page_len - 64);
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+
+            // Unmap page2 and overwrite the original VMO; the remaining tail must snapshot page2's
+            // bytes at the updated offset.
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(
+                    &memory,
+                    &(UserAddress::from(2 * page_size)..UserAddress::from(3 * page_size)),
+                )
+                .unwrap();
+            memory.write(&vec![0xFFu8; page_len], 2 * page_size).unwrap();
+
+            let mut got = VecOutputBuffer::new(page_len - 64);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &page2[64..]);
+            drop(payload);
+            assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+
+            // Part 2: Partial consume followed by `handle_remapping` keeps `addr_offset` and
+            // `memory_offset` aligned when moving pages to a new virtual address.
+            let private_anon = PrivateAnonymousMemoryManager::new(2 * page_size);
+            let mut remap_data = vec![0u8; 2 * page_len];
+            for (i, b) in remap_data.iter_mut().enumerate() {
+                *b = ((i * 7) % 251) as u8;
+            }
+            private_anon.write_memory(UserAddress::NULL, &remap_data).unwrap();
+
+            let mut remap_payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: 2 * page_len,
+                    memory: Arc::clone(&private_anon.backing),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            assert!(remap_payload.consume(page_len + 128));
+            assert_eq!(remap_payload.len(), page_len - 128);
+
+            // Remap the second page from [page_size, 2*page_size) to [0, page_size).
+            mm.inflight_vmspliced_payloads
+                .handle_remapping(
+                    &private_anon,
+                    &(UserAddress::from(page_size)..UserAddress::from(2 * page_size)),
+                    UserAddress::NULL,
+                )
+                .unwrap();
+            {
+                let segments = remap_payload.segments.lock();
+                assert_eq!(segments.len(), 1);
+                assert_eq!(segments[0].addr_offset, UserAddress::from(128));
+                assert_eq!(segments[0].memory_offset, 128);
+            }
+            let mut remapped_got = VecOutputBuffer::new(page_len - 128);
+            remap_payload.copy_to_user(&mut remapped_got).unwrap();
+            assert_eq!(remapped_got.data(), &remap_data[page_len + 128..]);
         })
         .await;
     }

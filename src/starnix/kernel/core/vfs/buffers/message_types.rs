@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::VmsplicePayload;
+use crate::mm::{PAGE_SIZE, VmsplicePayload};
 use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
@@ -23,7 +23,7 @@ use zerocopy::{FromBytes, IntoBytes};
 /// A `Message` represents a typed segment of bytes within a `MessageQueue`.
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
-pub struct Message<D: MessageData = Vec<u8>> {
+pub struct Message<D: MessageData = OwnedMessageData> {
     /// The data contained in the message.
     pub data: D,
 
@@ -97,6 +97,12 @@ impl<D: MessageData> From<D> for Message<D> {
             security_state: None,
             ancillary_data: Vec::new(),
         }
+    }
+}
+
+impl From<Vec<u8>> for Message<OwnedMessageData> {
+    fn from(data: Vec<u8>) -> Self {
+        Message::from(OwnedMessageData::from(data))
     }
 }
 
@@ -569,6 +575,18 @@ pub trait MessageData: Sized + Debug {
     /// remaining bytes will be moved to the returned `MessageData`.
     fn split_off(&mut self, index: usize) -> Option<Self>;
 
+    /// Advances past the first `count` bytes in the message, returning `true` if unconsumed bytes
+    /// remain in `self`.
+    fn consume(&mut self, count: usize) -> bool {
+        if let Some(remaining) = self.split_off(count) {
+            *self = remaining;
+            true
+        } else {
+            self.truncate(0);
+            false
+        }
+    }
+
     /// Copies the message out to the output buffer.
     ///
     /// Returns the number of bytes that were read into the buffer.
@@ -583,54 +601,132 @@ pub trait MessageData: Sized + Debug {
     fn truncate(&mut self, limit: usize);
 }
 
-impl MessageData for Vec<u8> {
+/// An owned byte buffer with a read cursor offset for amortized O(1) prefix consumption.
+#[derive(Default)]
+pub struct OwnedMessageData {
+    data: Vec<u8>,
+    offset: usize,
+}
+
+impl OwnedMessageData {
+    pub fn new(data: Vec<u8>) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[self.offset..]
+    }
+}
+
+impl Clone for OwnedMessageData {
+    fn clone(&self) -> Self {
+        Self { data: self.as_slice().to_vec(), offset: 0 }
+    }
+}
+
+impl Debug for OwnedMessageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for OwnedMessageData {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OwnedMessageData {}
+
+impl From<Vec<u8>> for OwnedMessageData {
+    fn from(data: Vec<u8>) -> Self {
+        Self::new(data)
+    }
+}
+
+impl AsRef<[u8]> for OwnedMessageData {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for OwnedMessageData {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl MessageData for OwnedMessageData {
     fn copy_from_user(data: &mut dyn InputBuffer, limit: usize) -> Result<Self, Errno> {
-        data.read_to_vec_exact(limit)
+        data.read_to_vec_exact(limit).map(Self::new)
     }
 
     fn ptr(&self) -> Result<*const u8, Errno> {
-        Ok(self.as_ptr())
+        Ok(self.as_slice().as_ptr())
     }
 
     fn with_bytes<O, F: FnMut(&[u8]) -> Result<O, Errno>>(&self, mut f: F) -> Result<O, Errno> {
-        f(self)
+        f(self.as_slice())
     }
 
     fn len(&self) -> usize {
-        Vec::<u8>::len(self)
+        self.data.len() - self.offset
     }
 
     fn split_off(&mut self, index: usize) -> Option<Self> {
         if index < self.len() {
-            let bytes = self.split_off(index);
-            Some(bytes)
+            Some(Self::new(self.data.split_off(self.offset + index)))
         } else {
             None
         }
     }
 
+    fn consume(&mut self, count: usize) -> bool {
+        if count < self.len() {
+            self.offset += count;
+            let capacity = self.data.capacity();
+            if count > 0 && capacity > *PAGE_SIZE as usize && self.len() <= capacity / 2 {
+                self.data = self.data[self.offset..].to_vec();
+                self.offset = 0;
+            }
+            true
+        } else {
+            self.data = Vec::new();
+            self.offset = 0;
+            false
+        }
+    }
+
     fn copy_to_user(&self, data: &mut dyn OutputBuffer) -> Result<usize, Errno> {
-        data.write(self.as_ref())
+        data.write(self.as_slice())
     }
 
     fn clone_at_most(&self, limit: usize) -> Self {
-        self[0..std::cmp::min(self.len(), limit)].to_vec()
+        let slice = self.as_slice();
+        Self::new(slice[0..std::cmp::min(slice.len(), limit)].to_vec())
     }
 
     fn truncate(&mut self, limit: usize) {
-        self.truncate(limit)
+        if limit == 0 {
+            self.data = Vec::new();
+            self.offset = 0;
+        } else if limit < self.len() {
+            self.data.truncate(self.offset + limit);
+        }
     }
 }
 
 #[derive(Debug)]
 pub enum PipeMessageData {
-    Owned(Vec<u8>),
+    Owned(OwnedMessageData),
     Vmspliced(Arc<VmsplicePayload>),
 }
 
 impl From<Vec<u8>> for PipeMessageData {
     fn from(v: Vec<u8>) -> Self {
-        Self::Owned(v)
+        Self::Owned(OwnedMessageData::from(v))
     }
 }
 
@@ -664,6 +760,13 @@ impl MessageData for PipeMessageData {
         match self {
             Self::Owned(d) => MessageData::split_off(d, index).map(Self::Owned),
             Self::Vmspliced(d) => MessageData::split_off(d, index).map(Self::Vmspliced),
+        }
+    }
+
+    fn consume(&mut self, count: usize) -> bool {
+        match self {
+            Self::Owned(d) => MessageData::consume(d, count),
+            Self::Vmspliced(d) => MessageData::consume(d, count),
         }
     }
 
@@ -741,5 +844,190 @@ mod tests {
             assert!(result.bytes.is_empty());
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn owned_message_data_operations_with_nonzero_offset() {
+        let mut buf = OwnedMessageData::from(vec![10, 20, 30, 40, 50, 60]);
+        assert!(buf.consume(0));
+        assert_eq!(buf.as_slice(), &[10, 20, 30, 40, 50, 60]);
+
+        assert!(buf.consume(1));
+        assert_eq!(buf.as_slice(), &[20, 30, 40, 50, 60]);
+        assert_eq!(&*buf, &[20, 30, 40, 50, 60]);
+        assert_eq!(buf.as_ref(), &[20, 30, 40, 50, 60]);
+        assert_eq!(MessageData::len(&buf), 5);
+        assert_eq!(buf, OwnedMessageData::from(vec![20, 30, 40, 50, 60]));
+        assert_eq!(format!("{buf:?}"), format!("{:?}", &[20u8, 30, 40, 50, 60]));
+        assert_eq!(buf.with_bytes(|b| Ok(b.to_vec())).unwrap(), vec![20, 30, 40, 50, 60]);
+
+        let cloned = buf.clone();
+        assert_eq!(cloned.as_slice(), &[20, 30, 40, 50, 60]);
+        assert_eq!(buf.clone_at_most(3).as_slice(), &[20, 30, 40]);
+        assert_eq!(buf.clone_at_most(99).as_slice(), &[20, 30, 40, 50, 60]);
+
+        // `split_off` retains the prefix and returns the tail, preserving offset invariants.
+        let tail = buf.split_off(3).expect("split_off");
+        assert_eq!(buf.as_slice(), &[20, 30, 40]);
+        assert_eq!(tail.as_slice(), &[50, 60]);
+        assert!(buf.split_off(3).is_none());
+        assert!(buf.split_off(10).is_none());
+
+        // `truncate` shrinks relative to the active cursor offset.
+        buf.truncate(10);
+        assert_eq!(buf.as_slice(), &[20, 30, 40]);
+        buf.truncate(2);
+        assert_eq!(buf.as_slice(), &[20, 30]);
+
+        // Exact and over-length consumption empties the buffer.
+        assert!(!buf.consume(2));
+        assert!(buf.as_slice().is_empty());
+        assert!(!buf.consume(0));
+
+        let mut over = OwnedMessageData::from(vec![1, 2, 3]);
+        assert!(over.consume(1));
+        assert!(!over.consume(10));
+        assert!(over.as_slice().is_empty());
+        assert_eq!(over.data.capacity(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn owned_message_data_consume_compacts_large_buffers_and_frees_on_empty() {
+        let page_size = *PAGE_SIZE as usize;
+
+        // Buffers at or below one page advance in-place without reallocating.
+        let mut small = OwnedMessageData::from(vec![0xAB; page_size]);
+        let small_ptr = small.data.as_ptr();
+        let small_cap = small.data.capacity();
+        assert!(small.consume(page_size - 1));
+        assert_eq!(small.offset, page_size - 1);
+        assert_eq!(small.data.as_ptr(), small_ptr);
+        assert_eq!(small.data.capacity(), small_cap);
+        assert_eq!(small.as_slice(), &[0xAB]);
+
+        // Consuming past half of a multi-page buffer compacts and releases excess capacity.
+        let total = 4 * page_size;
+        let mut payload = vec![0u8; total];
+        payload[total - 1] = 0x5A;
+        let mut large = OwnedMessageData::from(payload);
+        let initial_cap = large.data.capacity();
+        let initial_ptr = large.data.as_ptr();
+
+        // Consuming under half keeps the existing allocation without copying.
+        assert!(large.consume(page_size));
+        assert_eq!(large.offset, page_size);
+        assert_eq!(large.data.as_ptr(), initial_ptr);
+        assert_eq!(large.data.capacity(), initial_cap);
+
+        // Consuming nearly the whole buffer compacts to the remaining tail.
+        assert!(large.consume(total - page_size - 1));
+        assert_eq!(large.offset, 0);
+        assert_eq!(large.as_slice(), &[0x5A]);
+        assert!(large.data.capacity() < initial_cap);
+
+        // Full consumption drops the backing allocation completely.
+        assert!(!large.consume(1));
+        assert_eq!(large.offset, 0);
+        assert_eq!(large.data.capacity(), 0);
+        assert!(large.as_slice().is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn owned_message_data_consume_compacts_after_truncate_and_split_off() {
+        let page_size = *PAGE_SIZE as usize;
+        let total = 4 * page_size;
+
+        // Truncating a multi-page buffer below half capacity reclaims excess capacity on the next
+        // non-zero consume.
+        let mut truncated =
+            OwnedMessageData::from((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let initial_cap = truncated.data.capacity();
+        truncated.truncate(page_size);
+        assert!(truncated.consume(0));
+        assert_eq!(truncated.data.capacity(), initial_cap);
+        assert!(truncated.consume(1));
+        assert_eq!(truncated.offset, 0);
+        assert!(truncated.data.capacity() < initial_cap);
+        assert_eq!(truncated.len(), page_size - 1);
+        assert_eq!(truncated.as_slice()[0], 1);
+
+        // Shortening via `split_off` also reclaims excess capacity on the next non-zero consume.
+        let mut split =
+            OwnedMessageData::from((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let split_cap = split.data.capacity();
+        let tail = split.split_off(page_size).expect("split tail");
+        assert_eq!(tail.len(), 3 * page_size);
+        assert!(split.consume(1));
+        assert_eq!(split.offset, 0);
+        assert!(split.data.capacity() < split_cap);
+        assert_eq!(split.len(), page_size - 1);
+        assert_eq!(split.as_slice()[0], 1);
+
+        // `consume(0)` stays non-allocating even when `offset > 0` and `len <= capacity / 2`
+        // after a subsequent `truncate` or `split_off`.
+        let mut truncated_with_offset =
+            OwnedMessageData::from((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let cap_before = truncated_with_offset.data.capacity();
+        let ptr_before = truncated_with_offset.data.as_ptr();
+        assert!(truncated_with_offset.consume(page_size));
+        assert_eq!(truncated_with_offset.offset, page_size);
+        truncated_with_offset.truncate(page_size);
+        assert!(truncated_with_offset.consume(0));
+        assert_eq!(truncated_with_offset.offset, page_size);
+        assert_eq!(truncated_with_offset.data.as_ptr(), ptr_before);
+        assert_eq!(truncated_with_offset.data.capacity(), cap_before);
+        assert!(truncated_with_offset.consume(1));
+        assert_eq!(truncated_with_offset.offset, 0);
+        assert!(truncated_with_offset.data.capacity() < cap_before);
+        assert_eq!(truncated_with_offset.len(), page_size - 1);
+        assert_eq!(truncated_with_offset.as_slice()[0], ((page_size + 1) % 251) as u8);
+
+        let mut split_with_offset =
+            OwnedMessageData::from((0..total).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let split_cap_before = split_with_offset.data.capacity();
+        let split_ptr_before = split_with_offset.data.as_ptr();
+        assert!(split_with_offset.consume(page_size));
+        assert_eq!(split_with_offset.offset, page_size);
+        let tail = split_with_offset.split_off(page_size).expect("split tail");
+        assert_eq!(tail.len(), 2 * page_size);
+        assert!(split_with_offset.consume(0));
+        assert_eq!(split_with_offset.offset, page_size);
+        assert_eq!(split_with_offset.data.as_ptr(), split_ptr_before);
+        assert_eq!(split_with_offset.data.capacity(), split_cap_before);
+        assert!(split_with_offset.consume(1));
+        assert_eq!(split_with_offset.offset, 0);
+        assert!(split_with_offset.data.capacity() < split_cap_before);
+        assert_eq!(split_with_offset.len(), page_size - 1);
+        assert_eq!(split_with_offset.as_slice()[0], ((page_size + 1) % 251) as u8);
+    }
+
+    #[::fuchsia::test]
+    fn owned_message_data_truncate_zero_releases_capacity() {
+        let page_size = *PAGE_SIZE as usize;
+
+        // Non-zero offset and retained capacity are both dropped on `truncate(0)`.
+        let mut with_offset = OwnedMessageData::from(vec![0x5Au8; 4 * page_size]);
+        assert!(with_offset.consume(page_size));
+        assert_eq!(with_offset.offset, page_size);
+        assert!(with_offset.data.capacity() >= 4 * page_size);
+        with_offset.truncate(0);
+        assert_eq!(with_offset.offset, 0);
+        assert_eq!(with_offset.data.capacity(), 0);
+        assert!(with_offset.as_slice().is_empty());
+
+        // Zero-offset non-empty buffer drops capacity on `truncate(0)`.
+        let mut zero_offset = OwnedMessageData::from(vec![1u8, 2, 3]);
+        zero_offset.truncate(0);
+        assert_eq!(zero_offset.offset, 0);
+        assert_eq!(zero_offset.data.capacity(), 0);
+        assert!(zero_offset.as_slice().is_empty());
+
+        // Empty buffer with pre-allocated capacity also releases it on `truncate(0)`.
+        let mut empty_with_cap = OwnedMessageData::from(Vec::with_capacity(page_size));
+        assert!(empty_with_cap.data.capacity() >= page_size);
+        empty_with_cap.truncate(0);
+        assert_eq!(empty_with_cap.offset, 0);
+        assert_eq!(empty_with_cap.data.capacity(), 0);
+        assert!(empty_with_cap.as_slice().is_empty());
     }
 }

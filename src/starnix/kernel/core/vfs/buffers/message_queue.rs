@@ -4,7 +4,9 @@
 
 use std::collections::VecDeque;
 
-use super::message_types::{AncillaryData, Message, MessageData, UnixControlData};
+use super::message_types::{
+    AncillaryData, Message, MessageData, OwnedMessageData, UnixControlData,
+};
 use crate::security;
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::socket::SocketAddress;
@@ -66,7 +68,7 @@ impl MessageReadInfo {
 
 /// A `MessageQueue` stores a FIFO sequence of messages.
 #[derive(Debug)]
-pub struct MessageQueue<D: MessageData = Vec<u8>> {
+pub struct MessageQueue<D: MessageData = OwnedMessageData> {
     /// The messages stored in the message queue.
     ///
     /// Writes are added at the end of the queue. Reads consume from the front of the queue.
@@ -243,11 +245,11 @@ impl<D: MessageData> MessageQueue<D> {
             messages_read += 1;
             total_bytes_read += bytes_read;
 
-            if let Some(remaining_message) = message.split_off(bytes_read) {
+            if message.data.consume(bytes_read) {
                 // If not all the message data could fit, return the ancillary data now,
                 // and put the remaining data back with its address and credentials preserved.
                 ancillary_data.append(&mut message.ancillary_data);
-                self.write_front(remaining_message);
+                self.write_front(message);
                 break;
             }
 
@@ -542,7 +544,7 @@ impl<D: MessageData> MessageQueue<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::buffers::VecInputBuffer;
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 
     /// Tests that a write followed by a read returns the written message.
     #[::fuchsia::test]
@@ -559,7 +561,7 @@ mod tests {
     /// Tests that ancillary data does not contribute to the message queue length.
     #[::fuchsia::test]
     fn test_control_len() {
-        let mut message_queue = MessageQueue::new(usize::MAX);
+        let mut message_queue: MessageQueue = MessageQueue::new(usize::MAX);
         let bytes: Vec<u8> = vec![1, 2, 3];
         let ancillary_data =
             vec![AncillaryData::Unix(UnixControlData::Security(bytes.clone().into()))];
@@ -573,7 +575,7 @@ mod tests {
     /// Tests that multiple writes followed by multiple reads return the data in the correct order.
     #[::fuchsia::test]
     fn test_read_write_multiple() {
-        let mut message_queue = MessageQueue::new(usize::MAX);
+        let mut message_queue: MessageQueue = MessageQueue::new(usize::MAX);
         let first_bytes: Vec<u8> = vec![1, 2, 3];
         let second_bytes: Vec<u8> = vec![3, 4, 5];
 
@@ -738,5 +740,116 @@ mod tests {
             error!(EAGAIN)
         );
         assert_eq!(blocked_ancillary.len(), 1);
+    }
+
+    #[::fuchsia::test]
+    fn test_read_stream_partial_consumes_preserve_data_and_buffer() {
+        let mut message_queue: MessageQueue = MessageQueue::new(usize::MAX);
+        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let base_ptr = payload.as_ptr();
+        message_queue.write_message(payload.into());
+        assert_eq!(message_queue.len(), expected.len());
+
+        // Read a 24-byte header slice first.
+        let mut header_out = VecOutputBuffer::new(24);
+        let (info, read) = message_queue.read_stream(&mut header_out).expect("read header");
+        assert!(read);
+        assert_eq!(info.bytes_read, 24);
+        assert_eq!(header_out.data(), &expected[..24]);
+        assert_eq!(message_queue.len(), expected.len() - 24);
+
+        // Verify the remaining message in the queue points into the original buffer at offset 24
+        // and that `peek_stream` observes the unconsumed slice.
+        let front_ptr = message_queue.peek_queue().front().unwrap().data.ptr().unwrap();
+        assert_eq!(front_ptr, base_ptr.wrapping_add(24));
+
+        let mut peek_out = VecOutputBuffer::new(16);
+        let (peek_info, peeked) =
+            message_queue.peek_stream(&mut peek_out, PasscredMode::Disabled).expect("peek stream");
+        assert!(peeked);
+        assert_eq!(peek_info.bytes_read, 16);
+        assert_eq!(peek_out.data(), &expected[24..40]);
+
+        // Drain the rest in 4 KiB slices and verify exact byte contents and ordering.
+        let mut offset = 24;
+        while offset < expected.len() {
+            let chunk_len = std::cmp::min(4096, expected.len() - offset);
+            let mut chunk_out = VecOutputBuffer::new(chunk_len);
+            let (info, read) = message_queue.read_stream(&mut chunk_out).expect("read chunk");
+            assert!(read);
+            assert_eq!(info.bytes_read, chunk_len);
+            assert_eq!(chunk_out.data(), &expected[offset..offset + chunk_len]);
+            offset += chunk_len;
+            assert_eq!(message_queue.len(), expected.len() - offset);
+        }
+        assert!(message_queue.is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_read_stream_partial_consumes_preserve_metadata_and_ancillary() {
+        let mut message_queue: MessageQueue = MessageQueue::new(usize::MAX);
+        let creds_a = uapi::ucred { pid: 10, uid: 20, gid: 30 };
+        let creds_b = uapi::ucred { pid: 11, uid: 21, gid: 31 };
+        let addr_a = SocketAddress::Unix(b"addr_a".as_slice().into());
+        let addr_b = SocketAddress::Unix(b"addr_b".as_slice().into());
+        let ancillary = vec![AncillaryData::Unix(UnixControlData::Security(b"sec".into()))];
+
+        message_queue.write_message(Message::new(
+            b"abcdef".to_vec().into(),
+            Some(addr_a.clone()),
+            Some(creds_a),
+            ancillary.clone(),
+        ));
+        message_queue.write_message(Message::new(
+            b"ghij".to_vec().into(),
+            Some(addr_b.clone()),
+            Some(creds_b),
+            Vec::new(),
+        ));
+
+        // First partial read delivers ancillary data once along with address and credentials.
+        let mut out1 = VecOutputBuffer::new(2);
+        let (info1, read1) = message_queue
+            .read_stream_with_passcred(&mut out1, PasscredMode::Enabled)
+            .expect("first partial read");
+        assert!(read1);
+        assert_eq!(out1.data(), b"ab");
+        assert_eq!(info1.address, Some(addr_a.clone()));
+        assert_eq!(info1.credentials, Some(creds_a));
+        assert_eq!(info1.ancillary_data, ancillary);
+
+        // Peeking the remaining tail sees no duplicated ancillary data and preserves metadata.
+        let mut peek_out = VecOutputBuffer::new(10);
+        let (peek_info, peeked) =
+            message_queue.peek_stream(&mut peek_out, PasscredMode::Enabled).expect("peek tail");
+        assert!(peeked);
+        assert_eq!(peek_out.data(), b"cdef");
+        assert_eq!(peek_info.address, Some(addr_a.clone()));
+        assert_eq!(peek_info.credentials, Some(creds_a));
+        assert!(peek_info.ancillary_data.is_empty());
+
+        // Reading more than the first message's remaining bytes stops at the credential boundary.
+        let mut out2 = VecOutputBuffer::new(10);
+        let (info2, read2) = message_queue
+            .read_stream_with_passcred(&mut out2, PasscredMode::Enabled)
+            .expect("second read");
+        assert!(read2);
+        assert_eq!(out2.data(), b"cdef");
+        assert_eq!(info2.address, Some(addr_a));
+        assert_eq!(info2.credentials, Some(creds_a));
+        assert!(info2.ancillary_data.is_empty());
+
+        // Next read returns the second message with its own address and credentials.
+        let mut out3 = VecOutputBuffer::new(10);
+        let (info3, read3) = message_queue
+            .read_stream_with_passcred(&mut out3, PasscredMode::Enabled)
+            .expect("third read");
+        assert!(read3);
+        assert_eq!(out3.data(), b"ghij");
+        assert_eq!(info3.address, Some(addr_b));
+        assert_eq!(info3.credentials, Some(creds_b));
+        assert!(info3.ancillary_data.is_empty());
+        assert!(message_queue.is_empty());
     }
 }
