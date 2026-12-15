@@ -13,6 +13,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fuchsia_sync::oneshot::Oneshot;
 use fuchsia_sync::{Condvar, Mutex};
 use futures::TryStreamExt as _;
+use futures::channel::oneshot as async_oneshot;
 use futures::future::BoxFuture;
 use futures::stream::{AbortHandle, Abortable};
 use mapping::reader::BlockService;
@@ -69,6 +70,11 @@ pub trait Interface: Send + Sync + Unpin + 'static {
         orchestrator: &Arc<Self::Orchestrator>,
     ) -> Arc<dyn BlockService> {
         Arc::new(DefaultCallbackBlockService::<Self>::new(orchestrator))
+    }
+
+    /// Returns `true` if this interface supports `fuchsia.storage.block.Mapper`.
+    fn supports_mapper(&self) -> bool {
+        true
     }
 
     /// Called when a new mapper session is opened.
@@ -198,12 +204,14 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         let (helper, fifo) =
             SessionHelper::new(orchestrator.clone(), offset_map, max_blocks, block_size)?;
         let (abort_handle, registration) = AbortHandle::new_pair();
+        let (dropped_tx, dropped_rx) = async_oneshot::channel();
         let session = Arc::new(Session {
             helper,
             fifo,
             queue: Mutex::default(),
+            terminated: AtomicBool::new(false),
             abort_handle,
-            close_callback: Mutex::new(None),
+            _dropped: dropped_tx,
         });
         let sm = orchestrator.as_ref().borrow();
         {
@@ -219,13 +227,14 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
 
         sm.interface.spawn_session(session.clone());
 
+        let mut close_callback = None;
         let result = Abortable::new(
             async {
                 while let Some(request) = stream.try_next().await? {
                     match session.helper.handle_request(request).await? {
                         HandleRequestResult::Ok => {}
                         HandleRequestResult::Closed(callback) => {
-                            *session.close_callback.lock() = Some(callback);
+                            close_callback = Some(callback);
                             break;
                         }
                     }
@@ -237,9 +246,17 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         .await
         .unwrap_or_else(|e| Err(e.into()));
 
-        let _ = session.fifo.signal(zx::Signals::empty(), SHUTDOWN_SIGNAL);
-
+        session.terminate_async();
+        drop(session);
+        let _ = dropped_rx.await;
+        if let Some(callback) = close_callback {
+            callback();
+        }
         result
+    }
+
+    fn supports_mapper(&self) -> bool {
+        self.interface.supports_mapper()
     }
 
     fn open_mapper_session(
@@ -251,6 +268,9 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         delivery_queue: Option<zx::Vmo>,
     ) -> Result<impl Future<Output = Result<(), Error>> + Send, zx::Status> {
         let sm: &SessionManager<I> = orchestrator.as_ref().borrow();
+        if !sm.interface.supports_mapper() {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
         let (abort_handle, registration) = AbortHandle::new_pair();
         let mapper_session = Arc::new(MapperSession {
             orchestrator: orchestrator.clone(),
@@ -332,6 +352,10 @@ impl<I: Interface + ?Sized> SessionManager<I> {
         self.block_size
     }
 
+    pub fn interface(&self) -> &Arc<I> {
+        &self.interface
+    }
+
     /// Transitions the session manager out of `Running`, rejecting any new sessions and closing
     /// the key registry so future key registrations fail with `ZX_ERR_CANCELED`.
     pub fn begin_shutdown(&self) {
@@ -405,14 +429,20 @@ impl<I: Interface + ?Sized> SessionManager<I> {
 
     const SHUTDOWN_WAIT_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
-    /// Terminates the session manager.  Blocks until all sessions have terminated.
+    /// Asynchronously begins shutting down the session manager, closes the key registry, and
+    /// signals all open sessions to terminate without blocking on their exit.
     ///
-    /// This method is idempotent: once shutdown completes, subsequent calls return immediately.
-    pub fn terminate(&self) {
-        self.terminate_with_warn_interval(Self::SHUTDOWN_WAIT_WARN_INTERVAL);
-    }
-
-    pub(crate) fn terminate_with_warn_interval(&self, warn_interval: Duration) {
+    /// Unlike [`Self::terminate`], this does not mark shutdown complete or wait for in-flight
+    /// requests to finish, so in-flight requests may still call [`Self::complete_request`].
+    ///
+    /// Racing calls to [`Interface::on_requests`] (for example, from an already-running FIFO batch,
+    /// including simulated `PRE_BARRIER`/`FORCE_ACCESS` steps, or a concurrent mapper read) and
+    /// [`Interface::spawn_session`] (for a session registered just before this call) may still
+    /// arrive after `terminate_async` returns.  Implementations must still complete every submitted
+    /// request via [`Self::complete_request`]; dropping a request without completing it retains
+    /// strong references to the session and [`SessionManager`], leaking them and stalling any FIFO
+    /// thread waiting in simulated barrier/FUA handling or a subsequent [`Self::terminate`].
+    pub fn terminate_async(&self) {
         let terminated_sessions = {
             let mut inner = self.inner.lock();
             if inner.state == ShutdownState::Shutdown {
@@ -430,8 +460,22 @@ impl<I: Interface + ?Sized> SessionManager<I> {
             session.terminate_async();
         }
         drop(terminated_sessions);
+    }
+
+    /// Terminates the session manager.  Blocks until all sessions have terminated.
+    ///
+    /// This method is idempotent: once shutdown completes, subsequent calls return immediately.
+    pub fn terminate(&self) {
+        self.terminate_with_warn_interval(Self::SHUTDOWN_WAIT_WARN_INTERVAL);
+    }
+
+    pub(crate) fn terminate_with_warn_interval(&self, warn_interval: Duration) {
+        self.terminate_async();
 
         let mut guard = self.inner.lock();
+        if guard.state == ShutdownState::Shutdown {
+            return;
+        }
         while !guard.open_sessions.is_empty() {
             if self.no_open_sessions_condvar.wait_for(&mut guard, warn_interval).timed_out()
                 && !guard.open_sessions.is_empty()
@@ -457,8 +501,13 @@ pub struct Session<I: Interface + ?Sized> {
     helper: SessionHelper<SessionManager<I>>,
     fifo: zx::Fifo<BlockFifoRequest, BlockFifoResponse>,
     queue: Mutex<SessionQueue>,
+    terminated: AtomicBool,
     abort_handle: AbortHandle,
-    close_callback: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+
+    // Must remain the last field so all preceding fields, notably `helper` (releasing attached
+    // VMOs and `peer_fifo`) and `fifo` (closing the server FIFO handle), are dropped before
+    // `_dropped` wakes `open_session` to invoke `close_callback`.
+    _dropped: async_oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -562,6 +611,10 @@ impl<I: Interface + ?Sized> Session<I> {
                 }
                 queue.responses.is_empty()
             };
+
+            if self.terminated.load(Ordering::Acquire) {
+                return;
+            }
 
             // Process pending reads.
             match self.fifo.read_uninit(&mut requests) {
@@ -834,6 +887,7 @@ impl<I: Interface + ?Sized> Session<I> {
     /// Asynchronously request to terminate the Session.  The session's thread will eventually stop
     /// running.
     pub fn terminate_async(&self) {
+        self.terminated.store(true, Ordering::Release);
         let _ = self.fifo.signal(zx::Signals::empty(), SHUTDOWN_SIGNAL);
         self.abort_handle.abort();
     }
@@ -841,10 +895,6 @@ impl<I: Interface + ?Sized> Session<I> {
 
 impl<I: Interface + ?Sized> Drop for Session<I> {
     fn drop(&mut self) {
-        let callback = std::mem::take(&mut *self.close_callback.lock());
-        if let Some(callback) = callback {
-            callback();
-        }
         self.helper.session_manager().remove_session(self as *const _ as usize);
     }
 }
@@ -963,6 +1013,7 @@ mod tests {
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_storage_block as fblock;
     use fuchsia_async as fasync;
+    use futures::FutureExt as _;
     use std::sync::mpsc;
     use std::time::Duration;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
@@ -1439,8 +1490,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_session_close_is_synchronous() {
-        use futures::FutureExt as _;
-
         let (tx, rx) = std::sync::mpsc::channel();
         let interface = Arc::new(MockInterface::new(tx));
         let session_manager = Arc::new(SessionManager::new(interface.clone(), BLOCK_SIZE));
@@ -2297,5 +2346,384 @@ mod tests {
         fasync::unblock(move || sm_for_term.terminate()).await;
 
         session_manager.complete_request(RequestId(0), Ok(()));
+    }
+
+    #[fuchsia::test]
+    async fn test_dropping_open_session_preserves_fifo_until_terminate() {
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let scope = fasync::Scope::new();
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_requests(stream).await;
+        });
+
+        let (session_proxy, session_server_end) =
+            fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server_end).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(8192).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Leave more than the 16-entry kernel FIFO capacity in flight so completing all of them
+        // before reading spills at least one response into `SessionQueue::responses`, requiring a
+        // live `fifo_loop` to deliver it once the client drains `fifo`.
+        const NUM_REQUESTS: u32 = 17;
+        let mut in_flight = Vec::with_capacity(NUM_REQUESTS as usize);
+        for reqid in 0..NUM_REQUESTS {
+            let req = BlockFifoRequest {
+                command: BlockFifoCommand {
+                    opcode: fblock::BlockOpcode::Read.into_primitive(),
+                    ..Default::default()
+                },
+                reqid,
+                vmoid: vmo_id.id,
+                length: 1,
+                vmo_offset: 0,
+                dev_offset: 0,
+                ..Default::default()
+            };
+            fifo.write(&[req]).unwrap();
+            in_flight.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+
+        // Cancelling the server scope drops `open_session`, which must NOT prematurely kill the
+        // FIFO thread before in-flight responses drain or `terminate()` is called.
+        scope.cancel().await;
+
+        for req in in_flight {
+            session_manager.complete_request(req.request_id, Ok(()));
+        }
+
+        let mut received = Vec::with_capacity(NUM_REQUESTS as usize);
+        while received.len() < NUM_REQUESTS as usize {
+            let signals = fifo
+                .wait_one(
+                    zx::Signals::FIFO_READABLE | zx::Signals::FIFO_PEER_CLOSED,
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .to_result()
+                .unwrap();
+            assert!(
+                signals.contains(zx::Signals::FIFO_READABLE),
+                "FIFO closed after {}/{NUM_REQUESTS} responses",
+                received.len()
+            );
+            let resp = fifo.read_one().unwrap();
+            assert_eq!(zx::Status::ok(resp.status), Ok(()));
+            received.push(resp.reqid);
+        }
+        received.sort();
+        assert_eq!(received, (0..NUM_REQUESTS).collect::<Vec<_>>());
+
+        // `terminate()` must still signal `SHUTDOWN_SIGNAL` and stop the FIFO thread even though
+        // the client holds `fifo` open and `open_session` was already dropped.
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+
+        // `remove_session` notifies `terminate()` from `Session::drop` before the `fifo` field is
+        // dropped, so wait for the server FIFO handle to finish closing.
+        let signals = fasync::unblock(move || {
+            fifo.wait_one(zx::Signals::FIFO_PEER_CLOSED, zx::MonotonicInstant::INFINITE).to_result()
+        })
+        .await
+        .unwrap();
+        assert!(signals.contains(zx::Signals::FIFO_PEER_CLOSED));
+    }
+
+    #[test]
+    fn test_session_close_after_executor_exit_does_not_panic() {
+        struct NotifyExitInterface {
+            inner: MockInterface,
+            fifo_exit_tx: mpsc::Sender<()>,
+        }
+
+        impl Interface for NotifyExitInterface {
+            type Orchestrator = SessionManager<Self>;
+
+            fn get_info(&self) -> Cow<'_, super::super::DeviceInfo> {
+                self.inner.get_info()
+            }
+
+            fn spawn_session(&self, session: Arc<Session<Self>>) {
+                let fifo_exit_tx = self.fifo_exit_tx.clone();
+                std::thread::spawn(move || {
+                    session.run();
+                    drop(session);
+                    let _ = fifo_exit_tx.send(());
+                });
+            }
+
+            fn on_requests(&self, requests: &[Request]) {
+                self.inner.on_requests(requests);
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (fifo_exit_tx, fifo_exit_rx) = mpsc::channel();
+        let interface =
+            Arc::new(NotifyExitInterface { inner: MockInterface::new(tx), fifo_exit_tx });
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let (in_flight, fifo) = {
+            let mut executor = fasync::LocalExecutor::default();
+            executor.run_singlethreaded(async {
+                let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+                let sm_clone = session_manager.clone();
+                let _server_task = fasync::Task::local(async move {
+                    let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+                    let _ = server.handle_requests(stream).await;
+                });
+
+                let (session_proxy, session_server_end) = create_proxy::<fblock::SessionMarker>();
+                proxy.open_session(session_server_end).unwrap();
+                let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+                    zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+                let vmo = zx::Vmo::create(8192).unwrap();
+                let vmo_id = session_proxy
+                    .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                let req = BlockFifoRequest {
+                    command: BlockFifoCommand {
+                        opcode: fblock::BlockOpcode::Read.into_primitive(),
+                        ..Default::default()
+                    },
+                    reqid: 1,
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    ..Default::default()
+                };
+                fifo.write(&[req]).unwrap();
+                let in_flight = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                // Issue `Session.Close` and drive the executor until `open_session` handles it,
+                // signals the FIFO thread to exit, drops its `Arc<Session>`, and parks awaiting
+                // `dropped_rx`.
+                let mut close_fut = std::pin::pin!(session_proxy.close().fuse());
+                let mut fifo_exit_fut = std::pin::pin!(
+                    fasync::unblock(move || fifo_exit_rx.recv_timeout(Duration::from_secs(5)))
+                        .fuse()
+                );
+                futures::select! {
+                    res = close_fut => {
+                        panic!("Session.Close completed while request in flight: {res:?}")
+                    }
+                    res = fifo_exit_fut => res.unwrap(),
+                }
+
+                // Returning drops `_server_task` and then `executor` while `in_flight` still holds
+                // the final `Arc<Session>`.
+                (in_flight, fifo)
+            })
+        };
+
+        // Completing the request off-executor after `LocalExecutor` teardown runs `Session::drop`
+        // without dropping `SessionCloseResponder` after the executor has gone away.
+        assert_eq!(session_manager.inner.lock().open_sessions.len(), 1);
+        session_manager.complete_request(in_flight.request_id, Ok(()));
+        assert!(session_manager.inner.lock().open_sessions.is_empty());
+
+        let signals = fifo
+            .wait_one(zx::Signals::FIFO_PEER_CLOSED, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
+        assert!(signals.contains(zx::Signals::FIFO_PEER_CLOSED));
+        session_manager.terminate();
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_async() {
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        assert!(session_manager.key_registry.register_key_slot(0).is_ok());
+
+        let scope = fasync::Scope::new();
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_requests(stream).await;
+        });
+
+        let (session_proxy, session_server_end) = create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server_end).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(8192).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let req = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid: 1,
+            vmoid: vmo_id.id,
+            length: 1,
+            ..Default::default()
+        };
+        fifo.write(&[req]).unwrap();
+        let in_flight = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // `terminate_async` returns immediately without waiting for the in-flight request, keeping
+        // the manager in `ShuttingDown`.
+        session_manager.terminate_async();
+        assert_eq!(session_manager.inner.lock().state, ShutdownState::ShuttingDown);
+        assert!(!session_manager.is_shutdown.load(Ordering::Acquire));
+
+        // Key registration and new Mapper/FIFO sessions must be rejected immediately.
+        assert_eq!(session_manager.key_registry.register_key_slot(1), Err(zx::Status::CANCELED));
+
+        let (_mapper_proxy, mapper_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let mapper_res =
+            <SessionManager<MockInterface> as crate::SessionManager>::open_mapper_session(
+                session_manager.clone(),
+                mapper_server,
+                mapping_vmo,
+                BLOCK_SIZE,
+                None,
+                None,
+            );
+        assert_eq!(mapper_res.err(), Some(zx::Status::CANCELED));
+
+        let (_fifo_proxy, fifo_stream) = create_proxy_and_stream::<fblock::SessionMarker>();
+        let fifo_res = <SessionManager<MockInterface> as crate::SessionManager>::open_session(
+            session_manager.clone(),
+            fifo_stream,
+            OffsetMap::empty(),
+            BLOCK_SIZE,
+        )
+        .await;
+        assert_eq!(
+            fifo_res.unwrap_err().root_cause().downcast_ref::<zx::Status>().copied(),
+            Some(zx::Status::CANCELED)
+        );
+
+        // Completing the in-flight request after `terminate_async` must not trip the `is_shutdown`
+        // panic.
+        session_manager.complete_request(in_flight.request_id, Ok(()));
+        let signals = fifo
+            .wait_one(
+                zx::Signals::FIFO_READABLE | zx::Signals::FIFO_PEER_CLOSED,
+                zx::MonotonicInstant::INFINITE,
+            )
+            .to_result()
+            .unwrap();
+        assert!(signals.contains(zx::Signals::FIFO_READABLE));
+        let resp = fifo.read_one().unwrap();
+        assert_eq!(resp.reqid, 1);
+        assert_eq!(zx::Status::ok(resp.status), Ok(()));
+
+        // A follow-up `terminate()` transitions cleanly to `Shutdown`.
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+        assert_eq!(session_manager.inner.lock().state, ShutdownState::Shutdown);
+        assert!(session_manager.is_shutdown.load(Ordering::Acquire));
+
+        // `terminate_async` is idempotent once `Shutdown` has been reached.
+        session_manager.terminate_async();
+        assert_eq!(session_manager.inner.lock().state, ShutdownState::Shutdown);
+
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_async_stops_reading_pending_fifo_requests() {
+        let (tx, rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let scope = fasync::Scope::new();
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_requests(stream).await;
+        });
+
+        let (session_proxy, session_server_end) = create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server_end).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(8192).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Park `fifo_loop` inside `pre_flush` so we can deterministically leave another request
+        // buffered in `fifo` before `terminate_async()` runs.
+        let barrier_write = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Write.into_primitive(),
+                flags: fblock::BlockIoFlag::PRE_BARRIER.bits(),
+                ..Default::default()
+            },
+            reqid: 1,
+            vmoid: vmo_id.id,
+            length: 1,
+            dev_offset: 10,
+            ..Default::default()
+        };
+        fifo.write(&[barrier_write]).unwrap();
+        let pre_flush = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(pre_flush.operation, Operation::Flush);
+
+        // Queue a new request while `fifo_loop` is blocked so `read_uninit` would succeed without
+        // returning `SHOULD_WAIT` if `fifo_loop` failed to check `terminated`.
+        let pending_read = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid: 2,
+            vmoid: vmo_id.id,
+            length: 1,
+            dev_offset: 20,
+            ..Default::default()
+        };
+        fifo.write(&[pending_read]).unwrap();
+
+        session_manager.terminate_async();
+
+        // Finish the already-dequeued barrier request; `fifo_loop` must then exit without reading
+        // `pending_read`.
+        session_manager.complete_request(pre_flush.request_id, Ok(()));
+        let write_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(write_req.operation, Operation::Write { device_block_offset: 10, .. }));
+        session_manager.complete_request(write_req.request_id, Ok(()));
+
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+        assert!(rx.try_recv().is_err(), "pending FIFO request should not have been dispatched");
+
+        let signals = fasync::unblock(move || {
+            fifo.wait_one(zx::Signals::FIFO_PEER_CLOSED, zx::MonotonicInstant::INFINITE).to_result()
+        })
+        .await
+        .unwrap();
+        assert!(signals.contains(zx::Signals::FIFO_PEER_CLOSED));
+
+        scope.cancel().await;
     }
 }
