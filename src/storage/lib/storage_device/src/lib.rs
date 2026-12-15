@@ -117,6 +117,12 @@ pub trait Device: Send + Sync {
     /// Returns whether the device supports trim.
     fn supports_trim(&self) -> bool;
 
+    /// Returns whether the device natively supports `WriteFlags::PRE_BARRIER` without emulating
+    /// barriers with a device flush.
+    fn supports_barriers(&self) -> bool {
+        false
+    }
+
     /// Returns a snapshot of the device.
     fn snapshot(&self) -> Result<DeviceHolder, Error> {
         bail!("Not supported");

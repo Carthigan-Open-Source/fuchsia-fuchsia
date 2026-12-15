@@ -194,6 +194,10 @@ impl<T: BlockClient> Device for BlockDevice<T> {
         self.remote.block_flags().contains(BlockDeviceFlag::TRIM_SUPPORT)
     }
 
+    fn supports_barriers(&self) -> bool {
+        self.remote.block_flags().contains(BlockDeviceFlag::BARRIER_SUPPORT)
+    }
+
     async fn connect_mapper(
         &self,
         server_end: fidl::endpoints::ServerEnd<fidl_fuchsia_storage_block::MapperMarker>,

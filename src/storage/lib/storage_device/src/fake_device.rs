@@ -41,6 +41,7 @@ pub struct FakeDevice {
     read_only: AtomicBool,
     poisoned: AtomicBool,
     observer: Option<Box<dyn Observer>>,
+    supports_barriers: bool,
 }
 
 const TRANSFER_HEAP_SIZE: usize = 64 * 1024 * 1024;
@@ -61,11 +62,16 @@ impl FakeDevice {
             read_only: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             observer: None,
+            supports_barriers: false,
         }
     }
 
     pub fn set_observer(&mut self, observer: Box<dyn Observer>) {
         self.observer = Some(observer);
+    }
+
+    pub fn set_supports_barriers(&mut self, supported: bool) {
+        self.supports_barriers = supported;
     }
 
     /// Sets a callback that will run at the beginning of read, write, and flush which will forward
@@ -102,6 +108,7 @@ impl FakeDevice {
             read_only: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             observer: None,
+            supports_barriers: false,
         }
     }
 }
@@ -222,6 +229,10 @@ impl Device for FakeDevice {
         true
     }
 
+    fn supports_barriers(&self) -> bool {
+        self.supports_barriers
+    }
+
     fn snapshot(&self) -> Result<DeviceHolder, Error> {
         let allocator = BufferAllocator::new(
             self.allocator.block_size(),
@@ -235,6 +246,7 @@ impl Device for FakeDevice {
             read_only: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             observer: None,
+            supports_barriers: self.supports_barriers,
         }))
     }
 

@@ -142,6 +142,10 @@ impl Device for RangedDevice {
         false
     }
 
+    fn supports_barriers(&self) -> bool {
+        self.source.supports_barriers()
+    }
+
     fn reopen(&self, read_only: bool) {
         self.source.reopen(read_only)
     }
@@ -227,6 +231,9 @@ mod tests {
         fn supports_trim(&self) -> bool {
             false
         }
+        fn supports_barriers(&self) -> bool {
+            self.inner.supports_barriers()
+        }
         #[cfg(target_os = "fuchsia")]
         async fn register_key(&self, _key_token: zx::EventPair) -> Result<u8, zx::Status> {
             Ok(7)
@@ -281,6 +288,18 @@ mod tests {
             RangedDevice::new(device, 0..512).expect("failed to create new RangedDevice");
         let (token, _peer) = zx::EventPair::create();
         assert_eq!(sub_device.register_key(token).await, Ok(7));
+    }
+
+    #[fuchsia::test]
+    async fn test_ranged_device_forwards_supports_barriers() {
+        for supported in [false, true] {
+            let mut fake = FakeDevice::new(8, 512);
+            fake.set_supports_barriers(supported);
+            let device = Arc::new(RecordingDevice { inner: fake, ops: Mutex::new(Vec::new()) });
+            let sub_device =
+                RangedDevice::new(device, 0..512).expect("failed to create new RangedDevice");
+            assert_eq!(sub_device.supports_barriers(), supported);
+        }
     }
 
     #[fuchsia::test]
