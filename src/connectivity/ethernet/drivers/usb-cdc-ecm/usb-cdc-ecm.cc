@@ -371,6 +371,11 @@ void UsbCdcEcm::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
   }
 }
 
+uint16_t UsbCdcEcm::rx_packet_filter_for_testing() const {
+  fbl::AutoLock lock(&packet_filter_mutex_);
+  return rx_packet_filter_;
+}
+
 zx_status_t UsbCdcEcm::EthernetImplSetParam(uint32_t param, int32_t value, const uint8_t* data,
                                             size_t data_size) {
   fdf::debug("{} called", __FUNCTION__);
@@ -389,6 +394,7 @@ zx_status_t UsbCdcEcm::EthernetImplSetParam(uint32_t param, int32_t value, const
 }
 
 zx_status_t UsbCdcEcm::SetPacketFilterMode(uint16_t mode, bool on) {
+  fbl::AutoLock lock(&packet_filter_mutex_);
   zx_status_t status = ZX_OK;
   uint16_t bits = rx_packet_filter_;
 
@@ -398,6 +404,9 @@ zx_status_t UsbCdcEcm::SetPacketFilterMode(uint16_t mode, bool on) {
     bits &= ~mode;
   }
 
+  // Hold packet_filter_mutex_ across ControlOut() (which never re-enters
+  // UsbCdcEcm) so concurrent SetParam() callers serialize wire updates with
+  // rx_packet_filter_.
   status = usb_.ControlOut(kClassInterfaceOut,
                            fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter),
                            bits, comm_intf_num_, ZX_TIME_INFINITE, nullptr, 0);
@@ -556,7 +565,10 @@ zx_status_t UsbCdcEcm::Init() {
     fdf::error("Failed to set initial packet filter: {}", zx_status_get_string(status));
     return status;
   }
-  rx_packet_filter_ = kEthernetInitialPacketFilter;
+  {
+    fbl::AutoLock lock(&packet_filter_mutex_);
+    rx_packet_filter_ = kEthernetInitialPacketFilter;
+  }
 
   // Parse endpoint information
   int_endpoint_ = parser->GetInterruptEndpoint();

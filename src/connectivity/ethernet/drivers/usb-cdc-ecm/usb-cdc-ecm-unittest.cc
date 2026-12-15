@@ -18,12 +18,14 @@
 #include <zircon/time.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <latch>
 #include <optional>
 #include <string>
@@ -665,6 +667,20 @@ class FakeUsbParentServer {
   void set_control_out_status(zx_status_t status) {
     fbl::AutoLock lock(&mutex_);
     control_out_status_ = status;
+    control_out_statuses_.clear();
+  }
+
+  // Queues per-call ControlOut() statuses consumed in FIFO order; once empty,
+  // ControlOut() falls back to control_out_status_.
+  void set_control_out_statuses(std::initializer_list<zx_status_t> statuses) {
+    fbl::AutoLock lock(&mutex_);
+    control_out_statuses_.assign(statuses.begin(), statuses.end());
+  }
+
+  // When set, invoked outside mutex_ for each UsbControlOut().
+  void set_on_control_out(std::function<void(uint8_t, uint16_t)> cb) {
+    fbl::AutoLock lock(&mutex_);
+    on_control_out_ = std::move(cb);
   }
 
   void set_reset_endpoint_status(zx_status_t status) {
@@ -786,10 +802,23 @@ class FakeUsbParentServer {
                                    uint16_t index, int64_t timeout, const uint8_t* write_buffer,
                                    size_t write_size) {
     auto* self = static_cast<FakeUsbParentServer*>(ctx);
+    std::function<void(uint8_t, uint16_t)> on_control_out;
+    {
+      fbl::AutoLock lock(&self->mutex_);
+      on_control_out = self->on_control_out_;
+    }
+    if (on_control_out) {
+      on_control_out(request, value);
+    }
     fbl::AutoLock lock(&self->mutex_);
     self->control_out_count_++;
-    if (self->control_out_status_ != ZX_OK) {
-      return self->control_out_status_;
+    zx_status_t status = self->control_out_status_;
+    if (!self->control_out_statuses_.empty()) {
+      status = self->control_out_statuses_.front();
+      self->control_out_statuses_.pop_front();
+    }
+    if (status != ZX_OK) {
+      return status;
     }
     if (request == fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
       self->last_packet_filter_ = value;
@@ -934,6 +963,7 @@ class FakeUsbParentServer {
   std::optional<zx_instant_mono_t> last_rx_queue_time_ __TA_GUARDED(mutex_);
   std::optional<zx_instant_mono_t> last_tx_queue_time_ __TA_GUARDED(mutex_);
   zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
+  std::deque<zx_status_t> control_out_statuses_ __TA_GUARDED(mutex_);
   zx_status_t reset_endpoint_status_ __TA_GUARDED(mutex_) = ZX_OK;
   // When set, UsbRequestQueue() completes matching requests inline before
   // returning.
@@ -942,6 +972,7 @@ class FakeUsbParentServer {
   size_t inline_completion_count_ __TA_GUARDED(mutex_) = 0;
   std::function<void(uint8_t)> on_cancel_all_ __TA_GUARDED(mutex_);
   std::function<void(uint8_t)> on_reset_endpoint_ __TA_GUARDED(mutex_);
+  std::function<void(uint8_t, uint16_t)> on_control_out_ __TA_GUARDED(mutex_);
 };
 
 class UsbCdcEcmTestEnvironment : public fdf_testing::Environment {
@@ -1060,6 +1091,10 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    SetOnCancelAll(nullptr);
+    SetOnControlOut(nullptr);
+    SetInlineCompletionStatus(std::nullopt);
+    SetControlOutStatus(ZX_OK);
     if (driver_started_) {
       ASSERT_OK(driver_test_.StopDriver().status_value());
       driver_started_ = false;
@@ -1100,6 +1135,17 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
   void SetControlOutStatus(zx_status_t status) {
     driver_test_.RunInEnvironmentTypeContext(
         [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(status); });
+  }
+
+  void SetControlOutStatuses(std::initializer_list<zx_status_t> statuses) {
+    driver_test_.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      env.usb_server().set_control_out_statuses(statuses);
+    });
+  }
+
+  void SetOnControlOut(std::function<void(uint8_t, uint16_t)> cb) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_on_control_out(std::move(cb)); });
   }
 
   void SetResetEndpointStatus(zx_status_t status) {
@@ -1772,7 +1818,28 @@ TEST(UsbCdcEcmStartTest, StartFailsWithInvalidMtu) {
     });
     EXPECT_EQ(control_out_count, 0u);
     EXPECT_EQ(set_interface_count, 0u);
+    EXPECT_EQ(driver_test.driver()->rx_packet_filter_for_testing(), 0u);
   }
+}
+
+TEST(UsbCdcEcmStartTest, StartFailsWhenInitialPacketFilterFails) {
+  fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig> driver_test;
+
+  driver_test.RunInEnvironmentTypeContext(
+      [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(ZX_ERR_IO); });
+
+  zx::result<> start_result = driver_test.StartDriver();
+  if (start_result.is_ok()) {
+    EXPECT_OK(driver_test.StopDriver().status_value());
+  }
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_IO);
+
+  uint16_t packet_filter = 0;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    packet_filter = env.usb_server().last_packet_filter();
+  });
+  EXPECT_EQ(packet_filter, 0u);
+  EXPECT_EQ(driver_test.driver()->rx_packet_filter_for_testing(), 0u);
 }
 
 TEST(UsbCdcEcmStartTest, StartCapsRequestCountsForSmallMtu) {
@@ -3207,6 +3274,241 @@ TEST(UsbCdcEcmStartTest, UsbWriteCompleteAbortsPendingTxOnTerminalAndNonRetryabl
 
     ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
   }
+}
+
+TEST_F(UsbCdcEcmDriverTest, SetPacketFilterModeSerializesConcurrentCalls) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  constexpr uint16_t kInitialFilter = static_cast<uint16_t>(
+      uint32_t{fdescriptor::kCdcPacketTypeDirected} | fdescriptor::kCdcPacketTypeBroadcast |
+      fdescriptor::kCdcPacketTypeMulticast);
+  constexpr uint16_t kPromiscFilter =
+      static_cast<uint16_t>(uint32_t{kInitialFilter} | fdescriptor::kCdcPacketTypePromiscuous);
+  ASSERT_EQ(drv->rx_packet_filter_for_testing(), kInitialFilter);
+  ASSERT_EQ(LastPacketFilter(), kInitialFilter);
+
+  struct ProbeResult {
+    bool saw_overlap = false;
+    zx_status_t allow_first_wait_status = ZX_ERR_INTERNAL;
+    zx_status_t status1 = ZX_ERR_INTERNAL;
+    zx_status_t status2 = ZX_ERR_INTERNAL;
+    size_t call_count = 0;
+    size_t max_in_flight = 0;
+    std::vector<uint16_t> observed_filters;
+  };
+  auto run_pair_probe = [&](std::initializer_list<zx_status_t> control_out_statuses,
+                            int32_t promisc1, int32_t promisc2,
+                            const std::function<void()>& while_first_blocked) {
+    struct ProbeState {
+      sync_completion_t entered_first;
+      sync_completion_t allow_first;
+      std::latch t2_started{1};
+      std::atomic<bool> saw_overlap{false};
+      std::atomic<zx_status_t> allow_first_wait_status{ZX_ERR_INTERNAL};
+      fbl::Mutex lock;
+      size_t call_count __TA_GUARDED(lock) = 0;
+      size_t in_flight __TA_GUARDED(lock) = 0;
+      size_t max_in_flight __TA_GUARDED(lock) = 0;
+      std::vector<uint16_t> observed_filters __TA_GUARDED(lock);
+      std::atomic<zx_status_t> status1{ZX_ERR_INTERNAL};
+      std::atomic<zx_status_t> status2{ZX_ERR_INTERNAL};
+    } state;
+
+    std::thread t1;
+    std::thread t2;
+    auto cleanup = fit::defer([&] {
+      sync_completion_signal(&state.allow_first);
+      if (t1.joinable()) {
+        t1.join();
+      }
+      if (t2.joinable()) {
+        t2.join();
+      }
+      SetOnControlOut(nullptr);
+      SetControlOutStatus(ZX_OK);
+    });
+
+    SetControlOutStatuses(control_out_statuses);
+    SetOnControlOut([&](uint8_t request, uint16_t value) {
+      if (request != fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
+        return;
+      }
+      size_t call_num = 0;
+      {
+        fbl::AutoLock guard(&state.lock);
+        call_num = ++state.call_count;
+        state.in_flight++;
+        state.max_in_flight = std::max(state.max_in_flight, state.in_flight);
+        state.observed_filters.push_back(value);
+        if (state.in_flight > 1) {
+          state.saw_overlap.store(true, std::memory_order_release);
+          sync_completion_signal(&state.allow_first);
+        }
+      }
+      auto exit_in_flight = fit::defer([&] {
+        fbl::AutoLock guard(&state.lock);
+        state.in_flight--;
+      });
+      if (call_num == 1) {
+        sync_completion_signal(&state.entered_first);
+        state.allow_first_wait_status.store(
+            sync_completion_wait(&state.allow_first, ZX_TIME_INFINITE), std::memory_order_release);
+      }
+    });
+
+    t1 = std::thread([&] {
+      state.status1.store(
+          drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, promisc1, nullptr, 0),
+          std::memory_order_release);
+    });
+    EXPECT_OK(sync_completion_wait(&state.entered_first, ZX_TIME_INFINITE));
+
+    if (while_first_blocked) {
+      while_first_blocked();
+    }
+
+    t2 = std::thread([&] {
+      state.t2_started.count_down();
+      state.status2.store(
+          drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, promisc2, nullptr, 0),
+          std::memory_order_release);
+    });
+    state.t2_started.wait();
+    cleanup.call();
+
+    fbl::AutoLock guard(&state.lock);
+    return ProbeResult{
+        .saw_overlap = state.saw_overlap.load(std::memory_order_acquire),
+        .allow_first_wait_status = state.allow_first_wait_status.load(std::memory_order_acquire),
+        .status1 = state.status1.load(std::memory_order_acquire),
+        .status2 = state.status2.load(std::memory_order_acquire),
+        .call_count = state.call_count,
+        .max_in_flight = state.max_in_flight,
+        .observed_filters = std::move(state.observed_filters),
+    };
+  };
+
+  auto verify_pair = [&](const char* label, const ProbeResult& probe, zx_status_t expected_status1,
+                         zx_status_t expected_status2,
+                         const std::vector<uint16_t>& expected_filters, uint16_t expected_final) {
+    SCOPED_TRACE(label);
+    EXPECT_FALSE(probe.saw_overlap);
+    EXPECT_OK(probe.allow_first_wait_status);
+    EXPECT_STATUS(probe.status1, expected_status1);
+    EXPECT_STATUS(probe.status2, expected_status2);
+    EXPECT_EQ(probe.call_count, 2u);
+    EXPECT_EQ(probe.max_in_flight, 1u);
+    EXPECT_EQ(probe.observed_filters, expected_filters);
+    EXPECT_EQ(drv->rx_packet_filter_for_testing(), expected_final);
+    EXPECT_EQ(LastPacketFilter(), expected_final);
+  };
+
+  // Holding packet_filter_mutex_ across blocking ControlOut() must not stall
+  // paths that acquire ethernet_mutex_ or mutex_.
+  {
+    const ProbeResult probe = run_pair_probe({ZX_OK, ZX_OK}, 1, 0, [&] {
+      ethernet_ifc_protocol_ops_t ifc_ops = {
+          .status = [](void*, uint32_t) {},
+          .recv = [](void*, const uint8_t*, size_t, uint32_t) {},
+      };
+      ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = nullptr};
+      const zx_status_t start_status = drv->EthernetImplStart(&ifc);
+      EXPECT_OK(start_status);
+      if (start_status == ZX_OK) {
+        drv->EthernetImplStop();
+      }
+    });
+    verify_pair("ok_ok_with_eth_lifecycle", probe, ZX_OK, ZX_OK, {kPromiscFilter, kInitialFilter},
+                kInitialFilter);
+  }
+
+  // Stress concurrent multi-thread SetParam() updates with a minimal overlap
+  // observer inside a scoped block so threads join before cleanup.
+  constexpr size_t kStressThreads = 4;
+  constexpr size_t kItersPerThread = 10;
+  {
+    std::atomic<size_t> call_count{0};
+    std::atomic<size_t> in_flight{0};
+    std::atomic<size_t> max_in_flight{0};
+    auto clear_hook = fit::defer([&] { SetOnControlOut(nullptr); });
+    SetOnControlOut([&](uint8_t request, uint16_t) {
+      if (request != fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter)) {
+        return;
+      }
+      call_count.fetch_add(1, std::memory_order_relaxed);
+      const size_t current = in_flight.fetch_add(1, std::memory_order_acq_rel) + 1;
+      size_t prev_max = max_in_flight.load(std::memory_order_relaxed);
+      while (current > prev_max &&
+             !max_in_flight.compare_exchange_weak(prev_max, current, std::memory_order_relaxed)) {
+      }
+      in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    });
+
+    std::latch stress_ready(kStressThreads);
+    std::array<zx_status_t, kStressThreads> stress_statuses{};
+    stress_statuses.fill(ZX_ERR_INTERNAL);
+    std::vector<std::thread> stress_threads;
+    stress_threads.reserve(kStressThreads);
+    auto join_stress = fit::defer([&] {
+      for (auto& thread : stress_threads) {
+        if (thread.joinable()) {
+          thread.join();
+        }
+      }
+    });
+    for (size_t idx = 0; idx < kStressThreads; ++idx) {
+      stress_threads.emplace_back([&, idx] {
+        stress_ready.arrive_and_wait();
+        zx_status_t final_status = ZX_OK;
+        for (size_t iter = 0; iter < kItersPerThread; ++iter) {
+          const int32_t promisc = static_cast<int32_t>((idx + iter) % 2);
+          const zx_status_t status =
+              drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, promisc, nullptr, 0);
+          if (status != ZX_OK) {
+            final_status = status;
+            break;
+          }
+        }
+        stress_statuses[idx] = final_status;
+      });
+    }
+    join_stress.call();
+    clear_hook.call();
+    for (zx_status_t status : stress_statuses) {
+      EXPECT_OK(status);
+    }
+    EXPECT_EQ(call_count.load(std::memory_order_acquire), kStressThreads * kItersPerThread);
+    EXPECT_EQ(max_in_flight.load(std::memory_order_acquire), 1u);
+    EXPECT_EQ(drv->rx_packet_filter_for_testing(), LastPacketFilter());
+  }
+
+  // Verify successful updates persist, failing initial callers still allow
+  // queued callers to advance, and failing queued callers leave
+  // rx_packet_filter_ unmodified.
+  EXPECT_OK(drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0));
+  EXPECT_EQ(drv->rx_packet_filter_for_testing(), kPromiscFilter);
+  EXPECT_EQ(LastPacketFilter(), kPromiscFilter);
+
+  {
+    const ProbeResult fail_then_ok = run_pair_probe({ZX_ERR_IO, ZX_OK}, 0, 0, nullptr);
+    verify_pair("fail_then_ok", fail_then_ok, ZX_ERR_IO, ZX_OK, {kInitialFilter, kInitialFilter},
+                kInitialFilter);
+  }
+
+  EXPECT_OK(drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0));
+  EXPECT_EQ(drv->rx_packet_filter_for_testing(), kPromiscFilter);
+  EXPECT_EQ(LastPacketFilter(), kPromiscFilter);
+
+  {
+    const ProbeResult ok_then_fail = run_pair_probe({ZX_OK, ZX_ERR_IO}, 0, 1, nullptr);
+    verify_pair("ok_then_fail", ok_then_fail, ZX_OK, ZX_ERR_IO, {kInitialFilter, kPromiscFilter},
+                kInitialFilter);
+  }
+
+  SetControlOutStatus(ZX_ERR_IO);
+  EXPECT_STATUS(drv->EthernetImplSetParam(ETHERNET_SETPARAM_PROMISC, 1, nullptr, 0), ZX_ERR_IO);
+  EXPECT_EQ(drv->rx_packet_filter_for_testing(), kInitialFilter);
+  EXPECT_EQ(LastPacketFilter(), kInitialFilter);
+  SetControlOutStatus(ZX_OK);
 }
 
 }  // namespace
