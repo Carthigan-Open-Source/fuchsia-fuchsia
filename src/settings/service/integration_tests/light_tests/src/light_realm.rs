@@ -110,11 +110,13 @@ impl LightRealm {
         handles: LocalComponentHandles,
         listener_sender: Sender<MediaButtonsListenerProxy>,
     ) -> Result<(), Error> {
+        let listeners = Arc::new(Mutex::new(Vec::new()));
         let mut fs = ServiceFs::new();
         let _ = fs.dir("svc").add_fidl_service(
             move |mut stream: DeviceListenerRegistryRequestStream| {
                 fasync::Task::spawn({
                     let mut listener_sender = listener_sender.clone();
+                    let listeners = Arc::clone(&listeners);
                     async move {
                         while let Ok(Some(request)) = stream.try_next().await {
                             match request {
@@ -123,9 +125,13 @@ impl LightRealm {
                                     responder,
                                 } => {
                                     let proxy = listener.into_proxy();
-                                    listener_sender.try_send(proxy).expect("test should listen");
+                                    // Retain the listener proxy for the mock component's lifetime
+                                    // so callers that drop the received proxy do not close the
+                                    // channel.
+                                    listeners.lock().await.push(proxy.clone());
+                                    let _ = listener_sender.try_send(proxy);
                                     // Acknowledge the registration.
-                                    responder.send().expect("failed to ack RegisterListener call");
+                                    let _ = responder.send();
                                 }
                                 _ => {
                                     panic!("Unsupported request {request:?}")

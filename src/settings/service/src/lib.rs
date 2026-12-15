@@ -20,6 +20,8 @@ use fidl_fuchsia_settings::{
     SetupRequestStream,
 };
 use fidl_fuchsia_stash::StoreProxy;
+use fidl_fuchsia_update_verify as fupdate;
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
 #[cfg(test)]
 use fuchsia_component::server::ProtocolConnector;
@@ -55,7 +57,6 @@ use settings_setup::setup_controller::SetupController;
 use settings_storage::device_storage::DeviceStorage;
 use settings_storage::fidl_storage::FidlStorage;
 use settings_storage::storage_factory::{FidlStorageFactory, StorageFactory};
-use {fidl_fuchsia_update_verify as fupdate, fuchsia_async as fasync};
 
 pub use settings_display::display_configuration::DisplayConfiguration;
 pub use settings_input::input_device_configuration::InputConfiguration;
@@ -969,7 +970,7 @@ async fn run_agents(agent_result: AgentResult, service_context: Rc<ServiceContex
     }
 
     if let Some(media_buttons_agent) = agent_result.media_buttons_agent
-        && let Err(e) = media_buttons_agent.spawn(&service_context).await
+        && let Err(e) = media_buttons_agent.spawn(service_context).await
     {
         log::error!("Failed to spawn media buttons agent: {e:?}");
     }
