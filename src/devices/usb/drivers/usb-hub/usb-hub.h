@@ -4,19 +4,23 @@
 
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_HUB_USB_HUB_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_HUB_USB_HUB_H_
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hub/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/logging/cpp/logger.h>
-#include <lib/sync/completion.h>
 #include <lib/zx/result.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -27,19 +31,14 @@
 #include <fbl/intrusive_double_list.h>
 #include <fbl/mutex.h>
 #include <fbl/null_lock.h>
-#include <fbl/ref_counted.h>
-#include <fbl/ref_ptr.h>
+#include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/descriptors.h>
-#include <usb/request-cpp.h>
-#include <usb/usb-request.h>
+#include <usb/request-fidl.h>
 #include <usb/usb.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace usb_hub {
-
-// Number of requests to pre-allocate
-constexpr auto kPreallocatedRequestCount = 7;
 
 // Maximum length of a control request.
 constexpr auto kMaxRequestLength = 32;
@@ -59,7 +58,6 @@ struct PortStatus : public fbl::DoublyLinkedListable<PortStatus*> {
   void Reset();
 };
 
-using Request = usb::Request<void>;
 class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtocol<UsbHubDevice> {
  public:
   static constexpr std::string_view kDriverName = "usb-hub";
@@ -134,9 +132,13 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
   // Powers on all ports on the hub
   zx_status_t PowerOnPorts();
 
-  void HandleInterrupt(Request request);
+  void InterruptComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 
-  void QueueInterruptRequest(Request request);
+  void OnInterruptEndpointUnbind(fidl::UnbindInfo info);
+
+  zx::result<uint64_t> PrepareInterruptRequest(usb::FidlRequest& request);
+
+  void QueueInterruptRequest(usb::FidlRequest request);
 
   // Updates the status of all ports on the hub
   zx_status_t GetPortStatus();
@@ -200,39 +202,30 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
   zx_status_t ControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                          const void* write_buffer, size_t write_size);
 
-  std::optional<Request> AllocRequest();
-
-  // State shared by UsbHubDevice and any queued interrupt request.
-  // Reference-counted so a completion arriving after Shutdown() gave up on the
-  // request does not touch UsbHubDevice after destruction.
-  struct InterruptState : public fbl::RefCounted<InterruptState> {
-    InterruptState(UsbHubDevice* device, async_dispatcher_t* dispatcher, size_t parent_req_size)
-        : parent_req_size(parent_req_size), device(device), dispatcher(dispatcher) {}
-
-    const size_t parent_req_size;
-    fbl::Mutex lock;
-    UsbHubDevice* device __TA_GUARDED(lock);
-    async_dispatcher_t* dispatcher __TA_GUARDED(lock);
-  };
-
   std::atomic<bool> shutting_down_ = false;
-  std::atomic<bool> interrupt_endpoint_enabled_ = false;
-  // Serializes queuing the interrupt request against Shutdown()'s
-  // CancelAll(). Ordered before InterruptState::lock; the completion
-  // callback must never acquire this lock.
+  std::atomic<bool> endpoint_unbound_ = false;
+  // Serializes writing QueueRequests to the interrupt endpoint channel against
+  // Shutdown()'s CancelAll() so CancelAll() never overtakes an in-flight submit.
   fbl::Mutex interrupt_queue_lock_;
-  fbl::RefPtr<InterruptState> interrupt_state_ __TA_GUARDED(interrupt_queue_lock_);
+  bool interrupt_endpoint_initialized_ __TA_GUARDED(interrupt_queue_lock_) = false;
+  size_t interrupt_max_packet_ = 0;
+  std::optional<uint64_t> interrupt_vmo_id_;
+  bool interrupt_in_flight_ __TA_GUARDED(async_execution_context_) = false;
+  bool interrupt_stopped_ __TA_GUARDED(async_execution_context_) = false;
   fbl::Array<PortStatus> port_status_ __TA_GUARDED(async_execution_context_);
   fbl::DoublyLinkedList<PortStatus*> pending_enumeration_list_
       __TA_GUARDED(async_execution_context_);
   usb_hub_descriptor_t hub_descriptor_{};
-  usb::RequestPool<void> request_pool_;
   usb_speed_t speed_ = 0;
   usb_endpoint_descriptor_t interrupt_endpoint_{};
   ddk::UsbProtocolClient usb_;
   ddk::UsbBusProtocolClient bus_;
 
   fbl::NullLock async_execution_context_;
+
+  // Declared last so callbacks are stopped before any member they access is destroyed.
+  usb::EndpointClient<UsbHubDevice> interrupt_ep_{usb::EndpointType::INTERRUPT, this,
+                                                  std::mem_fn(&UsbHubDevice::InterruptComplete)};
 };
 
 }  // namespace usb_hub

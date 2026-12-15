@@ -15,4 +15,7 @@
             usb: { class: "usb.CLASS.HUB" },
         },
     },
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
 }
