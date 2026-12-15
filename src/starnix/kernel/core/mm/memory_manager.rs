@@ -5904,17 +5904,7 @@ impl MemoryManager {
         for (mapping, len) in
             state.get_contiguous_mappings_at(addr, length, &self.mapping_context)?
         {
-            if mapping.flags().contains(MappingFlags::UFFD) {
-                // Check that the mapping is registered with the same uffd. This is not required,
-                // but we don't support cross-uffd operations yet.
-                if !userfault.contains_addr(addr) {
-                    track_stub!(
-                        TODO("https://fxbug.dev/391599171"),
-                        "operations across different uffds"
-                    );
-                    return error!(ENOTSUP);
-                };
-            } else {
+            if !mapping.flags().contains(MappingFlags::UFFD) {
                 return error!(ENOENT);
             }
             bytes_registered_with_uffd += len;
@@ -5925,36 +5915,25 @@ impl MemoryManager {
 
         let end_addr = addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?;
 
-        // Determine how many pages in the requested range are already populated
-        let first_populated =
-            userfault.get_first_populated_page_after(addr).ok_or_else(|| errno!(ENOENT))?;
-        // If the very first page is already populated, uffd operations should just return EEXIST
-        if first_populated == addr {
-            return error!(EEXIST);
-        }
-        // Otherwise it is possible to do an incomplete operation by only populating pages until
-        // the first populated one.
-        let trimmed_end = std::cmp::min(first_populated, end_addr);
-        let effective_length = trimmed_end - addr;
+        userfault.populate_range(addr..end_addr, |effective_length| {
+            let trimmed_end = addr.checked_add(effective_length).ok_or_else(|| errno!(EINVAL))?;
+            populate(&state, effective_length)?;
 
-        populate(&state, effective_length)?;
-        userfault.insert_pages(addr..trimmed_end, true);
-
-        // Since we used protection bits to force pagefaults, we now need to reverse this change by
-        // restoring the protections on the underlying Zircon mappings to the "real" protection bits
-        // that were kept in the Starnix mappings. This will prevent new pagefaults from being
-        // generated. Only do this on the pages that were populated by this operation.
-        for (range, mapping) in state.mappings.range(addr..trimmed_end) {
-            let range_to_protect = range.intersect(&(addr..trimmed_end));
-            let restored_flags = mapping.vmar_flags().access_flags();
-            let length = range_to_protect.end - range_to_protect.start;
-            self.mapping_context
-                .protect_vmar_range(range_to_protect.start, length, restored_flags)
-                .expect("Failed to restore original protection bits on uffd-registered range");
-        }
-        // Return the number of effectively populated bytes, which might be smaller than the
-        // requested number.
-        Ok(effective_length)
+            // Since we used protection bits to force pagefaults, we now need to reverse this
+            // change by restoring the protections on the underlying Zircon mappings to the "real"
+            // protection bits that were kept in the Starnix mappings. This will prevent new
+            // pagefaults from being generated. Only do this on the pages that were populated by
+            // this operation.
+            for (range, mapping) in state.mappings.range(addr..trimmed_end) {
+                let range_to_protect = range.intersect(&(addr..trimmed_end));
+                let restored_flags = mapping.vmar_flags().access_flags();
+                let length = range_to_protect.end - range_to_protect.start;
+                self.mapping_context
+                    .protect_vmar_range(range_to_protect.start, length, restored_flags)
+                    .expect("Failed to restore original protection bits on uffd-registered range");
+            }
+            Ok(())
+        })
     }
 
     pub fn zero_from_uffd(
@@ -14625,6 +14604,201 @@ mod tests {
             assert_eq!(mm.get_mapping_count(), initial_count);
             assert_eq!(count_zx_mappings_in(&mm, minus3, stack_end), 1);
             assert_eq!(current_task.read_memory_to_vec(top_page, 8).unwrap(), vec![0x5a; 8]);
+        })
+        .await;
+    }
+
+    fn vmar_mmu_flags_at(mm: &MemoryManager, addr: UserAddress) -> zx::VmarFlagsExtended {
+        let addr_ptr = addr.ptr();
+        mm.mapping_context
+            .user_vmar
+            .maps_vec()
+            .unwrap()
+            .into_iter()
+            .find_map(|info| {
+                let details = info.details();
+                let mapping = details.as_mapping()?;
+                (info.base <= addr_ptr && addr_ptr < info.base + info.size)
+                    .then_some(mapping.mmu_flags)
+            })
+            .expect("expected VMAR mapping covering addr")
+    }
+
+    #[::fuchsia::test]
+    async fn test_uffd_populate_cross_uffd_multipage_returns_enotsup() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            let addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+            let page1 = (addr + page_size).unwrap();
+
+            let uffd_a = Arc::new(UserFault::new(Arc::downgrade(&mm)));
+            let uffd_b = Arc::new(UserFault::new(Arc::downgrade(&mm)));
+            uffd_a.initialize(UserFaultFeatures::SIGBUS);
+            uffd_b.initialize(UserFaultFeatures::SIGBUS);
+            mm.register_uffd(&uffd_a);
+            mm.register_uffd(&uffd_b);
+            mm.register_with_uffd(addr, page_size, &uffd_a, FaultRegisterMode::MISSING).unwrap();
+            mm.register_with_uffd(page1, page_size, &uffd_b, FaultRegisterMode::MISSING).unwrap();
+
+            assert_eq!(mm.zero_from_uffd(addr, 2 * page_size, &uffd_a), error!(ENOTSUP));
+            assert_eq!(vmar_mmu_flags_at(&mm, addr), zx::VmarFlagsExtended::empty());
+            assert_eq!(vmar_mmu_flags_at(&mm, page1), zx::VmarFlagsExtended::empty());
+
+            // Neither page was marked populated by the rejected cross-UFFD call.
+            assert_eq!(mm.zero_from_uffd(addr, page_size, &uffd_a).unwrap(), page_size);
+            assert_eq!(mm.zero_from_uffd(page1, page_size, &uffd_b).unwrap(), page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_uffd_populate_concurrent_exclusion() {
+        spawn_kernel_and_run(async |current_task| {
+            const ITERATIONS: usize = 64;
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            let addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+
+            let uffd = Arc::new(UserFault::new(Arc::downgrade(&mm)));
+            uffd.initialize(UserFaultFeatures::SIGBUS);
+            mm.register_uffd(&uffd);
+            mm.register_with_uffd(addr, page_size, &uffd, FaultRegisterMode::MISSING).unwrap();
+
+            let start_barrier = Arc::new(std::sync::Barrier::new(2));
+            let (res_tx, res_rx) = std::sync::mpsc::channel();
+            let mm_worker = Arc::clone(&mm);
+            let uffd_worker = Arc::clone(&uffd);
+            let worker_start = Arc::clone(&start_barrier);
+            let worker = std::thread::spawn(move || {
+                let payload_b = vec![b'B'; page_size];
+                for _ in 0..ITERATIONS {
+                    worker_start.wait();
+                    let res = mm_worker.fill_from_uffd(addr, &payload_b, page_size, &uffd_worker);
+                    res_tx.send(res).unwrap();
+                }
+            });
+
+            let payload_a = vec![b'A'; page_size];
+            for _ in 0..ITERATIONS {
+                start_barrier.wait();
+                let first = mm.fill_from_uffd(addr, &payload_a, page_size, &uffd);
+                let second = res_rx.recv().unwrap();
+
+                let expected_byte = match (first, second) {
+                    (Ok(len), Err(err)) => {
+                        assert_eq!(len, page_size);
+                        assert_eq!(err, errno!(EEXIST));
+                        b'A'
+                    }
+                    (Err(err), Ok(len)) => {
+                        assert_eq!(len, page_size);
+                        assert_eq!(err, errno!(EEXIST));
+                        b'B'
+                    }
+                    other => panic!("expected one Ok and one EEXIST, got {other:?}"),
+                };
+                assert_eq!(
+                    vmar_mmu_flags_at(&mm, addr),
+                    zx::VmarFlagsExtended::PERM_READ | zx::VmarFlagsExtended::PERM_WRITE
+                );
+                let mut out = [0u8; 1];
+                mm.read_memory_to_slice(addr, &mut out).unwrap();
+                assert_eq!(out[0], expected_byte);
+
+                mm.madvise(&current_task, addr, page_size, MADV_DONTNEED).unwrap();
+                assert_eq!(vmar_mmu_flags_at(&mm, addr), zx::VmarFlagsExtended::empty());
+            }
+            worker.join().unwrap();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_uffd_concurrent_madvise_dontneed_and_populate() {
+        spawn_kernel_and_run(async |current_task| {
+            const ITERATIONS: usize = 64;
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            let addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+
+            let uffd = Arc::new(UserFault::new(Arc::downgrade(&mm)));
+            uffd.initialize(UserFaultFeatures::SIGBUS);
+            mm.register_uffd(&uffd);
+            mm.register_with_uffd(addr, page_size, &uffd, FaultRegisterMode::MISSING).unwrap();
+
+            let start_barrier = Arc::new(std::sync::Barrier::new(2));
+            let end_barrier = Arc::new(std::sync::Barrier::new(2));
+            let mm_worker = Arc::clone(&mm);
+            let uffd_worker = Arc::clone(&uffd);
+            let worker_start = Arc::clone(&start_barrier);
+            let worker_end = Arc::clone(&end_barrier);
+            let worker = std::thread::spawn(move || {
+                let payload = vec![b'B'; page_size];
+                for _ in 0..ITERATIONS {
+                    worker_start.wait();
+                    assert_eq!(
+                        mm_worker.fill_from_uffd(addr, &payload, page_size, &uffd_worker),
+                        Ok(page_size)
+                    );
+                    worker_end.wait();
+                }
+            });
+
+            for _ in 0..ITERATIONS {
+                start_barrier.wait();
+                mm.madvise(&current_task, addr, page_size, MADV_DONTNEED).unwrap();
+                end_barrier.wait();
+
+                let flags = vmar_mmu_flags_at(&mm, addr);
+                let mut byte = [0u8; 1];
+                mm.read_memory_to_slice(addr, &mut byte).unwrap();
+                if flags.is_empty() {
+                    // `madvise` ran second: backing memory is zeroed and UFFD state is unpopulated.
+                    assert_eq!(byte[0], 0);
+                    assert_eq!(mm.zero_from_uffd(addr, page_size, &uffd), Ok(page_size));
+                } else {
+                    // `fill_from_uffd` ran second: VMAR permissions, bytes, and UFFD state match.
+                    assert_eq!(
+                        flags,
+                        zx::VmarFlagsExtended::PERM_READ | zx::VmarFlagsExtended::PERM_WRITE
+                    );
+                    assert_eq!(byte[0], b'B');
+                    assert_eq!(mm.zero_from_uffd(addr, page_size, &uffd), error!(EEXIST));
+                }
+                // Reset back to unpopulated before the next iteration.
+                mm.madvise(&current_task, addr, page_size, MADV_DONTNEED).unwrap();
+                assert_eq!(vmar_mmu_flags_at(&mm, addr), zx::VmarFlagsExtended::empty());
+            }
+
+            worker.join().unwrap();
         })
         .await;
     }
