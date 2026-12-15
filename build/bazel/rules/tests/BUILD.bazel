@@ -248,7 +248,6 @@ filegroup(
         "//tools/fidl/fidlgen_rust_next:fidlgen_rust_next_golden_tests",
         "//tools/fidl/fidlgen_rust_next:goldens",
         "//tools/fidl/fidlgen_rust_next/convert:fidlgen_rust_next_convert_golden_tests",
-        "//tools/fidl/fidlgen_rust_next/convert:goldens",
         "//tools/fidl/fidlgen_syzkaller:fidlgen_syzkaller_golden_tests",
         "//tools/fidl/gidl:gidl_golden_tests",
         "//tools/fidl/lib/fidlgen/testing:roundtrip_tests",
