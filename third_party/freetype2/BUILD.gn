@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+# LINT.IfChange
 config("freetype_config") {
   include_dirs = [ "src/include" ]
 }
@@ -112,3 +113,4 @@ freetype_library("freetype2_for_rust_host") {
   library_type = "static_library"
   rust_host = true
 }
+# LINT.ThenChange(BUILD.bazel)
