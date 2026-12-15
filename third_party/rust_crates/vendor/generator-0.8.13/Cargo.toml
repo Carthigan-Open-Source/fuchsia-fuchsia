@@ -13,9 +13,9 @@
 edition = "2021"
 rust-version = "1.95"
 name = "generator"
-version = "0.8.12"
+version = "0.8.13"
 authors = ["Xudong Huang <huangxu008@hotmail.com>"]
-build = "build.rs"
+build = false
 exclude = [
     ".gitignore",
     ".travis.yml",
@@ -43,6 +43,9 @@ categories = [
 ]
 license = "MIT/Apache-2.0"
 repository = "https://github.com/Xudong-Huang/generator-rs.git"
+
+[features]
+nightly = []
 
 [lib]
 name = "generator"
@@ -90,12 +93,6 @@ path = "tests/lib.rs"
 
 [dependencies.log]
 version = "0.4"
-
-[build-dependencies.cc]
-version = "1.0"
-
-[build-dependencies.rustversion]
-version = "1.0"
 
 [target."cfg(unix)".dependencies.libc]
 version = "0.2.100"

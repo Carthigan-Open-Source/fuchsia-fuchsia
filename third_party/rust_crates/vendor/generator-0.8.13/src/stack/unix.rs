@@ -26,7 +26,8 @@ cfg_select! {
         target_os = "watchos",
         target_os = "android",
         target_os = "illumos",
-        target_os = "solaris"
+        target_os = "solaris",
+        target_os = "hurd"
     ) => {
         const MAP_STACK: libc::c_int = 0;
     }
@@ -102,9 +103,9 @@ pub fn max_stack_size() -> usize {
     if ret == 0 {
         let mut limit = std::mem::MaybeUninit::uninit();
         let limitret = unsafe { libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) };
-        let limit = unsafe { limit.assume_init() };
 
         if limitret == 0 {
+            let limit = unsafe { limit.assume_init() };
             ret = if limit.rlim_max == libc::RLIM_INFINITY
                 || limit.rlim_max > (usize::MAX as libc::rlim_t)
             {

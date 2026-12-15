@@ -10197,18 +10197,18 @@ rustc_library("futures-util-v0_3_34") {
   applicable_licenses = [ ":futures-util-v0_3_34.license" ]
 }
 
-license("generator-v0_8_12.license") {
+license("generator-v0_8_13.license") {
   public_package_name = "generator"
   license_files = [
-    "//third_party/rust_crates/vendor/generator-0.8.12/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/generator-0.8.12/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/generator-0.8.13/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/generator-0.8.13/LICENSE-MIT",
   ]
 }
 
-rustc_library("generator-v0_8_12") {
+rustc_library("generator-v0_8_13") {
   crate_name = "generator"
-  source_root = "//third_party/rust_crates/vendor/generator-0.8.12/src/lib.rs"
-  output_name = "generator-62354d331382f690"
+  source_root = "//third_party/rust_crates/vendor/generator-0.8.13/src/lib.rs"
+  output_name = "generator-f8b68297a21f3200"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -10228,8 +10228,8 @@ rustc_library("generator-v0_8_12") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=62354d331382f690",
-    "-Cextra-filename=-62354d331382f690",
+    "-Cmetadata=f8b68297a21f3200",
+    "-Cextra-filename=-f8b68297a21f3200",
   ]
 
   visibility = []
@@ -10240,7 +10240,7 @@ rustc_library("generator-v0_8_12") {
   visibility += [ ":loom-v0_7_3.aux.deps.transdeps" ]
   visibility += [ ":loom-v0_7_3.actual.rust_compilation_deps" ]
   testonly = true
-  applicable_licenses = [ ":generator-v0_8_12.license" ]
+  applicable_licenses = [ ":generator-v0_8_13.license" ]
 }
 
 license("generic-array-v0_14_9.license") {
@@ -13057,7 +13057,7 @@ rustc_library("loom-v0_7_3") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":generator-v0_8_12" ]
+  deps += [ ":generator-v0_8_13" ]
   deps += [ ":scoped-tls-v1_0_1" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
