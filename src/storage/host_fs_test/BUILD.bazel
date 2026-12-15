@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.cc"],
+    hdrs = ["fixture.h"],
+    implementation_deps = ["//src/storage/minfs"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["@com_google_googletest//:gtest"],
+    alwayslink = True,
+)
+
+host_cc_test(
+    name = "host_fs_test",
+    srcs = [
+        "test_basic.cc",
+        "test_directory.cc",
+        "test_sparse.cc",
+        "test_truncate.cc",
+    ],
+    build_flags = ["//build/config:optimize_sanitizer"] if is_debug else [],
+    disable_build_flags = ["//build/config:default_optimize"] if is_debug else [],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":fixture",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_cc_test(
+    name = "host_maxfile_test",
+    srcs = ["test_maxfile.cc"],
+    build_flags = ["//build/config:optimize_sanitizer"] if is_debug else [],
+    disable_build_flags = ["//build/config:default_optimize"] if is_debug else [],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":fixture",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_cc_test(
+    name = "host_rw_workers_test",
+    srcs = ["test_rw_workers.cc"],
+    build_flags = ["//build/config:optimize_sanitizer"] if is_debug else [],
+    disable_build_flags = ["//build/config:default_optimize"] if is_debug else [],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":fixture",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
