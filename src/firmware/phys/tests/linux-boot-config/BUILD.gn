@@ -9,7 +9,7 @@ import("//build/python/python_binary.gni")
 import("//build/zbi/zbi.gni")
 import("//build/zbi/zbi_input.gni")
 import("//src/firmware/phys/linuxboot-runtime/devicetree.gni")
-import("//zircon/kernel/phys/test/devicetree_boot_test.gni")
+import("//src/firmware/phys/tests/devicetree_boot_test.gni")
 import("//zircon/kernel/phys/zbi-runtime/zbi_executable.gni")
 
 # Regfers to `testdata/$boot_config_filenames.txt` such that a test is generated
@@ -139,7 +139,7 @@ template("boot_config") {
                              "testonly",
                              "visibility",
                            ])
-    binary_label = "//zircon/kernel/phys/test/linux-boot-config:add_boot_config"
+    binary_label = "//src/firmware/phys/tests/linux-boot-config:add_boot_config"
     depfile = files.depfile
     sources = [
       files.boot_config,
@@ -230,14 +230,14 @@ foreach(file, boot_config_filenames) {
     sources = [ "zbi-boot-config-test.cc" ]
     deps = [
       ":$file.ramdisk.cpp",
-      "..:test-main",
-      "..:zbi-test-main",
       "//sdk/lib/fit",
       "//sdk/lib/zbi-format",
       "//src/lib/zbitl",
       "//zircon/kernel/lib/ktl",
       "//zircon/kernel/lib/libc",
       "//zircon/kernel/phys/runtime",
+      "//zircon/kernel/phys/test:test-main",
+      "//zircon/kernel/phys/test:zbi-test-main",
     ]
   }
 
@@ -353,7 +353,7 @@ if (have_devicetree) {
 # TODO(https://fxbug.dev/408051286): Additional boot-shims just need to provide the implementation for
 # GetLinuxBootConfig() defined in "linux-boot-config.h"
 
-group("tests") {
+group("boot_tests") {
   testonly = true
   deps = tests
 }

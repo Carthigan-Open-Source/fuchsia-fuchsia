@@ -53,11 +53,11 @@ template("devicetree_boot_test") {
                              "timeout",
                              "visibility",
                            ])
-    source_root = "//zircon/kernel/phys/test/devicetree_test_main.rs"
+    source_root = "//src/firmware/phys/tests/devicetree_test_main.rs"
     sources = [ source_root ]
     non_rust_deps += [
       "//src/firmware/phys/linuxboot-runtime",
-      "//zircon/kernel/phys/test:devicetree-test-main",
+      "//src/firmware/phys/tests:devicetree-test-main",
     ]
     emulator_support_aib = true
   }

@@ -6,8 +6,8 @@
 
 import("//build/test.gni")
 import("//build/toolchain/toolchain_environment.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//src/firmware/phys/shim_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 # The legacy shims can be booted directly by QEMU and other things.
 legacy_shims = [

@@ -8,7 +8,6 @@ import("//build/assembly/product_bundle.gni")
 import("//build/images/vbmeta.gni")
 import("//build/testing/environments.gni")
 import("//build/testing/test_spec.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 declare_args() {
   # Default value for `disabled` parameter for generated `boot_test()`.

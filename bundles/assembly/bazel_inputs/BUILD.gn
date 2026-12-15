@@ -28,8 +28,8 @@ import("//build/icu/config.gni")
 import("//build/icu/icu_assembly_input_bundle.gni")
 import("//bundles/assembly/bazel_inputs/export_kernel.gni")
 import("//bundles/assembly/platform_aibs.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//third_party/sbase/binaries.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 _AIB_TOOLS_DEPS = [
   # The tools need to build the AIBs and platform_artifacts containers

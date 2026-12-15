@@ -16,7 +16,7 @@
 #include <phys/runtime/main.h>
 #include <phys/runtime/symbolize.h>
 
-#include "../test-main.h"
+#include "test-main.h"
 
 #include <ktl/enforce.h>
 

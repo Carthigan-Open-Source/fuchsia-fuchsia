@@ -5,8 +5,8 @@
 # https://opensource.org/licenses/MIT
 
 import("//build/images/args.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 # Defines a public target with the appropriate metadata to be used
 # as a kernel for QEMU.

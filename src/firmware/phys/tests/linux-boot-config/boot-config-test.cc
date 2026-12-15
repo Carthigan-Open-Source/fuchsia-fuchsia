@@ -17,8 +17,8 @@
 #include <phys/memory/init.h>
 #include <phys/runtime/symbolize.h>
 
-#include "../test-main.h"
 #include "linux-boot-config.h"
+#include "test-main.h"
 
 #include <ktl/enforce.h>
 

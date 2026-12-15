@@ -2,7 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/zircon/standard.gni")
 import("//build/info/info.gni")
+import("//zircon/kernel/phys/test/all_cpu_phys_boot_tests.gni")
 
 group("tests") {
   testonly = true
@@ -16,5 +18,13 @@ group("tests") {
 
 group("boot_tests") {
   testonly = true
-  deps = [ "linuxboot-embed:boot_tests" ]
+  deps = [
+    "linuxboot-embed:boot_tests",
+    "tests:boot_tests",
+  ]
+  if (all_cpu_phys_boot_tests) {
+    foreach(cpu, standard_fuchsia_cpus) {
+      deps += [ "tests:$cpu" ]
+    }
+  }
 }

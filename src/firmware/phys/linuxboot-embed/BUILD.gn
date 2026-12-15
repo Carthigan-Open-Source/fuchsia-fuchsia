@@ -8,8 +8,8 @@ import("//build/cpp/library_headers.gni")
 import("//build/testing/boot_tests/boot_test.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//src/firmware/phys/linuxboot-embed/linuxboot_embed.gni")
+import("//src/firmware/phys/qemu.gni")
 import("//zircon/kernel/phys/phys_executable.gni")
-import("//zircon/kernel/phys/qemu.gni")
 
 library_headers("headers") {
   headers = [ "phys/linuxboot-embed/linuxboot-embed.h" ]
