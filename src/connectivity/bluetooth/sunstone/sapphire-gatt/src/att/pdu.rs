@@ -20,7 +20,7 @@ pub fn uuid_to_format(uuid: &Uuid) -> UuidFormat {
 
 /// Fixed protocol wire sizes (in bytes) for Emboss ATT PDUs.
 ///
-/// (see Vol 3, Part F, Section 3.4)
+/// (see Core Spec v7.0, Vol 3, Part F, Section 3.4)
 pub const ATT_HEADER_SIZE: usize = 1;
 pub const ATT_ERROR_RSP_SIZE: usize = 5;
 pub const ATT_EXCHANGE_MTU_REQ_SIZE: usize = 3;
@@ -56,7 +56,7 @@ pub struct Packet {
     pub data: [u8],
 }
 
-/// Result of a Find Information procedure (see Vol 3, Part F, Section 3.4.3.2).
+/// Result of a Find Information procedure (see Core Spec v7.0, Vol 3, Part F, Section 3.4.3.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveredInformation<'a> {
     Uuid16(PduList<'a, ATT_INFORMATION_DATA_16_SIZE>),

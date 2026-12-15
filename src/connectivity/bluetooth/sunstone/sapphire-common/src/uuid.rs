@@ -24,7 +24,7 @@ impl Uuid {
     /// Both 16-bit and 32-bit SIG UUIDs are converted to 128-bit using the formula:
     ///   128_bit_value = (value * 2^96) + Bluetooth_Base_UUID
     ///
-    /// (see Bluetooth Core Spec v6.0, Vol 3, Part B, Section 2.5.1)
+    /// (see Core Spec v6.0, Vol 3, Part B, Section 2.5.1)
     const BASE_OFFSET: usize = 12;
 
     /// The Bluetooth SIG Base UUID in little-endian byte format:
