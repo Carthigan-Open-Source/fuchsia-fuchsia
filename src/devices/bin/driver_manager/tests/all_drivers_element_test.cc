@@ -191,12 +191,10 @@ class AllDriversElementTest : public DriverManagerTestBase {
 
   void SetElementForNodeManager(AllDriversElement* element) { node_manager_.element_ = element; }
 
-  static void CompleteStartupTransition(AllDriversElement& element) {
-    element.CompleteStartupTransition();
-  }
+  static void CompleteStartupTransition(AllDriversElement& element) { element.OnBootupComplete(); }
 
-  static void SetCurrentLevel(AllDriversElement& element, uint32_t level) {
-    element.current_level_ = level;
+  static void SetActivated(AllDriversElement& element, bool activated = true) {
+    element.has_activated_ = activated;
   }
 
   static void SetTransitionComplete(AllDriversElement& element, bool complete) {
@@ -225,7 +223,7 @@ class AllDriversElementTest : public DriverManagerTestBase {
             std::move(control_client), dispatcher()),
     };
     element.AttachElement(std::move(handles));
-    SetCurrentLevel(element, 1);
+    SetActivated(element);
   }
 
   static fuchsia_driver_development::NodeTarget MakeTarget(std::string_view moniker) {
@@ -261,9 +259,8 @@ class AllDriversElementTest : public DriverManagerTestBase {
   }
 
   // Creates and retains a shared AllDriversElement instance bound to dispatcher().
-  AllDriversElement& CreateElement(zx::eventpair bootup_lease = {}) {
-    elements_.push_back(std::make_shared<AllDriversElement>(nullptr, root(),
-                                                            std::move(bootup_lease), dispatcher()));
+  AllDriversElement& CreateElement() {
+    elements_.push_back(std::make_shared<AllDriversElement>(nullptr, root(), dispatcher()));
     return *elements_.back();
   }
 
@@ -314,7 +311,7 @@ TEST_F(AllDriversElementTest, TestSetLevel) {
 
   element.AttachElement(std::move(handles));
   SetTransitionComplete(element, true);
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   fidl::WireClient<fuchsia_power_broker::ElementRunner> client(std::move(runner_client),
                                                                dispatcher());
@@ -387,7 +384,7 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionLinearChain) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -439,7 +436,7 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionBranchingTree) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -498,7 +495,7 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionDiamondDAG) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -629,7 +626,7 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionAddsDependencies) {
       .element_runner = std::move(runner_server),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -819,7 +816,7 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionDeepestPowerEnabledNo
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -892,10 +889,7 @@ TEST_F(AllDriversElementTest, TestZeroPowerEnabledDrivers) {
   child1->UpdateBoundStateForTesting(true, false);
   child2->UpdateBoundStateForTesting(true, false);
 
-  zx::eventpair bootup_lease, bootup_lease_peer;
-  ASSERT_EQ(zx::eventpair::create(0, &bootup_lease, &bootup_lease_peer), ZX_OK);
-
-  AllDriversElement& element = CreateElement(std::move(bootup_lease));
+  AllDriversElement& element = CreateElement();
   auto [runner_client, runner_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
@@ -912,20 +906,29 @@ TEST_F(AllDriversElementTest, TestZeroPowerEnabledDrivers) {
   };
   element.AttachElement(std::move(handles));
 
-  // OnBootupComplete before SetLevel(1) keeps bootup_lease until SetLevel(1) arrives.
+  // OnBootupComplete and initial SetLevel(0) must not complete the startup transition until
+  // SetLevel(1) arrives.
   element.OnBootupComplete();
-  RunLoopUntilIdle();
-  EXPECT_FALSE(IsPeerClosed(bootup_lease_peer));
-
   fidl::WireClient<fuchsia_power_broker::ElementRunner> runner(std::move(runner_client),
                                                                dispatcher());
+  runner->SetLevel(0).Then(
+      [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+        EXPECT_TRUE(result.ok());
+      });
+  RunLoopUntilIdle();
+  auto suspend_before = Suspend(element, "root.nonexistent");
+  ASSERT_TRUE(suspend_before.has_value());
+  EXPECT_EQ(suspend_before->status_value(), ZX_ERR_UNAVAILABLE);
+
   runner->SetLevel(1).Then(
       [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
         EXPECT_TRUE(result.ok());
       });
   RunLoopUntilIdle();
   EXPECT_TRUE(fake_control.added_dependencies_.empty());
-  EXPECT_TRUE(IsPeerClosed(bootup_lease_peer));
+  auto suspend_after = Suspend(element, "root.nonexistent");
+  ASSERT_TRUE(suspend_after.has_value());
+  EXPECT_EQ(suspend_after->status_value(), ZX_ERR_NOT_FOUND);
 }
 
 TEST_F(AllDriversElementTest, TestLeaseAllDriversMixedPowerTopology) {
@@ -980,27 +983,58 @@ class FakeCpuElementManager : public fidl::Server<fuchsia_power_system::CpuEleme
     completer.Reply(std::move(res));
   }
 
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
   void AddExecutionStateDependency(AddExecutionStateDependencyRequest& request,
                                    AddExecutionStateDependencyCompleter::Sync& completer) override {
     execution_state_deps_.push_back(std::move(request));
-    completer.Reply(fit::ok());
+    if (auto_reply_add_execution_state_dependency_) {
+      completer.Reply(fit::ok());
+    } else {
+      add_execution_state_dependency_completers_.push_back(completer.ToAsync());
+    }
+  }
+
+  void ReplyAddExecutionStateDependencies(
+      std::optional<fuchsia_power_system::AddExecutionStateDependencyError> error = std::nullopt) {
+    for (auto& comp : add_execution_state_dependency_completers_) {
+      if (error.has_value()) {
+        comp.Reply(fit::error(*error));
+      } else {
+        comp.Reply(fit::ok());
+      }
+    }
+    add_execution_state_dependency_completers_.clear();
   }
 
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_power_system::CpuElementManager> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override {}
 
+  bool auto_reply_add_execution_state_dependency_ = true;
+  std::vector<AddExecutionStateDependencyCompleter::Async>
+      add_execution_state_dependency_completers_;
   std::vector<AddExecutionStateDependencyRequest> execution_state_deps_;
 };
 
-// Drives a PowerManager with a fake Power Broker topology and a fake SAG CpuElementManager, with
-// |wait_for_storage_token| enabled so AllDrivers creation depends on both the CPU and storage
-// tokens.
+// Drives a PowerManager with a fake Power Broker topology and a fake SAG CpuElementManager.
+// Defaults to |wait_for_storage_token| and |wait_for_suspending_token| enabled so AllDrivers
+// creation depends on both the CPU and storage tokens and registers with SAG.
 class PowerManagerBootupTest : public AllDriversElementTest {
  public:
   void SetUp() override {
     AllDriversElementTest::SetUp();
+    InitPowerManager(/*wait_for_storage_token=*/true, /*wait_for_suspending_token=*/true);
+  }
+
+  void InitPowerManager(bool wait_for_storage_token, bool wait_for_suspending_token) {
+    storage_driver_client_ = {};
+    power_manager_bindings_.CloseAll(ZX_OK);
+    control_bindings_.CloseAll(ZX_OK);
+    sag_bindings_.CloseAll(ZX_OK);
+    topology_bindings_.CloseAll(ZX_OK);
+    fake_topology_.added_elements_.clear();
+    fake_sag_.execution_state_deps_.clear();
+    fake_sag_.add_execution_state_dependency_completers_.clear();
+
     auto [topology_client, topology_server] =
         fidl::Endpoints<fuchsia_power_broker::Topology>::Create();
     topology_bindings_.AddBinding(dispatcher(), std::move(topology_server), &fake_topology_,
@@ -1018,7 +1052,7 @@ class PowerManagerBootupTest : public AllDriversElementTest {
                              fidl::kIgnoreBindingClosure);
 
     power_manager_.emplace(dispatcher(), std::move(topology_client), std::move(cpu_mgr_client),
-                           /*wait_for_storage_token=*/true, root());
+                           wait_for_storage_token, root(), wait_for_suspending_token);
 
     auto [dm_cpu_client, dm_cpu_server] =
         fidl::Endpoints<fuchsia_power_system::CpuElementManager>::Create();
@@ -1040,24 +1074,23 @@ class PowerManagerBootupTest : public AllDriversElementTest {
     RunLoopUntilIdle();
   }
 
-  // Verifies the AllDrivers schema (level 1, CPU + DF-Storage deps, initial lease) and takes the
-  // bootup lease peer and ElementRunner client out of it.
-  void TakeAllDriversHandles(zx::eventpair* bootup_lease_peer,
-                             fidl::WireClient<fuchsia_power_broker::ElementRunner>* runner) {
+  // Verifies the AllDrivers schema (initial level 0, CPU + DF-Storage deps, no initial lease)
+  // and takes the ElementRunner client out of it.
+  void TakeAllDriversHandles(fidl::WireClient<fuchsia_power_broker::ElementRunner>* runner) {
     ASSERT_EQ(fake_topology_.added_elements_.size(), 2u);
     auto& schema = fake_topology_.added_elements_.back();
     EXPECT_EQ(schema.element_name(), "AllDrivers");
-    EXPECT_EQ(schema.initial_current_level(), 1u);
+    EXPECT_EQ(schema.initial_current_level(), 0u);
     ASSERT_TRUE(schema.dependencies().has_value());
     EXPECT_EQ(schema.dependencies()->size(), 2u);
-    ASSERT_TRUE(schema.initial_lease_token().has_value());
-    *bootup_lease_peer = std::move(*schema.initial_lease_token());
+    EXPECT_FALSE(schema.initial_lease_token().has_value());
     runner->Bind(std::move(*schema.element_runner()), dispatcher());
     ASSERT_EQ(fake_sag_.execution_state_deps_.size(), 1u);
   }
 
-  static void SetLevel1(fidl::WireClient<fuchsia_power_broker::ElementRunner>& runner) {
-    runner->SetLevel(1).Then(
+  static void SetLevel(fidl::WireClient<fuchsia_power_broker::ElementRunner>& runner,
+                       uint8_t level) {
+    runner->SetLevel(level).Then(
         [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
           EXPECT_TRUE(result.ok());
         });
@@ -1083,16 +1116,16 @@ TEST_F(PowerManagerBootupTest, TestEarlyAllDriversCreationBeforeBootup) {
   // The CPU token alone is not enough while waiting for the storage token.
   EXPECT_TRUE(fake_topology_.added_elements_.empty());
 
-  // Before OnBootupComplete(), AllDrivers is created at level 1 with a bootup lease and SAG gets
-  // its execution state dependency.
+  // Before OnBootupComplete(), AllDrivers is created at initial level 0 with no initial lease and
+  // SAG gets its execution state dependency.
   SendStorageToken();
-  zx::eventpair bootup_lease_peer;
   fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
-  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&bootup_lease_peer, &runner));
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
   all_drivers_control_.auto_reply_add_dependency_ = false;
-  SetLevel1(runner);
+  SetLevel(runner, 0);
 
-  // Nodes binding before OnBootupComplete() must not trigger transition or drop bootup_lease.
+  // Nodes binding before OnBootupComplete() must not trigger transition. Even if SetLevel(1)
+  // arrives before OnBootupComplete(), leaf startup leases remain held until bootup completes.
   auto parent = CreateNode("parent", root());
   parent->UpdateBoundStateForTesting(true);
   auto child = CreateNode("child", parent);
@@ -1102,21 +1135,22 @@ TEST_F(PowerManagerBootupTest, TestEarlyAllDriversCreationBeforeBootup) {
   child->set_startup_lease_for_testing(std::move(child_lease));
   power_manager_->OnNodeBound(parent);
   power_manager_->OnNodeBound(child);
+  SetLevel(runner, 1);
   RunLoopUntilIdle();
   EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
-  EXPECT_FALSE(IsPeerClosed(bootup_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
 
-  // OnBootupComplete() adds only leaf child and holds both leases until AddDependency replies.
+  // OnBootupComplete() adds only leaf child and holds its startup lease until AddDependency
+  // replies.
   power_manager_->OnBootupComplete();
   RunLoopUntilIdle();
   ASSERT_EQ(all_drivers_control_.added_dependencies_.size(), 1u);
   EXPECT_FALSE(IsPeerClosed(child_lease_peer));
-  EXPECT_FALSE(IsPeerClosed(bootup_lease_peer));
 
   all_drivers_control_.ReplyAddDependencies();
+  all_drivers_control_.auto_reply_add_dependency_ = true;
   RunLoopUntilIdle();
   EXPECT_TRUE(IsPeerClosed(child_lease_peer));
-  EXPECT_TRUE(IsPeerClosed(bootup_lease_peer));
 }
 
 TEST_F(PowerManagerBootupTest, TestTokensArriveAfterBootupComplete) {
@@ -1132,27 +1166,408 @@ TEST_F(PowerManagerBootupTest, TestTokensArriveAfterBootupComplete) {
   RunLoopUntilIdle();
   EXPECT_TRUE(fake_topology_.added_elements_.empty());
 
-  // The storage token arrives last and creates AllDrivers, which already knows bootup is done.
+  // The storage token arrives last and creates AllDrivers at level 0. Even after initial
+  // SetLevel(0) and AddExecutionStateDependency reply, startup transition waits for SetLevel(1).
   SendStorageToken();
-  zx::eventpair bootup_lease_peer;
   fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
-  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&bootup_lease_peer, &runner));
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
   all_drivers_control_.auto_reply_add_dependency_ = false;
+  SetLevel(runner, 0);
   RunLoopUntilIdle();
   EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
-  EXPECT_FALSE(IsPeerClosed(bootup_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
 
-  // SetLevel(1) runs the startup transition; leases are held until AddDependency replies.
-  SetLevel1(runner);
+  // SetLevel(1) (SAG boot_control acquisition) runs the startup transition; the leaf startup lease
+  // is held until AddDependency replies.
+  SetLevel(runner, 1);
   RunLoopUntilIdle();
   ASSERT_EQ(all_drivers_control_.added_dependencies_.size(), 1u);
   EXPECT_FALSE(IsPeerClosed(child_lease_peer));
-  EXPECT_FALSE(IsPeerClosed(bootup_lease_peer));
 
   all_drivers_control_.ReplyAddDependencies();
+  all_drivers_control_.auto_reply_add_dependency_ = true;
   RunLoopUntilIdle();
   EXPECT_TRUE(IsPeerClosed(child_lease_peer));
-  EXPECT_TRUE(IsPeerClosed(bootup_lease_peer));
+}
+
+TEST_F(PowerManagerBootupTest, TestWaitsForBootControlEvenAfterExecutionStateDependencyAdded) {
+  fake_sag_.auto_reply_add_execution_state_dependency_ = false;
+  auto child = CreateNode("child", root());
+  child->UpdateBoundStateForTesting(true);
+  zx::eventpair child_lease, child_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &child_lease, &child_lease_peer), ZX_OK);
+  child->set_startup_lease_for_testing(std::move(child_lease));
+
+  power_manager_->FetchCpuToken();
+  RunLoopUntilIdle();
+  SendStorageToken();
+
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
+  all_drivers_control_.auto_reply_add_dependency_ = false;
+  SetLevel(runner, 0);
+  power_manager_->OnBootupComplete();
+  RunLoopUntilIdle();
+
+  // Even once SAG acknowledges AddExecutionStateDependency, AllDrivers remains at level 0 until
+  // SAG acquires boot_control and Power Broker raises AllDrivers to level 1.
+  fake_sag_.ReplyAddExecutionStateDependencies();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+  std::optional<zx::result<>> suspend_result;
+  power_manager_->StartSuspendSession(MakeTarget("root.child"), std::move(server_token),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_EQ(suspend_result->status_value(), ZX_ERR_UNAVAILABLE);
+
+  // Once SAG acquires boot_control and Power Broker calls SetLevel(1),
+  // TryCompleteStartupTransition() adds the leaf dependency and keeps the startup lease held until
+  // AddDependency replies.
+  SetLevel(runner, 1);
+  RunLoopUntilIdle();
+  ASSERT_EQ(all_drivers_control_.added_dependencies_.size(), 1u);
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  all_drivers_control_.ReplyAddDependencies();
+  all_drivers_control_.auto_reply_add_dependency_ = true;
+  RunLoopUntilIdle();
+  EXPECT_TRUE(IsPeerClosed(child_lease_peer));
+
+  zx::eventpair client_token2, server_token2;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token2, &server_token2), ZX_OK);
+  suspend_result.reset();
+  power_manager_->StartSuspendSession(MakeTarget("root.child"), std::move(server_token2),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_TRUE(suspend_result->is_ok());
+}
+
+TEST_F(PowerManagerBootupTest,
+       TestSetBootCompleteBeforeOnBootupCompleteStillCompletesStartupTransition) {
+  power_manager_->FetchCpuToken();
+  RunLoopUntilIdle();
+  SendStorageToken();
+
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
+  all_drivers_control_.auto_reply_add_dependency_ = false;
+  SetLevel(runner, 0);
+
+  auto parent = CreateNode("parent", root());
+  parent->UpdateBoundStateForTesting(true);
+  zx::eventpair parent_lease, parent_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &parent_lease, &parent_lease_peer), ZX_OK);
+  parent->set_startup_lease_for_testing(std::move(parent_lease));
+
+  auto child = CreateNode("child", parent);
+  child->UpdateBoundStateForTesting(true);
+  zx::eventpair child_lease, child_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &child_lease, &child_lease_peer), ZX_OK);
+  child->set_startup_lease_for_testing(std::move(child_lease));
+
+  power_manager_->OnNodeBound(parent);
+  power_manager_->OnNodeBound(child);
+
+  // SAG acquires boot_control (AllDrivers 0 -> 1), then BootControl.SetBootComplete() drops
+  // boot_control with no other active wake lease (AllDrivers 1 -> 0) before BootupTracker signals
+  // OnBootupComplete().
+  SetLevel(runner, 1);
+  RunLoopUntilIdle();
+  SetLevel(runner, 0);
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(parent_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  // When OnBootupComplete() later arrives while AllDrivers is back at level 0, the latched
+  // activation state still completes TryCompleteStartupTransition(): non-leaf startup leases drop
+  // immediately and leaf startup leases stay held until AddDependency completes.
+  power_manager_->OnBootupComplete();
+  RunLoopUntilIdle();
+
+  ASSERT_EQ(all_drivers_control_.added_dependencies_.size(), 1u);
+  EXPECT_TRUE(IsPeerClosed(parent_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  all_drivers_control_.ReplyAddDependencies();
+  all_drivers_control_.auto_reply_add_dependency_ = true;
+  RunLoopUntilIdle();
+  EXPECT_TRUE(IsPeerClosed(child_lease_peer));
+
+  // StartSuspendSession is now unblocked (no longer returning ZX_ERR_UNAVAILABLE).
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+  std::optional<zx::result<>> suspend_result;
+  power_manager_->StartSuspendSession(MakeTarget("root.parent.child"), std::move(server_token),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_TRUE(suspend_result->is_ok());
+}
+
+TEST_F(PowerManagerBootupTest, TestAddExecutionStateDependencyErrorKeepsStartupLeases) {
+  fake_sag_.auto_reply_add_execution_state_dependency_ = false;
+  power_manager_->FetchCpuToken();
+  RunLoopUntilIdle();
+  SendStorageToken();
+
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
+  SetLevel(runner, 0);
+
+  auto parent = CreateNode("parent", root());
+  parent->UpdateBoundStateForTesting(true);
+  zx::eventpair parent_lease, parent_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &parent_lease, &parent_lease_peer), ZX_OK);
+  parent->set_startup_lease_for_testing(std::move(parent_lease));
+
+  auto child = CreateNode("child", parent);
+  child->UpdateBoundStateForTesting(true);
+  zx::eventpair child_lease, child_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &child_lease, &child_lease_peer), ZX_OK);
+  child->set_startup_lease_for_testing(std::move(child_lease));
+
+  power_manager_->OnNodeBound(parent);
+  power_manager_->OnNodeBound(child);
+  power_manager_->OnBootupComplete();
+  RunLoopUntilIdle();
+
+  // If SAG rejects AddExecutionStateDependency, AllDrivers will remain at level 0. Do not run
+  // TryCompleteStartupTransition() so drivers retain their startup leases and stay powered on.
+  fake_sag_.ReplyAddExecutionStateDependencies(
+      fuchsia_power_system::AddExecutionStateDependencyError::kBadState);
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(parent_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+  std::optional<zx::result<>> suspend_result;
+  power_manager_->StartSuspendSession(MakeTarget("root.parent.child"), std::move(server_token),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_EQ(suspend_result->status_value(), ZX_ERR_UNAVAILABLE);
+}
+
+TEST_F(PowerManagerBootupTest, TestAddExecutionStateDependencyChannelClosedKeepsStartupLeases) {
+  fake_sag_.auto_reply_add_execution_state_dependency_ = false;
+  power_manager_->FetchCpuToken();
+  RunLoopUntilIdle();
+  SendStorageToken();
+
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner;
+  ASSERT_NO_FATAL_FAILURE(TakeAllDriversHandles(&runner));
+  SetLevel(runner, 0);
+
+  auto child = CreateNode("child", root());
+  child->UpdateBoundStateForTesting(true);
+  zx::eventpair child_lease, child_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &child_lease, &child_lease_peer), ZX_OK);
+  child->set_startup_lease_for_testing(std::move(child_lease));
+
+  power_manager_->OnNodeBound(child);
+  power_manager_->OnBootupComplete();
+  RunLoopUntilIdle();
+
+  // Closing the SAG CpuElementManager channel leaves AllDrivers at level 0; drivers must retain
+  // their startup leases rather than transitioning onto an unleased AllDrivers element.
+  sag_bindings_.CloseAll(ZX_ERR_PEER_CLOSED);
+  fake_sag_.add_execution_state_dependency_completers_.clear();
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+  std::optional<zx::result<>> suspend_result;
+  power_manager_->StartSuspendSession(MakeTarget("root.child"), std::move(server_token),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_EQ(suspend_result->status_value(), ZX_ERR_UNAVAILABLE);
+}
+
+TEST_F(PowerManagerBootupTest, TestWaitForSuspendingTokenDisabledSkipsAllDrivers) {
+  InitPowerManager(/*wait_for_storage_token=*/false, /*wait_for_suspending_token=*/false);
+
+  power_manager_->FetchCpuToken();
+  power_manager_->CreateStoragePowerElement(fuchsia_power_broker::DependencyToken(zx::event()), 1,
+                                            [] {});
+  RunLoopUntilIdle();
+
+  // Only DF-Storage is created; AllDrivers is skipped and nothing is registered with SAG.
+  ASSERT_EQ(fake_topology_.added_elements_.size(), 1u);
+  EXPECT_EQ(fake_topology_.added_elements_[0].element_name(), "DF-Storage");
+  EXPECT_TRUE(fake_sag_.execution_state_deps_.empty());
+
+  auto parent = CreateNode("parent", root());
+  parent->UpdateBoundStateForTesting(true);
+  zx::eventpair parent_lease, parent_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &parent_lease, &parent_lease_peer), ZX_OK);
+  parent->set_startup_lease_for_testing(std::move(parent_lease));
+
+  auto child = CreateNode("child", parent);
+  child->UpdateBoundStateForTesting(true);
+  zx::eventpair child_lease, child_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &child_lease, &child_lease_peer), ZX_OK);
+  child->set_startup_lease_for_testing(std::move(child_lease));
+
+  power_manager_->OnNodeBound(parent);
+  power_manager_->OnNodeBound(child);
+  power_manager_->OnBootupComplete();
+  RunLoopUntilIdle();
+
+  // Without AllDrivers, drivers retain their startup leases so they stay powered on.
+  EXPECT_EQ(fake_topology_.added_elements_.size(), 1u);
+  EXPECT_TRUE(all_drivers_control_.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(parent_lease_peer));
+  EXPECT_FALSE(IsPeerClosed(child_lease_peer));
+
+  zx::eventpair client_token, server_token;
+  ASSERT_EQ(zx::eventpair::create(0, &client_token, &server_token), ZX_OK);
+  std::optional<zx::result<>> suspend_result;
+  power_manager_->StartSuspendSession(MakeTarget("root.parent.child"), std::move(server_token),
+                                      [&](zx::result<> res) { suspend_result = res; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(suspend_result.has_value());
+  EXPECT_EQ(suspend_result->status_value(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(AllDriversElementTest, TestStartupTransitionWaitsForBootupAndActivation) {
+  auto leaf_a = CreateNode("leaf_a", root());
+  leaf_a->UpdateBoundStateForTesting(true);
+  zx::eventpair lease_a, lease_a_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &lease_a, &lease_a_peer), ZX_OK);
+  leaf_a->set_startup_lease_for_testing(std::move(lease_a));
+
+  AllDriversElement& element = CreateElement();
+  auto [runner_client, runner_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+  auto [control_client, control_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+  FakeElementControl fake_control;
+  fake_control.auto_reply_add_dependency_ = false;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  bindings.AddBinding(dispatcher(), std::move(control_server), &fake_control,
+                      fidl::kIgnoreBindingClosure);
+
+  PowerElementHandles handles{
+      .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
+          std::move(control_client), dispatcher()),
+      .element_runner = std::move(runner_server),
+  };
+  element.AttachElement(std::move(handles));
+
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner(std::move(runner_client),
+                                                               dispatcher());
+  runner->SetLevel(0).Then(
+      [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+        EXPECT_TRUE(result.ok());
+      });
+  element.OnBootupComplete();
+  RunLoopUntilIdle();
+
+  // Dynamic OnNodeBound before startup transition completes must leave startup_lease_ on the node.
+  auto leaf_b = CreateNode("leaf_b", root());
+  leaf_b->UpdateBoundStateForTesting(true);
+  zx::eventpair lease_b, lease_b_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &lease_b, &lease_b_peer), ZX_OK);
+  leaf_b->set_startup_lease_for_testing(std::move(lease_b));
+  element.OnNodeBound(leaf_b);
+  RunLoopUntilIdle();
+
+  // Element is attached and bootup is complete, but AllDrivers has only seen initial SetLevel(0)
+  // and has not transitioned from 0 to 1 yet.
+  EXPECT_TRUE(fake_control.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(lease_a_peer));
+  EXPECT_FALSE(IsPeerClosed(lease_b_peer));
+  auto suspend_early = Suspend(element, "root.leaf_a");
+  ASSERT_TRUE(suspend_early.has_value());
+  EXPECT_EQ(suspend_early->status_value(), ZX_ERR_UNAVAILABLE);
+
+  // Activation arrives (transition from 0 to 1): TryCompleteStartupTransition() transfers
+  // startup leases into AddDependency calls and retains them until AddDependency replies.
+  runner->SetLevel(1).Then(
+      [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+        EXPECT_TRUE(result.ok());
+      });
+  RunLoopUntilIdle();
+  ASSERT_EQ(fake_control.added_dependencies_.size(), 2u);
+  EXPECT_FALSE(IsPeerClosed(lease_a_peer));
+  EXPECT_FALSE(IsPeerClosed(lease_b_peer));
+
+  fake_control.ReplyAddDependencies();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(IsPeerClosed(lease_a_peer));
+  EXPECT_TRUE(IsPeerClosed(lease_b_peer));
+
+  auto suspend_after = Suspend(element, "root.leaf_b");
+  ASSERT_TRUE(suspend_after.has_value());
+  EXPECT_TRUE(suspend_after->is_ok());
+}
+
+TEST_F(AllDriversElementTest, TestStartupTransitionWhenBootupArrivesBeforeAttachAndSetLevel) {
+  auto leaf = CreateNode("leaf", root());
+  leaf->UpdateBoundStateForTesting(true);
+  zx::eventpair leaf_lease, leaf_lease_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &leaf_lease, &leaf_lease_peer), ZX_OK);
+  leaf->set_startup_lease_for_testing(std::move(leaf_lease));
+
+  AllDriversElement& element = CreateElement();
+
+  // Bootup completion arrives before element_control_ handles are attached.
+  element.OnBootupComplete();
+  RunLoopUntilIdle();
+  EXPECT_FALSE(IsPeerClosed(leaf_lease_peer));
+
+  auto [runner_client, runner_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+  auto [control_client, control_server] =
+      fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  bindings.AddBinding(dispatcher(), std::move(control_server), &fake_control,
+                      fidl::kIgnoreBindingClosure);
+
+  PowerElementHandles handles{
+      .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
+          std::move(control_client), dispatcher()),
+      .element_runner = std::move(runner_server),
+  };
+  element.AttachElement(std::move(handles));
+
+  // Initial SetLevel(0) keeps AllDrivers below the active level, so startup leases remain held.
+  fidl::WireClient<fuchsia_power_broker::ElementRunner> runner(std::move(runner_client),
+                                                               dispatcher());
+  runner->SetLevel(0).Then(
+      [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+        EXPECT_TRUE(result.ok());
+      });
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(fake_control.added_dependencies_.empty());
+  EXPECT_FALSE(IsPeerClosed(leaf_lease_peer));
+
+  // Transitioning from 0 to 1 completes the remaining startup criterion.
+  runner->SetLevel(1).Then(
+      [](fidl::WireUnownedResult<fuchsia_power_broker::ElementRunner::SetLevel>& result) {
+        EXPECT_TRUE(result.ok());
+      });
+  RunLoopUntilIdle();
+
+  ASSERT_EQ(fake_control.added_dependencies_.size(), 1u);
+  EXPECT_TRUE(IsPeerClosed(leaf_lease_peer));
 }
 
 TEST_F(PowerManagerBootupTest, TestCreatePowerElementFailurePaths) {
@@ -1236,7 +1651,7 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1743,7 +2158,7 @@ TEST_F(AllDriversElementTest, TestOnNodeUnbindingPromotesParentToLeaf) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1784,7 +2199,7 @@ TEST_F(AllDriversElementTest, TestOnNodeUnbindingParentWithRemainingBoundChild) 
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1829,7 +2244,7 @@ TEST_F(AllDriversElementTest, TestOnNodeUnbindingTraversesThroughUnboundIntermed
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1872,7 +2287,7 @@ TEST_F(AllDriversElementTest, TestOnNodeUnbindingDiamondDAG) {
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1917,7 +2332,7 @@ TEST_F(AllDriversElementTest, TestNodeRemovalPromotesGrandparentThroughUnboundPa
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();
@@ -1968,7 +2383,7 @@ TEST_F(AllDriversElementTest, TestSubtreeRemovalSkipsShuttingDownIntermediateBou
           std::move(control_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
-  SetCurrentLevel(element, 1);
+  SetActivated(element);
 
   CompleteStartupTransition(element);
   RunLoopUntilIdle();

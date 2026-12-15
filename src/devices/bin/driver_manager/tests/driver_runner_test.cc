@@ -59,7 +59,8 @@ class DriverRunnerTest : public DriverRunnerTestBase, public ::testing::WithPara
   void SetupDriverRunnerWithPower(
       fidl::ClientEnd<fuchsia_power_broker::Topology> topology,
       std::optional<fidl::ClientEnd<fuchsia_power_system::CpuElementManager>> cpu_element_mgr =
-          std::nullopt) {
+          std::nullopt,
+      bool wait_for_suspending_token = true) {
     auto fake_driver_index = CreateDriverIndex();
     driver_index_.emplace(std::move(fake_driver_index));
     if (use_dynamic_linker_) {
@@ -80,16 +81,18 @@ class DriverRunnerTest : public DriverRunnerTestBase, public ::testing::WithPara
           driver_manager::DriverRunner::DynamicLinkerArgs{
               [loader = dynamic_linker_.get()]() { return DynamicLinkerFactory(loader); },
               std::move(driver_host_runner)},
-          std::move(cpu_element_mgr));
+          std::move(cpu_element_mgr), /*wait_for_storage_token=*/false, std::nullopt,
+          wait_for_suspending_token);
     } else {
-      driver_runner_.emplace(ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilities(),
-                             driver_index_->Connect(), inspector_, &LoaderFactory, dispatcher(),
-                             false,
-                             driver_manager::OfferInjector{{
-                                 .power_inject_offer = false,
-                                 .power_suspend_enabled = true,
-                             }},
-                             std::move(topology), std::nullopt, std::move(cpu_element_mgr));
+      driver_runner_.emplace(
+          ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilities(),
+          driver_index_->Connect(), inspector_, &LoaderFactory, dispatcher(), false,
+          driver_manager::OfferInjector{{
+              .power_inject_offer = false,
+              .power_suspend_enabled = true,
+          }},
+          std::move(topology), std::nullopt, std::move(cpu_element_mgr),
+          /*wait_for_storage_token=*/false, std::nullopt, wait_for_suspending_token);
     }
     SetupDevfs();
     driver_runner().power_manager()->FetchCpuToken();

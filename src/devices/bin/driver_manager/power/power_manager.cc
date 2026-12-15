@@ -77,7 +77,7 @@ fuchsia_power_broker::LevelDependency CreateLevelDependency(
 PowerManager::PowerManager(
     async_dispatcher_t* dispatcher, fidl::ClientEnd<fuchsia_power_broker::Topology> power_topology,
     std::optional<fidl::ClientEnd<fuchsia_power_system::CpuElementManager>> cpu_element_mgr,
-    bool wait_for_storage_token, std::shared_ptr<Node> root_node)
+    bool wait_for_storage_token, std::shared_ptr<Node> root_node, bool wait_for_suspending_token)
     : dispatcher_(dispatcher),
       power_topology_(power_topology.is_valid() ? fidl::Client<fuchsia_power_broker::Topology>(
                                                       std::move(power_topology), dispatcher)
@@ -88,6 +88,7 @@ PowerManager::PowerManager(
                     std::move(cpu_element_mgr.value()), dispatcher))
               : std::nullopt),
       wait_for_storage_token_from_driver_(wait_for_storage_token),
+      wait_for_suspending_token_(wait_for_suspending_token),
       root_node_(root_node) {}
 
 void PowerManager::FetchCpuToken() {
@@ -387,8 +388,11 @@ void PowerManager::OnBootupComplete() {
 }
 
 void PowerManager::MaybeCreateAllDriversPowerElement() {
-  // We only want to create the AllDrivers power element once, and only if suspend is enabled.
-  if (!SuspendEnabled() || all_drivers_) {
+  // Only create the AllDrivers power element once, and only when both suspend and
+  // WaitForSuspendingToken are enabled. When WaitForSuspendingToken is disabled, SAG does not
+  // depend on AllDrivers, so skipping creation lets drivers retain their startup leases and stay
+  // powered on.
+  if (!SuspendEnabled() || !wait_for_suspending_token_ || all_drivers_) {
     return;
   }
   // AllDrivers depends on the CPU token and, when a storage element is expected, on the storage
@@ -428,24 +432,18 @@ void PowerManager::StartSuspendSession(const fuchsia_driver_development::NodeTar
 
 void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
   ZX_ASSERT_MSG(SuspendEnabled(), "Suspend must be enabled to create AllDrivers power element");
+  ZX_ASSERT_MSG(wait_for_suspending_token_,
+                "WaitForSuspendingToken must be enabled to create AllDrivers power element");
   ZX_ASSERT_MSG(!all_drivers_, "AllDrivers power element already created");
 
-  // Hold an initial bootup lease on AllDrivers at level 1 until BootupTracker completes and
-  // CompleteStartupTransition() establishes dependencies on all leaf drivers. This allows
-  // AllDrivers' token to be handed to System Activity Governor as soon as CPU and storage tokens
-  // are ready, unblocking SAG startup without permitting premature driver or CPU suspension.
-  zx::eventpair bootup_lease, bootup_lease_peer;
-  if (zx_status_t status = zx::eventpair::create(0, &bootup_lease, &bootup_lease_peer);
-      status != ZX_OK) {
-    fdf_log::error("Failed to create bootup lease for AllDrivers: {}",
-                   zx_status_get_string(status));
-    return;
-  }
-  all_drivers_ = std::make_shared<AllDriversElement>(this, std::move(root_node),
-                                                     std::move(bootup_lease), dispatcher_);
+  // Create AllDrivers at initial level 0 with no initial lease so Power Broker transitions it
+  // to level 1 only once System Activity Governor acquires its boot_control lease on
+  // execution_state -> AllDrivers. Until then (and until BootupTracker completes), drivers retain
+  // their own startup leases.
+  all_drivers_ = std::make_shared<AllDriversElement>(this, std::move(root_node), dispatcher_);
   if (bootup_complete_) {
     // Bootup finished before the CPU or storage token arrived. Let the element know now; it will
-    // run its startup transition once Power Broker calls SetLevel(1).
+    // run its startup transition once Power Broker activates AllDrivers above level 0.
     all_drivers_->OnBootupComplete();
   }
 
@@ -473,8 +471,8 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
   }
 
   fuchsia_power_broker::ElementSchema schema = CreateElementSchema(
-      "AllDrivers", /* initial_current_level */ 1, {0, 1}, std::move(element_control_server),
-      std::move(element_runner_client), std::move(level_deps), std::move(bootup_lease_peer));
+      "AllDrivers", /* initial_current_level */ 0, {0, 1}, std::move(element_control_server),
+      std::move(element_runner_client), std::move(level_deps));
 
   fidl::Client<fuchsia_power_broker::ElementControl> element_control =
       fidl::Client<fuchsia_power_broker::ElementControl>(std::move(element_control_client),
@@ -526,7 +524,7 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
           fdf_log::error("Could not create AllDrivers power element, protocol error: {}",
                          static_cast<uint32_t>(add_result.error_value().domain_error()));
           all_drivers_.reset();
-        } else {
+        } else if (all_drivers_) {
           PowerElementHandles pe_handles{
               .element_control = std::move(element_control),
               .element_runner = std::move(runner_server),

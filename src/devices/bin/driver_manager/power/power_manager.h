@@ -42,7 +42,8 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
       async_dispatcher_t* dispatcher,
       fidl::ClientEnd<fuchsia_power_broker::Topology> power_topology,
       std::optional<fidl::ClientEnd<fuchsia_power_system::CpuElementManager>> cpu_element_mgr,
-      bool wait_for_storage_token, std::shared_ptr<Node> root_node);
+      bool wait_for_storage_token, std::shared_ptr<Node> root_node,
+      bool wait_for_suspending_token = false);
 
   // Starts the CPU token fetch process if CPU element manager is available.
   // Must be called after initialization.
@@ -143,8 +144,9 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
       ElementSpec spec, fit::callback<void(zx::result<PowerElementEndpoints>)> cb);
 
   // Called when the CPU or storage token arrives, and from OnBootupComplete().
-  // Does not create the element if suspend is disabled, it was already created, required tokens
-  // (CPU, and storage if expected) are not yet available, or |root_node_| is null/expired.
+  // Does not create the element if suspend or WaitForSuspendingToken is disabled, it was already
+  // created, required tokens (CPU, and storage if expected) are not yet available, or |root_node_|
+  // is null/expired.
   void MaybeCreateAllDriversPowerElement();
   void AcquireRebootLease(const std::shared_ptr<Node>& node, std::string topo_path,
                           std::shared_ptr<fit::deferred_callback> deferred);
@@ -162,6 +164,7 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
   fidl::Client<fuchsia_power_broker::ElementControl> storage_control_;
 
   bool wait_for_storage_token_from_driver_;
+  bool wait_for_suspending_token_;
   // Set once CreateStoragePowerElement() has been called. AllDrivers creation then waits for the
   // storage token so that AllDrivers always depends on DF-Storage.
   bool storage_element_requested_ = false;

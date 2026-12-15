@@ -198,11 +198,8 @@ zx_status_t ModifyDependencyErrorToZxStatus(const Error& error) {
 }  // namespace
 
 AllDriversElement::AllDriversElement(PowerManager* power_manager, std::weak_ptr<Node> root,
-                                     zx::eventpair bootup_lease, async_dispatcher_t* dispatcher)
-    : bootup_lease_(std::move(bootup_lease)),
-      root_(std::move(root)),
-      power_manager_(power_manager),
-      dispatcher_(dispatcher) {}
+                                     async_dispatcher_t* dispatcher)
+    : root_(std::move(root)), power_manager_(power_manager), dispatcher_(dispatcher) {}
 
 void AllDriversElement::AttachElement(PowerElementHandles handles) {
   element_control_ = std::move(handles.element_control);
@@ -214,9 +211,7 @@ void AllDriversElement::AttachElement(PowerElementHandles handles) {
 
 void AllDriversElement::OnBootupComplete() {
   bootup_complete_ = true;
-  if (!transition_complete_) {
-    CompleteStartupTransition();
-  }
+  TryCompleteStartupTransition();
 }
 
 bool AllDriversElement::IsNodeOrAncestorSuspended(const std::shared_ptr<const Node>& node) const {
@@ -334,8 +329,7 @@ void AllDriversElement::OnNodeUnbinding(std::shared_ptr<const Node> node) {
 
 void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
                                       std::optional<zx::eventpair> startup_lease,
-                                      fit::callback<void(zx::result<>)> cb,
-                                      std::shared_ptr<zx::eventpair> bootup_lease) {
+                                      fit::callback<void(zx::result<>)> cb) {
   zx::event power_token = node->DuplicatePowerToken();
   if (!power_token.is_valid()) {
     fdf_log::error(
@@ -362,7 +356,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
   element_control_->AddDependency(std::move(dep))
       .Then([weak_self = weak_from_this(), weak_node = std::weak_ptr<const Node>(node),
              start_generation, name = node->name(), startup_lease = std::move(startup_lease),
-             bootup_lease = std::move(bootup_lease), cb = std::move(cb)](
+             cb = std::move(cb)](
                 fidl::Result<fuchsia_power_broker::ElementControl::AddDependency>& result) mutable {
         auto self = weak_self.lock();
         if (!self) {
@@ -377,7 +371,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
         if (result.is_error()) {
           // A node can be added twice. Node::is_bound() becomes true as soon as we ask the driver
           // host to start the driver, but OnNodeBound() is only called once that start completes.
-          // If the startup transition runs in between, CompleteStartupTransition() adds the
+          // If the startup transition runs in between, TryCompleteStartupTransition() adds the
           // dependency first and OnNodeBound() then adds it again. Power Broker rejects the
           // second request with ALREADY_EXISTS, which just means the dependency is already in
           // place.
@@ -408,8 +402,7 @@ void AllDriversElement::AddDependency(const std::shared_ptr<const Node>& node,
 }
 
 void AllDriversElement::ProcessStartupNode(const std::shared_ptr<const Node>& node,
-                                           bool has_power_enabled_descendant,
-                                           const std::shared_ptr<zx::eventpair>& bootup_lease) {
+                                           bool has_power_enabled_descendant) {
   // We only process nodes that have a power element. Nodes without power elements do not take
   // startup leases or get added as dependencies of AllDrivers.
   if (!node->HasActivePowerElement()) {
@@ -434,40 +427,34 @@ void AllDriversElement::ProcessStartupNode(const std::shared_ptr<const Node>& no
     return;
   }
 
-  AddDependency(node, std::move(startup_lease), /*cb=*/nullptr, bootup_lease);
+  AddDependency(node, std::move(startup_lease));
 }
 
-void AllDriversElement::CompleteStartupTransition() {
-  if (current_level_ == 0) {
+void AllDriversElement::TryCompleteStartupTransition() {
+  if (transition_complete_ || !bootup_complete_ || !has_activated_) {
     return;
   }
 
   transition_complete_ = true;
-  std::shared_ptr<zx::eventpair> bootup_lease;
-  if (bootup_lease_.is_valid()) {
-    bootup_lease = std::make_shared<zx::eventpair>(std::move(bootup_lease_));
-  }
 
   // Identify all power-enabled leaf nodes and safely transfer their startup leases.
   if (auto root = root_.lock()) {
     PerformPostOrderDFSWithPowerEnabledDescendants(
-        root, [this, &bootup_lease](const std::shared_ptr<const Node>& node,
-                                    bool has_power_enabled_descendant) {
-          ProcessStartupNode(node, has_power_enabled_descendant, bootup_lease);
+        root, [this](const std::shared_ptr<const Node>& node, bool has_power_enabled_descendant) {
+          ProcessStartupNode(node, has_power_enabled_descendant);
         });
   }
 }
 
 void AllDriversElement::SetLevel(SetLevelRequestView request, SetLevelCompleter::Sync& completer) {
-  current_level_ = request->level;
-
-  if (bootup_complete_ && !transition_complete_) {
-    CompleteStartupTransition();
+  if (request->level != 0) {
+    has_activated_ = true;
+    TryCompleteStartupTransition();
   }
 
-  // We can reply before the AddDependency() calls in CompleteStartupTransition() are complete
-  // because the bootup lease and each leaf driver's startup lease will keep power elements on
-  // until the dependencies are added.
+  // We can reply before the AddDependency() calls in TryCompleteStartupTransition() are complete
+  // because each leaf driver's startup lease will keep power elements on until the dependencies are
+  // added.
   completer.Reply();
 }
 
