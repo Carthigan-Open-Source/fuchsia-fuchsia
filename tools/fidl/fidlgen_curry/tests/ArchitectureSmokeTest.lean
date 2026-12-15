@@ -26,6 +26,8 @@ import tools.fidl.fidlgen_curry.Main
 import tools.fidl.fidlgen_curry.verify.Sha256
 import tools.fidl.fidlgen_curry.verify.LayoutCheck
 import tools.fidl.fidlgen_curry.codegen.rust.IrAnalysis
+import tools.fidl.fidlgen_curry.codegen.rust.facets.types.Types
+import tools.fidl.fidlgen_curry.codegen.rust.facets.persist.Persist
 
 namespace FidlgenCurry.Tests
 

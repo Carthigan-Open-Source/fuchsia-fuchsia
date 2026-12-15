@@ -33,6 +33,8 @@ _ARCH_BOUNDARY_DATA = [
     "//tools/fidl/fidlgen_curry/codegen/doc:srcs",
     "//tools/fidl/fidlgen_curry/codegen/lean:srcs",
     "//tools/fidl/fidlgen_curry/codegen/rust:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/persist:srcs",
+    "//tools/fidl/fidlgen_curry/codegen/rust/facets/types:srcs",
     "//tools/fidl/fidlgen_curry/ir:srcs",
     "//tools/fidl/fidlgen_curry/schema:srcs",
 ]
@@ -50,6 +52,8 @@ host_py_test(
         "$(rootpaths //tools/fidl/fidlgen_curry/codegen/doc:srcs)",
         "$(rootpaths //tools/fidl/fidlgen_curry/codegen/lean:srcs)",
         "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/persist:srcs)",
+        "$(rootpaths //tools/fidl/fidlgen_curry/codegen/rust/facets/types:srcs)",
         "$(rootpaths //tools/fidl/fidlgen_curry/ir:srcs)",
         "$(rootpaths //tools/fidl/fidlgen_curry/schema:srcs)",
     ],
