@@ -793,7 +793,7 @@ mod tests {
         assert_next(all.next(), "run_limit", "\"20m\"");
         assert_next(all.next(), "malloc_limit", "\"2gb\"");
         assert_next(all.next(), "oom_limit", "\"2gb\"");
-        assert_next(all.next(), "purge_interval", "\"1s\"");
+        assert_next(all.next(), "purge_interval", "0");
         assert_next(all.next(), "malloc_exitcode", "2000");
         assert_next(all.next(), "death_exitcode", "2001");
         assert_next(all.next(), "leak_exitcode", "2002");

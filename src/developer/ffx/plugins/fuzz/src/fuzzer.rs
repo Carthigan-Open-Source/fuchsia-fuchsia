@@ -456,7 +456,7 @@ mod tests {
         test.output_matches("  \"run_limit\":            \"20m\",");
         test.output_matches("  \"malloc_limit\":         \"2gb\",");
         test.output_matches("  \"oom_limit\":            \"2gb\",");
-        test.output_matches("  \"purge_interval\":       \"1s\",");
+        test.output_matches("  \"purge_interval\":       0,");
         test.output_matches("  \"malloc_exitcode\":      2000,");
         test.output_matches("  \"death_exitcode\":       2001,");
         test.output_matches("  \"leak_exitcode\":        2002,");

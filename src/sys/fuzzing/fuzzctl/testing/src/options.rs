@@ -18,7 +18,9 @@ pub fn add_defaults(options: &mut fuzz::Options) {
     options.run_limit = options.run_limit.or(Some(20 * NANOS_PER_MINUTE));
     options.malloc_limit = options.malloc_limit.or(Some(2 * BYTES_PER_GB));
     options.oom_limit = options.oom_limit.or(Some(2 * BYTES_PER_GB));
-    options.purge_interval = options.purge_interval.or(Some(1 * NANOS_PER_SECOND));
+    // TODO(https://fxbug.dev/597069248): Restore default to 1s once ASan ReleaseMemoryPagesToOS
+    // works on child VMARs.
+    options.purge_interval = options.purge_interval.or(Some(0));
     options.malloc_exitcode = options.malloc_exitcode.or(Some(2000));
     options.death_exitcode = options.death_exitcode.or(Some(2001));
     options.leak_exitcode = options.leak_exitcode.or(Some(2002));

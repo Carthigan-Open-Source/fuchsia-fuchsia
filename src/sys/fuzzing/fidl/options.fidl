@@ -114,9 +114,11 @@ type Options = table {
     /// 2 GB.
     11: oom_limit uint64;
 
+    // TODO(https://fxbug.dev/597069248): Restore default to 1 second once ASan
+    // ReleaseMemoryPagesToOS works on child VMARs.
     /// If non-zero, purge the sanitizer's allocator quarantine and reclaim
     /// memory periodically between runs after an interval of this many seconds.
-    /// Use 0 to disable allocator purging. Defaults to 1 second.
+    /// Use 0 to disable allocator purging. Defaults to 0.
     12: purge_interval zx.Duration;
 
     /// Exit code used by the instrumented process if it encounters a bad
