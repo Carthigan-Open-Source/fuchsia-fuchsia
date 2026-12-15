@@ -222,7 +222,8 @@ fs_test_suite("f2fs") {
     ":f2fs-compatibility-test",
   ]
 
-  # TODO(b/297201368): These tests timeout on RISC-V builders currently.
+  # Excluded from the regular suite on riscv64 due to timeouts under emulation
+  # (https://fxbug.dev/297201368).
   if (current_cpu == "riscv64") {
     extra_components -= [
       ":f2fs-unittest",
@@ -239,8 +240,8 @@ slow_fs_test_suite("f2fs") {
     "//src/storage/f2fs/bin:f2fs-component",
   ]
 
-  # TODO(b/297201368): These tests are disabled in the regular test suite above
-  # due to timeouts.
+  # Run in the slow suite on riscv64 because they time out in the regular suite
+  # above under emulation.
   if (current_cpu == "riscv64") {
     extra_components = [
       ":f2fs-unittest",

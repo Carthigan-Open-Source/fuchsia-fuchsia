@@ -251,8 +251,8 @@ fs_test_suite("minfs") {
   # main suite.
   omit_components = [ ":minfs-corrupt-tests" ]
 
-  # TODO(b/297201368): These tests timeout only on the RISC-V builders
-  # currently.
+  # Excluded from the regular suite on riscv64 due to timeouts under emulation
+  # (https://fxbug.dev/297201368).
   if (current_cpu == "riscv64") {
     omit_components += [
       ":minfs-full-tests",
@@ -297,8 +297,8 @@ slow_fs_test_suite("minfs") {
     "//src/storage/minfs/bin:minfs-test-component",
   ]
 
-  # TODO(b/297201368): These tests are disabled in the regular test suite above
-  # due to timeouts.
+  # Run in the slow suite on riscv64 because they time out in the regular suite
+  # above under emulation.
   if (current_cpu == "riscv64") {
     extra_components = [
       ":minfs-full-tests",
