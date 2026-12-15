@@ -2,14 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The device unit test package (`fuchsia-hyper-test-support-tests`) stays in
-# BUILD.gn because it packages GN-only `//src/connectivity/network/dns:component`
-# and `//src/connectivity/network/netstack3:component-for-tests`.
 rustc_library(
     name = "fuchsia-hyper-test-support",
     testonly = True,
@@ -51,4 +60,53 @@ host_rustc_test(
     binary_name = "fuchsia_hyper_test_support_lib_test",
     crate = ":fuchsia-hyper-test-support",
     edition = "2024",
+)
+
+rustc_test(
+    name = "fuchsia-hyper-test-support_test",
+    crate = ":fuchsia-hyper-test-support",
+    # Matches the binary path in meta/fuchsia_hyper_test_support_lib_test.cml.
+    crate_name = "fuchsia_hyper_test_support_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "fuchsia-hyper-test-support_test_packaged",
+    testonly = True,
+    binary = ":fuchsia-hyper-test-support_test",
+    binary_name = "fuchsia_hyper_test_support_lib_test",
+)
+
+fx_component_manifest(
+    name = "fuchsia-hyper-test-support-tests_manifest",
+    testonly = True,
+    component_name = "fuchsia-hyper-test-support-tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/fuchsia_hyper_test_support_lib_test.cml",
+)
+
+fx_test_component(
+    name = "fuchsia-hyper-test-support-tests_component",
+    compiled_manifest = ":fuchsia-hyper-test-support-tests_manifest",
+    deps = [":fuchsia-hyper-test-support_test_packaged"],
+)
+
+fx_package(
+    name = "fuchsia-hyper-test-support-tests_package",
+    package_name = "fuchsia-hyper-test-support-tests",
+    subpackages = [
+        "//src/connectivity/network/dns:package",
+        "//src/connectivity/network/netstack3:package-for-tests",
+    ],
+    test_components = [":fuchsia-hyper-test-support-tests_component"],
+)
+
+fx_test(
+    name = "fuchsia-hyper-test-support-tests",
+    package = ":fuchsia-hyper-test-support-tests_package",
 )

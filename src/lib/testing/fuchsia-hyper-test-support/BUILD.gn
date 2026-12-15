@@ -2,52 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-
-# The library and its host unit test are defined in BUILD.bazel. The Fuchsia
-# unit test package stays in GN because it uses GN-only
-# //src/connectivity/network/dns:package and
-# //src/connectivity/network/netstack3:package-for-tests.
-rustc_test("fuchsia-hyper-test-support_test") {
-  output_name = "fuchsia_hyper_test_support_lib_test"
-  edition = "2024"
-  deps = [
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-hyper",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:chrono",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:http-body-util",
-    "//third_party/rust_crates:hyper",
-    "//third_party/rust_crates:hyper-util",
-    "//third_party/rust_crates:pin-project",
-    "//third_party/rust_crates:rustls",
-    "//third_party/rust_crates:rustls-pemfile",
-    "//third_party/rust_crates:tokio",
-    "//third_party/rust_crates:tokio-rustls",
-  ]
-  sources = [
-    "src/body.rs",
-    "src/fault_injection.rs",
-    "src/handler.rs",
-    "src/lib.rs",
-  ]
-}
-
-fuchsia_unittest_package("fuchsia-hyper-test-support-tests") {
-  deps = [ ":fuchsia-hyper-test-support_test" ]
-  subpackages = [
-    "//src/connectivity/network/dns:package",
-    "//src/connectivity/network/netstack3:package-for-tests",
-  ]
-
-  manifest = "meta/fuchsia_hyper_test_support_lib_test.cml"
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":fuchsia-hyper-test-support-tests" ]
+  deps = [ ":fuchsia-hyper-test-support-tests_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -109,4 +66,56 @@ rustc_library("fuchsia-hyper-test-support") {
   } else {
     deps += [ "//src/developer/ffx/lib/netext:lib" ]
   }
+}
+if (is_fuchsia) {
+  rustc_test("fuchsia-hyper-test-support_test") {
+    sources = [
+      "src/body.rs",
+      "src/fault_injection.rs",
+      "src/handler.rs",
+      "src/lib.rs",
+    ]
+    edition = "2024"
+    deps = []
+    deps += [
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-hyper",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:chrono",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:http-body-util",
+      "//third_party/rust_crates:hyper",
+      "//third_party/rust_crates:hyper-util",
+      "//third_party/rust_crates:rustls",
+      "//third_party/rust_crates:rustls-pemfile",
+      "//third_party/rust_crates:tokio",
+      "//third_party/rust_crates:tokio-rustls",
+    ]
+    if (is_fuchsia) {
+      deps += [ "//third_party/rust_crates:pin-project" ]
+    } else {
+      deps += [ "//src/developer/ffx/lib/netext:lib" ]
+    }
+    output_name = "fuchsia_hyper_test_support_lib_test"
+  }
+}
+
+fuchsia_component_manifest("fuchsia-hyper-test-support-tests_manifest") {
+  testonly = true
+  component_name = "fuchsia-hyper-test-support-tests"
+  manifest = "meta/fuchsia_hyper_test_support_lib_test.cml"
+}
+
+fuchsia_test_component("fuchsia-hyper-test-support-tests_component") {
+  cm_label = ":fuchsia-hyper-test-support-tests_manifest"
+  deps = [ ":fuchsia-hyper-test-support_test" ]
+}
+
+fuchsia_test_package("fuchsia-hyper-test-support-tests_package") {
+  package_name = "fuchsia-hyper-test-support-tests-gn"
+  test_components = [ ":fuchsia-hyper-test-support-tests_component" ]
+  subpackages = [
+    "//src/connectivity/network/dns:package",
+    "//src/connectivity/network/netstack3:package-for-tests",
+  ]
 }
