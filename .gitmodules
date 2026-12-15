@@ -28,11 +28,6 @@
 	url = https://fuchsia.googlesource.com/third_party/android/platform/external/avb
 	name = third_party/android/platform/external/avb
 	ignore = all
-[submodule "third_party/android/platform/system/bt"]
-	path = third_party/android/platform/system/bt
-	url = https://fuchsia.googlesource.com/third_party/android/platform/system/bt
-	name = third_party/android/platform/system/bt
-	ignore = all
 [submodule "third_party/android/platform/system/core"]
 	path = third_party/android/platform/system/core
 	url = https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core
@@ -307,11 +302,6 @@
 	path = third_party/python_portpicker/src
 	url = https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker
 	name = third_party/github.com/google/python_portpicker
-	ignore = all
-[submodule "third_party/android/device/generic/vulkan-cereal"]
-	path = third_party/android/device/generic/vulkan-cereal
-	url = https://fuchsia.googlesource.com/third_party/android/device/generic/vulkan-cereal
-	name = third_party/android/device/generic/vulkan-cereal
 	ignore = all
 [submodule "third_party/linux-syscall-support/src"]
 	path = third_party/linux-syscall-support/src
