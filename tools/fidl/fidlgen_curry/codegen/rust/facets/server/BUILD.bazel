@@ -1,0 +1,156 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Structured Rust AST `server` dispatch, responder, and event-sender codegen facet."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/vx:lean_binary.bzl", "lean_binary")
+load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Plan.lean",
+        "Server.lean",
+        "ServerTest.lean",
+        "server_host_compile_test.rs",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+_SHARED_RUST_DEPS = [
+    "//sdk/vx/tcb/fidl:schema",
+    "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+    "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+    "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+    "//tools/fidl/fidlgen_curry/codegen/rust:names",
+    "//tools/fidl/fidlgen_curry/codegen/rust:sdk_paths",
+]
+
+lean_library(
+    name = "plan",
+    src = "Plan.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "server",
+    src = "Server.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        ":plan",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_binary(
+    name = "server_test_bin",
+    testonly = True,
+    src = "ServerTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _SHARED_RUST_DEPS + [
+        ":plan",
+        ":server",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/types:classify",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+host_test(
+    name = "server_test",
+    size = "small",
+    binary = ":server_test_bin",
+    data = [
+        "//examples/components/routing/fidl:echo",
+        "//examples/fidl/fuchsia.examples",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.ldsvc",
+        "//sdk/fidl/fuchsia.process",
+        "//sdk/fidl/fuchsia.unknown",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--with-real-ir",
+        "$(rootpath //examples/components/routing/fidl:echo)",
+        "$(rootpath //examples/fidl/fuchsia.examples)",
+        "$(rootpath //sdk/fidl/fuchsia.io)",
+        "$(rootpath //sdk/fidl/fuchsia.unknown)",
+        "$(rootpath //sdk/fidl/fuchsia.process)",
+        "$(rootpath //sdk/fidl/fuchsia.ldsvc)",
+    ],
+)
+
+genrule(
+    name = "fidl_server_fixture_src",
+    testonly = True,
+    outs = ["fidl_server_fixture.rs"],
+    cmd = "$(execpath :server_test_bin) --render-host-test $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":server_test_bin"],
+)
+
+_SERVER_FIXTURE_VX_DEPS = [
+    "//sdk/vx/curry:curry_abi",
+    "//sdk/vx/vx_fidl",
+    "//sdk/vx/vx_fidl:vx_fidl_async_client",
+    "//sdk/vx/vx_fidl:vx_fidl_codec",
+    "//sdk/vx/vx_fidl_wire",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_walk",
+    "//sdk/vx/vx_types",
+    "//sdk/vx/vx_zx",
+]
+
+vx_rust_library(
+    name = "fidl_server_fixture_rlib",
+    testonly = True,
+    srcs = [":fidl_server_fixture_src"],
+    crate_name = "fidl_server_fixture",
+    crate_root = ":fidl_server_fixture_src",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    deps = _SERVER_FIXTURE_VX_DEPS,
+)
+
+rustc_test(
+    name = "server_host_compile_test_bin",
+    srcs = ["server_host_compile_test.rs"],
+    crate_root = "server_host_compile_test.rs",
+    edition = "2024",
+    rustc_flags = ["-Aunused_crate_dependencies"],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _SERVER_FIXTURE_VX_DEPS + [
+        ":fidl_server_fixture_rlib",
+    ],
+)
+
+host_test(
+    name = "server_host_compile_test",
+    binary = ":server_host_compile_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

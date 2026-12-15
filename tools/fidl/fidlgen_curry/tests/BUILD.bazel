@@ -30,6 +30,7 @@ lean_proof_test(
         "//tools/fidl/fidlgen_curry/codegen/coding_table:model",
         "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
         "//tools/fidl/fidlgen_curry/codegen/rust/facets/persist",
+        "//tools/fidl/fidlgen_curry/codegen/rust/facets/server",
         "//tools/fidl/fidlgen_curry/codegen/rust/facets/types",
         "//tools/fidl/fidlgen_curry/ir",
         "//tools/fidl/fidlgen_curry/schema",

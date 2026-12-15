@@ -28,6 +28,7 @@ import tools.fidl.fidlgen_curry.verify.LayoutCheck
 import tools.fidl.fidlgen_curry.codegen.rust.IrAnalysis
 import tools.fidl.fidlgen_curry.codegen.rust.facets.types.Types
 import tools.fidl.fidlgen_curry.codegen.rust.facets.persist.Persist
+import tools.fidl.fidlgen_curry.codegen.rust.facets.server.Server
 
 namespace FidlgenCurry.Tests
 
