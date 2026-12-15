@@ -100,17 +100,3 @@ lean_library(
         "//tools/fidl/fidlgen_curry/codegen/doc",
     ],
 )
-
-lean_library(
-    name = "crate",
-    src = "Crate.lean",
-    role = "proof",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
-    deps = [
-        "//tools/fidl/fidlgen_curry/arch:target",
-        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
-        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
-        "//tools/fidl/fidlgen_curry/ir",
-    ],
-)

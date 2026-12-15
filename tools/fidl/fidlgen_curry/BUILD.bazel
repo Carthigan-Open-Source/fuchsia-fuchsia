@@ -2,31 +2,43 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""STUB: Top-level `fidlgen_curry` CLI package (`role = "proof"`, untrusted)."""
+"""`fidlgen_curry` host CLI binary (`role = "proof"`, untrusted)."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:lean_binary.bzl", "lean_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# the operational code generator lands in a follow-up CL.
-lean_library(
-    name = "main",
-    src = "Main.lean",
-    role = "proof",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
+exports_files(
+    ["fidl_curry_library.bzl"],
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_binary(
+    name = "fidlgen_curry",
+    src = "Main.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//examples:__subpackages__",
+        "//sdk:__subpackages__",
+        "//src:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
     deps = [
+        "//sdk/vx/tcb/fidl:schema",
         "//tools/fidl/fidlgen_curry/arch:target",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_lean_table",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
-        "//tools/fidl/fidlgen_curry/codegen/proofs",
-        "//tools/fidl/fidlgen_curry/codegen/rust:crate",
+        "//tools/fidl/fidlgen_curry/codegen/lean:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust/crate",
         "//tools/fidl/fidlgen_curry/ir",
         "//tools/fidl/fidlgen_curry/schema",
         "//tools/fidl/fidlgen_curry/schema:decoders",
         "//tools/fidl/fidlgen_curry/schema:ir_conformance",
         "//tools/fidl/fidlgen_curry/schema:lower",
+        "//tools/fidl/fidlgen_curry/verify:layout_check",
     ],
 )

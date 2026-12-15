@@ -2,13 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""STUB: Build-time FIDL code and proof generation macros for VX.
+"""Build-time FIDL code and proof generation symbolic macros for VX.
 
-Defines the planned Bazel interface for `fidl_curry_schema` and
-`fidl_curry_library`. Both macros are placeholders until the operational
-`fidlgen_curry` host binary and `lean_binary` rule land in a follow-up CL.
-See `//tools/fidl/fidlgen_curry/README.md` for the full pipeline design.
+Runs `//tools/fidl/fidlgen_curry` on compiled `fidlc` `*.fidl.json` IR targets at
+Bazel build time and wires the generated Rust crates, Lean declarative schemas,
+coding-table proof modules, Rust-vs-Lean coding-table `.rodata` blob parity
+tests, IR-conformance proofs, and `lean_env_audit` tests into Fuchsia's platform
+`vx_rust_library`, `lean_library`, `lean_proof_test`, and `host_test` rules.
+No generated Rust or Lean file is ever checked into git.
 """
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
 
 visibility([
     "//examples/...",
@@ -17,117 +25,615 @@ visibility([
     "//tools/fidl/fidlgen_curry/...",
 ])
 
-def _stub_not_implemented(macro_name, name, _args):
-    fail(
-        "{}({}): not yet implemented; see //tools/fidl/fidlgen_curry/README.md".format(
-            macro_name,
-            name,
-        ),
-    )
+_SCHEMA_DEP = "//sdk/vx/tcb/fidl:schema"
+_IR_DEP = "//sdk/vx/tcb/fidl:ir"
+_WIRE_DEP = "//sdk/vx/tcb/fidl:wire"
+_CODING_TABLE_MODEL_DEP = "//tools/fidl/fidlgen_curry/codegen/coding_table:model"
 
-def fidl_curry_schema(
+_DECODERS_DEPS = [
+    "//sdk/vx/tcb/fidl:persist",
+    "//sdk/vx/tcb/fidl:schema",
+    "//sdk/vx/tcb/fidl:wire",
+]
+
+_DEFAULT_VX_RUST_DEPS = [
+    "//sdk/vx/curry:curry_abi",
+    "//sdk/vx/vx_fidl",
+    "//sdk/vx/vx_fidl:vx_fidl_async_client",
+    "//sdk/vx/vx_fidl:vx_fidl_codec",
+    "//sdk/vx/vx_fidl_wire",
+    "//sdk/vx/vx_fidl_wire:vx_fidl_walk",
+    "//sdk/vx/vx_types",
+    "//sdk/vx/vx_zx",
+]
+
+_TAGS_DOC = "Optional Bazel tags applied to generated targets."
+
+def _pkg_out_module(pkg, target_name, stem):
+    prefix = (pkg + "/") if pkg else ""
+    return (prefix + target_name + "_out/" + stem).replace("/", ".")
+
+def _pkg_schema_module(pkg, target_name):
+    return _pkg_out_module(pkg, target_name, "Schema")
+
+def _schema_module(name):
+    """Lean module name of `<name>_out/Schema.lean` generated in this package."""
+    return _pkg_schema_module(native.package_name(), name)
+
+def _label_schema_module(schema_label):
+    """Lean module name of a `fidl_curry_schema` target `Label`."""
+    return _pkg_schema_module(schema_label.package, schema_label.name)
+
+def _fidlgen_genrule(
+        *,
         name,
         fidl_json,
         namespace,
-        *,
-        dep_irs = [],
-        protocols = [],
-        emit_decoders = False,
-        emit_ir_conformance = True,
-        visibility = None,
-        testonly = False):
-    """Generates a declarative Lean `Schema` target (`role = "spec"`) from `fidlc` IR.
-
-    Planned outputs in the enclosing `specs/` package:
-    - `:<name>` (`lean_library`): definitions-only `Schema.lean` interpreted by
-      `Sdk.Vx.Tcb.Fidl.Schema`.
-    - `:<name>_ir_conformance_test` & `:<name>_ir_json_verify_test` (when
-      `emit_ir_conformance = True`): kernel-checked `rfl` conformance theorem
-      plus independent Python stdlib `json` cross-check against `fidl_json`.
-    - `:<name>_decoders` (when `emit_decoders = True`): definitions-only typed
-      protocol ADTs and decoders for writing component specifications.
-
-    Args:
-      name: Target name and generated output subdirectory (valid Lean module component).
-      fidl_json: Label of the compiled `fidlc` `*.fidl.json` IR file.
-      namespace: Lean namespace for the generated schema definitions.
-      dep_irs: Optional list of dependency `*.fidl.json` labels.
-      protocols: Optional subset of protocol names to include.
-      emit_decoders: Whether to also emit `:<name>_decoders`.
-      emit_ir_conformance: Whether to emit IR-conformance and JSON cross-check tests.
-      visibility: Bazel visibility applied to generated library targets.
-      testonly: Whether generated targets are testonly.
-    """
-    _stub_not_implemented(
-        "fidl_curry_schema",
-        name,
-        (
-            fidl_json,
-            namespace,
-            dep_irs,
-            protocols,
-            emit_decoders,
-            emit_ir_conformance,
-            visibility,
-            testonly,
-        ),
+        outs,
+        extra_args,
+        dep_irs,
+        protocols,
+        crate_name,
+        schema_module,
+        testonly,
+        tags):
+    cmd = [
+        "$(execpath //tools/fidl/fidlgen_curry)",
+        "--ir $(execpath {})".format(fidl_json),
+    ]
+    cmd += ["--dep-ir $(execpath {})".format(d) for d in dep_irs]
+    if protocols:
+        cmd.append("--protocols=" + ",".join(protocols))
+    cmd.append("--namespace " + namespace)
+    if crate_name:
+        cmd.append("--crate-name " + crate_name)
+    if schema_module:
+        cmd.append("--schema-module " + schema_module)
+    cmd += extra_args
+    native.genrule(
+        name = name,
+        srcs = [fidl_json] + dep_irs,
+        outs = outs,
+        tools = ["//tools/fidl/fidlgen_curry"],
+        cmd = " ".join(cmd),
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        testonly = testonly,
     )
 
-def fidl_curry_library(
+def _emit_ir_conformance_tests(
+        *,
         name,
+        ir_conformance_lean,
+        schema_target,
+        fidl_json,
+        dep_irs,
+        protocols,
+        namespace,
+        tags):
+    """Emits `<name>_ir_conformance_test` (`lean_proof_test`) and `<name>_ir_json_verify_test` (`host_test`)."""
+    lean_proof_test(
+        name = name + "_ir_conformance_test",
+        size = "small",
+        src = ":" + ir_conformance_lean,
+        deps = [schema_target, _SCHEMA_DEP, _IR_DEP],
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+    )
+    verify_args = [
+        "--ir",
+        "$(rootpath {})".format(fidl_json),
+    ]
+    for d in dep_irs:
+        verify_args.extend(["--dep-ir", "$(rootpath {})".format(d)])
+    if protocols:
+        verify_args.extend(["--protocols", ",".join(protocols)])
+    verify_args.extend([
+        "--ir-conformance",
+        "$(rootpath :{})".format(ir_conformance_lean),
+        "--namespace",
+        namespace,
+    ])
+    host_test(
+        name = name + "_ir_json_verify_test",
+        size = "small",
+        binary = "//tools/fidl/fidlgen_curry/schema:verify_ir_literal",
+        data = [fidl_json, ":" + ir_conformance_lean] + dep_irs,
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        test_args = verify_args,
+    )
+
+def _emit_module_audit_test(
+        *,
+        gen_name,
+        test_name,
+        out_lean,
+        import_module,
+        dep_target,
+        tags):
+    """Emits a `lean_proof_test` wrapper that runs `leanchecker` + `lean_env_audit` on `dep_target`."""
+    native.genrule(
+        name = gen_name,
+        outs = [out_lean],
+        cmd = (
+            "printf '%s\\n' " +
+            "'-- Copyright 2026 The Fuchsia Authors. All rights reserved.' " +
+            "'-- Use of this source code is governed by a BSD-style license that can be' " +
+            "'-- found in the LICENSE file.' " +
+            "'import {}' > $@"
+        ).format(import_module),
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        testonly = True,
+    )
+    lean_proof_test(
+        name = test_name,
+        size = "small",
+        src = ":" + out_lean,
+        deps = [dep_target],
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+    )
+
+def _fidl_curry_spec_decoders_impl(
+        name,
+        visibility,
+        fidl_json,
+        schema,
+        namespace,
+        dep_irs,
+        protocols,
+        decoders_namespace,
+        role,
+        testonly,
+        tags):
+    if role == "trusted":
+        fail("fidl_curry_spec_decoders: generated decoder modules must never be trusted")
+    decoders_lean = name + "_out/Decoders.lean"
+    decoders_audit_lean = name + "_out/DecodersAudit.lean"
+    schema_module = _label_schema_module(schema)
+    ns_args = ["--decoders-namespace " + decoders_namespace] if decoders_namespace else []
+    _fidlgen_genrule(
+        name = name + "_gen",
+        fidl_json = fidl_json,
+        dep_irs = dep_irs,
+        protocols = protocols,
+        namespace = namespace,
+        crate_name = "",
+        schema_module = schema_module,
+        outs = [decoders_lean],
+        extra_args = ns_args + ["--emit-spec-decoders $(execpath {})".format(decoders_lean)],
+        testonly = testonly,
+        tags = tags,
+    )
+    lean_library(
+        name = name,
+        src = ":" + decoders_lean,
+        role = role,
+        deps = [schema] + _DECODERS_DEPS,
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = visibility,
+        testonly = testonly,
+    )
+    _emit_module_audit_test(
+        gen_name = name + "_audit_gen",
+        test_name = name + "_audit_test",
+        out_lean = decoders_audit_lean,
+        import_module = _pkg_out_module(native.package_name(), name, "Decoders"),
+        dep_target = ":" + name,
+        tags = tags,
+    )
+
+fidl_curry_spec_decoders = macro(
+    doc = "Generates a definitions-only Lean `Decoders` module of typed protocol ADTs and decoders.",
+    implementation = _fidl_curry_spec_decoders_impl,
+    attrs = {
+        "fidl_json": attr.label(
+            mandatory = True,
+            configurable = False,
+            doc = "Label of the compiled `fidlc` `*.fidl.json` IR target.",
+        ),
+        "schema": attr.label(
+            mandatory = True,
+            configurable = False,
+            doc = "Label of the `fidl_curry_schema` target providing the base schema.",
+        ),
+        "namespace": attr.string(
+            mandatory = True,
+            configurable = False,
+            doc = "Lean namespace of the base schema definitions.",
+        ),
+        "dep_irs": attr.label_list(
+            default = [],
+            configurable = False,
+            doc = "Optional list of dependency `*.fidl.json` IR labels.",
+        ),
+        "protocols": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified protocol names to include.",
+        ),
+        "decoders_namespace": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Optional Lean namespace override for generated decoders.",
+        ),
+        "role": attr.string(
+            default = "spec",
+            configurable = False,
+            doc = "VX Lean trust role (`'spec'` by default; `'trusted'` is forbidden).",
+        ),
+        "testonly": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Whether generated targets are testonly.",
+        ),
+        "tags": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = _TAGS_DOC,
+        ),
+    },
+)
+
+def _fidl_curry_schema_impl(
+        name,
+        visibility,
         fidl_json,
         namespace,
-        *,
-        schema = None,
-        dep_irs = [],
-        protocols = [],
-        fidl_crate_name = None,
-        facets = ["types", "coding_table"],
-        arch = "arm64",
-        emit_arm64_proofs = False,
-        visibility = None,
-        testonly = False):
-    """Generates `#![no_std]` Rust FIDL bindings and Lean proofs from `fidlc` IR.
-
-    Planned single-invocation `--out-dir` pipeline outputs:
-    - `:<name>_fidl_rs`: compiled `#![no_std]` `#![forbid(unsafe_code)]` Rust
-      library built atop `//sdk/vx/vx_fidl` and `//sdk/vx/vx_fidl_wire`.
-    - `:<name>_schema`: generated declarative schema (omitted when reusing an
-      existing `fidl_curry_schema` target via `schema`).
-    - `:<name>_coding_table`, `:<name>_clean_spec`, `:<name>_clean_proof`:
-      generated Lean coding-table, arch-neutral spec, and `CleanWP` proof targets.
-    - `:<name>_arm64_spec`, `:<name>_arm64_e2e` (when `emit_arm64_proofs = True`):
-      AArch64 ABI contracts and end-to-end binary proof wrappers.
-
-    Args:
-      name: Target name prefix and generated output subdirectory.
-      fidl_json: Label of the compiled `fidlc` `*.fidl.json` IR file.
-      namespace: Lean namespace for the generated schema/proof modules.
-      schema: Optional label of an existing `fidl_curry_schema` target to reuse.
-      dep_irs: Optional list of dependency `*.fidl.json` labels.
-      protocols: Optional subset of protocol names to include.
-      fidl_crate_name: Optional Rust crate name override for `:<name>_fidl_rs`.
-      facets: Rust facets to emit (`types`, `coding_table`, `server`,
-        `sync_client`, `async_client`, `persist`).
-      arch: Target architecture (`arm64`, `x86_64`, or `riscv64`).
-      emit_arm64_proofs: Whether to emit AArch64 ABI contracts and E2E proofs.
-      visibility: Bazel visibility applied to generated targets.
-      testonly: Whether generated targets are testonly.
-    """
-    _stub_not_implemented(
-        "fidl_curry_library",
-        name,
-        (
-            fidl_json,
-            namespace,
-            schema,
-            dep_irs,
-            protocols,
-            fidl_crate_name,
-            facets,
-            arch,
-            emit_arm64_proofs,
-            visibility,
-            testonly,
-        ),
+        dep_irs,
+        protocols,
+        emit_decoders,
+        decoders_namespace,
+        emit_ir_conformance,
+        role,
+        testonly,
+        tags):
+    if role == "trusted":
+        fail("fidl_curry_schema: generated schema modules must never be trusted")
+    schema_lean = name + "_out/Schema.lean"
+    _fidlgen_genrule(
+        name = name + "_gen",
+        fidl_json = fidl_json,
+        dep_irs = dep_irs,
+        protocols = protocols,
+        namespace = namespace,
+        crate_name = "",
+        schema_module = "",
+        outs = [schema_lean],
+        extra_args = ["--out-schema $(execpath {})".format(schema_lean)],
+        testonly = testonly,
+        tags = tags,
     )
+    lean_library(
+        name = name,
+        src = ":" + schema_lean,
+        role = role,
+        deps = [_SCHEMA_DEP],
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = visibility,
+        testonly = testonly,
+    )
+    if emit_ir_conformance:
+        ir_conformance_lean = name + "_out/IrConformance.lean"
+        schema_module = _schema_module(name)
+        _fidlgen_genrule(
+            name = name + "_ir_conformance_gen",
+            fidl_json = fidl_json,
+            dep_irs = dep_irs,
+            protocols = protocols,
+            namespace = namespace,
+            crate_name = "",
+            schema_module = schema_module,
+            outs = [ir_conformance_lean],
+            extra_args = ["--emit-ir-conformance $(execpath {})".format(ir_conformance_lean)],
+            testonly = testonly,
+            tags = tags,
+        )
+        _emit_ir_conformance_tests(
+            name = name,
+            ir_conformance_lean = ir_conformance_lean,
+            schema_target = ":" + name,
+            fidl_json = fidl_json,
+            dep_irs = dep_irs,
+            protocols = protocols,
+            namespace = namespace,
+            tags = tags,
+        )
+    if emit_decoders:
+        decoders_name = name + "_decoders"
+        fidl_curry_spec_decoders(
+            name = decoders_name,
+            fidl_json = fidl_json,
+            schema = ":" + name,
+            namespace = namespace,
+            dep_irs = dep_irs,
+            protocols = protocols,
+            decoders_namespace = decoders_namespace,
+            role = role,
+            visibility = visibility,
+            testonly = testonly,
+            tags = tags,
+        )
+
+fidl_curry_schema = macro(
+    doc = "Generates a declarative Lean `Schema` target (`role = 'spec'` by default) from `fidlc` IR.",
+    implementation = _fidl_curry_schema_impl,
+    attrs = {
+        "fidl_json": attr.label(
+            mandatory = True,
+            configurable = False,
+            doc = "Label of the compiled `fidlc` `*.fidl.json` IR target.",
+        ),
+        "namespace": attr.string(
+            mandatory = True,
+            configurable = False,
+            doc = "Lean namespace for generated schema definitions.",
+        ),
+        "dep_irs": attr.label_list(
+            default = [],
+            configurable = False,
+            doc = "Optional list of dependency `*.fidl.json` IR labels.",
+        ),
+        "protocols": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified protocol names to include.",
+        ),
+        "emit_decoders": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Whether to also emit `:<name>_decoders`.",
+        ),
+        "decoders_namespace": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Optional Lean namespace override for `:<name>_decoders`.",
+        ),
+        "emit_ir_conformance": attr.bool(
+            default = True,
+            configurable = False,
+            doc = "Whether to emit IR-conformance and raw-JSON parity tests.",
+        ),
+        "role": attr.string(
+            default = "spec",
+            configurable = False,
+            doc = "VX Lean trust role (`'spec'` by default; `'trusted'` is forbidden).",
+        ),
+        "testonly": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Whether generated targets are testonly.",
+        ),
+        "tags": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = _TAGS_DOC,
+        ),
+    },
+)
+
+def _fidl_curry_library_impl(
+        name,
+        visibility,
+        fidl_json,
+        namespace,
+        schema,
+        dep_irs,
+        protocols,
+        crate_name,
+        fidl_crate_name,
+        facets,
+        arch,
+        role,
+        emit_arm64_proofs,
+        testonly,
+        tags):
+    _ = emit_arm64_proofs  # Reserved until AArch64 lifting rules land in-tree.
+    if role == "trusted":
+        fail("fidl_curry_library: generated libraries must never be trusted")
+    if not facets:
+        fail("fidl_curry_library: facets must be non-empty")
+
+    crate = crate_name if crate_name else (name + "_fidl")
+    fidl_crate = fidl_crate_name if fidl_crate_name else (
+        "fidl_" + (crate[:-5] if crate.endswith("_fidl") else crate)
+    )
+
+    out_dir_rel = name + "_out"
+    schema_lean = out_dir_rel + "/Schema.lean"
+    ir_conformance_lean = out_dir_rel + "/IrConformance.lean"
+    fidl_rs = out_dir_rel + "/fidl.rs"
+    coding_table_lean = out_dir_rel + "/CodingTable.lean"
+    coding_table_audit_lean = out_dir_rel + "/CodingTableAudit.lean"
+    manifest_json = out_dir_rel + "/manifest.json"
+
+    inline_schema_name = name + "_schema"
+    emit_kinds = []
+    outs = []
+    if schema != None:
+        schema_target = schema
+        schema_module = _label_schema_module(schema)
+    else:
+        schema_target = ":" + inline_schema_name
+        schema_module = _schema_module(name)
+        emit_kinds += ["schema", "ir-conformance"]
+        outs += [schema_lean, ir_conformance_lean]
+
+    emit_kinds += ["unified-rs", "coding-table-lean"]
+    outs += [fidl_rs, coding_table_lean, manifest_json]
+
+    _fidlgen_genrule(
+        name = name + "_gen",
+        fidl_json = fidl_json,
+        dep_irs = dep_irs,
+        protocols = protocols,
+        namespace = namespace,
+        crate_name = fidl_crate,
+        schema_module = schema_module,
+        outs = outs,
+        extra_args = [
+            "--fidl-crate-name " + fidl_crate,
+            "--coding-table-sym CODING_TABLE",
+            "--arch=" + arch,
+            "--emit=" + ",".join(emit_kinds),
+            "--facets=" + ",".join(facets),
+            "--out-dir=$(@D)/" + out_dir_rel,
+        ],
+        testonly = testonly,
+        tags = tags,
+    )
+
+    if schema == None:
+        lean_library(
+            name = inline_schema_name,
+            src = ":" + schema_lean,
+            role = role,
+            deps = [_SCHEMA_DEP],
+            tags = tags,
+            target_compatible_with = HOST_OS_CONSTRAINTS,
+            visibility = visibility,
+            testonly = testonly,
+        )
+        _emit_ir_conformance_tests(
+            name = name,
+            ir_conformance_lean = ir_conformance_lean,
+            schema_target = schema_target,
+            fidl_json = fidl_json,
+            dep_irs = dep_irs,
+            protocols = protocols,
+            namespace = namespace,
+            tags = tags,
+        )
+
+    rust_deps = list(_DEFAULT_VX_RUST_DEPS)
+    if "persist" in facets and "//sdk/vx/vx_fidl_wire:vx_fidl_persist" not in rust_deps:
+        rust_deps.append("//sdk/vx/vx_fidl_wire:vx_fidl_persist")
+
+    vx_rust_library(
+        name = name + "_fidl_rs",
+        srcs = [":" + fidl_rs],
+        crate_name = fidl_crate,
+        crate_root = ":" + fidl_rs,
+        proc_macro_deps = ["//sdk/vx/curry"],
+        tags = tags,
+        testonly = testonly,
+        visibility = visibility,
+        deps = rust_deps,
+    )
+
+    coding_table_name = name + "_coding_table"
+    lean_library(
+        name = coding_table_name,
+        src = ":" + coding_table_lean,
+        role = role,
+        deps = [
+            schema_target,
+            _CODING_TABLE_MODEL_DEP,
+            _SCHEMA_DEP,
+            _WIRE_DEP,
+        ],
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = visibility,
+        testonly = testonly,
+    )
+    _emit_module_audit_test(
+        gen_name = name + "_coding_table_audit_gen",
+        test_name = name + "_coding_table_audit_test",
+        out_lean = coding_table_audit_lean,
+        import_module = _pkg_out_module(native.package_name(), name, "CodingTable"),
+        dep_target = ":" + coding_table_name,
+        tags = tags,
+    )
+    host_test(
+        name = name + "_coding_table_blob_verify_test",
+        size = "small",
+        binary = "//tools/fidl/fidlgen_curry/codegen/coding_table:verify_coding_table_blob",
+        data = [":" + fidl_rs, ":" + coding_table_lean],
+        tags = tags,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        test_args = [
+            "--rust",
+            "$(rootpath :{})".format(fidl_rs),
+            "--lean",
+            "$(rootpath :{})".format(coding_table_lean),
+            "--symbol",
+            "CODING_TABLE",
+        ],
+    )
+
+fidl_curry_library = macro(
+    doc = "Generates `#![no_std]` Rust FIDL bindings and Lean coding-table proofs from `fidlc` IR.",
+    implementation = _fidl_curry_library_impl,
+    attrs = {
+        "fidl_json": attr.label(
+            mandatory = True,
+            configurable = False,
+            doc = "Label of the compiled `fidlc` `*.fidl.json` IR target.",
+        ),
+        "namespace": attr.string(
+            mandatory = True,
+            configurable = False,
+            doc = "Lean namespace for generated schema and coding-table modules.",
+        ),
+        "schema": attr.label(
+            default = None,
+            configurable = False,
+            doc = "Optional label of an existing `fidl_curry_schema` target to reuse.",
+        ),
+        "dep_irs": attr.label_list(
+            default = [],
+            configurable = False,
+            doc = "Optional list of dependency `*.fidl.json` IR labels.",
+        ),
+        "protocols": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified protocol names to include.",
+        ),
+        "crate_name": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Optional legacy crate stem used to derive `fidl_crate_name`.",
+        ),
+        "fidl_crate_name": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Optional Rust crate name override for `:<name>_fidl_rs`.",
+        ),
+        "facets": attr.string_list(
+            default = ["types", "coding_table"],
+            configurable = False,
+            doc = "Composable Rust facets to emit (`types`, `coding_table`, `server`, `sync_client`, `async_client`, `persist`).",
+        ),
+        "arch": attr.string(
+            default = "arm64",
+            configurable = False,
+            doc = "Target ABI configuration (`arm64`, `x86_64`, or `riscv64`).",
+        ),
+        "role": attr.string(
+            default = "proof",
+            configurable = False,
+            doc = "VX Lean trust role (`'proof'` by default; `'trusted'` is forbidden).",
+        ),
+        "emit_arm64_proofs": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Reserved toggle for AArch64 lifted binary proof rules.",
+        ),
+        "testonly": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Whether generated targets are testonly.",
+        ),
+        "tags": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = _TAGS_DOC,
+        ),
+    },
+)
