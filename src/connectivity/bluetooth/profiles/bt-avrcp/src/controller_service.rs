@@ -249,14 +249,20 @@ impl ControllerService {
     ) -> Result<(), Error> {
         match event {
             PeerControllerEvent::AvailablePlayersChanged => {
-                // TODO(https://fxbug.dev/42081024): get all the available players instead of just 10.
-                if let Err(e) = self.controller.get_media_player_items(0, 9, true).await {
-                    debug!(e:?; "Failed to get updated media player items");
+                if self.controller.is_browse_connected() {
+                    // TODO(https://fxbug.dev/42081024): get all the available players instead of just 10.
+                    if let Err(e) = self.controller.get_media_player_items(0, 9, true).await {
+                        debug!(e:?; "Failed to get updated media player items");
+                    }
                 }
             }
             PeerControllerEvent::AddressedPlayerChanged(id) => {
-                if let Err(e) = self.controller.set_browsed_player(id).await {
-                    debug!(e:?; "Failed to set browsed player to addressed player {id:?}. Clearing previously set browsed player");
+                if self.controller.is_browse_connected() {
+                    if let Err(e) = self.controller.set_browsed_player(id).await {
+                        debug!(e:?; "Failed to set browsed player to addressed player {id:?}. Clearing previously set browsed player");
+                    }
+                } else {
+                    self.controller.clear_browsed_player();
                 }
             }
             _ => {}
@@ -458,8 +464,8 @@ pub fn spawn_ext_service(
 mod tests {
     use super::*;
     use crate::packets::*;
-    use crate::peer::RemotePeerHandle;
     use crate::peer::tests::*;
+    use crate::peer::{MAX_CONNECTION_EST_TIME, RemotePeerHandle};
     use crate::peer_manager::TargetDelegate;
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
@@ -468,6 +474,7 @@ mod tests {
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
+    use fuchsia_async::DurationExt;
     use fuchsia_bluetooth::profile::Psm;
     use fuchsia_bluetooth::profile::avrcp::{
         AvrcpProtocolVersion, AvrcpService, AvrcpTargetFeatures,
@@ -477,6 +484,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use test_case::test_case;
+    use test_profile_server::TestProfileServer;
 
     /// Sets up control and browse connections for a peer acting as AVRCP Target role.
     fn set_up(transport: Transport) -> (Controller, AvcPeer, AvctpPeer) {
@@ -970,5 +978,132 @@ mod tests {
                 ControllerEvent::OnNotification { notification, .. } if notification.pos == Some(12_000)
             );
         }
+    }
+
+    /// Tests that `AvailablePlayersChanged` and `AddressedPlayerChanged` forward notifications to
+    /// the FIDL client without initiating an outgoing browse connection on a control-only peer.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn handle_controller_event_without_browse_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000000000));
+
+        let (profile_proxy, mut profile_server) = TestProfileServer::create_endpoints();
+        let peer = RemotePeerHandle::spawn_peer(
+            PeerId(0x1),
+            Arc::new(TargetDelegate::new()),
+            profile_proxy,
+        );
+        peer.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        let (local_avc, _remote_avc) = create_test_channels(transport);
+        peer.set_control_connection(AvcPeer::new(local_avc));
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer.is_control_connected());
+        assert!(!peer.is_browse_connected());
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut events = proxy.take_event_stream();
+        let mut client = ControllerService::new(Controller::new(peer.clone()), server);
+
+        {
+            let mut handle_available = pin!(
+                client.handle_controller_event(100, PeerControllerEvent::AvailablePlayersChanged,)
+            );
+            let res = exec.run_until_stalled(&mut handle_available);
+            assert_matches!(res, std::task::Poll::Ready(Ok(())));
+        }
+        let event = exec.run_until_stalled(&mut events.next()).expect("event ready");
+        assert_matches!(
+            event,
+            Some(Ok(ControllerEvent::OnNotification {
+                timestamp: 100,
+                notification: Notification { available_players_changed: Some(true), .. },
+            }))
+        );
+
+        {
+            let mut handle_addressed =
+                pin!(client.handle_controller_event(
+                    200,
+                    PeerControllerEvent::AddressedPlayerChanged(1004),
+                ));
+            let res = exec.run_until_stalled(&mut handle_addressed);
+            assert_matches!(res, std::task::Poll::Ready(Ok(())));
+        }
+        let event = exec.run_until_stalled(&mut events.next()).expect("event ready");
+        assert_matches!(
+            event,
+            Some(Ok(ControllerEvent::OnNotification {
+                timestamp: 200,
+                notification: Notification { addressed_player: Some(1004), .. },
+            }))
+        );
+
+        // Neither event should have triggered an outgoing browse connection attempt.
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let mut next_request_fut = pin!(profile_server.next());
+        exec.run_until_stalled(&mut next_request_fut)
+            .expect_pending("no outgoing browse connection should be requested");
+        assert!(!peer.is_browse_connected());
+    }
+
+    /// Tests that `GetMediaAttributes` falls back to the control channel after the browse channel
+    /// disconnects (and clears the cached browsed player).
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_media_attributes_falls_back_to_control_after_browse_disconnect(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        // Set the browsed player so browse channel would normally be used.
+        {
+            let setup_fut = controller.set_browsed_player(1);
+            let mut setup_fut = pin!(setup_fut);
+            exec.run_until_stalled(&mut setup_fut).expect_pending("should be pending");
+            let command = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
+            let _ = decode_avctp_command(&command, PduId::SetBrowsedPlayer);
+            let mock_resp =
+                SetBrowsedPlayerResponse::new_success(0, 0, vec![]).expect("should be ok");
+            send_avctp_response(PduId::SetBrowsedPlayer, &mock_resp, &command);
+            let _ = exec.run_until_stalled(&mut setup_fut).expect("should be ready");
+        }
+        assert!(controller.get_browsed_player().is_ok());
+
+        // Disconnect the browse channel.
+        drop(avctp_cmd_stream);
+        drop(remote_avctp_peer);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!controller.is_browse_connected());
+        assert_matches!(
+            controller.get_browsed_player(),
+            Err(BrowseControllerError::RemoteNotConnected)
+        );
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut client = ControllerService::new(controller, server);
+        client.cache_controller_notification_state(&PeerControllerEvent::TrackIdChanged(2));
+        let mut run_fut = pin!(client.run());
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+
+        let mut request_fut = proxy.get_media_attributes();
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+        exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        let (pdu_id, _) = decode_avc_vendor_command(&command).expect("should be ok");
+        assert_eq!(pdu_id, PduId::GetElementAttributes);
     }
 }

@@ -42,6 +42,9 @@ async fn get_available_players(
     let pdu_id = PduId::GetFolderItems;
     let peer_id = peer.read().id();
 
+    if !peer.read().browse_connected() {
+        return Err(Error::RemoteNotFound);
+    }
     debug!(peer_id:%; "Fetching available players for target peer");
     let resp_buf: Vec<u8> =
         { send_browse_command_internal(peer.clone(), u8::from(&pdu_id), &payload).await? };
@@ -93,6 +96,9 @@ async fn set_browsed_player(peer: Arc<RwLock<RemotePeer>>) -> Result<(), Error> 
     let mut payload = vec![0; command.encoded_len()];
     let _ = command.encode(&mut payload[..])?;
 
+    if !peer.read().browse_connected() {
+        return Err(Error::RemoteNotFound);
+    }
     let resp_buf: Vec<u8> = {
         send_browse_command_internal(peer.clone(), u8::from(&PduId::SetBrowsedPlayer), &payload)
             .await?
@@ -101,8 +107,11 @@ async fn set_browsed_player(peer: Arc<RwLock<RemotePeer>>) -> Result<(), Error> 
     let response = response?;
     match response {
         SetBrowsedPlayerResponse::Success(params) => {
-            info!(peer_id:%; "Setting initial browsable player to {player_id}");
-            peer.write().browsable_player = Some(BrowsablePlayer::new(player_id, params));
+            let mut lock = peer.write();
+            if lock.browse_connected() {
+                info!(peer_id:%; "Setting initial browsable player to {player_id}");
+                lock.browsable_player = Some(BrowsablePlayer::new(player_id, params));
+            }
             Ok(())
         }
         SetBrowsedPlayerResponse::Failure(status) => {
@@ -364,7 +373,7 @@ pub(super) async fn state_watcher(peer: Arc<RwLock<RemotePeer>>) {
     drop(peer);
 
     let mut make_control_channel_task = fasync::Task::spawn(futures::future::ready(()));
-    let mut make_browse_channel_task = fasync::Task::spawn(futures::future::ready(()));
+    let mut make_browse_channel_task: Option<fasync::Task<()>> = None;
 
     let mut control_channel_task: Option<fasync::Task<()>> = None;
     let mut browse_channel_task: Option<fasync::Task<()>> = None;
@@ -384,6 +393,9 @@ pub(super) async fn state_watcher(peer: Arc<RwLock<RemotePeer>>) {
         // Reset the `cancel_{browse|control}_task` flags so that we don't fall
         // into a loop of constantly clearing the tasks.
         if peer_guard.cancel_browse_task {
+            if make_browse_channel_task.take().is_some() {
+                debug!("state_watcher: clearing previous make browse channel task.");
+            }
             if post_browse_setup_task.take().is_some() {
                 debug!("state_watcher: clearing previous post browse setup task.");
             }
@@ -445,10 +457,11 @@ pub(super) async fn state_watcher(peer: Arc<RwLock<RemotePeer>>) {
                 {
                     debug!("Starting make_connection task for browse channel on peer {}", id);
                     peer_guard.attempt_browse_connection = false;
-                    make_browse_channel_task = fasync::Task::spawn(make_connection(
+                    peer_guard.browse_channel.connecting();
+                    make_browse_channel_task = Some(fasync::Task::spawn(make_connection(
                         peer.clone(),
                         AVCTPConnectionType::Browse,
-                    ));
+                    )));
                 }
             }
             &PeerChannelState::Connected(_) => {
@@ -472,7 +485,7 @@ pub(super) async fn state_watcher(peer: Arc<RwLock<RemotePeer>>) {
     debug!("state_watcher shutting down. aborting processors");
 
     let _ = make_control_channel_task.abort();
-    let _ = make_browse_channel_task.abort();
+    drop(make_browse_channel_task.take());
 
     // Stop processing state changes on the browse channel.
     // This needs to happen before stopping the control channel.
