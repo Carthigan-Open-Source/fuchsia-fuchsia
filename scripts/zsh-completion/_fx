@@ -37,6 +37,257 @@ __fx_gn_target() {
   _values $(cat ${absolute_build_dir}/.gn_ls)
 }
 
+__fx_read_registry_entries() {
+  emulate -L zsh
+  local fdir="$1"
+  local reg_file="$2"
+  [[ -f "${reg_file}" ]] || return 0
+
+  if command -v jq >/dev/null 2>&1; then
+    jq -r 'if type == "object" then to_entries[] | "\(.key)\t\(if (.value | type) == "object" and (.value.summary | type) == "string" then (.value.summary | gsub("[\t\r\n]+"; " ")) else "" end)" else empty end' "${reg_file}" 2>/dev/null
+    return 0
+  fi
+
+  local py_bin=""
+
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin="python3"
+  elif [[ -x "${fdir}/scripts/fuchsia-vendored-python" ]]; then
+    py_bin="${fdir}/scripts/fuchsia-vendored-python"
+  fi
+
+  if [[ -n "${py_bin}" ]]; then
+    "${py_bin}" -IBS -c 'import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+if isinstance(data, dict):
+    for name, value in data.items():
+        if not isinstance(name, str):
+            continue
+        summary = value.get("summary", "") if isinstance(value, dict) else ""
+        if not isinstance(summary, str):
+            summary = ""
+        summary = " ".join(summary.replace("\t", " ").splitlines())
+        print(f"{name}\t{summary}")
+' "${reg_file}" 2>/dev/null || true
+  fi
+}
+
+__fx_append_registry_commands() {
+  emulate -L zsh
+  local fdir="$1"
+  shift
+  local reg_file entry cmd_name desc
+  for reg_file in "$@"; do
+    [[ -f "${reg_file}" ]] || continue
+    while IFS= read -r entry; do
+      [[ -n "${entry}" ]] || continue
+      if [[ "${entry}" == *$'\t'* ]]; then
+        cmd_name="${entry%%$'\t'*}"
+        desc="${entry#*$'\t'}"
+      else
+        cmd_name="${entry}"
+        desc=""
+      fi
+      if [[ -n "${cmd_name}" && -z "${seen_commands[$cmd_name]}" ]]; then
+        seen_commands[$cmd_name]=1
+        result+=("${cmd_name//:/\\:}:${desc}")
+      fi
+    done <<< "$(__fx_read_registry_entries "${fdir}" "${reg_file}")"
+  done
+}
+
+__fx_append_dir_commands() {
+  emulate -L zsh
+  local dir command cmd_name desc
+  local -a lines
+  for dir in "$@"; do
+    [[ -d "${dir}" ]] || continue
+    for command in "${dir}"/*.fx(N-.) "${dir}"/*(N-.*); do
+      cmd_name="${command:t}"
+      cmd_name="${cmd_name%.fx}"
+      [[ -n "${cmd_name}" && -z "${seen_commands[$cmd_name]}" ]] || continue
+      desc=""
+      if [[ -r "${command}" ]]; then
+        lines=("${(f)$(<"${command}")}")
+        desc=${${lines[${lines[(i)\#\#\# *]}]}#????}
+      fi
+      if [[ -z "${desc}" && "${command}" == *.fx && -f "${command%.fx}" && -r "${command%.fx}" ]]; then
+        lines=("${(f)$(<"${command%.fx}")}")
+        desc=${${lines[${lines[(i)\#\#\# *]}]}#????}
+      fi
+      seen_commands[$cmd_name]=1
+      result+=("${cmd_name//:/\\:}:${desc}")
+    done
+  done
+}
+
+__fx_collect_commands() {
+  emulate -L zsh
+  local fdir="$1"
+  local raw_build_dir="$2"
+  local -A seen_commands=()
+  local -a result=()
+  local scope cmd_name command
+  local -a reg_files command_dirs
+
+  # 1 & 2. Match locator.py precedence: vendor registry -> vendor legacy scripts ->
+  # core registry -> core legacy scripts (including contrib).
+  for scope in vendor core; do
+    if [[ "${scope}" == "vendor" ]]; then
+      reg_files=(
+        "${fdir}"/vendor/*/scripts/devshell/fx_host_tools.json(N-.)
+      )
+      command_dirs=(
+        "${fdir}"/vendor/*/scripts/devshell(N-/)
+        "${fdir}"/vendor/*/scripts/devshell/contrib(N-/)
+      )
+    else
+      reg_files=(
+        "${fdir}/tools/devshell/fx_host_tools.json"
+      )
+      command_dirs=(
+        "${fdir}/tools/devshell"
+        "${fdir}/tools/devshell/contrib"
+      )
+    fi
+
+    __fx_append_registry_commands "${fdir}" "${reg_files[@]}"
+    __fx_append_dir_commands "${command_dirs[@]}"
+  done
+
+  # 3. Python built-in commands declared via @builtin("...") or
+  # @common.builtin("...") in fx_builtins/*.py.
+  local -a builtins_files=()
+  local builtins_file
+  local builtins_dir="${fdir}/tools/devshell/fx_cli/fx_builtins"
+  if [[ -d "${builtins_dir}" ]]; then
+    for builtins_file in "${builtins_dir}"/*.py(N-.); do
+      [[ "${builtins_file}" != *_test.py ]] || continue
+      builtins_files+=("${builtins_file}")
+    done
+  fi
+  if (( ${#builtins_files} > 0 )); then
+    local line in_builtin=0
+    local MATCH MBEGIN MEND
+    local -a match mbegin mend
+    local pat_inline='^[[:space:]]*@([a-zA-Z0-9_]+\.)*builtin\([[:space:]]*["'\'']([a-zA-Z0-9_-]+)["'\'']'
+    local pat_open='^[[:space:]]*@([a-zA-Z0-9_]+\.)*builtin\([[:space:]]*$'
+    local pat_arg='^[[:space:]]*["'\'']([a-zA-Z0-9_-]+)["'\'']'
+    local pat_blank_or_comment='^[[:space:]]*(#.*)?$'
+    for builtins_file in "${builtins_files[@]}"; do
+      in_builtin=0
+      while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ ${in_builtin} -eq 0 && "${line}" != *builtin\(* ]]; then
+          continue
+        fi
+        cmd_name=""
+        if [[ "${line}" =~ ${pat_inline} ]]; then
+          cmd_name="${match[2]}"
+          in_builtin=0
+        elif [[ "${line}" =~ ${pat_open} ]]; then
+          in_builtin=1
+        elif (( in_builtin == 1 )); then
+          if [[ "${line}" =~ ${pat_blank_or_comment} ]]; then
+            continue
+          fi
+          if [[ "${line}" =~ ${pat_arg} ]]; then
+            cmd_name="${match[1]}"
+          fi
+          in_builtin=0
+        fi
+        if [[ -n "${cmd_name}" && -z "${seen_commands[$cmd_name]}" ]]; then
+          seen_commands[$cmd_name]=1
+          result+=("${cmd_name//:/\\:}:built-in fx command")
+        fi
+      done < "${builtins_file}"
+    done
+  fi
+
+  # Preserve gn/ninja fallback entries if not already present via registry or .fx.
+  if [[ -z "${seen_commands[gn]}" ]]; then
+    seen_commands[gn]=1
+    result+=("gn:invoke the gn command")
+  fi
+  if [[ -z "${seen_commands[ninja]}" ]]; then
+    seen_commands[ninja]=1
+    result+=("ninja:invoke the ninja command")
+  fi
+
+  # 4. Unannotated executables in $build_dir/host-tools.
+  if [[ -z "${raw_build_dir}" && -f "${fdir}/.fx-build-dir" ]]; then
+    IFS= read -r raw_build_dir < "${fdir}/.fx-build-dir" || true
+  fi
+  while [[ "${raw_build_dir}" == [[:space:]]* ]]; do
+    raw_build_dir="${raw_build_dir#?}"
+  done
+  while [[ "${raw_build_dir}" == *[[:space:]] ]]; do
+    raw_build_dir="${raw_build_dir%?}"
+  done
+  while [[ "${raw_build_dir}" == */ ]]; do
+    raw_build_dir="${raw_build_dir%/}"
+  done
+  local resolved_build_dir=""
+  if [[ "${raw_build_dir}" == //* ]]; then
+    while [[ "${raw_build_dir}" == /* ]]; do
+      raw_build_dir="${raw_build_dir#/}"
+    done
+    resolved_build_dir="${fdir}/${raw_build_dir}"
+  elif [[ -n "${raw_build_dir}" && "${raw_build_dir}" != /* ]]; then
+    resolved_build_dir="${fdir}/${raw_build_dir}"
+  else
+    resolved_build_dir="${raw_build_dir}"
+  fi
+  if [[ -n "${resolved_build_dir}" && -d "${resolved_build_dir}/host-tools" ]]; then
+    for command in "${resolved_build_dir}/host-tools"/*(N-.*); do
+      cmd_name="${command:t}"
+      if [[ -n "${cmd_name}" && -z "${seen_commands[$cmd_name]}" ]]; then
+        seen_commands[$cmd_name]=1
+        result+=("${cmd_name//:/\\:}:")
+      fi
+    done
+  fi
+
+  if (( ${#result} > 0 )); then
+    print -r -l -- "${result[@]}"
+  fi
+}
+
+__fx_collect_vendor_commands() {
+  emulate -L zsh
+  local fdir="$1"
+  local vendor="$2"
+  [[ -n "${vendor}" && "${vendor}" != */* && "${vendor}" != "." && "${vendor}" != ".." ]] || return 0
+  local vendor_dir="${fdir}/vendor/${vendor}/scripts/devshell"
+  [[ -d "${vendor_dir}" ]] || return 0
+
+  local -A seen_commands=()
+  local -a result=()
+
+  # 1. Registered vendor tools from vendor/<v>/scripts/devshell/fx_host_tools.json.
+  __fx_append_registry_commands "${fdir}" "${vendor_dir}/fx_host_tools.json"
+
+  # 2. Vendor scripts and .fx metadata files (including contrib).
+  __fx_append_dir_commands "${vendor_dir}" "${vendor_dir}/contrib"
+
+  if (( ${#result} > 0 )); then
+    print -r -l -- "${result[@]}"
+  fi
+}
+
+__fx_complete_commands() {
+  local -a commands=()
+  local raw_commands
+  raw_commands="$(__fx_collect_commands "${fuchsia_dir}" "${opt_args[--dir]:-${FUCHSIA_BUILD_DIR:-}}")"
+  if [[ -n "${raw_commands}" ]]; then
+    commands=( "${(@f)raw_commands}" )
+  fi
+  _describe -t commands 'command' commands
+}
+
 _fx() {
   typeset -A opt_args
 
@@ -104,33 +355,12 @@ _fx() {
   #   //src/developer/ffx/scripts/ffx,
   # )
 
-  # list of commands based on //tools/devshell/
-  # each file is read to find the description line (starts with "### ").
-  local -aU commands
-  local -a lines
-  local -a command_dirs=(
-    "${fuchsia_dir}/tools/devshell"
-    "${fuchsia_dir}/tools/devshell/contrib"
-    ${fuchsia_dir}/vendor/*/scripts/devshell(/N)
-  )
-  local desc command dir cmd_name
-  for dir in ${command_dirs[*]}; do
-    for command in ${dir}/*(N.*) ${dir}/*.fx(N.); do
-      lines=("${(f)$(<${command})}")
-      desc=${${lines[${lines[(i)\#\#\# *]}]}#????}
-      cmd_name="${command#*${dir}/}"
-      commands+=("${cmd_name%.fx}:${desc}")
-    done
-  done
-  commands+=("gn:invoke the gn command")
-  commands+=("ninja:invoke the ninja command")
-
   _arguments \
     "--dir[build directory]:directory:__fx_build_dir" \
     "-t[target device]:device:__fx_nodename" \
     "-i[iterative mode]" \
     "-x[print commands]" \
-    "1: :{_describe 'command' commands}" \
+    "1: :{__fx_complete_commands}" \
     "*:: :->args"
 
   if [[ $state != "args" ]]; then

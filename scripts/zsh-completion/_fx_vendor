@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+local context state state_descr
+local -a line
+typeset -A opt_args
+
+_arguments \
+  '1:vendor:->vendor' \
+  '2:command:->command' \
+  '*::args:->args'
+
+case "${state}" in
+  vendor)
+    local -a vendors=()
+    local dir v
+    for dir in "${fuchsia_dir}"/vendor/*/scripts/devshell(N-/); do
+      v="${dir#"${fuchsia_dir}/vendor/"}"
+      v="${v%"/scripts/devshell"}"
+      vendors+=("${v}")
+    done
+    _describe -t vendors 'vendor' vendors
+    ;;
+  command)
+    local vendor="${line[1]}"
+    if [[ -n "${vendor}" ]]; then
+      local -a commands=()
+      local raw_commands
+      raw_commands="$(__fx_collect_vendor_commands "${fuchsia_dir}" "${vendor}")"
+      if [[ -n "${raw_commands}" ]]; then
+        commands=( "${(@f)raw_commands}" )
+      fi
+      _describe -t commands 'command' commands
+    fi
+    ;;
+  args)
+    shift words
+    (( CURRENT-- ))
+    _normal
+    ;;
+esac

@@ -4,6 +4,8 @@
 
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
@@ -26,6 +28,7 @@ _TEST_SCRIPTS = [
     "tests/fx-internal/disktools_test",
     "tests/fx-internal/ffx_target_list_usage_test",
     "tests/fx-internal/fvm_test",
+    "tests/fx-internal/fx_completions_test",
     "tests/fx-internal/fx_helpers_test",
     "tests/fx-internal/fx_registered_host_tool_test",
     "tests/fx-internal/fx_test",
@@ -194,7 +197,7 @@ write_file(
 
 host_test(
     name = "fx_script_tests",
-    # Runs all 45 devshell bash test scripts.
+    # Runs all 46 devshell bash test scripts.
     timeout = "long",
     binary = ":run_fx_bash_tests_driver",
     data = _TEST_SCRIPTS + _DEVSHELL_FILES + [
@@ -207,9 +210,26 @@ host_test(
         "//build/scripts:lock_utils",
         "//build/scripts:main_build",
         "//scripts:devshell_test_files",
+        "//scripts/zsh-completion:_fx",
+        "//scripts/zsh-completion:_fx_vendor",
         "//tools/devshell/contrib:devshell_test_files",
         "//tools/devshell/fx_cli:runtime_files",
         "//tools/devshell/lib:devshell_test_files",
     ],
     target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "fx_completions_py_test",
+    srcs = ["tests/fx-internal/fx_completions_py_test.py"],
+    data = [
+        "fx_host_tools.json",
+        "//build/prebuilt/third_party/jq",
+        "//scripts:devshell_test_files",
+        "//scripts/zsh-completion:_fx",
+        "//scripts/zsh-completion:_fx_vendor",
+        "//tools/devshell/fx_cli:runtime_files",
+    ],
+    main = "tests/fx-internal/fx_completions_py_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )

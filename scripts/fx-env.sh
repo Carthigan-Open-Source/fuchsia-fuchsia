@@ -156,6 +156,39 @@ function __fx_env_main() {
   # Support command-line auto-completions for the fx command.
   if [[ -z "${ZSH_VERSION}" ]]; then
 
+    function __fx_read_registry_keys {
+      if [[ $# -eq 0 ]]; then
+        return 0
+      fi
+      if command -v jq >/dev/null 2>&1; then
+        local reg_file
+        for reg_file in "$@"; do
+          jq -r 'if type == "object" then keys[] else empty end' "${reg_file}" 2>/dev/null || true
+        done
+        return 0
+      fi
+      local py_bin=""
+      if command -v python3 >/dev/null 2>&1; then
+        py_bin="python3"
+      elif [[ -x "${FUCHSIA_DIR}/scripts/fuchsia-vendored-python" ]]; then
+        py_bin="${FUCHSIA_DIR}/scripts/fuchsia-vendored-python"
+      fi
+      if [[ -n "${py_bin}" ]]; then
+        "${py_bin}" -IBS -c 'import json, sys
+for path in sys.argv[1:]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        continue
+    if isinstance(data, dict):
+        for k in data:
+            if isinstance(k, str):
+                print(k)
+' "$@" 2>/dev/null || true
+      fi
+    }
+
     function __fx_complete_cmd {
       local cmd cur prev
       cmd="${COMP_WORDS[1]}"
@@ -171,22 +204,45 @@ function __fx_env_main() {
 
         vendor)
           if [[ ${COMP_CWORD} -eq 2 ]]; then
-            # return only vendors that have vendor/*/scripts/devshell/*
+            # return only vendors that have vendor/*/scripts/devshell
+            local v
             COMPREPLY=()
             for v in "${FUCHSIA_DIR}"/vendor/"${cur}"*/scripts/devshell; do
-              v=${v##"${FUCHSIA_DIR}/vendor/"}
-              v=${v%%"/scripts/devshell"}
-              COMPREPLY+=("$v")
+              [[ -d "${v}" ]] || continue
+              v=${v#"${FUCHSIA_DIR}/vendor/"}
+              v=${v%"/scripts/devshell"}
+              COMPREPLY+=("${v}")
             done
             return
 
           elif [[ ${COMP_CWORD} -eq 3 ]]; then
             COMPREPLY=()
-            for file in "${FUCHSIA_DIR}"/vendor/"${prev}"/scripts/devshell/"${cur}"*; do
-              if [[ -x "${file}" ]]; then
-                COMPREPLY+=("${file##*/}")
+            if [[ -z "${prev}" || "${prev}" == */* || "${prev}" == "." || "${prev}" == ".." ]]; then
+              return
+            fi
+            local vendor_dir="${FUCHSIA_DIR}/vendor/${prev}/scripts/devshell"
+            local file name seen=$'\n'
+            for file in "${vendor_dir}"/"${cur}"* "${vendor_dir}"/contrib/"${cur}"*; do
+              if [[ -f "${file}" && ( "${file}" == *.fx || -x "${file}" ) ]]; then
+                name="${file##*/}"
+                name="${name%.fx}"
+                if [[ "${name}" == "${cur}"* && "${seen}" != *$'\n'"${name}"$'\n'* ]]; then
+                  seen+="${name}"$'\n'
+                  COMPREPLY+=("${name}")
+                fi
               fi
             done
+            local vendor_reg="${vendor_dir}/fx_host_tools.json"
+            if [[ -f "${vendor_reg}" ]]; then
+              local keys_out="" key
+              keys_out="$(__fx_read_registry_keys "${vendor_reg}")"
+              while IFS= read -r key; do
+                if [[ -n "${key}" && "${key}" == "${cur}"* && "${seen}" != *$'\n'"${key}"$'\n'* ]]; then
+                  seen+="${key}"$'\n'
+                  COMPREPLY+=("${key}")
+                fi
+              done <<< "${keys_out}"
+            fi
             return
           fi
           ;;
@@ -290,21 +346,130 @@ function __fx_env_main() {
     }
 
     function __fx {
-      local fuchsia_tools_dir="$(fx-config-read 2>/dev/null; echo "${FUCHSIA_BUILD_DIR}/tools")"
       COMPREPLY=()
       if [[ ${COMP_CWORD} -eq 1 ]]; then
-        local files cmd
-        cmd="${COMP_WORDS[1]}"
-        files=("${FUCHSIA_DIR}"/tools/devshell/"${cmd}"* "${FUCHSIA_DIR}"/tools/devshell/contrib/"${cmd}"*)
-        if [[ -d "${fuchsia_tools_dir}" ]]; then
-          files+=("${fuchsia_tools_dir}"/"${cmd}"*)
-        fi
-        for file in "${files[@]}"; do
-          if [[ "${file}" =~ .fx$ || ( -f "${file}" && -x "${file}" ) ]]; then
-            file="${file%%.fx}"
-            COMPREPLY+=("${file##*/}")
+        local cmd="${COMP_WORDS[1]:-}"
+        local seen=$'\n'
+        local dir file name
+        local -a cmd_dirs=(
+          "${FUCHSIA_DIR}/tools/devshell"
+          "${FUCHSIA_DIR}/tools/devshell/contrib"
+        )
+        for dir in "${FUCHSIA_DIR}"/vendor/*/scripts/devshell "${FUCHSIA_DIR}"/vendor/*/scripts/devshell/contrib; do
+          if [[ -d "${dir}" ]]; then
+            cmd_dirs+=("${dir}")
           fi
         done
+        for dir in "${cmd_dirs[@]}"; do
+          [[ -d "${dir}" ]] || continue
+          for file in "${dir}/${cmd}"*; do
+            if [[ -f "${file}" && ( "${file}" == *.fx || -x "${file}" ) ]]; then
+              name="${file##*/}"
+              name="${name%.fx}"
+              if [[ "${name}" == "${cmd}"* && "${seen}" != *$'\n'"${name}"$'\n'* ]]; then
+                seen+="${name}"$'\n'
+                COMPREPLY+=("${name}")
+              fi
+            fi
+          done
+        done
+
+        # Registered host tools from core and vendor fx_host_tools.json.
+        local -a reg_files=()
+        local reg_file
+        for reg_file in "${FUCHSIA_DIR}/tools/devshell/fx_host_tools.json" "${FUCHSIA_DIR}"/vendor/*/scripts/devshell/fx_host_tools.json; do
+          if [[ -f "${reg_file}" ]]; then
+            reg_files+=("${reg_file}")
+          fi
+        done
+        if [[ ${#reg_files[@]} -gt 0 ]]; then
+          local keys_out="" key
+          keys_out="$(__fx_read_registry_keys "${reg_files[@]}")"
+          while IFS= read -r key; do
+            if [[ -n "${key}" && "${key}" == "${cmd}"* && "${seen}" != *$'\n'"${key}"$'\n'* ]]; then
+              seen+="${key}"$'\n'
+              COMPREPLY+=("${key}")
+            fi
+          done <<< "${keys_out}"
+        fi
+
+        # Python built-in commands declared via @builtin("...") or
+        # @common.builtin("...") in fx_builtins/*.py.
+        local -a builtins_files=()
+        local builtins_file
+        local builtins_dir="${FUCHSIA_DIR}/tools/devshell/fx_cli/fx_builtins"
+        if [[ -d "${builtins_dir}" ]]; then
+          for builtins_file in "${builtins_dir}"/*.py; do
+            if [[ -f "${builtins_file}" && "${builtins_file}" != *_test.py ]]; then
+              builtins_files+=("${builtins_file}")
+            fi
+          done
+        fi
+        if [[ ${#builtins_files[@]} -gt 0 ]]; then
+          local line in_builtin=0
+          local pat_inline='^[[:space:]]*@([a-zA-Z0-9_]+\.)*builtin\([[:space:]]*["'\'']([a-zA-Z0-9_-]+)["'\'']'
+          local pat_open='^[[:space:]]*@([a-zA-Z0-9_]+\.)*builtin\([[:space:]]*$'
+          local pat_arg='^[[:space:]]*["'\'']([a-zA-Z0-9_-]+)["'\'']'
+          local pat_blank_or_comment='^[[:space:]]*(#.*)?$'
+          for builtins_file in "${builtins_files[@]}"; do
+            in_builtin=0
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+              if [[ ${in_builtin} -eq 0 && "${line}" != *builtin\(* ]]; then
+                continue
+              fi
+              name=""
+              if [[ "${line}" =~ ${pat_inline} ]]; then
+                name="${BASH_REMATCH[2]}"
+                in_builtin=0
+              elif [[ "${line}" =~ ${pat_open} ]]; then
+                in_builtin=1
+              elif [[ ${in_builtin} -eq 1 ]]; then
+                if [[ "${line}" =~ ${pat_blank_or_comment} ]]; then
+                  continue
+                fi
+                if [[ "${line}" =~ ${pat_arg} ]]; then
+                  name="${BASH_REMATCH[1]}"
+                fi
+                in_builtin=0
+              fi
+              if [[ -n "${name}" && "${name}" == "${cmd}"* && "${seen}" != *$'\n'"${name}"$'\n'* ]]; then
+                seen+="${name}"$'\n'
+                COMPREPLY+=("${name}")
+              fi
+            done < "${builtins_file}"
+          done
+        fi
+
+        # Build-produced executables in $build_dir/host-tools and $build_dir/tools.
+        local fuchsia_build_dir=""
+        if [[ -n "${FUCHSIA_BUILD_DIR:-}" ]]; then
+          fuchsia_build_dir="${FUCHSIA_BUILD_DIR}"
+        elif [[ -f "${FUCHSIA_DIR}/.fx-build-dir" ]]; then
+          IFS= read -r fuchsia_build_dir < "${FUCHSIA_DIR}/.fx-build-dir" || true
+        fi
+        fuchsia_build_dir="${fuchsia_build_dir#"${fuchsia_build_dir%%[![:space:]]*}"}"
+        fuchsia_build_dir="${fuchsia_build_dir%"${fuchsia_build_dir##*[![:space:]]}"}"
+        fuchsia_build_dir="${fuchsia_build_dir%"${fuchsia_build_dir##*[!/]}"}"
+        if [[ "${fuchsia_build_dir}" == //* ]]; then
+          fuchsia_build_dir="${fuchsia_build_dir#"${fuchsia_build_dir%%[!/]*}"}"
+          fuchsia_build_dir="${FUCHSIA_DIR}/${fuchsia_build_dir}"
+        elif [[ -n "${fuchsia_build_dir}" && "${fuchsia_build_dir:0:1}" != "/" ]]; then
+          fuchsia_build_dir="${FUCHSIA_DIR}/${fuchsia_build_dir}"
+        fi
+        if [[ -n "${fuchsia_build_dir}" ]]; then
+          for dir in "${fuchsia_build_dir}/host-tools" "${fuchsia_build_dir}/tools"; do
+            [[ -d "${dir}" ]] || continue
+            for file in "${dir}/${cmd}"*; do
+              if [[ -f "${file}" && -x "${file}" ]]; then
+                name="${file##*/}"
+                if [[ "${name}" == "${cmd}"* && "${seen}" != *$'\n'"${name}"$'\n'* ]]; then
+                  seen+="${name}"$'\n'
+                  COMPREPLY+=("${name}")
+                fi
+              fi
+            done
+          done
+        fi
       else
         __fx_complete_cmd
       fi
