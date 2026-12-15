@@ -302,6 +302,7 @@ class LocalDriver(base.BaseDriver):
             try:
                 config = self._generate_config_from_env()
             except (
+                api_mobly.ApiException,
                 common.DriverException,
                 common.InvalidFormatException,
             ) as e:

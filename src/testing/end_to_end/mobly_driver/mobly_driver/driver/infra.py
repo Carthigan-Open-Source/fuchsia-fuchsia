@@ -174,6 +174,10 @@ class InfraDriver(base.BaseDriver):
             return cast(str, yaml.dump(config))
         except (IOError, OSError) as e:
             raise common.DriverException(f"Failed to open file: {e}")
+        except api_mobly.ApiException as e:
+            raise common.DriverException(
+                f"Infra config generation failed: {e}"
+            ) from e
 
     def teardown(
         self,
