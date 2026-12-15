@@ -66,11 +66,6 @@ rustc_test(
     ],
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn does not yet support resources or
-# parallel on fx_unittest_package(), so the GN copy is defined by hand in
-# BUILD.gn while GN callers remain.
-# LINT.IfChange(f2fs_reader_tests)
-# @bazel2gn:skip
 fx_unittest_package(
     name = "f2fs-reader-tests",
     # Several tests load the f2fs.img.zst image which expands to 256MiB. Running
@@ -79,4 +74,3 @@ fx_unittest_package(
     resources = ["//src/storage/f2fs_reader/testdata:images"],
     unit_tests = [":f2fs_reader_test"],
 )
-# LINT.ThenChange(BUILD.gn:f2fs_reader_tests)
