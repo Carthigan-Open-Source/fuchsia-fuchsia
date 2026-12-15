@@ -140,6 +140,9 @@ bazel_test_suite("bazel_hermetic_tests") {
     "//src/sys/component_manager/tests/security_policy/create_raw_processes/...",
     "//src/sys/component_manager/tests/security_policy/main_process_critical/...",
     "//src/sys/component_manager/tests/structured_config/capabilities/same_cml/...",
+
+    # Stress test run by :bazel_stress_tests (via //bundles:stress-tests).
+    "//src/sys/component_manager/stress_tests_alt:component-manager-stress-tests-alt_test",
   ]
 }
 
@@ -149,9 +152,14 @@ group("hermetic_tests") {
   deps = [
     ":bazel_hermetic_tests",
     "lib:hermetic_tests",
-    "stress_tests_alt:component-manager-stress-tests-short",
     "tests:hermetic_tests",
   ]
+}
+
+# Run by //bundles:stress-tests. It lives here because stress_tests_alt/ only
+# has a BUILD.bazel.
+bazel_test_suite("bazel_stress_tests") {
+  tests = [ "//src/sys/component_manager/stress_tests_alt/..." ]
 }
 
 component_config("component_manager_realm_builder_config") {

@@ -11,7 +11,7 @@ group("stress-tests") {
   public_deps = [
     "//src/diagnostics/archivist/tests:bazel_stress_tests",
     "//src/storage/stress-tests",
-    "//src/sys/component_manager/stress_tests_alt",
+    "//src/sys/component_manager:bazel_stress_tests",
     "//src/ui/tests/scenic-stress-tests:tests",
     "//src/zircon/tests:bazel_stress_tests",
     "//src/zircon/tests/restricted-mode-shared/stress:tests",

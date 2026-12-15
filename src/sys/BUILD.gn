@@ -36,6 +36,10 @@ group("tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/..." ]
   exclude_tests = [
+    # Stress test run by //src/sys/component_manager:bazel_stress_tests (via
+    # //bundles:stress-tests).
+    "//src/sys/component_manager/stress_tests_alt:component-manager-stress-tests-alt_test",
+
     # //src/sys/pkg's own suites decide which of its tests run. :tests
     # reaches pkg:bazel_tests through pkg:tests.
     "//src/sys/pkg/...",
