@@ -179,10 +179,8 @@ const std::unordered_set<std::string> kClassesThatAllowTopologicalPath({
 // LINT.IfChange(devfs_transition_allowlist)
 const std::unordered_set<std::string_view> kTransitionAllowlist = {
     "acpi",
-    "audio-composite",
     "audio-input",
     "audio-output",
-    "clock-impl",
     "codec",
     "cpu-ctrl",
     "ctap",
@@ -192,7 +190,6 @@ const std::unordered_set<std::string_view> kTransitionAllowlist = {
     "goldfish-address-space",
     "goldfish-control",
     "goldfish-sync",
-    "hrtimer",
     "intel-hda",
     "intel-hda-codec",
     "isp",
@@ -210,7 +207,6 @@ const std::unordered_set<std::string_view> kTransitionAllowlist = {
     "tpm",
     "usb-hci-test",
     "virtual-bus-test",
-    "wlan-factory",
 };
 // LINT.ThenChange(//src/devices/bin/driver_manager_rust/devfs/src/class_names.rs:devfs_transition_allowlist)
 

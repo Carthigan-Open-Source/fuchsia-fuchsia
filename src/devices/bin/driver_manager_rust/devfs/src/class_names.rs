@@ -246,10 +246,8 @@ pub static CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH: phf::Set<&'static str> = phf_set
 // LINT.IfChange(devfs_transition_allowlist)
 pub static TRANSITION_ALLOWLIST: phf::Set<&'static str> = phf_set! {
     "acpi",
-    "audio-composite",
     "audio-input",
     "audio-output",
-    "clock-impl",
     "codec",
     "cpu-ctrl",
     "ctap",
@@ -259,7 +257,6 @@ pub static TRANSITION_ALLOWLIST: phf::Set<&'static str> = phf_set! {
     "goldfish-address-space",
     "goldfish-control",
     "goldfish-sync",
-    "hrtimer",
     "intel-hda",
     "intel-hda-codec",
     "isp",
@@ -277,6 +274,5 @@ pub static TRANSITION_ALLOWLIST: phf::Set<&'static str> = phf_set! {
     "tpm",
     "usb-hci-test",
     "virtual-bus-test",
-    "wlan-factory",
 };
 // LINT.ThenChange(//src/devices/bin/driver_manager/devfs/class_names.h:devfs_transition_allowlist)
