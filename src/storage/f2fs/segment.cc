@@ -1050,9 +1050,6 @@ zx_status_t SegmentManager::ReadCompactedSummaries() {
     seg_i = CURSEG_I(static_cast<CursegType>(i));
     segno = ckpt.cur_data_segno[i];
     blk_off = ckpt.cur_data_blkoff[i];
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
     seg_i->next_segno = segno;
     ResetCurseg(static_cast<CursegType>(i), 0);
     seg_i->alloc_type = static_cast<AllocType>(ckpt.alloc_type[i]);
@@ -1089,9 +1086,6 @@ zx_status_t SegmentManager::ReadNormalSummaries(int type) {
   if (IsDataSeg(static_cast<CursegType>(type))) {
     segno = ckpt.cur_data_segno[type];
     blk_off = ckpt.cur_data_blkoff[type - std::to_underlying(CursegType::kCursegHotData)];
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
     if (superblock_info_.TestCpFlags(CpFlag::kCpUmountFlag)) {
       blk_addr = SumBlkAddr(kNrCursegType, type);
     } else {
@@ -1100,9 +1094,6 @@ zx_status_t SegmentManager::ReadNormalSummaries(int type) {
   } else {
     segno = ckpt.cur_node_segno[type - std::to_underlying(CursegType::kCursegHotNode)];
     blk_off = ckpt.cur_node_blkoff[type - std::to_underlying(CursegType::kCursegHotNode)];
-    if (!IsValidSegmentNumber(segno) || blk_off >= superblock_info_.GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
     if (superblock_info_.TestCpFlags(CpFlag::kCpUmountFlag)) {
       blk_addr = SumBlkAddr(kNrCursegNodeType, type - static_cast<int>(CursegType::kCursegHotNode));
     } else {

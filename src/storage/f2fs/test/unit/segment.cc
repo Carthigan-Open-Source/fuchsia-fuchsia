@@ -648,31 +648,6 @@ TEST_F(SegmentManagerTest, StartBlock) {
   }
 }
 
-TEST(SegmentManagerExceptionTest, InvalidCheckpointSegno) TA_NO_THREAD_SAFETY_ANALYSIS {
-  F2fsTestEnv env({.mount = false});
-
-  auto superblock = LoadSuperblock(env.device());
-  ASSERT_TRUE(superblock.is_ok());
-
-  // Create a vfs object for unit tests.
-  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
-  ASSERT_TRUE(vfs_or.is_ok());
-  std::unique_ptr<F2fs> fs = std::make_unique<F2fs>(env.loop().dispatcher(), env.TakeDevice(),
-                                                    MountOptions{}, (*vfs_or).get());
-
-  ASSERT_EQ(fs->LoadSuper(std::move(*superblock)), ZX_OK);
-
-  // Corrupt checkpoint with an invalid segment number.
-  Checkpoint &ckpt = *fs->GetSuperblockInfo().GetCheckpointBlock();
-  ckpt.cur_node_segno[0] = fs->GetSegmentManager().TotalSegs() + 100;
-
-  fs->GetSegmentManager().DestroySegmentManager();
-  ASSERT_EQ(fs->GetSegmentManager().BuildSegmentManager(), ZX_ERR_INVALID_ARGS);
-
-  fs->GetVCache().Reset();
-  fs->Reset();
-}
-
 TEST(SegmentManagerStaticTest, IsValidSegmentType) {
   EXPECT_TRUE(SegmentManager::IsValidSegmentType(CursegType::kCursegHotData));
   EXPECT_TRUE(SegmentManager::IsValidSegmentType(CursegType::kCursegWarmData));

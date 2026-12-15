@@ -1506,10 +1506,6 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
     curseg = segment_manager_->CURSEG_I(static_cast<CursegType>(i));
     segno = ckpt.cur_data_segno[i];
     blk_off = ckpt.cur_data_blkoff[i];
-    if (!segment_manager_->IsValidSegmentNumber(segno) ||
-        blk_off >= superblock_info_->GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
     curseg->next_segno = segno;
     ResetCurseg(static_cast<CursegType>(i));
     curseg->alloc_type = static_cast<AllocType>(ckpt.alloc_type[i]);
@@ -1560,10 +1556,6 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   if (IsDataSeg(type)) {
     segno = ckpt.cur_data_segno[std::to_underlying(type)];
     blk_off = ckpt.cur_data_blkoff[type - CursegType::kCursegHotData];
-    if (!segment_manager_->IsValidSegmentNumber(segno) ||
-        blk_off >= superblock_info_->GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
 
     if (superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
       block_address = SummaryBlockAddress(kNrCursegType, static_cast<int>(type));
@@ -1573,10 +1565,6 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   } else {
     segno = ckpt.cur_node_segno[type - CursegType::kCursegHotNode];
     blk_off = ckpt.cur_node_blkoff[type - CursegType::kCursegHotNode];
-    if (!segment_manager_->IsValidSegmentNumber(segno) ||
-        blk_off >= superblock_info_->GetBlocksPerSeg()) {
-      return ZX_ERR_INVALID_ARGS;
-    }
 
     if (superblock_info_->TestCpFlags(CpFlag::kCpUmountFlag)) {
       block_address = SummaryBlockAddress(kNrCursegNodeType, type - CursegType::kCursegHotNode);
