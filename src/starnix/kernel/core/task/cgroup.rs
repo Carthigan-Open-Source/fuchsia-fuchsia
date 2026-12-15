@@ -1431,6 +1431,8 @@ mod test {
                 Some(SIGCHLD),
             );
 
+            assert!(thread.has_pending_kernel_signal());
+            assert!(thread.should_check_for_pending_signals());
             let thread_state = thread.read();
             let kernel_signals = thread_state.kernel_signals_for_test();
             assert_matches!(kernel_signals.front(), Some(KernelSignal::Freeze(_)));

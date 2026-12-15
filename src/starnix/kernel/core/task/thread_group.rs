@@ -28,7 +28,7 @@ use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, TaskExecUpdateLock, ThreadGroupLimits,
-    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, allow_subclass,
+    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, allow_subclass, assert_lock_level,
 };
 use starnix_task_command::TaskCommand;
 use starnix_types::ownership::{OwnedRef, Releasable};
@@ -2007,6 +2007,12 @@ impl ThreadGroup {
     }
 
     pub fn is_any_signal_allowed_by_mask(&self, mask: SigSet) -> bool {
+        // Assert lock ordering upfront so LockDep catches callers holding higher-level locks even
+        // when the queue is empty.
+        assert_lock_level::<ThreadGroupPendingSignalsLock>();
+        if !self.has_pending_signals.load(Ordering::Relaxed) {
+            return false;
+        }
         self.pending_signals.lock().is_any_allowed_by_mask(mask)
     }
 

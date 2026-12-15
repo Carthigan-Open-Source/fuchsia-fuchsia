@@ -24,7 +24,10 @@ use fuchsia_rcu::{RcuArc, RcuDroppable, RcuDroppableArc, RcuReadGuard, RcuReadSc
 use macro_rules_attribute::apply;
 use starnix_logging::{log_debug, log_warn, set_zx_name};
 use starnix_registers::HeapRegs;
-use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel, TaskPtraceesLock};
+use starnix_sync::{
+    LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel, TaskMutableStateLock,
+    TaskPtraceesLock, ThreadGroupPendingSignalsLock, assert_lock_level,
+};
 use starnix_task_command::TaskCommand;
 use starnix_types::stats::TaskTimeStats;
 use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials};
@@ -693,6 +696,7 @@ impl TaskMutableState<Base = Task> {
 
     /// Returns true if any currently pending signal is allowed by `mask`.
     pub fn is_any_signal_allowed_by_mask(&self, mask: SigSet) -> bool {
+        assert_lock_level::<ThreadGroupPendingSignalsLock>();
         self.signals.is_any_allowed_by_mask(mask)
             || self.base.thread_group().is_any_signal_allowed_by_mask(mask)
     }
@@ -700,9 +704,9 @@ impl TaskMutableState<Base = Task> {
     /// Returns whether or not a signal is pending for this task, taking the current
     /// signal mask into account.
     pub fn is_any_signal_pending(&self) -> bool {
-        let mask = self.signal_mask();
+        assert_lock_level::<ThreadGroupPendingSignalsLock>();
         self.signals.is_any_pending()
-            || self.base.thread_group().is_any_signal_allowed_by_mask(mask)
+            || self.base.thread_group().is_any_signal_allowed_by_mask(self.signal_mask())
     }
 
     /// Returns whether a deliverable signal or a task/thread-group stop is pending for this task.
@@ -1768,6 +1772,31 @@ impl Task {
         ) || self.thread_group.has_pending_signals.load(Ordering::Relaxed)
     }
 
+    /// Returns whether a deliverable signal or a task/thread-group stop is pending for this task.
+    pub fn is_interrupt_pending(&self) -> bool {
+        // Assert lock ordering upfront so LockDep catches callers holding higher-level locks even
+        // when no signals are pending. `TaskMutableStateLock` precedes
+        // `ThreadGroupPendingSignalsLock`, so checking it covers both slow-path locks.
+        assert_lock_level::<TaskMutableStateLock>();
+
+        if self.load_stopped().is_stopping_or_stopped()
+            || self.thread_group().load_stopped().is_stopping_or_stopped()
+        {
+            return true;
+        }
+        let maybe_has_signals = self.flags().contains(TaskFlags::SIGNALS_AVAILABLE)
+            || self.thread_group.has_pending_signals.load(Ordering::Relaxed);
+        if !maybe_has_signals {
+            return false;
+        }
+        self.read().is_any_signal_pending()
+    }
+
+    /// Returns whether a kernel signal (such as a cgroup freeze) is pending for this task.
+    pub fn has_pending_kernel_signal(&self) -> bool {
+        self.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE)
+    }
+
     /// Returns the process and thread KOIDs for this task if both are available.
     ///
     /// The thread handle is always attached before task startup; a task without a valid
@@ -1880,6 +1909,7 @@ mod test {
     use super::*;
     use crate::mm::PAGE_SIZE;
     use crate::security;
+    use crate::signals::{send_freeze_signal, send_signal};
     use crate::task::{SchedulerManager, SchedulingPolicy};
     use crate::testing::*;
     use fidl_fuchsia_scheduler::RoleManagerMarker;
@@ -1888,6 +1918,7 @@ mod test {
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::{SIGCHLD, SIGUSR1};
     use starnix_uapi::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, rlimit};
+    use std::sync::mpsc::sync_channel;
 
     #[::fuchsia::test]
     async fn test_tid_allocation() {
@@ -2458,5 +2489,172 @@ mod test {
             assert!(!current_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
         })
         .await;
+    }
+
+    /// Runs `f` while a background thread holds the lock guard returned by `acquire`, proving that
+    /// `f` stays on a lock-free fast path without acquiring that lock on the calling thread.
+    fn run_while_locked<G>(acquire: impl FnOnce() -> G + Send, f: impl FnOnce()) {
+        let (locked_tx, locked_rx) = sync_channel::<()>(0);
+        let (release_tx, release_rx) = sync_channel::<()>(0);
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                let _guard = acquire();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+
+            locked_rx.recv().expect("lock holder panicked before acquiring lock");
+            f();
+            drop(release_tx);
+            holder.join().unwrap();
+        });
+    }
+
+    /// Runs `f` while a background thread holds `task.write()`, proving that `f` stays on a
+    /// lock-free fast path without tripping `assert_lock_level::<TaskMutableStateLock>()` on the
+    /// calling thread.
+    fn run_while_task_write_locked(task: &Arc<Task>, f: impl FnOnce()) {
+        run_while_locked(|| task.write(), f);
+    }
+
+    #[::fuchsia::test]
+    async fn test_is_interrupt_pending_and_kernel_signals() {
+        spawn_kernel_and_run(async move |current_task| {
+            // Fast path skips acquiring the task lock when no signals or stops are pending.
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+                assert!(!current_task.has_pending_kernel_signal());
+            });
+
+            // Task-directed signal respects the signal mask and temporary signal mask, staying on
+            // the lock-free fast path when masked (including when delivered via `send_signal`) and
+            // after draining.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            send_signal(&current_task.task, SignalInfo::kernel(SIGUSR1))
+                .expect("send_signal should succeed");
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+            current_task.write().set_temporary_signal_mask(SigSet::default());
+            assert!(current_task.is_interrupt_pending());
+            current_task.write().restore_signal_mask();
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+            assert!(current_task.write().take_signal_with_mask(SigSet::default()).is_some());
+            current_task.write().set_signal_mask(SigSet::default());
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+
+            // Forced task-directed signal still reports an interrupt while masked.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            current_task.write().enqueue_signal(SignalInfo::forced(SIGUSR1));
+            assert!(current_task.is_interrupt_pending());
+            assert!(current_task.write().take_signal_with_mask(SigSet::default()).is_some());
+            current_task.write().set_signal_mask(SigSet::default());
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+
+            // Thread-group-directed signal respects the task's signal mask and returns to the
+            // lock-free fast path once drained.
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            current_task.thread_group().write().send_signal(SignalInfo::kernel(SIGUSR1));
+            assert!(!current_task.is_interrupt_pending());
+            current_task.write().set_temporary_signal_mask(SigSet::default());
+            assert!(current_task.is_interrupt_pending());
+            current_task.write().restore_signal_mask();
+            assert!(!current_task.is_interrupt_pending());
+            assert!(current_task.write().take_signal_with_mask(SigSet::default()).is_some());
+            current_task.write().set_signal_mask(SigSet::default());
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+
+            // Task and thread-group stops trigger `is_interrupt_pending` on the fast path.
+            current_task.write().set_stopped(StopState::GroupStopping, None, None, None);
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(current_task.is_interrupt_pending());
+            });
+            current_task.write().set_stopped(StopState::Awake, None, None, None);
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+            current_task.thread_group().set_stopped(StopState::GroupStopping, None);
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(current_task.is_interrupt_pending());
+            });
+            current_task.thread_group().set_stopped(StopState::Awake, None);
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.is_interrupt_pending());
+            });
+
+            // Kernel signals are reported by `has_pending_kernel_signal`, not
+            // `is_interrupt_pending`, so callers mapping `is_interrupt_pending` to raw `EINTR`
+            // do not surface spurious errors during cgroup freeze.
+            send_freeze_signal(&current_task.task, Waiter::new())
+                .expect("send_freeze_signal should succeed");
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(current_task.has_pending_kernel_signal());
+                assert!(!current_task.is_interrupt_pending());
+            });
+            assert!(current_task.write().take_kernel_signal().is_some());
+            run_while_task_write_locked(&current_task.task, || {
+                assert!(!current_task.has_pending_kernel_signal());
+                assert!(!current_task.is_interrupt_pending());
+            });
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_is_any_signal_pending_skips_thread_group_lock_when_empty() {
+        spawn_kernel_and_run(async move |current_task| {
+            let tg = current_task.thread_group();
+            run_while_locked(
+                || tg.pending_signals.lock(),
+                || {
+                    assert!(!current_task.read().is_any_signal_pending());
+                },
+            );
+        })
+        .await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "Self-deadlock detected")]
+    async fn test_is_interrupt_pending_asserts_lock_order_on_fast_path() {
+        let kernel = spawn_kernel_and_run(async |current_task| current_task.kernel().clone()).await;
+        let system_task = kernel.kthreads.system_task();
+        let _guard = system_task.read();
+        let _ = system_task.is_interrupt_pending();
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "Invalid lock ordering")]
+    async fn test_is_any_signal_pending_asserts_lock_order_on_fast_path() {
+        let kernel = spawn_kernel_and_run(async |current_task| current_task.kernel().clone()).await;
+        let system_task = kernel.kthreads.system_task();
+        // Queue a deliverable task signal so `is_any_signal_pending()` short-circuits before
+        // calling `ThreadGroup::is_any_signal_allowed_by_mask()`.
+        system_task.write().enqueue_signal(SignalInfo::kernel(SIGUSR1));
+        let later_lock = LockDepMutex::<(), starnix_sync::IntervalTimerState>::new(());
+        let state = system_task.read();
+        let _guard = later_lock.lock();
+        let _ = state.is_any_signal_pending();
+    }
+
+    #[cfg(debug_assertions)]
+    #[::fuchsia::test]
+    #[should_panic(expected = "Invalid lock ordering")]
+    async fn test_thread_group_is_any_signal_allowed_by_mask_asserts_lock_order_on_fast_path() {
+        let kernel = spawn_kernel_and_run(async |current_task| current_task.kernel().clone()).await;
+        let system_task = kernel.kthreads.system_task();
+        let later_lock = LockDepMutex::<(), starnix_sync::IntervalTimerState>::new(());
+        let _guard = later_lock.lock();
+        let _ = system_task.thread_group().is_any_signal_allowed_by_mask(SigSet::default());
     }
 }

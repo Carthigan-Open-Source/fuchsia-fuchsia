@@ -739,11 +739,6 @@ impl CurrentTask {
         false
     }
 
-    /// Returns whether a deliverable signal or a task/thread-group stop is pending for this task.
-    pub fn is_interrupt_pending(&self) -> bool {
-        self.read().is_interrupt_pending()
-    }
-
     pub fn is_work_cancelled(&self) -> bool {
         self.flags().contains(TaskFlags::WORK_CANCELLED)
     }

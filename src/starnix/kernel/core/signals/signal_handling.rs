@@ -204,9 +204,6 @@ fn send_signal_prio<'a>(
                 } else {
                     enqueued = task_state.enqueue_signal(signal_info.clone());
                 }
-                if enqueued {
-                    task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
-                }
             }
             KernelSignalInfo::Freeze(waiter) => {
                 task_state.enqueue_kernel_signal(KernelSignal::Freeze(waiter));
