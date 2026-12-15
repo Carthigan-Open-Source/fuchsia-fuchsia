@@ -1,0 +1,199 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.runtime.test",
+    testonly = True,
+    srcs = ["runtime.test.fidl"],
+    contains_drivers = True,
+    deps = ["//zircon/vdso/zx"],
+)
+
+dml_outputs(
+    name = "root-dml",
+    disable_autobind = True,
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "root.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "root-driver",
+    testonly = True,
+    srcs = ["root-driver.cc"],
+    output_name = "runtime-protocol-root",
+    deps = [
+        ":fuchsia.runtime.test_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/storage/lib/vfs/cpp",
+    ],
+)
+
+driver_component(
+    name = "root",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":root-driver",
+        ":root_bind",
+    ],
+)
+
+dml_outputs(
+    name = "leaf-dml",
+    dml = "meta/leaf.dml",
+    driver_name = "leaf",
+)
+
+driver_bind_bytecode(
+    name = "runtime-protocol-leaf-bind",
+    bind_output = "leaf.bindbc",
+    dml = ":leaf-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "leaf-driver",
+    testonly = True,
+    srcs = ["leaf-driver.cc"],
+    output_name = "runtime-protocol-leaf",
+    deps = [
+        ":fuchsia.runtime.test_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/fidl/contrib/fpromise",
+    ],
+)
+
+driver_component(
+    name = "leaf",
+    testonly = True,
+    component_name = "leaf",
+    dml = ":leaf-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":leaf-driver",
+        ":runtime-protocol-leaf-bind",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "runtime_protocol_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.runtime.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "runtime-protocol-test-component",
+    binary = ":bin",
+    component_name = "runtime-protocol-test",
+)
+
+fx_package(
+    name = "runtime-protocol-test",
+    testonly = True,
+    components = [
+        ":leaf",
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":runtime-protocol-test-component"],
+)
+
+fx_test(
+    name = "runtime-protocol-test_test",
+    max_log_severity = "ERROR",
+    package = ":runtime-protocol-test",
+)
+
+fx_unittest_component(
+    name = "runtime-protocol-test-rust-component",
+    binary = ":bin",
+    component_name = "runtime-protocol-test-rustdm",
+)
+
+fx_package(
+    name = "runtime-protocol-test-rust",
+    package_name = "runtime-protocol-test-rustdm",
+    testonly = True,
+    components = [
+        ":leaf",
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":runtime-protocol-test-rust-component"],
+)
+
+fx_test(
+    name = "runtime-protocol-test-rust_test",
+    max_log_severity = "ERROR",
+    package = ":runtime-protocol-test-rust",
+)
