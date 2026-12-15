@@ -173,6 +173,7 @@ zx::result<> UsbAdbDevice::ConnectExternalEndpoints(
       if (purge_queues) {
         PurgeOfflineQueues();
       }
+      ep.SetOnUnbind(nullptr);
       ep.Close();
     }
     SetEndpointOwnership(ownership, prop, ep_name, EndpointOwnership::kExternalDisconnected);
@@ -421,7 +422,7 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
 
   // Cancel in-flight bulk endpoint requests.
   zxlogf(INFO, "Canceling all bulk endpoint requests");
-  if (!BulkInHandedOff() && bulk_in_ep_.client().is_valid()) {
+  if (!BulkInHandedOff() && !bulk_in_endpoint_dead_ && bulk_in_ep_.client().is_valid()) {
     bulk_in_ep_->CancelAll().Then([this](auto& result) {
       bulk_in_cancelled_ = true;
       bulk_in_inspect_.OnCancelAllComplete();
@@ -443,7 +444,7 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
     bulk_in_inspect_.SetCancelled(true);
   }
 
-  if (!BulkOutHandedOff() && bulk_out_ep_.client().is_valid()) {
+  if (!BulkOutHandedOff() && !bulk_out_endpoint_dead_ && bulk_out_ep_.client().is_valid()) {
     bulk_out_ep_->CancelAll().Then([this](auto& result) {
       bulk_out_cancelled_ = true;
       bulk_out_inspect_.OnCancelAllComplete();
@@ -468,7 +469,7 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
   // Disconnect USB by disabling endpoints if previously online.
   // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
   disable_endpoints_status_ = ZX_OK;
-  if (was_online) {
+  if (was_online || pending_endpoint_disable_) {
     zxlogf(INFO, "Disconnecting from USB by disabling endpoints");
     pending_disable_endpoints_ += 2;
     for (const uint8_t ep_addr : {bulk_out_addr(), bulk_in_addr()}) {
@@ -1031,6 +1032,36 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
       break;
   }
 
+  if (pending_endpoint_disable_) {
+    zx_status_t disable_error = ZX_OK;
+    for (const uint8_t ep_addr : {bulk_out_addr(), bulk_in_addr()}) {
+      fidl::WireResult result = function_.wire_sync()->DisableEndpoint(ep_addr);
+      if (!result.ok() || result->is_error()) {
+        const zx_status_t error = result.ok() ? result->error_value() : result.status();
+        if (error != ZX_ERR_PEER_CLOSED && error != ZX_ERR_CANCELED &&
+            error != ZX_ERR_IO_NOT_PRESENT) {
+          zxlogf(WARNING, "Failed to retry DisableEndpoint on 0x%x: %s", ep_addr,
+                 zx_status_get_string(error));
+          if (disable_error == ZX_OK) {
+            disable_error = error;
+          }
+        }
+      }
+    }
+    if (disable_error != ZX_OK) {
+      return zx::error(disable_error);
+    }
+    pending_endpoint_disable_ = false;
+  }
+
+  if ((!BulkOutHandedOff() && (bulk_out_endpoint_dead_ || !bulk_out_ep_.client().is_valid())) ||
+      (!BulkInHandedOff() && (bulk_in_endpoint_dead_ || !bulk_in_ep_.client().is_valid()))) {
+    zxlogf(ERROR, "Cannot enable ADB endpoints while internal endpoint is dead or invalid");
+    const bool dead = (!BulkOutHandedOff() && bulk_out_endpoint_dead_) ||
+                      (!BulkInHandedOff() && bulk_in_endpoint_dead_);
+    return zx::error(dead ? ZX_ERR_PEER_CLOSED : ZX_ERR_INTERNAL);
+  }
+
   fidl::Arena arena;
   auto configure_ep = [&](const usb_endpoint_info_descriptor_t& ep,
                           const char* name) -> zx::result<> {
@@ -1054,7 +1085,14 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
     return result;
   }
   if (zx::result<> result = configure_ep(descriptors_.bulk_in_ep, "BULK IN"); result.is_error()) {
-    (void)function_.wire_sync()->DisableEndpoint(descriptors_.bulk_out_ep.b_endpoint_address);
+    fidl::WireResult disable_res =
+        function_.wire_sync()->DisableEndpoint(descriptors_.bulk_out_ep.b_endpoint_address);
+    if (!disable_res.ok() || disable_res->is_error()) {
+      const zx_status_t err = disable_res.ok() ? disable_res->error_value() : disable_res.status();
+      if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
+        pending_endpoint_disable_ = true;
+      }
+    }
     return result;
   }
 
@@ -1127,6 +1165,11 @@ void UsbAdbDevice::SetConfigured(SetConfiguredRequest& request,
   post_stop_action_ = PostStopAction::kNone;
   switch (state_) {
     case State::kAwaitingUsbConnection:
+      if (pending_endpoint_disable_) {
+        set_configured_completers_.push_back(completer.ToAsync());
+        ResetOrStopUsb(State::kStoppingForReconnect);
+        return;
+      }
       // It's normal to receive SetConfigured(false) while the connection is
       // starting up - reply immediately.
       completer.Reply(zx::ok());
@@ -1230,6 +1273,7 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   zxlogf(INFO, "Calling set_configured_completers_");
   const zx_status_t set_configured_status = disable_endpoints_status_;
   disable_endpoints_status_ = ZX_OK;
+  pending_endpoint_disable_ = (set_configured_status != ZX_OK);
   while (!set_configured_completers_.empty()) {
     set_configured_completers_.back().Reply(zx::make_result(set_configured_status));
     set_configured_completers_.pop_back();
@@ -1241,12 +1285,16 @@ void UsbAdbDevice::CheckUsbStopComplete() {
       zxlogf(WARNING, "Failed to deconfigure: %s", deconfigure.FormatDescription().c_str());
     } else if (deconfigure->is_error()) {
       zxlogf(ERROR, "Failed to deconfigure: %s", zx_status_get_string(deconfigure->error_value()));
+    } else {
+      pending_endpoint_disable_ = false;
     }
     usb_function_binding_.reset();
   }
 
   // Is this a proper shutdown, an ADB-requested USB reset, or a host/bus unconfigure?
   if (state_ == State::kStoppingForUnbind) {
+    bulk_out_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.SetOnUnbind(nullptr);
     bulk_out_ep_.Close();
     bulk_in_ep_.Close();
     while (!stop_completers_.empty()) {
@@ -1389,19 +1437,38 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
     zxlogf(ERROR, "InitEndpoint failed - %s.", zx_status_get_string(status));
     return zx::error(status);
   }
+  bulk_out_ep_.SetOnUnbind([this] {
+    if (BulkOutHandedOff()) {
+      return;
+    }
+    bulk_out_endpoint_dead_ = true;
+    bulk_out_cancelled_ = true;
+    CheckUsbStopComplete();
+  });
   bulk_tx_vmo_size_ = ProbeBulkTxVmoSize(bulk_in_endpoints->client.borrow());
   status = InitEndpoint(std::move(bulk_in_endpoints->client), bulk_in_ep_, kBulkTxCount,
                         bulk_tx_vmo_size_);
   if (status != ZX_OK) {
+    bulk_out_ep_.SetOnUnbind(nullptr);
     bulk_out_ep_.Close();
     zxlogf(ERROR, "InitEndpoint failed - %s.", zx_status_get_string(status));
     return zx::error(status);
   }
+  bulk_in_ep_.SetOnUnbind([this] {
+    if (BulkInHandedOff()) {
+      return;
+    }
+    bulk_in_endpoint_dead_ = true;
+    bulk_in_cancelled_ = true;
+    CheckUsbStopComplete();
+  });
   auto serve_result = outgoing()->AddService<fadb::Service>(fadb::Service::InstanceHandler({
       .adb = device_bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                             fidl::kIgnoreBindingClosure),
   }));
   if (serve_result.is_error()) {
+    bulk_out_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.SetOnUnbind(nullptr);
     bulk_out_ep_.Close();
     bulk_in_ep_.Close();
     zxlogf(ERROR, "Failed to add Device service %s", serve_result.status_string());

@@ -376,12 +376,23 @@ zx_status_t UsbFastbootFunction::DisableEndpoints() {
       }
     }
   }
-  endpoints_enabled_ = false;
+  endpoints_enabled_ = (status != ZX_OK);
   configured_ = false;
   return status;
 }
 
 zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
+  if (endpoints_enabled_ && !configured_) {
+    if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
+      return status;
+    }
+  }
+  if (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_ || !bulk_out_ep_.client().is_valid() ||
+      !bulk_in_ep_.client().is_valid()) {
+    fdf::error("Cannot configure fastboot while endpoint is dead or invalid");
+    return (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_) ? ZX_ERR_PEER_CLOSED
+                                                               : ZX_ERR_INTERNAL;
+  }
   std::vector<uint8_t> configured_eps;
   for (const auto* ep_desc : {&descriptors_.bulk_out_ep, &descriptors_.bulk_in_ep}) {
     fuchsia_hardware_usb_function::EndpointConfiguration ep_config;
@@ -395,14 +406,16 @@ zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
         function_->ConfigureEndpoint({ep_desc->b_endpoint_address, std::move(ep_config)});
     if (result.is_error()) {
       fdf::error("ConfigureEndpoint failed: {}", result.error_value().FormatDescription());
+      bool rollback_failed = false;
       for (uint8_t ep_addr : configured_eps) {
         fidl::Result disable_res = function_->DisableEndpoint({ep_addr});
         if (disable_res.is_error() && !IsExpectedFidlDisconnect(disable_res.error_value())) {
           fdf::warn("Rollback DisableEndpoint {} failed: {}", static_cast<uint32_t>(ep_addr),
                     disable_res.error_value().FormatDescription());
+          rollback_failed = true;
         }
       }
-      endpoints_enabled_ = false;
+      endpoints_enabled_ = rollback_failed;
       configured_ = false;
       return result.error_value().is_framework_error()
                  ? result.error_value().framework_error().status()
@@ -535,11 +548,23 @@ zx::result<> UsbFastbootFunction::Start(fdf::DriverContext context) {
     fdf::error("bulk_out_ep_.Init failed: {}", zx_status_get_string(status));
     return zx::error(status);
   }
+  bulk_out_ep_.SetOnUnbind([this] {
+    bulk_out_endpoint_dead_ = true;
+    bulk_out_cancelled_ = true;
+    CancelActiveTransfers();
+    CheckTeardownComplete();
+  });
   status = bulk_in_ep_.Init(std::move(bulk_in_endpoints->client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("bulk_in_ep_.Init failed: {}", zx_status_get_string(status));
     return zx::error(status);
   }
+  bulk_in_ep_.SetOnUnbind([this] {
+    bulk_in_endpoint_dead_ = true;
+    bulk_in_cancelled_ = true;
+    CancelActiveTransfers();
+    CheckTeardownComplete();
+  });
 
   if (bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
     fdf::error("Failed to allocate RX requests");
@@ -612,8 +637,10 @@ void UsbFastbootFunction::CheckTeardownComplete() {
     return;
   }
 
-  const bool bulk_in_ready = bulk_in_cancelled_ && bulk_in_ep_.RequestsFull();
-  const bool bulk_out_ready = bulk_out_cancelled_ && bulk_out_ep_.RequestsFull();
+  const bool bulk_in_ready =
+      bulk_in_endpoint_dead_ || (bulk_in_cancelled_ && bulk_in_ep_.RequestsFull());
+  const bool bulk_out_ready =
+      bulk_out_endpoint_dead_ || (bulk_out_cancelled_ && bulk_out_ep_.RequestsFull());
 
   if (!bulk_in_ready || !bulk_out_ready) {
     return;
@@ -638,6 +665,8 @@ void UsbFastbootFunction::CheckTeardownComplete() {
   }
 
   if (stop_completer_.has_value()) {
+    bulk_out_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.SetOnUnbind(nullptr);
     auto completer = std::move(*stop_completer_);
     stop_completer_.reset();
     completer(zx::ok());
@@ -648,7 +677,7 @@ void UsbFastbootFunction::CancelEndpointRequests() {
   bulk_in_cancelled_ = false;
   bulk_out_cancelled_ = false;
 
-  if (!bulk_in_ep_.client().is_valid()) {
+  if (bulk_in_endpoint_dead_ || !bulk_in_ep_.client().is_valid()) {
     bulk_in_cancelled_ = true;
   } else {
     bulk_in_ep_->CancelAll().Then(
@@ -661,7 +690,7 @@ void UsbFastbootFunction::CancelEndpointRequests() {
         });
   }
 
-  if (!bulk_out_ep_.client().is_valid()) {
+  if (bulk_out_endpoint_dead_ || !bulk_out_ep_.client().is_valid()) {
     bulk_out_cancelled_ = true;
   } else {
     bulk_out_ep_->CancelAll().Then(

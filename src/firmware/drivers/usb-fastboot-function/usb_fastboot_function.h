@@ -122,6 +122,8 @@ class UsbFastbootFunction
   bool stopping_ = false;
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
+  bool bulk_in_endpoint_dead_ = false;
+  bool bulk_out_endpoint_dead_ = false;
 
   // USB Fastboot interface descriptor.
   struct {

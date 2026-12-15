@@ -40,36 +40,33 @@ class TestFunction : public fdf::DriverBase2,
     usb_endpoint_descriptor_t bulk_out;
     usb_endpoint_descriptor_t bulk_in;
   } __PACKED descriptor_ = {
-      .interface =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = 0xFF,
-              .b_interface_sub_class = 0xFF,
-              .b_interface_protocol = 0xFF,
-              .i_interface = 0,
-          },
-      .bulk_out =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = 512,
-              .b_interval = 0,
-          },
-      .bulk_in =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = 512,
-              .b_interval = 0,
-          },
+      .interface = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = 0xFF,
+          .b_interface_sub_class = 0xFF,
+          .b_interface_protocol = 0xFF,
+          .i_interface = 0,
+      },
+      .bulk_out = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+          .b_interval = 0,
+      },
+      .bulk_in = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+          .b_interval = 0,
+      },
   };
 
   std::optional<ExpectOutCompleter::Async> expect_out_;

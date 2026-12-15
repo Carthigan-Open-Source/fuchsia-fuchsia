@@ -137,6 +137,14 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
              KV("status", zx_status_get_string(status)));
     return zx::error(status);
   }
+  bulk_out_ep_.SetOnUnbind([this] {
+    bulk_out_endpoint_dead_ = true;
+    bulk_out_cancelled_ = true;
+    CheckUnconfigureComplete();
+    if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
+      ShutdownComplete();
+    }
+  });
 
   status = bulk_in_ep_.Init(std::move(bulk_in_endpoints->client), dispatcher());
   if (status != ZX_OK) {
@@ -144,6 +152,14 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
              KV("status", zx_status_get_string(status)));
     return zx::error(status);
   }
+  bulk_in_ep_.SetOnUnbind([this] {
+    bulk_in_endpoint_dead_ = true;
+    bulk_in_cancelled_ = true;
+    CheckUnconfigureComplete();
+    if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
+      ShutdownComplete();
+    }
+  });
 
   auto actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu);
   if (actual != kRequestPoolSize) {
@@ -236,7 +252,10 @@ void VsockUsb::Control(ControlRequest& request, ControlCompleter::Sync& complete
 
   if (setup.bm_request_type() == kStandardEndpointOut &&
       setup.b_request() == fdescriptor::StandardRequest::kClearFeature &&
-      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
+      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt) &&
+      w_length == 0 && request.write().empty() &&
+      (w_index == 0 || w_index == 0x80 ||
+       (endpoints_configured_ && (w_index == BulkInAddress() || w_index == BulkOutAddress())))) {
     FDF_LOG(INFO, "clearing endpoint-halt");
     completer.Reply(zx::ok(std::vector<uint8_t>{}));
     return;
@@ -259,6 +278,18 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
     return ZX_OK;
   }
 
+  if (pending_endpoint_disable_) {
+    if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
+      return status;
+    }
+  }
+  if (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_ || !bulk_out_ep_.client().is_valid() ||
+      !bulk_in_ep_.client().is_valid()) {
+    FDF_LOG(ERROR, "Cannot configure vsock endpoints while endpoint is dead or invalid");
+    return (bulk_out_endpoint_dead_ || bulk_in_endpoint_dead_) ? ZX_ERR_PEER_CLOSED
+                                                               : ZX_ERR_INTERNAL;
+  }
+
   for (auto* ep_desc : {&descriptors_.in_ep, &descriptors_.out_ep}) {
     fuchsia_hardware_usb_function::EndpointConfiguration ep_config;
     fuchsia_hardware_usb_function::EndpointDescriptor desc;
@@ -272,7 +303,11 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
       FDF_SLOG(ERROR, "ConfigureEndpoint failed",
                KV("status", result.error_value().FormatDescription()));
       if (ep_desc == &descriptors_.out_ep) {
-        (void)function_->DisableEndpoint({descriptors_.in_ep.b_endpoint_address});
+        fidl::Result disable_res =
+            function_->DisableEndpoint({descriptors_.in_ep.b_endpoint_address});
+        if (disable_res.is_error() && !IsExpectedFidlDisconnect(disable_res.error_value())) {
+          pending_endpoint_disable_ = true;
+        }
       }
       return result.error_value().is_framework_error()
                  ? result.error_value().framework_error().status()
@@ -379,13 +414,14 @@ zx_status_t VsockUsb::DisableEndpoints() {
       }
     }
   }
+  pending_endpoint_disable_ = (first_error != ZX_OK);
   return first_error;
 }
 
 void VsockUsb::CancelAllEndpoints() {
   bulk_out_cancelled_ = false;
   bulk_in_cancelled_ = false;
-  if (bulk_out_ep_.client().is_valid()) {
+  if (!bulk_out_endpoint_dead_ && bulk_out_ep_.client().is_valid()) {
     bulk_out_ep_->CancelAll().Then([this](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
       bulk_out_cancelled_ = true;
       bulk_out_inspect_.OnCancelAllComplete();
@@ -409,7 +445,7 @@ void VsockUsb::CancelAllEndpoints() {
     bulk_out_cancelled_ = true;
     bulk_out_inspect_.SetCancelled(true);
   }
-  if (bulk_in_ep_.client().is_valid()) {
+  if (!bulk_in_endpoint_dead_ && bulk_in_ep_.client().is_valid()) {
     bulk_in_ep_->CancelAll().Then([this](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
       bulk_in_cancelled_ = true;
       bulk_in_inspect_.OnCancelAllComplete();
@@ -504,6 +540,10 @@ void VsockUsb::SetConfigured(SetConfiguredRequest& request,
   }
 
   if (!endpoints_configured_) {
+    if (!unconfigure_completer_.has_value() && pending_endpoint_disable_) {
+      completer.Reply(zx::make_result(DisableEndpoints()));
+      return;
+    }
     completer.Reply(zx::ok());
     return;
   }
@@ -992,6 +1032,8 @@ void VsockUsb::ShutdownComplete() {
     } else {
       function_inspect_.SetConfigured(false);
     }
+    bulk_in_ep_.SetOnUnbind(nullptr);
+    bulk_out_ep_.SetOnUnbind(nullptr);
     bulk_in_ep_.Close();
     bulk_out_ep_.Close();
     state->FinishWithCallback();

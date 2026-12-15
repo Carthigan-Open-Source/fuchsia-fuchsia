@@ -517,7 +517,12 @@ void UsbCdcFunction::Control(ControlRequest &request, ControlCompleter::Sync &co
 
   if (setup.bm_request_type() == kStandardEndpointOut &&
       setup.b_request() == fdescriptor::StandardRequest::kClearFeature &&
-      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
+      setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt) &&
+      w_length == 0 && request.write().empty() &&
+      (w_index == 0 || w_index == 0x80 ||
+       (configured_ && !set_configured_state_ &&
+        (w_index == InterruptAddress() ||
+         (online_ && (w_index == BulkInAddress() || w_index == BulkOutAddress())))))) {
     fdf::debug("clearing endpoint-halt not supported");
     completer.Reply(zx::ok(std::vector<uint8_t>{}));
     return;
@@ -549,6 +554,19 @@ struct UsbCdcFunction::SetConfiguredSharedState
       completer.reset();
       c.Reply(zx::error(ZX_ERR_CANCELED));
     }
+  }
+
+  void FailSoftReset(UsbCdcFunction::SetConfiguredCompleter::Async &async_completer,
+                     zx_status_t status) {
+    if (self) {
+      self->configured_ = false;
+      self->function_inspect_.SetConfigured(false);
+      self->speed_ = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined;
+      if (self->set_configured_state_.get() == this) {
+        self->set_configured_state_.reset();
+      }
+    }
+    async_completer.Reply(zx::error(status));
   }
 
   void CheckDone() {
@@ -596,6 +614,7 @@ struct UsbCdcFunction::SetConfiguredSharedState
             self_shared->self->DrainRxCompletionQueue();
             self_shared->self->speed_ = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined;
             self_shared->self->configured_ = false;
+            self_shared->self->pending_endpoint_disable_ = (status != ZX_OK);
             self_shared->self->function_inspect_.RecordEvent("DisableEndpoints complete");
             self_shared->self->function_inspect_.OnUnconfigureComplete();
             if (self_shared->self->set_configured_state_ == self_shared) {
@@ -605,63 +624,80 @@ struct UsbCdcFunction::SetConfiguredSharedState
           });
     } else {
       // Host-initiated soft reset (true -> true):
-      // All pending requests from the previous session have returned. Discard remaining buffers.
+      // All pending requests from the previous session have returned. Discard remaining buffers
+      // and disable all endpoints (resetting the data interface back to alternate setting 0 per
+      // USB 2.0 §9.4.7) before re-enabling the default interrupt endpoint.
       self->DiscardPendingTxBuffers(ZX_ERR_CANCELED);
       self->DrainRxCompletionQueue();
 
       if (!self->async_function_.is_valid()) {
         fdf::error("async_function_ is not valid during soft reset ConfigureEndpoint");
-        self->configured_ = false;
-        self->function_inspect_.SetConfigured(false);
-        self->speed_ = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined;
-        if (self->set_configured_state_ == self_shared) {
-          self->set_configured_state_.reset();
-        }
-        async_completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+        self->pending_endpoint_disable_ = true;
+        FailSoftReset(async_completer, ZX_ERR_BAD_STATE);
         return;
       }
 
-      ffunction::EndpointConfiguration ep_config;
-      ffunction::EndpointDescriptor desc;
-      desc.bm_attributes(self->descriptors_.intr_ep.bm_attributes);
-      desc.w_max_packet_size(le16toh(self->descriptors_.intr_ep.w_max_packet_size));
-      desc.b_interval(self->descriptors_.intr_ep.b_interval);
-      ep_config.descriptor(std::move(desc));
+      self->DisableAllEndpoints([self_shared, completer = std::move(async_completer)](
+                                    zx_status_t status) mutable {
+        if (!self_shared->self || self_shared->self->unbound_.load() ||
+            self_shared->self->set_configured_state_ != self_shared) {
+          completer.Reply(zx::error(ZX_ERR_CANCELED));
+          return;
+        }
+        if (status != ZX_OK) {
+          fdf::error("DisableAllEndpoints failed during soft reset: {}",
+                     zx_status_get_string(status));
+          self_shared->self->pending_endpoint_disable_ = true;
+          self_shared->FailSoftReset(completer, status);
+          return;
+        }
+        self_shared->self->pending_endpoint_disable_ = false;
+        if (self_shared->self->intr_endpoint_dead_ ||
+            !self_shared->self->intr_ep_.client().is_valid()) {
+          fdf::error("Interrupt endpoint is invalid or dead during soft reset");
+          self_shared->FailSoftReset(completer, self_shared->self->intr_endpoint_dead_
+                                                    ? ZX_ERR_PEER_CLOSED
+                                                    : ZX_ERR_INTERNAL);
+          return;
+        }
 
-      self->async_function_
-          ->ConfigureEndpoint({self->descriptors_.intr_ep.b_endpoint_address, std::move(ep_config)})
-          .Then([self_shared, completer = std::move(async_completer)](
-                    fidl::Result<fuchsia_hardware_usb_function::UsbFunction::ConfigureEndpoint>
-                        &result) mutable {
-            if (!self_shared->self || self_shared->self->unbound_.load() ||
-                self_shared->self->set_configured_state_ != self_shared) {
-              completer.Reply(zx::error(ZX_ERR_CANCELED));
-              return;
-            }
-            if (result.is_error()) {
-              fdf::error("[bug] ConfigureEndpoint(intr): {}",
-                         result.error_value().FormatDescription());
-              self_shared->self->configured_ = false;
-              self_shared->self->function_inspect_.SetConfigured(false);
-              self_shared->self->speed_ = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined;
+        ffunction::EndpointConfiguration ep_config;
+        ffunction::EndpointDescriptor desc;
+        desc.bm_attributes(self_shared->self->descriptors_.intr_ep.bm_attributes);
+        desc.w_max_packet_size(le16toh(self_shared->self->descriptors_.intr_ep.w_max_packet_size));
+        desc.b_interval(self_shared->self->descriptors_.intr_ep.b_interval);
+        ep_config.descriptor(std::move(desc));
+
+        self_shared->self->async_function_
+            ->ConfigureEndpoint(
+                {self_shared->self->descriptors_.intr_ep.b_endpoint_address, std::move(ep_config)})
+            .Then([self_shared, completer = std::move(completer)](
+                      fidl::Result<fuchsia_hardware_usb_function::UsbFunction::ConfigureEndpoint>
+                          &result) mutable {
+              if (!self_shared->self || self_shared->self->unbound_.load() ||
+                  self_shared->self->set_configured_state_ != self_shared) {
+                completer.Reply(zx::error(ZX_ERR_CANCELED));
+                return;
+              }
+              if (result.is_error()) {
+                fdf::error("[bug] ConfigureEndpoint(intr): {}",
+                           result.error_value().FormatDescription());
+                self_shared->FailSoftReset(completer, ZX_ERR_INTERNAL);
+                return;
+              }
+              self_shared->self->speed_ = self_shared->target_speed;
+              self_shared->self->configured_ = true;
+              self_shared->self->intr_inspect_.SetCancelled(false);
+              self_shared->self->bulk_in_inspect_.SetCancelled(false);
+              self_shared->self->bulk_out_inspect_.SetCancelled(false);
+              self_shared->self->function_inspect_.OnConfigured();
+              self_shared->self->CdcSendNotifications();
               if (self_shared->self->set_configured_state_ == self_shared) {
                 self_shared->self->set_configured_state_.reset();
               }
-              completer.Reply(zx::error(ZX_ERR_INTERNAL));
-              return;
-            }
-            self_shared->self->speed_ = self_shared->target_speed;
-            self_shared->self->configured_ = true;
-            self_shared->self->intr_inspect_.SetCancelled(false);
-            self_shared->self->bulk_in_inspect_.SetCancelled(false);
-            self_shared->self->bulk_out_inspect_.SetCancelled(false);
-            self_shared->self->function_inspect_.OnConfigured();
-            self_shared->self->CdcSendNotifications();
-            if (self_shared->self->set_configured_state_ == self_shared) {
-              self_shared->self->set_configured_state_.reset();
-            }
-            completer.Reply(zx::ok());
-          });
+              completer.Reply(zx::ok());
+            });
+      });
     }
   }
 };
@@ -685,7 +721,8 @@ void UsbCdcFunction::SetConfigured(SetConfiguredRequest &request,
   }
 
   // If already unconfigured and requesting unconfigured (false -> false), reply immediately.
-  if (configured_ == configured && !configured && !set_configured_state_) {
+  if (configured_ == configured && !configured && !set_configured_state_ &&
+      !pending_endpoint_disable_) {
     completer.Reply(zx::ok());
     return;
   }
@@ -706,10 +743,15 @@ void UsbCdcFunction::SetConfigured(SetConfiguredRequest &request,
   fdf::info("configured = {}", configured);
 
   // Fresh configuration (false -> true): endpoints are not active yet, configure interrupt ep.
-  if (configured && !configured_) {
+  if (configured && !configured_ && !pending_endpoint_disable_) {
     if (!async_function_.is_valid()) {
       fdf::error("async_function_ is not valid in SetConfigured");
       completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+      return;
+    }
+    if (intr_endpoint_dead_ || !intr_ep_.client().is_valid()) {
+      fdf::error("Interrupt endpoint is invalid or dead in SetConfigured");
+      completer.Reply(zx::error(intr_endpoint_dead_ ? ZX_ERR_PEER_CLOSED : ZX_ERR_INTERNAL));
       return;
     }
     auto async_completer = completer.ToAsync();
@@ -845,6 +887,7 @@ struct UsbCdcFunction::SetInterfaceSharedState
   bool bulk_in_cancelled = false;
   bool bulk_out_cancelled = false;
   bool transition_started = false;
+  bool was_online = false;
   std::optional<UsbCdcFunction::SetInterfaceCompleter::Async> completer;
   UsbCdcFunction *self = nullptr;
 
@@ -861,6 +904,50 @@ struct UsbCdcFunction::SetInterfaceSharedState
   void Cancel() {
     self = nullptr;
     Reply(zx::error(ZX_ERR_CANCELED));
+  }
+
+  void Fail(zx_status_t status) {
+    if (self) {
+      if (self->set_interface_state_.get() == this) {
+        self->set_interface_state_.reset();
+      }
+      if (was_online && self->configured_ && !self->set_configured_state_ &&
+          !self->unbound_.load()) {
+        self->CdcSendNotifications();
+      }
+    }
+    Reply(zx::error(status));
+  }
+
+  void RollbackEndpointsAndFail(std::initializer_list<uint8_t> ep_addrs, zx_status_t status) {
+    if (!self || !self->async_function_.is_valid() || ep_addrs.begin() == ep_addrs.end()) {
+      Fail(status);
+      return;
+    }
+    auto pending_calls = std::make_shared<size_t>(ep_addrs.size());
+    auto self_shared = shared_from_this();
+    for (const uint8_t ep_addr : ep_addrs) {
+      self->async_function_->DisableEndpoint({ep_addr}).Then(
+          [self_shared, pending_calls, ep_addr,
+           status](fidl::Result<fuchsia_hardware_usb_function::UsbFunction::DisableEndpoint>
+                       &disable_result) mutable {
+            if (disable_result.is_error() &&
+                !IsExpectedFidlDisconnect(disable_result.error_value())) {
+              fdf::error("Failed to roll back endpoint {}: {}", ep_addr,
+                         disable_result.error_value().FormatDescription());
+              if (self_shared->self) {
+                self_shared->self->pending_endpoint_disable_ = true;
+              }
+            }
+            if (!self_shared->IsActive()) {
+              self_shared->Reply(zx::error(ZX_ERR_CANCELED));
+              return;
+            }
+            if (--(*pending_calls) == 0) {
+              self_shared->Fail(status);
+            }
+          });
+    }
   }
 
   bool IsActive() const {
@@ -894,10 +981,7 @@ struct UsbCdcFunction::SetInterfaceSharedState
 
     if (!self->async_function_.is_valid()) {
       fdf::error("async_function_ is not valid in SetInterface");
-      if (self->set_interface_state_ == self_shared) {
-        self->set_interface_state_.reset();
-      }
-      Reply(zx::error(ZX_ERR_BAD_STATE));
+      Fail(ZX_ERR_BAD_STATE);
       return;
     }
 
@@ -990,10 +1074,8 @@ struct UsbCdcFunction::SetInterfaceSharedState
               fdf::error("[bug] ConfigureEndpoint(bulk_out) failed: {}",
                          result.error_value().FormatDescription());
             }
-            if (self_shared->self->set_interface_state_ == self_shared) {
-              self_shared->self->set_interface_state_.reset();
-            }
-            self_shared->Reply(zx::error(ZX_ERR_INTERNAL));
+            self_shared->RollbackEndpointsAndFail({self_shared->self->BulkInAddress()},
+                                                  ZX_ERR_INTERNAL);
             return;
           }
           self_shared->self->bulk_out_inspect_.SetCancelled(false);
@@ -1043,10 +1125,8 @@ struct UsbCdcFunction::SetInterfaceSharedState
               fdf::error("[bug] ConfigureEndpoint(bulk_in) failed: {}",
                          result.error_value().FormatDescription());
             }
-            if (self_shared->self->set_interface_state_ == self_shared) {
-              self_shared->self->set_interface_state_.reset();
-            }
-            self_shared->Reply(zx::error(ZX_ERR_INTERNAL));
+            self_shared->RollbackEndpointsAndFail({self_shared->self->BulkOutAddress()},
+                                                  ZX_ERR_INTERNAL);
             return;
           }
           self_shared->self->bulk_in_inspect_.SetCancelled(false);
@@ -1059,20 +1139,12 @@ struct UsbCdcFunction::SetInterfaceSharedState
     if (self->rx_endpoint_dead_ || self->tx_endpoint_dead_ ||
         !self->bulk_out_ep_.client().is_valid() || !self->bulk_in_ep_.client().is_valid()) {
       fdf::error("Bulk endpoint is invalid or dead when enabling data interface");
-      if (self->set_interface_state_ == self_shared) {
-        self->set_interface_state_.reset();
-      }
-      Reply(zx::error((self->rx_endpoint_dead_ || self->tx_endpoint_dead_) ? ZX_ERR_PEER_CLOSED
-                                                                           : ZX_ERR_INTERNAL));
+      RollbackEndpointsAndFail({self->BulkInAddress(), self->BulkOutAddress()},
+                               (self->rx_endpoint_dead_ || self->tx_endpoint_dead_)
+                                   ? ZX_ERR_PEER_CLOSED
+                                   : ZX_ERR_INTERNAL);
       return;
     }
-
-    // Set online and update port status BEFORE queueing rx requests so that any
-    // completions that fire immediately are processed normally rather than dropped.
-    self->online_ = true;
-    self->function_inspect_.SetOnline(true);
-    self->UpdatePortStatus();
-    self->CdcSendNotifications();
 
     fdf::Arena arena(kArenaTag);
     std::vector<usb::FidlRequest> popped_reqs;
@@ -1095,13 +1167,16 @@ struct UsbCdcFunction::SetInterfaceSharedState
       fidl::OneWayStatus queue_status = self->bulk_out_ep_.QueueRequests(reqs);
       if (!queue_status.ok()) {
         fdf::error("Failed to queue rx requests: {}", queue_status.FormatDescription());
-        if (self->set_interface_state_ == self_shared) {
-          self->set_interface_state_.reset();
-        }
-        Reply(zx::error(ZX_ERR_INTERNAL));
+        RollbackEndpointsAndFail({self->BulkInAddress(), self->BulkOutAddress()}, ZX_ERR_INTERNAL);
         return;
       }
     }
+    // Set online, update port status, and notify AFTER QueueRequests() succeeds to avoid a
+    // transient online -> offline flap on failure; CdcRxComplete cannot run until this returns.
+    self->online_ = true;
+    self->function_inspect_.SetOnline(true);
+    self->UpdatePortStatus();
+    self->CdcSendNotifications();
     if (self->set_interface_state_ == self_shared) {
       self->set_interface_state_.reset();
     }
@@ -1153,6 +1228,7 @@ void UsbCdcFunction::SetInterface(SetInterfaceRequest &request,
     return;
   }
 
+  const bool was_online = online_ || (set_interface_state_ && set_interface_state_->was_online);
   // Cancel any prior in-flight SetInterface transition.
   CancelSetInterface();
 
@@ -1166,6 +1242,7 @@ void UsbCdcFunction::SetInterface(SetInterfaceRequest &request,
 
   auto async_completer = completer.ToAsync();
   auto state = std::make_shared<SetInterfaceSharedState>();
+  state->was_online = was_online;
   state->target_alt_setting = alt_setting;
   state->completer = std::move(async_completer);
   state->self = this;

@@ -74,7 +74,10 @@ class VsockUsb : public fdf::DriverBase2,
   uint8_t BulkOutAddress() const { return descriptors_.out_ep.b_endpoint_address; }
 
   // Whether there are any pending requests.
-  bool HasPendingRequests() { return !bulk_in_ep_.RequestsFull() || !bulk_out_ep_.RequestsFull(); }
+  bool HasPendingRequests() {
+    return (!bulk_in_endpoint_dead_ && !bulk_in_ep_.RequestsFull()) ||
+           (!bulk_out_endpoint_dead_ && !bulk_out_ep_.RequestsFull());
+  }
   bool HasPendingTxRequests() { return !bulk_in_ep_.RequestsFull(); }
   bool HasPendingRxRequests() { return !bulk_out_ep_.RequestsFull(); }
 
@@ -433,8 +436,11 @@ class VsockUsb : public fdf::DriverBase2,
   // lifecycle (which resets to Unconfigured when a client socket disconnects while hardware
   // endpoints remain configured).
   bool endpoints_configured_ = false;
+  bool pending_endpoint_disable_ = false;
   bool bulk_out_cancelled_ = false;
   bool bulk_in_cancelled_ = false;
+  bool bulk_out_endpoint_dead_ = false;
+  bool bulk_in_endpoint_dead_ = false;
   std::optional<SetConfiguredCompleter::Async> unconfigure_completer_;
   std::optional<SetConfiguredCompleter::Async> pending_configure_completer_;
 
