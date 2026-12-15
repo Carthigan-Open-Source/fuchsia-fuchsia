@@ -72,10 +72,19 @@ limits][core-limits] as:
 ```
 
 When using product assembly for its config, `session_manager` must now be
-specified in size limits as:
+specified by package name in [the core product's size limits][core-limits] as:
 
-```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="products/common/core_size_limits.gni" region_tag="session_manager_size_limit" adjust_indentation="auto" %}
+```json
+{
+    "component": "Component Framework",
+    "limit": 3502512,
+    "creep_limit": 204800,
+    "pkgs": [
+        "component_index",
+        "stash",
+        "session_manager"
+    ]
+}
 ```
 
 [sc-docs]: structured_config.md
