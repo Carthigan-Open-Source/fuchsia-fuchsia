@@ -27,7 +27,7 @@ use packet_formats::ipv6::{
 };
 use packet_formats::tcp::options::TcpOptionsRef;
 use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilderWithOptions};
-use packet_formats::udp::{UdpPacket, UdpPacketBuilder, UdpParseArgs};
+use packet_formats::udp::{UdpChecksumBehavior, UdpPacket, UdpPacketBuilder, UdpParseArgs};
 
 use crate::internal::fragmentation::{
     AsFragmentableIpPacketBuilder, FragmentationError, FragmentationIpExt,
@@ -673,7 +673,11 @@ fn parse_transport<A: IpAddress>(
                 UdpParseArgs::with_context(src_ip, dst_ip, &mut parsing_context),
             )
             .map_err(|_| GsoError::Parse)?;
-            let (builder, body) = udp.into_builder_and_body(src_ip, dst_ip);
+            let (builder, body) = udp.into_builder_and_body(
+                src_ip,
+                dst_ip,
+                UdpChecksumBehavior::PreserveUnchecksummed,
+            );
             Ok((ParsedForwardedTransport::Udp(builder), body))
         }
     }
@@ -800,6 +804,7 @@ mod tests {
     use packet::{Buf, ParseBuffer as _, Serializer};
     use packet_formats::icmp::{IcmpEchoRequest, IcmpIpExt, IcmpPacketBuilder, IcmpZeroCode};
     use packet_formats::ip::{IpPacketBuilder as _, IpProto};
+    use packet_formats::ipv4::Ipv4Packet;
     use packet_formats::ipv4::options::Ipv4Option;
     use packet_formats::ipv6::ext_hdrs::{
         ExtensionHeaderOptionAction, HopByHopOption, HopByHopOptionData,
@@ -1182,6 +1187,43 @@ mod tests {
                 if last { last_segment_len } else { usize::from(GSO_SIZE.get()) }
             );
             collected.extend_from_slice(&body);
+        }
+        assert_eq!(collected, payload);
+    }
+
+    #[test]
+    fn segments_unchecksummed_ipv4_udp_packet() {
+        let src_ip = Ipv4::TEST_ADDRS.local_ip.get();
+        let dst_ip = Ipv4::TEST_ADDRS.remote_ip.get();
+        let payload = test_payload(PAYLOAD_LEN);
+        let ip_builder = Ipv4PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into());
+        let udp_builder =
+            UdpPacketBuilder::new_unchecksummed(src_ip, dst_ip, Some(SRC_PORT), DST_PORT);
+        let packet = Buf::new(payload.clone(), ..)
+            .wrap_in(udp_builder)
+            .wrap_in(ip_builder)
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .map_err(|(err, _serializer)| err)
+            .expect("serialize packet")
+            .unwrap_b()
+            .into_inner();
+        let mut segments = collect_segments(
+            segmenter_from_packet_bytes::<Ipv4>(
+                &packet,
+                gso_info::<Ipv4>(Ipv4IdMode::Incrementing),
+            )
+            .expect("create segmenter"),
+        );
+        assert_eq!(segments.len(), NUM_SEGMENTS);
+
+        let mut collected = Vec::new();
+        for segment in &mut segments {
+            let ip = segment.parse::<Ipv4Packet<_>>().expect("parse IPv4 segment");
+            let mut body = ip.body();
+            let udp = UdpPacket::parse(&mut body, UdpParseArgs::new(src_ip, dst_ip))
+                .expect("parse UDP segment");
+            assert!(!udp.checksummed());
+            collected.extend_from_slice(udp.body());
         }
         assert_eq!(collected, payload);
     }
