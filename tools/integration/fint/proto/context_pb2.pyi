@@ -11,7 +11,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class Context(_message.Message):
-    __slots__ = ("checkout_dir", "build_dir", "artifact_dir", "changed_files", "sdk_id", "release_version", "clang_toolchain_dir", "gcc_toolchain_dir", "rust_toolchain_dir", "collect_coverage", "job_count", "skip_ninja_noop_check", "pgo_profile_path")
+    __slots__ = ("checkout_dir", "build_dir", "artifact_dir", "changed_files", "sdk_id", "release_version", "clang_toolchain_dir", "gcc_toolchain_dir", "rust_toolchain_dir", "collect_coverage", "job_count", "skip_ninja_noop_check", "pgo_profile_path", "rust_bindgen_dir")
     class ChangedFile(_message.Message):
         __slots__ = ("path",)
         PATH_FIELD_NUMBER: _ClassVar[int]
@@ -30,6 +30,7 @@ class Context(_message.Message):
     JOB_COUNT_FIELD_NUMBER: _ClassVar[int]
     SKIP_NINJA_NOOP_CHECK_FIELD_NUMBER: _ClassVar[int]
     PGO_PROFILE_PATH_FIELD_NUMBER: _ClassVar[int]
+    RUST_BINDGEN_DIR_FIELD_NUMBER: _ClassVar[int]
     checkout_dir: str
     build_dir: str
     artifact_dir: str
@@ -43,4 +44,5 @@ class Context(_message.Message):
     job_count: int
     skip_ninja_noop_check: bool
     pgo_profile_path: str
-    def __init__(self, checkout_dir: _Optional[str] = ..., build_dir: _Optional[str] = ..., artifact_dir: _Optional[str] = ..., changed_files: _Optional[_Iterable[_Union[Context.ChangedFile, _Mapping]]] = ..., sdk_id: _Optional[str] = ..., release_version: _Optional[str] = ..., clang_toolchain_dir: _Optional[str] = ..., gcc_toolchain_dir: _Optional[str] = ..., rust_toolchain_dir: _Optional[str] = ..., collect_coverage: _Optional[bool] = ..., job_count: _Optional[int] = ..., skip_ninja_noop_check: _Optional[bool] = ..., pgo_profile_path: _Optional[str] = ...) -> None: ...
+    rust_bindgen_dir: str
+    def __init__(self, checkout_dir: _Optional[str] = ..., build_dir: _Optional[str] = ..., artifact_dir: _Optional[str] = ..., changed_files: _Optional[_Iterable[_Union[Context.ChangedFile, _Mapping]]] = ..., sdk_id: _Optional[str] = ..., release_version: _Optional[str] = ..., clang_toolchain_dir: _Optional[str] = ..., gcc_toolchain_dir: _Optional[str] = ..., rust_toolchain_dir: _Optional[str] = ..., collect_coverage: _Optional[bool] = ..., job_count: _Optional[int] = ..., skip_ninja_noop_check: _Optional[bool] = ..., pgo_profile_path: _Optional[str] = ..., rust_bindgen_dir: _Optional[str] = ...) -> None: ...
