@@ -11,6 +11,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "lib",
     srcs = [
+        "src/egress_policy.rs",
         "src/host_netstack/bindings.rs",
         "src/host_netstack/mod.rs",
         "src/lib.rs",
@@ -22,13 +23,17 @@ rustc_library(
     deps = [
         "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust_fdomain",
         "//sdk/fidl/fuchsia.net.tun:fuchsia.net.tun_rust_fdomain",
+        "//src/connectivity/lib/net-declare",
         "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats",
         "//src/connectivity/network/netstack3/core:netstack3-core",
         "//src/lib/fuchsia-sync",
         "//src/lib/network/packet",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:tokio",
         "//third_party/rust_crates/vendor:zerocopy",
@@ -41,5 +46,6 @@ host_rustc_test(
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:tempfile",
     ],
 )

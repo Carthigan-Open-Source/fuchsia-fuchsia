@@ -12,5 +12,6 @@
 
 #![recursion_limit = "512"]
 
+pub mod egress_policy;
 pub mod host_netstack;
 pub mod transport;
