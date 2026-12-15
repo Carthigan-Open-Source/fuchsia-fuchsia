@@ -707,6 +707,9 @@ pub const SCM_TIMESTAMP: u32 = 29;
 pub const SCM_TIMESTAMPNS: u32 = 35;
 pub const SCM_TIMESTAMPING: u32 = 37;
 pub const STAT_HAVE_NSEC: u32 = 1;
+pub const UC_FP_XSTATE: u32 = 1;
+pub const UC_SIGCONTEXT_SS: u32 = 2;
+pub const UC_STRICT_RESTORE_SS: u32 = 4;
 pub const NR_OPEN: u32 = 1024;
 pub const NGROUPS_MAX: u32 = 65536;
 pub const ARG_MAX: u32 = 131072;
@@ -1324,6 +1327,244 @@ pub const AT_HWCAP3: u32 = 29;
 pub const AT_HWCAP4: u32 = 30;
 pub const AT_EXECFN: u32 = 31;
 pub const AT_MINSIGSTKSZ: u32 = 51;
+pub const BPF_LD: u32 = 0;
+pub const BPF_LDX: u32 = 1;
+pub const BPF_ST: u32 = 2;
+pub const BPF_STX: u32 = 3;
+pub const BPF_ALU: u32 = 4;
+pub const BPF_JMP: u32 = 5;
+pub const BPF_RET: u32 = 6;
+pub const BPF_MISC: u32 = 7;
+pub const BPF_W: u32 = 0;
+pub const BPF_H: u32 = 8;
+pub const BPF_B: u32 = 16;
+pub const BPF_IMM: u32 = 0;
+pub const BPF_ABS: u32 = 32;
+pub const BPF_IND: u32 = 64;
+pub const BPF_MEM: u32 = 96;
+pub const BPF_LEN: u32 = 128;
+pub const BPF_MSH: u32 = 160;
+pub const BPF_ADD: u32 = 0;
+pub const BPF_SUB: u32 = 16;
+pub const BPF_MUL: u32 = 32;
+pub const BPF_DIV: u32 = 48;
+pub const BPF_OR: u32 = 64;
+pub const BPF_AND: u32 = 80;
+pub const BPF_LSH: u32 = 96;
+pub const BPF_RSH: u32 = 112;
+pub const BPF_NEG: u32 = 128;
+pub const BPF_MOD: u32 = 144;
+pub const BPF_XOR: u32 = 160;
+pub const BPF_JA: u32 = 0;
+pub const BPF_JEQ: u32 = 16;
+pub const BPF_JGT: u32 = 32;
+pub const BPF_JGE: u32 = 48;
+pub const BPF_JSET: u32 = 64;
+pub const BPF_K: u32 = 0;
+pub const BPF_X: u32 = 8;
+pub const BPF_MAXINSNS: u32 = 4096;
+pub const BPF_JMP32: u32 = 6;
+pub const BPF_ALU64: u32 = 7;
+pub const BPF_DW: u32 = 24;
+pub const BPF_MEMSX: u32 = 128;
+pub const BPF_ATOMIC: u32 = 192;
+pub const BPF_XADD: u32 = 192;
+pub const BPF_MOV: u32 = 176;
+pub const BPF_ARSH: u32 = 192;
+pub const BPF_END: u32 = 208;
+pub const BPF_TO_LE: u32 = 0;
+pub const BPF_TO_BE: u32 = 8;
+pub const BPF_FROM_LE: u32 = 0;
+pub const BPF_FROM_BE: u32 = 8;
+pub const BPF_JNE: u32 = 80;
+pub const BPF_JLT: u32 = 160;
+pub const BPF_JLE: u32 = 176;
+pub const BPF_JSGT: u32 = 96;
+pub const BPF_JSGE: u32 = 112;
+pub const BPF_JSLT: u32 = 192;
+pub const BPF_JSLE: u32 = 208;
+pub const BPF_JCOND: u32 = 224;
+pub const BPF_CALL: u32 = 128;
+pub const BPF_EXIT: u32 = 144;
+pub const BPF_FETCH: u32 = 1;
+pub const BPF_XCHG: u32 = 225;
+pub const BPF_CMPXCHG: u32 = 241;
+pub const BPF_F_ALLOW_OVERRIDE: u32 = 1;
+pub const BPF_F_ALLOW_MULTI: u32 = 2;
+pub const BPF_F_REPLACE: u32 = 4;
+pub const BPF_F_BEFORE: u32 = 8;
+pub const BPF_F_AFTER: u32 = 16;
+pub const BPF_F_ID: u32 = 32;
+pub const BPF_F_STRICT_ALIGNMENT: u32 = 1;
+pub const BPF_F_ANY_ALIGNMENT: u32 = 2;
+pub const BPF_F_TEST_RND_HI32: u32 = 4;
+pub const BPF_F_TEST_STATE_FREQ: u32 = 8;
+pub const BPF_F_SLEEPABLE: u32 = 16;
+pub const BPF_F_XDP_HAS_FRAGS: u32 = 32;
+pub const BPF_F_XDP_DEV_BOUND_ONLY: u32 = 64;
+pub const BPF_F_TEST_REG_INVARIANTS: u32 = 128;
+pub const BPF_F_NETFILTER_IP_DEFRAG: u32 = 1;
+pub const BPF_PSEUDO_MAP_FD: u32 = 1;
+pub const BPF_PSEUDO_MAP_IDX: u32 = 5;
+pub const BPF_PSEUDO_MAP_VALUE: u32 = 2;
+pub const BPF_PSEUDO_MAP_IDX_VALUE: u32 = 6;
+pub const BPF_PSEUDO_BTF_ID: u32 = 3;
+pub const BPF_PSEUDO_FUNC: u32 = 4;
+pub const BPF_PSEUDO_CALL: u32 = 1;
+pub const BPF_PSEUDO_KFUNC_CALL: u32 = 2;
+pub const BPF_F_QUERY_EFFECTIVE: u32 = 1;
+pub const BPF_F_TEST_RUN_ON_CPU: u32 = 1;
+pub const BPF_F_TEST_XDP_LIVE_FRAMES: u32 = 2;
+pub const BPF_F_TEST_SKB_CHECKSUM_COMPLETE: u32 = 4;
+pub const BPF_BUILD_ID_SIZE: u32 = 20;
+pub const BPF_OBJ_NAME_LEN: u32 = 16;
+pub const XDP_PACKET_HEADROOM: u32 = 256;
+pub const BPF_TAG_SIZE: u32 = 8;
+pub const PTRACE_TRACEME: u32 = 0;
+pub const PTRACE_PEEKTEXT: u32 = 1;
+pub const PTRACE_PEEKDATA: u32 = 2;
+pub const PTRACE_PEEKUSR: u32 = 3;
+pub const PTRACE_POKETEXT: u32 = 4;
+pub const PTRACE_POKEDATA: u32 = 5;
+pub const PTRACE_POKEUSR: u32 = 6;
+pub const PTRACE_CONT: u32 = 7;
+pub const PTRACE_KILL: u32 = 8;
+pub const PTRACE_SINGLESTEP: u32 = 9;
+pub const PTRACE_ATTACH: u32 = 16;
+pub const PTRACE_DETACH: u32 = 17;
+pub const PTRACE_SYSCALL: u32 = 24;
+pub const PTRACE_SETOPTIONS: u32 = 16896;
+pub const PTRACE_GETEVENTMSG: u32 = 16897;
+pub const PTRACE_GETSIGINFO: u32 = 16898;
+pub const PTRACE_SETSIGINFO: u32 = 16899;
+pub const PTRACE_GETREGSET: u32 = 16900;
+pub const PTRACE_SETREGSET: u32 = 16901;
+pub const PTRACE_SEIZE: u32 = 16902;
+pub const PTRACE_INTERRUPT: u32 = 16903;
+pub const PTRACE_LISTEN: u32 = 16904;
+pub const PTRACE_PEEKSIGINFO: u32 = 16905;
+pub const PTRACE_GETSIGMASK: u32 = 16906;
+pub const PTRACE_SETSIGMASK: u32 = 16907;
+pub const PTRACE_SECCOMP_GET_FILTER: u32 = 16908;
+pub const PTRACE_SECCOMP_GET_METADATA: u32 = 16909;
+pub const PTRACE_GET_SYSCALL_INFO: u32 = 16910;
+pub const PTRACE_SYSCALL_INFO_NONE: u32 = 0;
+pub const PTRACE_SYSCALL_INFO_ENTRY: u32 = 1;
+pub const PTRACE_SYSCALL_INFO_EXIT: u32 = 2;
+pub const PTRACE_SYSCALL_INFO_SECCOMP: u32 = 3;
+pub const PTRACE_GET_RSEQ_CONFIGURATION: u32 = 16911;
+pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: u32 = 16912;
+pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: u32 = 16913;
+pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u32 = 1;
+pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u32 = 2;
+pub const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
+pub const PTRACE_EVENT_FORK: u32 = 1;
+pub const PTRACE_EVENT_VFORK: u32 = 2;
+pub const PTRACE_EVENT_CLONE: u32 = 3;
+pub const PTRACE_EVENT_EXEC: u32 = 4;
+pub const PTRACE_EVENT_VFORK_DONE: u32 = 5;
+pub const PTRACE_EVENT_EXIT: u32 = 6;
+pub const PTRACE_EVENT_SECCOMP: u32 = 7;
+pub const PTRACE_EVENT_STOP: u32 = 128;
+pub const PTRACE_O_TRACESYSGOOD: u32 = 1;
+pub const PTRACE_O_TRACEFORK: u32 = 2;
+pub const PTRACE_O_TRACEVFORK: u32 = 4;
+pub const PTRACE_O_TRACECLONE: u32 = 8;
+pub const PTRACE_O_TRACEEXEC: u32 = 16;
+pub const PTRACE_O_TRACEVFORKDONE: u32 = 32;
+pub const PTRACE_O_TRACEEXIT: u32 = 64;
+pub const PTRACE_O_TRACESECCOMP: u32 = 128;
+pub const PTRACE_O_EXITKILL: u32 = 1048576;
+pub const PTRACE_O_SUSPEND_SECCOMP: u32 = 2097152;
+pub const PTRACE_O_MASK: u32 = 3145983;
+pub const FRAME_SIZE: u32 = 168;
+pub const PTRACE_GETREGS: u32 = 12;
+pub const PTRACE_SETREGS: u32 = 13;
+pub const PTRACE_GETFPREGS: u32 = 14;
+pub const PTRACE_SETFPREGS: u32 = 15;
+pub const PTRACE_GETFPXREGS: u32 = 18;
+pub const PTRACE_SETFPXREGS: u32 = 19;
+pub const PTRACE_OLDSETOPTIONS: u32 = 21;
+pub const PTRACE_GET_THREAD_AREA: u32 = 25;
+pub const PTRACE_SET_THREAD_AREA: u32 = 26;
+pub const PTRACE_ARCH_PRCTL: u32 = 30;
+pub const PTRACE_SYSEMU: u32 = 31;
+pub const PTRACE_SYSEMU_SINGLESTEP: u32 = 32;
+pub const PTRACE_SINGLEBLOCK: u32 = 33;
+pub const X86_EFLAGS_CF_BIT: u32 = 0;
+pub const X86_EFLAGS_FIXED_BIT: u32 = 1;
+pub const X86_EFLAGS_PF_BIT: u32 = 2;
+pub const X86_EFLAGS_AF_BIT: u32 = 4;
+pub const X86_EFLAGS_ZF_BIT: u32 = 6;
+pub const X86_EFLAGS_SF_BIT: u32 = 7;
+pub const X86_EFLAGS_TF_BIT: u32 = 8;
+pub const X86_EFLAGS_IF_BIT: u32 = 9;
+pub const X86_EFLAGS_DF_BIT: u32 = 10;
+pub const X86_EFLAGS_OF_BIT: u32 = 11;
+pub const X86_EFLAGS_IOPL_BIT: u32 = 12;
+pub const X86_EFLAGS_NT_BIT: u32 = 14;
+pub const X86_EFLAGS_RF_BIT: u32 = 16;
+pub const X86_EFLAGS_VM_BIT: u32 = 17;
+pub const X86_EFLAGS_AC_BIT: u32 = 18;
+pub const X86_EFLAGS_VIF_BIT: u32 = 19;
+pub const X86_EFLAGS_VIP_BIT: u32 = 20;
+pub const X86_EFLAGS_ID_BIT: u32 = 21;
+pub const X86_CR0_PE_BIT: u32 = 0;
+pub const X86_CR0_MP_BIT: u32 = 1;
+pub const X86_CR0_EM_BIT: u32 = 2;
+pub const X86_CR0_TS_BIT: u32 = 3;
+pub const X86_CR0_ET_BIT: u32 = 4;
+pub const X86_CR0_NE_BIT: u32 = 5;
+pub const X86_CR0_WP_BIT: u32 = 16;
+pub const X86_CR0_AM_BIT: u32 = 18;
+pub const X86_CR0_NW_BIT: u32 = 29;
+pub const X86_CR0_CD_BIT: u32 = 30;
+pub const X86_CR0_PG_BIT: u32 = 31;
+pub const X86_CR3_PWT_BIT: u32 = 3;
+pub const X86_CR3_PCD_BIT: u32 = 4;
+pub const X86_CR3_PCID_BITS: u32 = 12;
+pub const X86_CR3_LAM_U57_BIT: u32 = 61;
+pub const X86_CR3_LAM_U48_BIT: u32 = 62;
+pub const X86_CR3_PCID_NOFLUSH_BIT: u32 = 63;
+pub const X86_CR4_VME_BIT: u32 = 0;
+pub const X86_CR4_PVI_BIT: u32 = 1;
+pub const X86_CR4_TSD_BIT: u32 = 2;
+pub const X86_CR4_DE_BIT: u32 = 3;
+pub const X86_CR4_PSE_BIT: u32 = 4;
+pub const X86_CR4_PAE_BIT: u32 = 5;
+pub const X86_CR4_MCE_BIT: u32 = 6;
+pub const X86_CR4_PGE_BIT: u32 = 7;
+pub const X86_CR4_PCE_BIT: u32 = 8;
+pub const X86_CR4_OSFXSR_BIT: u32 = 9;
+pub const X86_CR4_OSXMMEXCPT_BIT: u32 = 10;
+pub const X86_CR4_UMIP_BIT: u32 = 11;
+pub const X86_CR4_LA57_BIT: u32 = 12;
+pub const X86_CR4_VMXE_BIT: u32 = 13;
+pub const X86_CR4_SMXE_BIT: u32 = 14;
+pub const X86_CR4_FSGSBASE_BIT: u32 = 16;
+pub const X86_CR4_PCIDE_BIT: u32 = 17;
+pub const X86_CR4_OSXSAVE_BIT: u32 = 18;
+pub const X86_CR4_SMEP_BIT: u32 = 20;
+pub const X86_CR4_SMAP_BIT: u32 = 21;
+pub const X86_CR4_PKE_BIT: u32 = 22;
+pub const X86_CR4_CET_BIT: u32 = 23;
+pub const X86_CR4_LAM_SUP_BIT: u32 = 28;
+pub const X86_CR4_FRED_BIT: u32 = 32;
+pub const CX86_PCR0: u32 = 32;
+pub const CX86_GCR: u32 = 184;
+pub const CX86_CCR0: u32 = 192;
+pub const CX86_CCR1: u32 = 193;
+pub const CX86_CCR2: u32 = 194;
+pub const CX86_CCR3: u32 = 195;
+pub const CX86_CCR4: u32 = 232;
+pub const CX86_CCR5: u32 = 233;
+pub const CX86_CCR6: u32 = 234;
+pub const CX86_CCR7: u32 = 235;
+pub const CX86_PCR1: u32 = 240;
+pub const CX86_DIR0: u32 = 254;
+pub const CX86_DIR1: u32 = 255;
+pub const CX86_ARR_BASE: u32 = 196;
+pub const CX86_RCR_BASE: u32 = 220;
 pub const _LINUX_CAPABILITY_VERSION_1: u32 = 429392688;
 pub const _LINUX_CAPABILITY_U32S_1: u32 = 1;
 pub const _LINUX_CAPABILITY_VERSION_2: u32 = 537333798;
@@ -2368,42 +2609,6 @@ pub const FIB_RULE_IIF_DETACHED: u32 = 8;
 pub const FIB_RULE_DEV_DETACHED: u32 = 8;
 pub const FIB_RULE_OIF_DETACHED: u32 = 16;
 pub const FIB_RULE_FIND_SADDR: u32 = 65536;
-pub const BPF_LD: u32 = 0;
-pub const BPF_LDX: u32 = 1;
-pub const BPF_ST: u32 = 2;
-pub const BPF_STX: u32 = 3;
-pub const BPF_ALU: u32 = 4;
-pub const BPF_JMP: u32 = 5;
-pub const BPF_RET: u32 = 6;
-pub const BPF_MISC: u32 = 7;
-pub const BPF_W: u32 = 0;
-pub const BPF_H: u32 = 8;
-pub const BPF_B: u32 = 16;
-pub const BPF_IMM: u32 = 0;
-pub const BPF_ABS: u32 = 32;
-pub const BPF_IND: u32 = 64;
-pub const BPF_MEM: u32 = 96;
-pub const BPF_LEN: u32 = 128;
-pub const BPF_MSH: u32 = 160;
-pub const BPF_ADD: u32 = 0;
-pub const BPF_SUB: u32 = 16;
-pub const BPF_MUL: u32 = 32;
-pub const BPF_DIV: u32 = 48;
-pub const BPF_OR: u32 = 64;
-pub const BPF_AND: u32 = 80;
-pub const BPF_LSH: u32 = 96;
-pub const BPF_RSH: u32 = 112;
-pub const BPF_NEG: u32 = 128;
-pub const BPF_MOD: u32 = 144;
-pub const BPF_XOR: u32 = 160;
-pub const BPF_JA: u32 = 0;
-pub const BPF_JEQ: u32 = 16;
-pub const BPF_JGT: u32 = 32;
-pub const BPF_JGE: u32 = 48;
-pub const BPF_JSET: u32 = 64;
-pub const BPF_K: u32 = 0;
-pub const BPF_X: u32 = 8;
-pub const BPF_MAXINSNS: u32 = 4096;
 pub const BPF_MAJOR_VERSION: u32 = 1;
 pub const BPF_MINOR_VERSION: u32 = 1;
 pub const BPF_A: u32 = 16;
@@ -4888,151 +5093,6 @@ pub const PR_PPC_DEXCR_CTRL_CLEAR: u32 = 4;
 pub const PR_PPC_DEXCR_CTRL_SET_ONEXEC: u32 = 8;
 pub const PR_PPC_DEXCR_CTRL_CLEAR_ONEXEC: u32 = 16;
 pub const PR_PPC_DEXCR_CTRL_MASK: u32 = 31;
-pub const PTRACE_TRACEME: u32 = 0;
-pub const PTRACE_PEEKTEXT: u32 = 1;
-pub const PTRACE_PEEKDATA: u32 = 2;
-pub const PTRACE_PEEKUSR: u32 = 3;
-pub const PTRACE_POKETEXT: u32 = 4;
-pub const PTRACE_POKEDATA: u32 = 5;
-pub const PTRACE_POKEUSR: u32 = 6;
-pub const PTRACE_CONT: u32 = 7;
-pub const PTRACE_KILL: u32 = 8;
-pub const PTRACE_SINGLESTEP: u32 = 9;
-pub const PTRACE_ATTACH: u32 = 16;
-pub const PTRACE_DETACH: u32 = 17;
-pub const PTRACE_SYSCALL: u32 = 24;
-pub const PTRACE_SETOPTIONS: u32 = 16896;
-pub const PTRACE_GETEVENTMSG: u32 = 16897;
-pub const PTRACE_GETSIGINFO: u32 = 16898;
-pub const PTRACE_SETSIGINFO: u32 = 16899;
-pub const PTRACE_GETREGSET: u32 = 16900;
-pub const PTRACE_SETREGSET: u32 = 16901;
-pub const PTRACE_SEIZE: u32 = 16902;
-pub const PTRACE_INTERRUPT: u32 = 16903;
-pub const PTRACE_LISTEN: u32 = 16904;
-pub const PTRACE_PEEKSIGINFO: u32 = 16905;
-pub const PTRACE_GETSIGMASK: u32 = 16906;
-pub const PTRACE_SETSIGMASK: u32 = 16907;
-pub const PTRACE_SECCOMP_GET_FILTER: u32 = 16908;
-pub const PTRACE_SECCOMP_GET_METADATA: u32 = 16909;
-pub const PTRACE_GET_SYSCALL_INFO: u32 = 16910;
-pub const PTRACE_SYSCALL_INFO_NONE: u32 = 0;
-pub const PTRACE_SYSCALL_INFO_ENTRY: u32 = 1;
-pub const PTRACE_SYSCALL_INFO_EXIT: u32 = 2;
-pub const PTRACE_SYSCALL_INFO_SECCOMP: u32 = 3;
-pub const PTRACE_GET_RSEQ_CONFIGURATION: u32 = 16911;
-pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: u32 = 16912;
-pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: u32 = 16913;
-pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u32 = 1;
-pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u32 = 2;
-pub const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
-pub const PTRACE_EVENT_FORK: u32 = 1;
-pub const PTRACE_EVENT_VFORK: u32 = 2;
-pub const PTRACE_EVENT_CLONE: u32 = 3;
-pub const PTRACE_EVENT_EXEC: u32 = 4;
-pub const PTRACE_EVENT_VFORK_DONE: u32 = 5;
-pub const PTRACE_EVENT_EXIT: u32 = 6;
-pub const PTRACE_EVENT_SECCOMP: u32 = 7;
-pub const PTRACE_EVENT_STOP: u32 = 128;
-pub const PTRACE_O_TRACESYSGOOD: u32 = 1;
-pub const PTRACE_O_TRACEFORK: u32 = 2;
-pub const PTRACE_O_TRACEVFORK: u32 = 4;
-pub const PTRACE_O_TRACECLONE: u32 = 8;
-pub const PTRACE_O_TRACEEXEC: u32 = 16;
-pub const PTRACE_O_TRACEVFORKDONE: u32 = 32;
-pub const PTRACE_O_TRACEEXIT: u32 = 64;
-pub const PTRACE_O_TRACESECCOMP: u32 = 128;
-pub const PTRACE_O_EXITKILL: u32 = 1048576;
-pub const PTRACE_O_SUSPEND_SECCOMP: u32 = 2097152;
-pub const PTRACE_O_MASK: u32 = 3145983;
-pub const FRAME_SIZE: u32 = 168;
-pub const PTRACE_GETREGS: u32 = 12;
-pub const PTRACE_SETREGS: u32 = 13;
-pub const PTRACE_GETFPREGS: u32 = 14;
-pub const PTRACE_SETFPREGS: u32 = 15;
-pub const PTRACE_GETFPXREGS: u32 = 18;
-pub const PTRACE_SETFPXREGS: u32 = 19;
-pub const PTRACE_OLDSETOPTIONS: u32 = 21;
-pub const PTRACE_GET_THREAD_AREA: u32 = 25;
-pub const PTRACE_SET_THREAD_AREA: u32 = 26;
-pub const PTRACE_ARCH_PRCTL: u32 = 30;
-pub const PTRACE_SYSEMU: u32 = 31;
-pub const PTRACE_SYSEMU_SINGLESTEP: u32 = 32;
-pub const PTRACE_SINGLEBLOCK: u32 = 33;
-pub const X86_EFLAGS_CF_BIT: u32 = 0;
-pub const X86_EFLAGS_FIXED_BIT: u32 = 1;
-pub const X86_EFLAGS_PF_BIT: u32 = 2;
-pub const X86_EFLAGS_AF_BIT: u32 = 4;
-pub const X86_EFLAGS_ZF_BIT: u32 = 6;
-pub const X86_EFLAGS_SF_BIT: u32 = 7;
-pub const X86_EFLAGS_TF_BIT: u32 = 8;
-pub const X86_EFLAGS_IF_BIT: u32 = 9;
-pub const X86_EFLAGS_DF_BIT: u32 = 10;
-pub const X86_EFLAGS_OF_BIT: u32 = 11;
-pub const X86_EFLAGS_IOPL_BIT: u32 = 12;
-pub const X86_EFLAGS_NT_BIT: u32 = 14;
-pub const X86_EFLAGS_RF_BIT: u32 = 16;
-pub const X86_EFLAGS_VM_BIT: u32 = 17;
-pub const X86_EFLAGS_AC_BIT: u32 = 18;
-pub const X86_EFLAGS_VIF_BIT: u32 = 19;
-pub const X86_EFLAGS_VIP_BIT: u32 = 20;
-pub const X86_EFLAGS_ID_BIT: u32 = 21;
-pub const X86_CR0_PE_BIT: u32 = 0;
-pub const X86_CR0_MP_BIT: u32 = 1;
-pub const X86_CR0_EM_BIT: u32 = 2;
-pub const X86_CR0_TS_BIT: u32 = 3;
-pub const X86_CR0_ET_BIT: u32 = 4;
-pub const X86_CR0_NE_BIT: u32 = 5;
-pub const X86_CR0_WP_BIT: u32 = 16;
-pub const X86_CR0_AM_BIT: u32 = 18;
-pub const X86_CR0_NW_BIT: u32 = 29;
-pub const X86_CR0_CD_BIT: u32 = 30;
-pub const X86_CR0_PG_BIT: u32 = 31;
-pub const X86_CR3_PWT_BIT: u32 = 3;
-pub const X86_CR3_PCD_BIT: u32 = 4;
-pub const X86_CR3_PCID_BITS: u32 = 12;
-pub const X86_CR3_LAM_U57_BIT: u32 = 61;
-pub const X86_CR3_LAM_U48_BIT: u32 = 62;
-pub const X86_CR3_PCID_NOFLUSH_BIT: u32 = 63;
-pub const X86_CR4_VME_BIT: u32 = 0;
-pub const X86_CR4_PVI_BIT: u32 = 1;
-pub const X86_CR4_TSD_BIT: u32 = 2;
-pub const X86_CR4_DE_BIT: u32 = 3;
-pub const X86_CR4_PSE_BIT: u32 = 4;
-pub const X86_CR4_PAE_BIT: u32 = 5;
-pub const X86_CR4_MCE_BIT: u32 = 6;
-pub const X86_CR4_PGE_BIT: u32 = 7;
-pub const X86_CR4_PCE_BIT: u32 = 8;
-pub const X86_CR4_OSFXSR_BIT: u32 = 9;
-pub const X86_CR4_OSXMMEXCPT_BIT: u32 = 10;
-pub const X86_CR4_UMIP_BIT: u32 = 11;
-pub const X86_CR4_LA57_BIT: u32 = 12;
-pub const X86_CR4_VMXE_BIT: u32 = 13;
-pub const X86_CR4_SMXE_BIT: u32 = 14;
-pub const X86_CR4_FSGSBASE_BIT: u32 = 16;
-pub const X86_CR4_PCIDE_BIT: u32 = 17;
-pub const X86_CR4_OSXSAVE_BIT: u32 = 18;
-pub const X86_CR4_SMEP_BIT: u32 = 20;
-pub const X86_CR4_SMAP_BIT: u32 = 21;
-pub const X86_CR4_PKE_BIT: u32 = 22;
-pub const X86_CR4_CET_BIT: u32 = 23;
-pub const X86_CR4_LAM_SUP_BIT: u32 = 28;
-pub const X86_CR4_FRED_BIT: u32 = 32;
-pub const CX86_PCR0: u32 = 32;
-pub const CX86_GCR: u32 = 184;
-pub const CX86_CCR0: u32 = 192;
-pub const CX86_CCR1: u32 = 193;
-pub const CX86_CCR2: u32 = 194;
-pub const CX86_CCR3: u32 = 195;
-pub const CX86_CCR4: u32 = 232;
-pub const CX86_CCR5: u32 = 233;
-pub const CX86_CCR6: u32 = 234;
-pub const CX86_CCR7: u32 = 235;
-pub const CX86_PCR1: u32 = 240;
-pub const CX86_DIR0: u32 = 254;
-pub const CX86_DIR1: u32 = 255;
-pub const CX86_ARR_BASE: u32 = 196;
-pub const CX86_RCR_BASE: u32 = 220;
 pub const GRND_NONBLOCK: u32 = 1;
 pub const GRND_RANDOM: u32 = 2;
 pub const GRND_INSECURE: u32 = 4;
@@ -6428,66 +6488,6 @@ pub const XFRMGRP_EXPIRE: u32 = 2;
 pub const XFRMGRP_SA: u32 = 4;
 pub const XFRMGRP_POLICY: u32 = 8;
 pub const XFRMGRP_REPORT: u32 = 32;
-pub const UC_FP_XSTATE: u32 = 1;
-pub const UC_SIGCONTEXT_SS: u32 = 2;
-pub const UC_STRICT_RESTORE_SS: u32 = 4;
-pub const BPF_JMP32: u32 = 6;
-pub const BPF_ALU64: u32 = 7;
-pub const BPF_DW: u32 = 24;
-pub const BPF_MEMSX: u32 = 128;
-pub const BPF_ATOMIC: u32 = 192;
-pub const BPF_XADD: u32 = 192;
-pub const BPF_MOV: u32 = 176;
-pub const BPF_ARSH: u32 = 192;
-pub const BPF_END: u32 = 208;
-pub const BPF_TO_LE: u32 = 0;
-pub const BPF_TO_BE: u32 = 8;
-pub const BPF_FROM_LE: u32 = 0;
-pub const BPF_FROM_BE: u32 = 8;
-pub const BPF_JNE: u32 = 80;
-pub const BPF_JLT: u32 = 160;
-pub const BPF_JLE: u32 = 176;
-pub const BPF_JSGT: u32 = 96;
-pub const BPF_JSGE: u32 = 112;
-pub const BPF_JSLT: u32 = 192;
-pub const BPF_JSLE: u32 = 208;
-pub const BPF_JCOND: u32 = 224;
-pub const BPF_CALL: u32 = 128;
-pub const BPF_EXIT: u32 = 144;
-pub const BPF_FETCH: u32 = 1;
-pub const BPF_XCHG: u32 = 225;
-pub const BPF_CMPXCHG: u32 = 241;
-pub const BPF_F_ALLOW_OVERRIDE: u32 = 1;
-pub const BPF_F_ALLOW_MULTI: u32 = 2;
-pub const BPF_F_REPLACE: u32 = 4;
-pub const BPF_F_BEFORE: u32 = 8;
-pub const BPF_F_AFTER: u32 = 16;
-pub const BPF_F_ID: u32 = 32;
-pub const BPF_F_STRICT_ALIGNMENT: u32 = 1;
-pub const BPF_F_ANY_ALIGNMENT: u32 = 2;
-pub const BPF_F_TEST_RND_HI32: u32 = 4;
-pub const BPF_F_TEST_STATE_FREQ: u32 = 8;
-pub const BPF_F_SLEEPABLE: u32 = 16;
-pub const BPF_F_XDP_HAS_FRAGS: u32 = 32;
-pub const BPF_F_XDP_DEV_BOUND_ONLY: u32 = 64;
-pub const BPF_F_TEST_REG_INVARIANTS: u32 = 128;
-pub const BPF_F_NETFILTER_IP_DEFRAG: u32 = 1;
-pub const BPF_PSEUDO_MAP_FD: u32 = 1;
-pub const BPF_PSEUDO_MAP_IDX: u32 = 5;
-pub const BPF_PSEUDO_MAP_VALUE: u32 = 2;
-pub const BPF_PSEUDO_MAP_IDX_VALUE: u32 = 6;
-pub const BPF_PSEUDO_BTF_ID: u32 = 3;
-pub const BPF_PSEUDO_FUNC: u32 = 4;
-pub const BPF_PSEUDO_CALL: u32 = 1;
-pub const BPF_PSEUDO_KFUNC_CALL: u32 = 2;
-pub const BPF_F_QUERY_EFFECTIVE: u32 = 1;
-pub const BPF_F_TEST_RUN_ON_CPU: u32 = 1;
-pub const BPF_F_TEST_XDP_LIVE_FRAMES: u32 = 2;
-pub const BPF_F_TEST_SKB_CHECKSUM_COMPLETE: u32 = 4;
-pub const BPF_BUILD_ID_SIZE: u32 = 20;
-pub const BPF_OBJ_NAME_LEN: u32 = 16;
-pub const XDP_PACKET_HEADROOM: u32 = 256;
-pub const BPF_TAG_SIZE: u32 = 8;
 pub const __KERNEL__: u32 = 1;
 pub const __HAS_KERNEL__: u32 = 0;
 #[doc = " Version number of this interface"]
@@ -7544,6 +7544,24 @@ pub struct compat_statfs64 {
     pub f_spare: [__u32; 4usize],
 }
 #[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ucontext {
+    pub uc_flags: crate::types::c_ulong,
+    pub uc_link: uref<ucontext>,
+    pub uc_stack: stack_t,
+    pub uc_mcontext: sigcontext,
+    pub uc_sigmask: sigset_t,
+}
+impl Default for ucontext {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fscrypt_policy_v1 {
     pub version: __u8,
@@ -8365,6 +8383,3354 @@ impl Default for audit_rule_data {
         }
     }
 }
+pub const bpf_cond_pseudo_jmp_BPF_MAY_GOTO: bpf_cond_pseudo_jmp = 0;
+pub type bpf_cond_pseudo_jmp = crate::types::c_uint;
+pub const BPF_REG_0: _bindgen_ty_6 = 0;
+pub const BPF_REG_1: _bindgen_ty_6 = 1;
+pub const BPF_REG_2: _bindgen_ty_6 = 2;
+pub const BPF_REG_3: _bindgen_ty_6 = 3;
+pub const BPF_REG_4: _bindgen_ty_6 = 4;
+pub const BPF_REG_5: _bindgen_ty_6 = 5;
+pub const BPF_REG_6: _bindgen_ty_6 = 6;
+pub const BPF_REG_7: _bindgen_ty_6 = 7;
+pub const BPF_REG_8: _bindgen_ty_6 = 8;
+pub const BPF_REG_9: _bindgen_ty_6 = 9;
+pub const BPF_REG_10: _bindgen_ty_6 = 10;
+pub const __MAX_BPF_REG: _bindgen_ty_6 = 11;
+pub type _bindgen_ty_6 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq)]
+pub struct bpf_insn {
+    pub code: __u8,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 1usize]>,
+    pub off: __s16,
+    pub imm: __s32,
+}
+impl bpf_insn {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn dst_reg(&self) -> __u8 {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<0usize, 4u8>() as u8) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_dst_reg(&mut self, val: __u8) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            self._bitfield_1.set_const::<0usize, 4u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn dst_reg_raw(this: *const Self) -> __u8 {
+        unsafe {
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get_const::<0usize, 4u8>(
+                    ::std::ptr::addr_of!((*this)._bitfield_1),
+                ) as u8,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_dst_reg_raw(this: *mut Self, val: __u8) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set_const::<0usize, 4u8>(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn src_reg(&self) -> __u8 {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<4usize, 4u8>() as u8) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_src_reg(&mut self, val: __u8) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            self._bitfield_1.set_const::<4usize, 4u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn src_reg_raw(this: *const Self) -> __u8 {
+        unsafe {
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get_const::<4usize, 4u8>(
+                    ::std::ptr::addr_of!((*this)._bitfield_1),
+                ) as u8,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_src_reg_raw(this: *mut Self, val: __u8) {
+        unsafe {
+            let val: u8 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set_const::<4usize, 4u8>(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1(dst_reg: __u8, src_reg: __u8) -> __BindgenBitfieldUnit<[u8; 1usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 1usize]> = Default::default();
+        __bindgen_bitfield_unit.set_const::<0usize, 4u8>({
+            let dst_reg: u8 = unsafe { ::std::mem::transmute(dst_reg) };
+            dst_reg as u64
+        });
+        __bindgen_bitfield_unit.set_const::<4usize, 4u8>({
+            let src_reg: u8 = unsafe { ::std::mem::transmute(src_reg) };
+            src_reg as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct bpf_lpm_trie_key {
+    pub prefixlen: __u32,
+    pub data: __IncompleteArrayField<__u8>,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_lpm_trie_key_hdr {
+    pub prefixlen: __u32,
+}
+#[repr(C)]
+pub struct bpf_lpm_trie_key_u8 {
+    pub __bindgen_anon_1: bpf_lpm_trie_key_u8__bindgen_ty_1,
+    pub data: __IncompleteArrayField<__u8>,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_lpm_trie_key_u8__bindgen_ty_1 {
+    pub hdr: bpf_lpm_trie_key_hdr,
+    pub prefixlen: __u32,
+}
+impl Default for bpf_lpm_trie_key_u8__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_lpm_trie_key_u8 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_cgroup_storage_key {
+    pub cgroup_inode_id: __u64,
+    pub attach_type: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_ORDER_UNSPEC: bpf_cgroup_iter_order = 0;
+pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_SELF_ONLY: bpf_cgroup_iter_order = 1;
+pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_DESCENDANTS_PRE: bpf_cgroup_iter_order = 2;
+pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_DESCENDANTS_POST: bpf_cgroup_iter_order = 3;
+pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_ANCESTORS_UP: bpf_cgroup_iter_order = 4;
+pub type bpf_cgroup_iter_order = crate::types::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_iter_link_info {
+    pub map: bpf_iter_link_info__bindgen_ty_1,
+    pub cgroup: bpf_iter_link_info__bindgen_ty_2,
+    pub task: bpf_iter_link_info__bindgen_ty_3,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_iter_link_info__bindgen_ty_1 {
+    pub map_fd: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_iter_link_info__bindgen_ty_2 {
+    pub order: bpf_cgroup_iter_order,
+    pub cgroup_fd: __u32,
+    pub cgroup_id: __u64,
+}
+impl Default for bpf_iter_link_info__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_iter_link_info__bindgen_ty_3 {
+    pub tid: __u32,
+    pub pid: __u32,
+    pub pid_fd: __u32,
+}
+impl Default for bpf_iter_link_info {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const bpf_cmd_BPF_MAP_CREATE: bpf_cmd = 0;
+pub const bpf_cmd_BPF_MAP_LOOKUP_ELEM: bpf_cmd = 1;
+pub const bpf_cmd_BPF_MAP_UPDATE_ELEM: bpf_cmd = 2;
+pub const bpf_cmd_BPF_MAP_DELETE_ELEM: bpf_cmd = 3;
+pub const bpf_cmd_BPF_MAP_GET_NEXT_KEY: bpf_cmd = 4;
+pub const bpf_cmd_BPF_PROG_LOAD: bpf_cmd = 5;
+pub const bpf_cmd_BPF_OBJ_PIN: bpf_cmd = 6;
+pub const bpf_cmd_BPF_OBJ_GET: bpf_cmd = 7;
+pub const bpf_cmd_BPF_PROG_ATTACH: bpf_cmd = 8;
+pub const bpf_cmd_BPF_PROG_DETACH: bpf_cmd = 9;
+pub const bpf_cmd_BPF_PROG_TEST_RUN: bpf_cmd = 10;
+pub const bpf_cmd_BPF_PROG_RUN: bpf_cmd = 10;
+pub const bpf_cmd_BPF_PROG_GET_NEXT_ID: bpf_cmd = 11;
+pub const bpf_cmd_BPF_MAP_GET_NEXT_ID: bpf_cmd = 12;
+pub const bpf_cmd_BPF_PROG_GET_FD_BY_ID: bpf_cmd = 13;
+pub const bpf_cmd_BPF_MAP_GET_FD_BY_ID: bpf_cmd = 14;
+pub const bpf_cmd_BPF_OBJ_GET_INFO_BY_FD: bpf_cmd = 15;
+pub const bpf_cmd_BPF_PROG_QUERY: bpf_cmd = 16;
+pub const bpf_cmd_BPF_RAW_TRACEPOINT_OPEN: bpf_cmd = 17;
+pub const bpf_cmd_BPF_BTF_LOAD: bpf_cmd = 18;
+pub const bpf_cmd_BPF_BTF_GET_FD_BY_ID: bpf_cmd = 19;
+pub const bpf_cmd_BPF_TASK_FD_QUERY: bpf_cmd = 20;
+pub const bpf_cmd_BPF_MAP_LOOKUP_AND_DELETE_ELEM: bpf_cmd = 21;
+pub const bpf_cmd_BPF_MAP_FREEZE: bpf_cmd = 22;
+pub const bpf_cmd_BPF_BTF_GET_NEXT_ID: bpf_cmd = 23;
+pub const bpf_cmd_BPF_MAP_LOOKUP_BATCH: bpf_cmd = 24;
+pub const bpf_cmd_BPF_MAP_LOOKUP_AND_DELETE_BATCH: bpf_cmd = 25;
+pub const bpf_cmd_BPF_MAP_UPDATE_BATCH: bpf_cmd = 26;
+pub const bpf_cmd_BPF_MAP_DELETE_BATCH: bpf_cmd = 27;
+pub const bpf_cmd_BPF_LINK_CREATE: bpf_cmd = 28;
+pub const bpf_cmd_BPF_LINK_UPDATE: bpf_cmd = 29;
+pub const bpf_cmd_BPF_LINK_GET_FD_BY_ID: bpf_cmd = 30;
+pub const bpf_cmd_BPF_LINK_GET_NEXT_ID: bpf_cmd = 31;
+pub const bpf_cmd_BPF_ENABLE_STATS: bpf_cmd = 32;
+pub const bpf_cmd_BPF_ITER_CREATE: bpf_cmd = 33;
+pub const bpf_cmd_BPF_LINK_DETACH: bpf_cmd = 34;
+pub const bpf_cmd_BPF_PROG_BIND_MAP: bpf_cmd = 35;
+pub const bpf_cmd_BPF_TOKEN_CREATE: bpf_cmd = 36;
+pub const bpf_cmd___MAX_BPF_CMD: bpf_cmd = 37;
+pub type bpf_cmd = crate::types::c_uint;
+pub const bpf_map_type_BPF_MAP_TYPE_UNSPEC: bpf_map_type = 0;
+pub const bpf_map_type_BPF_MAP_TYPE_HASH: bpf_map_type = 1;
+pub const bpf_map_type_BPF_MAP_TYPE_ARRAY: bpf_map_type = 2;
+pub const bpf_map_type_BPF_MAP_TYPE_PROG_ARRAY: bpf_map_type = 3;
+pub const bpf_map_type_BPF_MAP_TYPE_PERF_EVENT_ARRAY: bpf_map_type = 4;
+pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_HASH: bpf_map_type = 5;
+pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_ARRAY: bpf_map_type = 6;
+pub const bpf_map_type_BPF_MAP_TYPE_STACK_TRACE: bpf_map_type = 7;
+pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_ARRAY: bpf_map_type = 8;
+pub const bpf_map_type_BPF_MAP_TYPE_LRU_HASH: bpf_map_type = 9;
+pub const bpf_map_type_BPF_MAP_TYPE_LRU_PERCPU_HASH: bpf_map_type = 10;
+pub const bpf_map_type_BPF_MAP_TYPE_LPM_TRIE: bpf_map_type = 11;
+pub const bpf_map_type_BPF_MAP_TYPE_ARRAY_OF_MAPS: bpf_map_type = 12;
+pub const bpf_map_type_BPF_MAP_TYPE_HASH_OF_MAPS: bpf_map_type = 13;
+pub const bpf_map_type_BPF_MAP_TYPE_DEVMAP: bpf_map_type = 14;
+pub const bpf_map_type_BPF_MAP_TYPE_SOCKMAP: bpf_map_type = 15;
+pub const bpf_map_type_BPF_MAP_TYPE_CPUMAP: bpf_map_type = 16;
+pub const bpf_map_type_BPF_MAP_TYPE_XSKMAP: bpf_map_type = 17;
+pub const bpf_map_type_BPF_MAP_TYPE_SOCKHASH: bpf_map_type = 18;
+pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_STORAGE_DEPRECATED: bpf_map_type = 19;
+pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_STORAGE: bpf_map_type = 19;
+pub const bpf_map_type_BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: bpf_map_type = 20;
+pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE_DEPRECATED: bpf_map_type = 21;
+pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: bpf_map_type = 21;
+pub const bpf_map_type_BPF_MAP_TYPE_QUEUE: bpf_map_type = 22;
+pub const bpf_map_type_BPF_MAP_TYPE_STACK: bpf_map_type = 23;
+pub const bpf_map_type_BPF_MAP_TYPE_SK_STORAGE: bpf_map_type = 24;
+pub const bpf_map_type_BPF_MAP_TYPE_DEVMAP_HASH: bpf_map_type = 25;
+pub const bpf_map_type_BPF_MAP_TYPE_STRUCT_OPS: bpf_map_type = 26;
+pub const bpf_map_type_BPF_MAP_TYPE_RINGBUF: bpf_map_type = 27;
+pub const bpf_map_type_BPF_MAP_TYPE_INODE_STORAGE: bpf_map_type = 28;
+pub const bpf_map_type_BPF_MAP_TYPE_TASK_STORAGE: bpf_map_type = 29;
+pub const bpf_map_type_BPF_MAP_TYPE_BLOOM_FILTER: bpf_map_type = 30;
+pub const bpf_map_type_BPF_MAP_TYPE_USER_RINGBUF: bpf_map_type = 31;
+pub const bpf_map_type_BPF_MAP_TYPE_CGRP_STORAGE: bpf_map_type = 32;
+pub const bpf_map_type_BPF_MAP_TYPE_ARENA: bpf_map_type = 33;
+pub const bpf_map_type___MAX_BPF_MAP_TYPE: bpf_map_type = 34;
+pub type bpf_map_type = crate::types::c_uint;
+pub const bpf_prog_type_BPF_PROG_TYPE_UNSPEC: bpf_prog_type = 0;
+pub const bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER: bpf_prog_type = 1;
+pub const bpf_prog_type_BPF_PROG_TYPE_KPROBE: bpf_prog_type = 2;
+pub const bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS: bpf_prog_type = 3;
+pub const bpf_prog_type_BPF_PROG_TYPE_SCHED_ACT: bpf_prog_type = 4;
+pub const bpf_prog_type_BPF_PROG_TYPE_TRACEPOINT: bpf_prog_type = 5;
+pub const bpf_prog_type_BPF_PROG_TYPE_XDP: bpf_prog_type = 6;
+pub const bpf_prog_type_BPF_PROG_TYPE_PERF_EVENT: bpf_prog_type = 7;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB: bpf_prog_type = 8;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK: bpf_prog_type = 9;
+pub const bpf_prog_type_BPF_PROG_TYPE_LWT_IN: bpf_prog_type = 10;
+pub const bpf_prog_type_BPF_PROG_TYPE_LWT_OUT: bpf_prog_type = 11;
+pub const bpf_prog_type_BPF_PROG_TYPE_LWT_XMIT: bpf_prog_type = 12;
+pub const bpf_prog_type_BPF_PROG_TYPE_SOCK_OPS: bpf_prog_type = 13;
+pub const bpf_prog_type_BPF_PROG_TYPE_SK_SKB: bpf_prog_type = 14;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_DEVICE: bpf_prog_type = 15;
+pub const bpf_prog_type_BPF_PROG_TYPE_SK_MSG: bpf_prog_type = 16;
+pub const bpf_prog_type_BPF_PROG_TYPE_RAW_TRACEPOINT: bpf_prog_type = 17;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK_ADDR: bpf_prog_type = 18;
+pub const bpf_prog_type_BPF_PROG_TYPE_LWT_SEG6LOCAL: bpf_prog_type = 19;
+pub const bpf_prog_type_BPF_PROG_TYPE_LIRC_MODE2: bpf_prog_type = 20;
+pub const bpf_prog_type_BPF_PROG_TYPE_SK_REUSEPORT: bpf_prog_type = 21;
+pub const bpf_prog_type_BPF_PROG_TYPE_FLOW_DISSECTOR: bpf_prog_type = 22;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SYSCTL: bpf_prog_type = 23;
+pub const bpf_prog_type_BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE: bpf_prog_type = 24;
+pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCKOPT: bpf_prog_type = 25;
+pub const bpf_prog_type_BPF_PROG_TYPE_TRACING: bpf_prog_type = 26;
+pub const bpf_prog_type_BPF_PROG_TYPE_STRUCT_OPS: bpf_prog_type = 27;
+pub const bpf_prog_type_BPF_PROG_TYPE_EXT: bpf_prog_type = 28;
+pub const bpf_prog_type_BPF_PROG_TYPE_LSM: bpf_prog_type = 29;
+pub const bpf_prog_type_BPF_PROG_TYPE_SK_LOOKUP: bpf_prog_type = 30;
+pub const bpf_prog_type_BPF_PROG_TYPE_SYSCALL: bpf_prog_type = 31;
+pub const bpf_prog_type_BPF_PROG_TYPE_NETFILTER: bpf_prog_type = 32;
+pub const bpf_prog_type___MAX_BPF_PROG_TYPE: bpf_prog_type = 33;
+pub type bpf_prog_type = crate::types::c_uint;
+pub const bpf_attach_type_BPF_CGROUP_INET_INGRESS: bpf_attach_type = 0;
+pub const bpf_attach_type_BPF_CGROUP_INET_EGRESS: bpf_attach_type = 1;
+pub const bpf_attach_type_BPF_CGROUP_INET_SOCK_CREATE: bpf_attach_type = 2;
+pub const bpf_attach_type_BPF_CGROUP_SOCK_OPS: bpf_attach_type = 3;
+pub const bpf_attach_type_BPF_SK_SKB_STREAM_PARSER: bpf_attach_type = 4;
+pub const bpf_attach_type_BPF_SK_SKB_STREAM_VERDICT: bpf_attach_type = 5;
+pub const bpf_attach_type_BPF_CGROUP_DEVICE: bpf_attach_type = 6;
+pub const bpf_attach_type_BPF_SK_MSG_VERDICT: bpf_attach_type = 7;
+pub const bpf_attach_type_BPF_CGROUP_INET4_BIND: bpf_attach_type = 8;
+pub const bpf_attach_type_BPF_CGROUP_INET6_BIND: bpf_attach_type = 9;
+pub const bpf_attach_type_BPF_CGROUP_INET4_CONNECT: bpf_attach_type = 10;
+pub const bpf_attach_type_BPF_CGROUP_INET6_CONNECT: bpf_attach_type = 11;
+pub const bpf_attach_type_BPF_CGROUP_INET4_POST_BIND: bpf_attach_type = 12;
+pub const bpf_attach_type_BPF_CGROUP_INET6_POST_BIND: bpf_attach_type = 13;
+pub const bpf_attach_type_BPF_CGROUP_UDP4_SENDMSG: bpf_attach_type = 14;
+pub const bpf_attach_type_BPF_CGROUP_UDP6_SENDMSG: bpf_attach_type = 15;
+pub const bpf_attach_type_BPF_LIRC_MODE2: bpf_attach_type = 16;
+pub const bpf_attach_type_BPF_FLOW_DISSECTOR: bpf_attach_type = 17;
+pub const bpf_attach_type_BPF_CGROUP_SYSCTL: bpf_attach_type = 18;
+pub const bpf_attach_type_BPF_CGROUP_UDP4_RECVMSG: bpf_attach_type = 19;
+pub const bpf_attach_type_BPF_CGROUP_UDP6_RECVMSG: bpf_attach_type = 20;
+pub const bpf_attach_type_BPF_CGROUP_GETSOCKOPT: bpf_attach_type = 21;
+pub const bpf_attach_type_BPF_CGROUP_SETSOCKOPT: bpf_attach_type = 22;
+pub const bpf_attach_type_BPF_TRACE_RAW_TP: bpf_attach_type = 23;
+pub const bpf_attach_type_BPF_TRACE_FENTRY: bpf_attach_type = 24;
+pub const bpf_attach_type_BPF_TRACE_FEXIT: bpf_attach_type = 25;
+pub const bpf_attach_type_BPF_MODIFY_RETURN: bpf_attach_type = 26;
+pub const bpf_attach_type_BPF_LSM_MAC: bpf_attach_type = 27;
+pub const bpf_attach_type_BPF_TRACE_ITER: bpf_attach_type = 28;
+pub const bpf_attach_type_BPF_CGROUP_INET4_GETPEERNAME: bpf_attach_type = 29;
+pub const bpf_attach_type_BPF_CGROUP_INET6_GETPEERNAME: bpf_attach_type = 30;
+pub const bpf_attach_type_BPF_CGROUP_INET4_GETSOCKNAME: bpf_attach_type = 31;
+pub const bpf_attach_type_BPF_CGROUP_INET6_GETSOCKNAME: bpf_attach_type = 32;
+pub const bpf_attach_type_BPF_XDP_DEVMAP: bpf_attach_type = 33;
+pub const bpf_attach_type_BPF_CGROUP_INET_SOCK_RELEASE: bpf_attach_type = 34;
+pub const bpf_attach_type_BPF_XDP_CPUMAP: bpf_attach_type = 35;
+pub const bpf_attach_type_BPF_SK_LOOKUP: bpf_attach_type = 36;
+pub const bpf_attach_type_BPF_XDP: bpf_attach_type = 37;
+pub const bpf_attach_type_BPF_SK_SKB_VERDICT: bpf_attach_type = 38;
+pub const bpf_attach_type_BPF_SK_REUSEPORT_SELECT: bpf_attach_type = 39;
+pub const bpf_attach_type_BPF_SK_REUSEPORT_SELECT_OR_MIGRATE: bpf_attach_type = 40;
+pub const bpf_attach_type_BPF_PERF_EVENT: bpf_attach_type = 41;
+pub const bpf_attach_type_BPF_TRACE_KPROBE_MULTI: bpf_attach_type = 42;
+pub const bpf_attach_type_BPF_LSM_CGROUP: bpf_attach_type = 43;
+pub const bpf_attach_type_BPF_STRUCT_OPS: bpf_attach_type = 44;
+pub const bpf_attach_type_BPF_NETFILTER: bpf_attach_type = 45;
+pub const bpf_attach_type_BPF_TCX_INGRESS: bpf_attach_type = 46;
+pub const bpf_attach_type_BPF_TCX_EGRESS: bpf_attach_type = 47;
+pub const bpf_attach_type_BPF_TRACE_UPROBE_MULTI: bpf_attach_type = 48;
+pub const bpf_attach_type_BPF_CGROUP_UNIX_CONNECT: bpf_attach_type = 49;
+pub const bpf_attach_type_BPF_CGROUP_UNIX_SENDMSG: bpf_attach_type = 50;
+pub const bpf_attach_type_BPF_CGROUP_UNIX_RECVMSG: bpf_attach_type = 51;
+pub const bpf_attach_type_BPF_CGROUP_UNIX_GETPEERNAME: bpf_attach_type = 52;
+pub const bpf_attach_type_BPF_CGROUP_UNIX_GETSOCKNAME: bpf_attach_type = 53;
+pub const bpf_attach_type_BPF_NETKIT_PRIMARY: bpf_attach_type = 54;
+pub const bpf_attach_type_BPF_NETKIT_PEER: bpf_attach_type = 55;
+pub const bpf_attach_type_BPF_TRACE_KPROBE_SESSION: bpf_attach_type = 56;
+pub const bpf_attach_type___MAX_BPF_ATTACH_TYPE: bpf_attach_type = 57;
+pub type bpf_attach_type = crate::types::c_uint;
+pub const bpf_link_type_BPF_LINK_TYPE_UNSPEC: bpf_link_type = 0;
+pub const bpf_link_type_BPF_LINK_TYPE_RAW_TRACEPOINT: bpf_link_type = 1;
+pub const bpf_link_type_BPF_LINK_TYPE_TRACING: bpf_link_type = 2;
+pub const bpf_link_type_BPF_LINK_TYPE_CGROUP: bpf_link_type = 3;
+pub const bpf_link_type_BPF_LINK_TYPE_ITER: bpf_link_type = 4;
+pub const bpf_link_type_BPF_LINK_TYPE_NETNS: bpf_link_type = 5;
+pub const bpf_link_type_BPF_LINK_TYPE_XDP: bpf_link_type = 6;
+pub const bpf_link_type_BPF_LINK_TYPE_PERF_EVENT: bpf_link_type = 7;
+pub const bpf_link_type_BPF_LINK_TYPE_KPROBE_MULTI: bpf_link_type = 8;
+pub const bpf_link_type_BPF_LINK_TYPE_STRUCT_OPS: bpf_link_type = 9;
+pub const bpf_link_type_BPF_LINK_TYPE_NETFILTER: bpf_link_type = 10;
+pub const bpf_link_type_BPF_LINK_TYPE_TCX: bpf_link_type = 11;
+pub const bpf_link_type_BPF_LINK_TYPE_UPROBE_MULTI: bpf_link_type = 12;
+pub const bpf_link_type_BPF_LINK_TYPE_NETKIT: bpf_link_type = 13;
+pub const bpf_link_type_BPF_LINK_TYPE_SOCKMAP: bpf_link_type = 14;
+pub const bpf_link_type___MAX_BPF_LINK_TYPE: bpf_link_type = 15;
+pub type bpf_link_type = crate::types::c_uint;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_UNSPEC: bpf_perf_event_type = 0;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_UPROBE: bpf_perf_event_type = 1;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_URETPROBE: bpf_perf_event_type = 2;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_KPROBE: bpf_perf_event_type = 3;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_KRETPROBE: bpf_perf_event_type = 4;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_TRACEPOINT: bpf_perf_event_type = 5;
+pub const bpf_perf_event_type_BPF_PERF_EVENT_EVENT: bpf_perf_event_type = 6;
+pub type bpf_perf_event_type = crate::types::c_uint;
+pub const BPF_F_KPROBE_MULTI_RETURN: _bindgen_ty_7 = 1;
+pub type _bindgen_ty_7 = crate::types::c_uint;
+pub const BPF_F_UPROBE_MULTI_RETURN: _bindgen_ty_8 = 1;
+pub type _bindgen_ty_8 = crate::types::c_uint;
+pub const bpf_addr_space_cast_BPF_ADDR_SPACE_CAST: bpf_addr_space_cast = 1;
+pub type bpf_addr_space_cast = crate::types::c_uint;
+pub const BPF_ANY: _bindgen_ty_9 = 0;
+pub const BPF_NOEXIST: _bindgen_ty_9 = 1;
+pub const BPF_EXIST: _bindgen_ty_9 = 2;
+pub const BPF_F_LOCK: _bindgen_ty_9 = 4;
+pub type _bindgen_ty_9 = crate::types::c_uint;
+pub const BPF_F_NO_PREALLOC: _bindgen_ty_10 = 1;
+pub const BPF_F_NO_COMMON_LRU: _bindgen_ty_10 = 2;
+pub const BPF_F_NUMA_NODE: _bindgen_ty_10 = 4;
+pub const BPF_F_RDONLY: _bindgen_ty_10 = 8;
+pub const BPF_F_WRONLY: _bindgen_ty_10 = 16;
+pub const BPF_F_STACK_BUILD_ID: _bindgen_ty_10 = 32;
+pub const BPF_F_ZERO_SEED: _bindgen_ty_10 = 64;
+pub const BPF_F_RDONLY_PROG: _bindgen_ty_10 = 128;
+pub const BPF_F_WRONLY_PROG: _bindgen_ty_10 = 256;
+pub const BPF_F_CLONE: _bindgen_ty_10 = 512;
+pub const BPF_F_MMAPABLE: _bindgen_ty_10 = 1024;
+pub const BPF_F_PRESERVE_ELEMS: _bindgen_ty_10 = 2048;
+pub const BPF_F_INNER_MAP: _bindgen_ty_10 = 4096;
+pub const BPF_F_LINK: _bindgen_ty_10 = 8192;
+pub const BPF_F_PATH_FD: _bindgen_ty_10 = 16384;
+pub const BPF_F_VTYPE_BTF_OBJ_FD: _bindgen_ty_10 = 32768;
+pub const BPF_F_TOKEN_FD: _bindgen_ty_10 = 65536;
+pub const BPF_F_SEGV_ON_FAULT: _bindgen_ty_10 = 131072;
+pub const BPF_F_NO_USER_CONV: _bindgen_ty_10 = 262144;
+pub type _bindgen_ty_10 = crate::types::c_uint;
+pub const bpf_stats_type_BPF_STATS_RUN_TIME: bpf_stats_type = 0;
+pub type bpf_stats_type = crate::types::c_uint;
+pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_EMPTY: bpf_stack_build_id_status = 0;
+pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_VALID: bpf_stack_build_id_status = 1;
+pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_IP: bpf_stack_build_id_status = 2;
+pub type bpf_stack_build_id_status = crate::types::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_stack_build_id {
+    pub status: __s32,
+    pub build_id: [crate::types::c_uchar; 20usize],
+    pub __bindgen_anon_1: bpf_stack_build_id__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_stack_build_id__bindgen_ty_1 {
+    pub offset: __u64,
+    pub ip: __u64,
+}
+impl Default for bpf_stack_build_id__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_stack_build_id {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_attr__bindgen_ty_2,
+    pub batch: bpf_attr__bindgen_ty_3,
+    pub __bindgen_anon_3: bpf_attr__bindgen_ty_4,
+    pub __bindgen_anon_4: bpf_attr__bindgen_ty_5,
+    pub __bindgen_anon_5: bpf_attr__bindgen_ty_6,
+    pub test: bpf_attr__bindgen_ty_7,
+    pub __bindgen_anon_6: bpf_attr__bindgen_ty_8,
+    pub info: bpf_attr__bindgen_ty_9,
+    pub query: bpf_attr__bindgen_ty_10,
+    pub raw_tracepoint: bpf_attr__bindgen_ty_11,
+    pub __bindgen_anon_7: bpf_attr__bindgen_ty_12,
+    pub task_fd_query: bpf_attr__bindgen_ty_13,
+    pub link_create: bpf_attr__bindgen_ty_14,
+    pub link_update: bpf_attr__bindgen_ty_15,
+    pub link_detach: bpf_attr__bindgen_ty_16,
+    pub enable_stats: bpf_attr__bindgen_ty_17,
+    pub iter_create: bpf_attr__bindgen_ty_18,
+    pub prog_bind_map: bpf_attr__bindgen_ty_19,
+    pub token_create: bpf_attr__bindgen_ty_20,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_1 {
+    pub map_type: __u32,
+    pub key_size: __u32,
+    pub value_size: __u32,
+    pub max_entries: __u32,
+    pub map_flags: __u32,
+    pub inner_map_fd: __u32,
+    pub numa_node: __u32,
+    pub map_name: [crate::types::c_char; 16usize],
+    pub map_ifindex: __u32,
+    pub btf_fd: __u32,
+    pub btf_key_type_id: __u32,
+    pub btf_value_type_id: __u32,
+    pub btf_vmlinux_value_type_id: __u32,
+    pub map_extra: __u64,
+    pub value_type_btf_obj_fd: __s32,
+    pub map_token_fd: __s32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_2 {
+    pub map_fd: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub key: __u64,
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_2__bindgen_ty_1,
+    pub flags: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_2__bindgen_ty_1 {
+    pub value: __u64,
+    pub next_key: __u64,
+}
+impl Default for bpf_attr__bindgen_ty_2__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_3 {
+    pub in_batch: __u64,
+    pub out_batch: __u64,
+    pub keys: __u64,
+    pub values: __u64,
+    pub count: __u32,
+    pub map_fd: __u32,
+    pub elem_flags: __u64,
+    pub flags: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_4 {
+    pub prog_type: __u32,
+    pub insn_cnt: __u32,
+    pub insns: __u64,
+    pub license: __u64,
+    pub log_level: __u32,
+    pub log_size: __u32,
+    pub log_buf: __u64,
+    pub kern_version: __u32,
+    pub prog_flags: __u32,
+    pub prog_name: [crate::types::c_char; 16usize],
+    pub prog_ifindex: __u32,
+    pub expected_attach_type: __u32,
+    pub prog_btf_fd: __u32,
+    pub func_info_rec_size: __u32,
+    pub func_info: __u64,
+    pub func_info_cnt: __u32,
+    pub line_info_rec_size: __u32,
+    pub line_info: __u64,
+    pub line_info_cnt: __u32,
+    pub attach_btf_id: __u32,
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_4__bindgen_ty_1,
+    pub core_relo_cnt: __u32,
+    pub fd_array: __u64,
+    pub core_relos: __u64,
+    pub core_relo_rec_size: __u32,
+    pub log_true_size: __u32,
+    pub prog_token_fd: __s32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_4__bindgen_ty_1 {
+    pub attach_prog_fd: __u32,
+    pub attach_btf_obj_fd: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_4__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_4 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_5 {
+    pub pathname: __u64,
+    pub bpf_fd: __u32,
+    pub file_flags: __u32,
+    pub path_fd: __s32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_6 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_6__bindgen_ty_1,
+    pub attach_bpf_fd: __u32,
+    pub attach_type: __u32,
+    pub attach_flags: __u32,
+    pub replace_bpf_fd: __u32,
+    pub __bindgen_anon_2: bpf_attr__bindgen_ty_6__bindgen_ty_2,
+    pub expected_revision: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_attr__bindgen_ty_6__bindgen_ty_1 {
+    pub target_fd: __u32,
+    pub target_ifindex: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_6__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_attr__bindgen_ty_6__bindgen_ty_2 {
+    pub relative_fd: __u32,
+    pub relative_id: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_6__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_6 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_7 {
+    pub prog_fd: __u32,
+    pub retval: __u32,
+    pub data_size_in: __u32,
+    pub data_size_out: __u32,
+    pub data_in: __u64,
+    pub data_out: __u64,
+    pub repeat: __u32,
+    pub duration: __u32,
+    pub ctx_size_in: __u32,
+    pub ctx_size_out: __u32,
+    pub ctx_in: __u64,
+    pub ctx_out: __u64,
+    pub flags: __u32,
+    pub cpu: __u32,
+    pub batch_size: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_8 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_8__bindgen_ty_1,
+    pub next_id: __u32,
+    pub open_flags: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_attr__bindgen_ty_8__bindgen_ty_1 {
+    pub start_id: __u32,
+    pub prog_id: __u32,
+    pub map_id: __u32,
+    pub btf_id: __u32,
+    pub link_id: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_8__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_8 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_9 {
+    pub bpf_fd: __u32,
+    pub info_len: __u32,
+    pub info: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_10 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_10__bindgen_ty_1,
+    pub attach_type: __u32,
+    pub query_flags: __u32,
+    pub attach_flags: __u32,
+    pub prog_ids: __u64,
+    pub __bindgen_anon_2: bpf_attr__bindgen_ty_10__bindgen_ty_2,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub prog_attach_flags: __u64,
+    pub link_ids: __u64,
+    pub link_attach_flags: __u64,
+    pub revision: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_attr__bindgen_ty_10__bindgen_ty_1 {
+    pub target_fd: __u32,
+    pub target_ifindex: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_10__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_attr__bindgen_ty_10__bindgen_ty_2 {
+    pub prog_cnt: __u32,
+    pub count: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_10__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_10 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_attr__bindgen_ty_10 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_11 {
+    pub name: __u64,
+    pub prog_fd: __u32,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub cookie: __u64,
+}
+impl bpf_attr__bindgen_ty_11 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_12 {
+    pub btf: __u64,
+    pub btf_log_buf: __u64,
+    pub btf_size: __u32,
+    pub btf_log_size: __u32,
+    pub btf_log_level: __u32,
+    pub btf_log_true_size: __u32,
+    pub btf_flags: __u32,
+    pub btf_token_fd: __s32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_13 {
+    pub pid: __u32,
+    pub fd: __u32,
+    pub flags: __u32,
+    pub buf_len: __u32,
+    pub buf: __u64,
+    pub prog_id: __u32,
+    pub fd_type: __u32,
+    pub probe_offset: __u64,
+    pub probe_addr: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_attr__bindgen_ty_14__bindgen_ty_2,
+    pub attach_type: __u32,
+    pub flags: __u32,
+    pub __bindgen_anon_3: bpf_attr__bindgen_ty_14__bindgen_ty_3,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_14__bindgen_ty_1 {
+    pub prog_fd: __u32,
+    pub map_fd: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_14__bindgen_ty_2 {
+    pub target_fd: __u32,
+    pub target_ifindex: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_14__bindgen_ty_3 {
+    pub target_btf_id: __u32,
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_1,
+    pub perf_event: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_2,
+    pub kprobe_multi: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_3,
+    pub tracing: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_4,
+    pub netfilter: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_5,
+    pub tcx: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6,
+    pub uprobe_multi: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_7,
+    pub netkit: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_1 {
+    pub iter_info: __u64,
+    pub iter_info_len: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_2 {
+    pub bpf_cookie: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_3 {
+    pub flags: __u32,
+    pub cnt: __u32,
+    pub syms: __u64,
+    pub addrs: __u64,
+    pub cookies: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_4 {
+    pub target_btf_id: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub cookie: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_5 {
+    pub pf: __u32,
+    pub hooknum: __u32,
+    pub priority: __s32,
+    pub flags: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub expected_revision: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1 {
+    pub relative_fd: __u32,
+    pub relative_id: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_7 {
+    pub path: __u64,
+    pub offsets: __u64,
+    pub ref_ctr_offsets: __u64,
+    pub cookies: __u64,
+    pub cnt: __u32,
+    pub flags: __u32,
+    pub pid: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8 {
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub expected_revision: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1 {
+    pub relative_fd: __u32,
+    pub relative_id: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_14 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_15 {
+    pub link_fd: __u32,
+    pub __bindgen_anon_1: bpf_attr__bindgen_ty_15__bindgen_ty_1,
+    pub flags: __u32,
+    pub __bindgen_anon_2: bpf_attr__bindgen_ty_15__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_15__bindgen_ty_1 {
+    pub new_prog_fd: __u32,
+    pub new_map_fd: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_15__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+pub union bpf_attr__bindgen_ty_15__bindgen_ty_2 {
+    pub old_prog_fd: __u32,
+    pub old_map_fd: __u32,
+}
+impl Default for bpf_attr__bindgen_ty_15__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_attr__bindgen_ty_15 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_16 {
+    pub link_fd: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_17 {
+    pub type_: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_18 {
+    pub link_fd: __u32,
+    pub flags: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_19 {
+    pub prog_fd: __u32,
+    pub map_fd: __u32,
+    pub flags: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
+pub struct bpf_attr__bindgen_ty_20 {
+    pub flags: __u32,
+    pub bpffs_fd: __u32,
+}
+impl Default for bpf_attr {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const bpf_func_id_BPF_FUNC_unspec: bpf_func_id = 0;
+pub const bpf_func_id_BPF_FUNC_map_lookup_elem: bpf_func_id = 1;
+pub const bpf_func_id_BPF_FUNC_map_update_elem: bpf_func_id = 2;
+pub const bpf_func_id_BPF_FUNC_map_delete_elem: bpf_func_id = 3;
+pub const bpf_func_id_BPF_FUNC_probe_read: bpf_func_id = 4;
+pub const bpf_func_id_BPF_FUNC_ktime_get_ns: bpf_func_id = 5;
+pub const bpf_func_id_BPF_FUNC_trace_printk: bpf_func_id = 6;
+pub const bpf_func_id_BPF_FUNC_get_prandom_u32: bpf_func_id = 7;
+pub const bpf_func_id_BPF_FUNC_get_smp_processor_id: bpf_func_id = 8;
+pub const bpf_func_id_BPF_FUNC_skb_store_bytes: bpf_func_id = 9;
+pub const bpf_func_id_BPF_FUNC_l3_csum_replace: bpf_func_id = 10;
+pub const bpf_func_id_BPF_FUNC_l4_csum_replace: bpf_func_id = 11;
+pub const bpf_func_id_BPF_FUNC_tail_call: bpf_func_id = 12;
+pub const bpf_func_id_BPF_FUNC_clone_redirect: bpf_func_id = 13;
+pub const bpf_func_id_BPF_FUNC_get_current_pid_tgid: bpf_func_id = 14;
+pub const bpf_func_id_BPF_FUNC_get_current_uid_gid: bpf_func_id = 15;
+pub const bpf_func_id_BPF_FUNC_get_current_comm: bpf_func_id = 16;
+pub const bpf_func_id_BPF_FUNC_get_cgroup_classid: bpf_func_id = 17;
+pub const bpf_func_id_BPF_FUNC_skb_vlan_push: bpf_func_id = 18;
+pub const bpf_func_id_BPF_FUNC_skb_vlan_pop: bpf_func_id = 19;
+pub const bpf_func_id_BPF_FUNC_skb_get_tunnel_key: bpf_func_id = 20;
+pub const bpf_func_id_BPF_FUNC_skb_set_tunnel_key: bpf_func_id = 21;
+pub const bpf_func_id_BPF_FUNC_perf_event_read: bpf_func_id = 22;
+pub const bpf_func_id_BPF_FUNC_redirect: bpf_func_id = 23;
+pub const bpf_func_id_BPF_FUNC_get_route_realm: bpf_func_id = 24;
+pub const bpf_func_id_BPF_FUNC_perf_event_output: bpf_func_id = 25;
+pub const bpf_func_id_BPF_FUNC_skb_load_bytes: bpf_func_id = 26;
+pub const bpf_func_id_BPF_FUNC_get_stackid: bpf_func_id = 27;
+pub const bpf_func_id_BPF_FUNC_csum_diff: bpf_func_id = 28;
+pub const bpf_func_id_BPF_FUNC_skb_get_tunnel_opt: bpf_func_id = 29;
+pub const bpf_func_id_BPF_FUNC_skb_set_tunnel_opt: bpf_func_id = 30;
+pub const bpf_func_id_BPF_FUNC_skb_change_proto: bpf_func_id = 31;
+pub const bpf_func_id_BPF_FUNC_skb_change_type: bpf_func_id = 32;
+pub const bpf_func_id_BPF_FUNC_skb_under_cgroup: bpf_func_id = 33;
+pub const bpf_func_id_BPF_FUNC_get_hash_recalc: bpf_func_id = 34;
+pub const bpf_func_id_BPF_FUNC_get_current_task: bpf_func_id = 35;
+pub const bpf_func_id_BPF_FUNC_probe_write_user: bpf_func_id = 36;
+pub const bpf_func_id_BPF_FUNC_current_task_under_cgroup: bpf_func_id = 37;
+pub const bpf_func_id_BPF_FUNC_skb_change_tail: bpf_func_id = 38;
+pub const bpf_func_id_BPF_FUNC_skb_pull_data: bpf_func_id = 39;
+pub const bpf_func_id_BPF_FUNC_csum_update: bpf_func_id = 40;
+pub const bpf_func_id_BPF_FUNC_set_hash_invalid: bpf_func_id = 41;
+pub const bpf_func_id_BPF_FUNC_get_numa_node_id: bpf_func_id = 42;
+pub const bpf_func_id_BPF_FUNC_skb_change_head: bpf_func_id = 43;
+pub const bpf_func_id_BPF_FUNC_xdp_adjust_head: bpf_func_id = 44;
+pub const bpf_func_id_BPF_FUNC_probe_read_str: bpf_func_id = 45;
+pub const bpf_func_id_BPF_FUNC_get_socket_cookie: bpf_func_id = 46;
+pub const bpf_func_id_BPF_FUNC_get_socket_uid: bpf_func_id = 47;
+pub const bpf_func_id_BPF_FUNC_set_hash: bpf_func_id = 48;
+pub const bpf_func_id_BPF_FUNC_setsockopt: bpf_func_id = 49;
+pub const bpf_func_id_BPF_FUNC_skb_adjust_room: bpf_func_id = 50;
+pub const bpf_func_id_BPF_FUNC_redirect_map: bpf_func_id = 51;
+pub const bpf_func_id_BPF_FUNC_sk_redirect_map: bpf_func_id = 52;
+pub const bpf_func_id_BPF_FUNC_sock_map_update: bpf_func_id = 53;
+pub const bpf_func_id_BPF_FUNC_xdp_adjust_meta: bpf_func_id = 54;
+pub const bpf_func_id_BPF_FUNC_perf_event_read_value: bpf_func_id = 55;
+pub const bpf_func_id_BPF_FUNC_perf_prog_read_value: bpf_func_id = 56;
+pub const bpf_func_id_BPF_FUNC_getsockopt: bpf_func_id = 57;
+pub const bpf_func_id_BPF_FUNC_override_return: bpf_func_id = 58;
+pub const bpf_func_id_BPF_FUNC_sock_ops_cb_flags_set: bpf_func_id = 59;
+pub const bpf_func_id_BPF_FUNC_msg_redirect_map: bpf_func_id = 60;
+pub const bpf_func_id_BPF_FUNC_msg_apply_bytes: bpf_func_id = 61;
+pub const bpf_func_id_BPF_FUNC_msg_cork_bytes: bpf_func_id = 62;
+pub const bpf_func_id_BPF_FUNC_msg_pull_data: bpf_func_id = 63;
+pub const bpf_func_id_BPF_FUNC_bind: bpf_func_id = 64;
+pub const bpf_func_id_BPF_FUNC_xdp_adjust_tail: bpf_func_id = 65;
+pub const bpf_func_id_BPF_FUNC_skb_get_xfrm_state: bpf_func_id = 66;
+pub const bpf_func_id_BPF_FUNC_get_stack: bpf_func_id = 67;
+pub const bpf_func_id_BPF_FUNC_skb_load_bytes_relative: bpf_func_id = 68;
+pub const bpf_func_id_BPF_FUNC_fib_lookup: bpf_func_id = 69;
+pub const bpf_func_id_BPF_FUNC_sock_hash_update: bpf_func_id = 70;
+pub const bpf_func_id_BPF_FUNC_msg_redirect_hash: bpf_func_id = 71;
+pub const bpf_func_id_BPF_FUNC_sk_redirect_hash: bpf_func_id = 72;
+pub const bpf_func_id_BPF_FUNC_lwt_push_encap: bpf_func_id = 73;
+pub const bpf_func_id_BPF_FUNC_lwt_seg6_store_bytes: bpf_func_id = 74;
+pub const bpf_func_id_BPF_FUNC_lwt_seg6_adjust_srh: bpf_func_id = 75;
+pub const bpf_func_id_BPF_FUNC_lwt_seg6_action: bpf_func_id = 76;
+pub const bpf_func_id_BPF_FUNC_rc_repeat: bpf_func_id = 77;
+pub const bpf_func_id_BPF_FUNC_rc_keydown: bpf_func_id = 78;
+pub const bpf_func_id_BPF_FUNC_skb_cgroup_id: bpf_func_id = 79;
+pub const bpf_func_id_BPF_FUNC_get_current_cgroup_id: bpf_func_id = 80;
+pub const bpf_func_id_BPF_FUNC_get_local_storage: bpf_func_id = 81;
+pub const bpf_func_id_BPF_FUNC_sk_select_reuseport: bpf_func_id = 82;
+pub const bpf_func_id_BPF_FUNC_skb_ancestor_cgroup_id: bpf_func_id = 83;
+pub const bpf_func_id_BPF_FUNC_sk_lookup_tcp: bpf_func_id = 84;
+pub const bpf_func_id_BPF_FUNC_sk_lookup_udp: bpf_func_id = 85;
+pub const bpf_func_id_BPF_FUNC_sk_release: bpf_func_id = 86;
+pub const bpf_func_id_BPF_FUNC_map_push_elem: bpf_func_id = 87;
+pub const bpf_func_id_BPF_FUNC_map_pop_elem: bpf_func_id = 88;
+pub const bpf_func_id_BPF_FUNC_map_peek_elem: bpf_func_id = 89;
+pub const bpf_func_id_BPF_FUNC_msg_push_data: bpf_func_id = 90;
+pub const bpf_func_id_BPF_FUNC_msg_pop_data: bpf_func_id = 91;
+pub const bpf_func_id_BPF_FUNC_rc_pointer_rel: bpf_func_id = 92;
+pub const bpf_func_id_BPF_FUNC_spin_lock: bpf_func_id = 93;
+pub const bpf_func_id_BPF_FUNC_spin_unlock: bpf_func_id = 94;
+pub const bpf_func_id_BPF_FUNC_sk_fullsock: bpf_func_id = 95;
+pub const bpf_func_id_BPF_FUNC_tcp_sock: bpf_func_id = 96;
+pub const bpf_func_id_BPF_FUNC_skb_ecn_set_ce: bpf_func_id = 97;
+pub const bpf_func_id_BPF_FUNC_get_listener_sock: bpf_func_id = 98;
+pub const bpf_func_id_BPF_FUNC_skc_lookup_tcp: bpf_func_id = 99;
+pub const bpf_func_id_BPF_FUNC_tcp_check_syncookie: bpf_func_id = 100;
+pub const bpf_func_id_BPF_FUNC_sysctl_get_name: bpf_func_id = 101;
+pub const bpf_func_id_BPF_FUNC_sysctl_get_current_value: bpf_func_id = 102;
+pub const bpf_func_id_BPF_FUNC_sysctl_get_new_value: bpf_func_id = 103;
+pub const bpf_func_id_BPF_FUNC_sysctl_set_new_value: bpf_func_id = 104;
+pub const bpf_func_id_BPF_FUNC_strtol: bpf_func_id = 105;
+pub const bpf_func_id_BPF_FUNC_strtoul: bpf_func_id = 106;
+pub const bpf_func_id_BPF_FUNC_sk_storage_get: bpf_func_id = 107;
+pub const bpf_func_id_BPF_FUNC_sk_storage_delete: bpf_func_id = 108;
+pub const bpf_func_id_BPF_FUNC_send_signal: bpf_func_id = 109;
+pub const bpf_func_id_BPF_FUNC_tcp_gen_syncookie: bpf_func_id = 110;
+pub const bpf_func_id_BPF_FUNC_skb_output: bpf_func_id = 111;
+pub const bpf_func_id_BPF_FUNC_probe_read_user: bpf_func_id = 112;
+pub const bpf_func_id_BPF_FUNC_probe_read_kernel: bpf_func_id = 113;
+pub const bpf_func_id_BPF_FUNC_probe_read_user_str: bpf_func_id = 114;
+pub const bpf_func_id_BPF_FUNC_probe_read_kernel_str: bpf_func_id = 115;
+pub const bpf_func_id_BPF_FUNC_tcp_send_ack: bpf_func_id = 116;
+pub const bpf_func_id_BPF_FUNC_send_signal_thread: bpf_func_id = 117;
+pub const bpf_func_id_BPF_FUNC_jiffies64: bpf_func_id = 118;
+pub const bpf_func_id_BPF_FUNC_read_branch_records: bpf_func_id = 119;
+pub const bpf_func_id_BPF_FUNC_get_ns_current_pid_tgid: bpf_func_id = 120;
+pub const bpf_func_id_BPF_FUNC_xdp_output: bpf_func_id = 121;
+pub const bpf_func_id_BPF_FUNC_get_netns_cookie: bpf_func_id = 122;
+pub const bpf_func_id_BPF_FUNC_get_current_ancestor_cgroup_id: bpf_func_id = 123;
+pub const bpf_func_id_BPF_FUNC_sk_assign: bpf_func_id = 124;
+pub const bpf_func_id_BPF_FUNC_ktime_get_boot_ns: bpf_func_id = 125;
+pub const bpf_func_id_BPF_FUNC_seq_printf: bpf_func_id = 126;
+pub const bpf_func_id_BPF_FUNC_seq_write: bpf_func_id = 127;
+pub const bpf_func_id_BPF_FUNC_sk_cgroup_id: bpf_func_id = 128;
+pub const bpf_func_id_BPF_FUNC_sk_ancestor_cgroup_id: bpf_func_id = 129;
+pub const bpf_func_id_BPF_FUNC_ringbuf_output: bpf_func_id = 130;
+pub const bpf_func_id_BPF_FUNC_ringbuf_reserve: bpf_func_id = 131;
+pub const bpf_func_id_BPF_FUNC_ringbuf_submit: bpf_func_id = 132;
+pub const bpf_func_id_BPF_FUNC_ringbuf_discard: bpf_func_id = 133;
+pub const bpf_func_id_BPF_FUNC_ringbuf_query: bpf_func_id = 134;
+pub const bpf_func_id_BPF_FUNC_csum_level: bpf_func_id = 135;
+pub const bpf_func_id_BPF_FUNC_skc_to_tcp6_sock: bpf_func_id = 136;
+pub const bpf_func_id_BPF_FUNC_skc_to_tcp_sock: bpf_func_id = 137;
+pub const bpf_func_id_BPF_FUNC_skc_to_tcp_timewait_sock: bpf_func_id = 138;
+pub const bpf_func_id_BPF_FUNC_skc_to_tcp_request_sock: bpf_func_id = 139;
+pub const bpf_func_id_BPF_FUNC_skc_to_udp6_sock: bpf_func_id = 140;
+pub const bpf_func_id_BPF_FUNC_get_task_stack: bpf_func_id = 141;
+pub const bpf_func_id_BPF_FUNC_load_hdr_opt: bpf_func_id = 142;
+pub const bpf_func_id_BPF_FUNC_store_hdr_opt: bpf_func_id = 143;
+pub const bpf_func_id_BPF_FUNC_reserve_hdr_opt: bpf_func_id = 144;
+pub const bpf_func_id_BPF_FUNC_inode_storage_get: bpf_func_id = 145;
+pub const bpf_func_id_BPF_FUNC_inode_storage_delete: bpf_func_id = 146;
+pub const bpf_func_id_BPF_FUNC_d_path: bpf_func_id = 147;
+pub const bpf_func_id_BPF_FUNC_copy_from_user: bpf_func_id = 148;
+pub const bpf_func_id_BPF_FUNC_snprintf_btf: bpf_func_id = 149;
+pub const bpf_func_id_BPF_FUNC_seq_printf_btf: bpf_func_id = 150;
+pub const bpf_func_id_BPF_FUNC_skb_cgroup_classid: bpf_func_id = 151;
+pub const bpf_func_id_BPF_FUNC_redirect_neigh: bpf_func_id = 152;
+pub const bpf_func_id_BPF_FUNC_per_cpu_ptr: bpf_func_id = 153;
+pub const bpf_func_id_BPF_FUNC_this_cpu_ptr: bpf_func_id = 154;
+pub const bpf_func_id_BPF_FUNC_redirect_peer: bpf_func_id = 155;
+pub const bpf_func_id_BPF_FUNC_task_storage_get: bpf_func_id = 156;
+pub const bpf_func_id_BPF_FUNC_task_storage_delete: bpf_func_id = 157;
+pub const bpf_func_id_BPF_FUNC_get_current_task_btf: bpf_func_id = 158;
+pub const bpf_func_id_BPF_FUNC_bprm_opts_set: bpf_func_id = 159;
+pub const bpf_func_id_BPF_FUNC_ktime_get_coarse_ns: bpf_func_id = 160;
+pub const bpf_func_id_BPF_FUNC_ima_inode_hash: bpf_func_id = 161;
+pub const bpf_func_id_BPF_FUNC_sock_from_file: bpf_func_id = 162;
+pub const bpf_func_id_BPF_FUNC_check_mtu: bpf_func_id = 163;
+pub const bpf_func_id_BPF_FUNC_for_each_map_elem: bpf_func_id = 164;
+pub const bpf_func_id_BPF_FUNC_snprintf: bpf_func_id = 165;
+pub const bpf_func_id_BPF_FUNC_sys_bpf: bpf_func_id = 166;
+pub const bpf_func_id_BPF_FUNC_btf_find_by_name_kind: bpf_func_id = 167;
+pub const bpf_func_id_BPF_FUNC_sys_close: bpf_func_id = 168;
+pub const bpf_func_id_BPF_FUNC_timer_init: bpf_func_id = 169;
+pub const bpf_func_id_BPF_FUNC_timer_set_callback: bpf_func_id = 170;
+pub const bpf_func_id_BPF_FUNC_timer_start: bpf_func_id = 171;
+pub const bpf_func_id_BPF_FUNC_timer_cancel: bpf_func_id = 172;
+pub const bpf_func_id_BPF_FUNC_get_func_ip: bpf_func_id = 173;
+pub const bpf_func_id_BPF_FUNC_get_attach_cookie: bpf_func_id = 174;
+pub const bpf_func_id_BPF_FUNC_task_pt_regs: bpf_func_id = 175;
+pub const bpf_func_id_BPF_FUNC_get_branch_snapshot: bpf_func_id = 176;
+pub const bpf_func_id_BPF_FUNC_trace_vprintk: bpf_func_id = 177;
+pub const bpf_func_id_BPF_FUNC_skc_to_unix_sock: bpf_func_id = 178;
+pub const bpf_func_id_BPF_FUNC_kallsyms_lookup_name: bpf_func_id = 179;
+pub const bpf_func_id_BPF_FUNC_find_vma: bpf_func_id = 180;
+pub const bpf_func_id_BPF_FUNC_loop: bpf_func_id = 181;
+pub const bpf_func_id_BPF_FUNC_strncmp: bpf_func_id = 182;
+pub const bpf_func_id_BPF_FUNC_get_func_arg: bpf_func_id = 183;
+pub const bpf_func_id_BPF_FUNC_get_func_ret: bpf_func_id = 184;
+pub const bpf_func_id_BPF_FUNC_get_func_arg_cnt: bpf_func_id = 185;
+pub const bpf_func_id_BPF_FUNC_get_retval: bpf_func_id = 186;
+pub const bpf_func_id_BPF_FUNC_set_retval: bpf_func_id = 187;
+pub const bpf_func_id_BPF_FUNC_xdp_get_buff_len: bpf_func_id = 188;
+pub const bpf_func_id_BPF_FUNC_xdp_load_bytes: bpf_func_id = 189;
+pub const bpf_func_id_BPF_FUNC_xdp_store_bytes: bpf_func_id = 190;
+pub const bpf_func_id_BPF_FUNC_copy_from_user_task: bpf_func_id = 191;
+pub const bpf_func_id_BPF_FUNC_skb_set_tstamp: bpf_func_id = 192;
+pub const bpf_func_id_BPF_FUNC_ima_file_hash: bpf_func_id = 193;
+pub const bpf_func_id_BPF_FUNC_kptr_xchg: bpf_func_id = 194;
+pub const bpf_func_id_BPF_FUNC_map_lookup_percpu_elem: bpf_func_id = 195;
+pub const bpf_func_id_BPF_FUNC_skc_to_mptcp_sock: bpf_func_id = 196;
+pub const bpf_func_id_BPF_FUNC_dynptr_from_mem: bpf_func_id = 197;
+pub const bpf_func_id_BPF_FUNC_ringbuf_reserve_dynptr: bpf_func_id = 198;
+pub const bpf_func_id_BPF_FUNC_ringbuf_submit_dynptr: bpf_func_id = 199;
+pub const bpf_func_id_BPF_FUNC_ringbuf_discard_dynptr: bpf_func_id = 200;
+pub const bpf_func_id_BPF_FUNC_dynptr_read: bpf_func_id = 201;
+pub const bpf_func_id_BPF_FUNC_dynptr_write: bpf_func_id = 202;
+pub const bpf_func_id_BPF_FUNC_dynptr_data: bpf_func_id = 203;
+pub const bpf_func_id_BPF_FUNC_tcp_raw_gen_syncookie_ipv4: bpf_func_id = 204;
+pub const bpf_func_id_BPF_FUNC_tcp_raw_gen_syncookie_ipv6: bpf_func_id = 205;
+pub const bpf_func_id_BPF_FUNC_tcp_raw_check_syncookie_ipv4: bpf_func_id = 206;
+pub const bpf_func_id_BPF_FUNC_tcp_raw_check_syncookie_ipv6: bpf_func_id = 207;
+pub const bpf_func_id_BPF_FUNC_ktime_get_tai_ns: bpf_func_id = 208;
+pub const bpf_func_id_BPF_FUNC_user_ringbuf_drain: bpf_func_id = 209;
+pub const bpf_func_id_BPF_FUNC_cgrp_storage_get: bpf_func_id = 210;
+pub const bpf_func_id_BPF_FUNC_cgrp_storage_delete: bpf_func_id = 211;
+pub const bpf_func_id___BPF_FUNC_MAX_ID: bpf_func_id = 212;
+pub type bpf_func_id = crate::types::c_uint;
+pub const BPF_F_RECOMPUTE_CSUM: _bindgen_ty_11 = 1;
+pub const BPF_F_INVALIDATE_HASH: _bindgen_ty_11 = 2;
+pub type _bindgen_ty_11 = crate::types::c_uint;
+pub const BPF_F_HDR_FIELD_MASK: _bindgen_ty_12 = 15;
+pub type _bindgen_ty_12 = crate::types::c_uint;
+pub const BPF_F_PSEUDO_HDR: _bindgen_ty_13 = 16;
+pub const BPF_F_MARK_MANGLED_0: _bindgen_ty_13 = 32;
+pub const BPF_F_MARK_ENFORCE: _bindgen_ty_13 = 64;
+pub type _bindgen_ty_13 = crate::types::c_uint;
+pub const BPF_F_TUNINFO_IPV6: _bindgen_ty_14 = 1;
+pub type _bindgen_ty_14 = crate::types::c_uint;
+pub const BPF_F_SKIP_FIELD_MASK: _bindgen_ty_15 = 255;
+pub const BPF_F_USER_STACK: _bindgen_ty_15 = 256;
+pub const BPF_F_FAST_STACK_CMP: _bindgen_ty_15 = 512;
+pub const BPF_F_REUSE_STACKID: _bindgen_ty_15 = 1024;
+pub const BPF_F_USER_BUILD_ID: _bindgen_ty_15 = 2048;
+pub type _bindgen_ty_15 = crate::types::c_uint;
+pub const BPF_F_ZERO_CSUM_TX: _bindgen_ty_16 = 2;
+pub const BPF_F_DONT_FRAGMENT: _bindgen_ty_16 = 4;
+pub const BPF_F_SEQ_NUMBER: _bindgen_ty_16 = 8;
+pub const BPF_F_NO_TUNNEL_KEY: _bindgen_ty_16 = 16;
+pub type _bindgen_ty_16 = crate::types::c_uint;
+pub const BPF_F_TUNINFO_FLAGS: _bindgen_ty_17 = 16;
+pub type _bindgen_ty_17 = crate::types::c_uint;
+pub const BPF_F_INDEX_MASK: _bindgen_ty_18 = 4294967295;
+pub const BPF_F_CURRENT_CPU: _bindgen_ty_18 = 4294967295;
+pub const BPF_F_CTXLEN_MASK: _bindgen_ty_18 = 4503595332403200;
+pub type _bindgen_ty_18 = crate::types::c_ulong;
+pub const BPF_F_CURRENT_NETNS: _bindgen_ty_19 = -1;
+pub type _bindgen_ty_19 = crate::types::c_int;
+pub const BPF_CSUM_LEVEL_QUERY: _bindgen_ty_20 = 0;
+pub const BPF_CSUM_LEVEL_INC: _bindgen_ty_20 = 1;
+pub const BPF_CSUM_LEVEL_DEC: _bindgen_ty_20 = 2;
+pub const BPF_CSUM_LEVEL_RESET: _bindgen_ty_20 = 3;
+pub type _bindgen_ty_20 = crate::types::c_uint;
+pub const BPF_F_ADJ_ROOM_FIXED_GSO: _bindgen_ty_21 = 1;
+pub const BPF_F_ADJ_ROOM_ENCAP_L3_IPV4: _bindgen_ty_21 = 2;
+pub const BPF_F_ADJ_ROOM_ENCAP_L3_IPV6: _bindgen_ty_21 = 4;
+pub const BPF_F_ADJ_ROOM_ENCAP_L4_GRE: _bindgen_ty_21 = 8;
+pub const BPF_F_ADJ_ROOM_ENCAP_L4_UDP: _bindgen_ty_21 = 16;
+pub const BPF_F_ADJ_ROOM_NO_CSUM_RESET: _bindgen_ty_21 = 32;
+pub const BPF_F_ADJ_ROOM_ENCAP_L2_ETH: _bindgen_ty_21 = 64;
+pub const BPF_F_ADJ_ROOM_DECAP_L3_IPV4: _bindgen_ty_21 = 128;
+pub const BPF_F_ADJ_ROOM_DECAP_L3_IPV6: _bindgen_ty_21 = 256;
+pub type _bindgen_ty_21 = crate::types::c_uint;
+pub const BPF_ADJ_ROOM_ENCAP_L2_MASK: _bindgen_ty_22 = 255;
+pub const BPF_ADJ_ROOM_ENCAP_L2_SHIFT: _bindgen_ty_22 = 56;
+pub type _bindgen_ty_22 = crate::types::c_uint;
+pub const BPF_F_SYSCTL_BASE_NAME: _bindgen_ty_23 = 1;
+pub type _bindgen_ty_23 = crate::types::c_uint;
+pub const BPF_LOCAL_STORAGE_GET_F_CREATE: _bindgen_ty_24 = 1;
+pub const BPF_SK_STORAGE_GET_F_CREATE: _bindgen_ty_24 = 1;
+pub type _bindgen_ty_24 = crate::types::c_uint;
+pub const BPF_F_GET_BRANCH_RECORDS_SIZE: _bindgen_ty_25 = 1;
+pub type _bindgen_ty_25 = crate::types::c_uint;
+pub const BPF_RB_NO_WAKEUP: _bindgen_ty_26 = 1;
+pub const BPF_RB_FORCE_WAKEUP: _bindgen_ty_26 = 2;
+pub type _bindgen_ty_26 = crate::types::c_uint;
+pub const BPF_RB_AVAIL_DATA: _bindgen_ty_27 = 0;
+pub const BPF_RB_RING_SIZE: _bindgen_ty_27 = 1;
+pub const BPF_RB_CONS_POS: _bindgen_ty_27 = 2;
+pub const BPF_RB_PROD_POS: _bindgen_ty_27 = 3;
+pub type _bindgen_ty_27 = crate::types::c_uint;
+pub const BPF_RINGBUF_BUSY_BIT: _bindgen_ty_28 = 2147483648;
+pub const BPF_RINGBUF_DISCARD_BIT: _bindgen_ty_28 = 1073741824;
+pub const BPF_RINGBUF_HDR_SZ: _bindgen_ty_28 = 8;
+pub type _bindgen_ty_28 = crate::types::c_uint;
+pub const BPF_SK_LOOKUP_F_REPLACE: _bindgen_ty_29 = 1;
+pub const BPF_SK_LOOKUP_F_NO_REUSEPORT: _bindgen_ty_29 = 2;
+pub type _bindgen_ty_29 = crate::types::c_uint;
+pub const bpf_adj_room_mode_BPF_ADJ_ROOM_NET: bpf_adj_room_mode = 0;
+pub const bpf_adj_room_mode_BPF_ADJ_ROOM_MAC: bpf_adj_room_mode = 1;
+pub type bpf_adj_room_mode = crate::types::c_uint;
+pub const bpf_hdr_start_off_BPF_HDR_START_MAC: bpf_hdr_start_off = 0;
+pub const bpf_hdr_start_off_BPF_HDR_START_NET: bpf_hdr_start_off = 1;
+pub type bpf_hdr_start_off = crate::types::c_uint;
+pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_SEG6: bpf_lwt_encap_mode = 0;
+pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_SEG6_INLINE: bpf_lwt_encap_mode = 1;
+pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_IP: bpf_lwt_encap_mode = 2;
+pub type bpf_lwt_encap_mode = crate::types::c_uint;
+pub const BPF_F_BPRM_SECUREEXEC: _bindgen_ty_30 = 1;
+pub type _bindgen_ty_30 = crate::types::c_uint;
+pub const BPF_F_INGRESS: _bindgen_ty_31 = 1;
+pub const BPF_F_BROADCAST: _bindgen_ty_31 = 8;
+pub const BPF_F_EXCLUDE_INGRESS: _bindgen_ty_31 = 16;
+pub type _bindgen_ty_31 = crate::types::c_uint;
+pub const BPF_SKB_TSTAMP_UNSPEC: _bindgen_ty_32 = 0;
+pub const BPF_SKB_TSTAMP_DELIVERY_MONO: _bindgen_ty_32 = 1;
+pub const BPF_SKB_CLOCK_REALTIME: _bindgen_ty_32 = 0;
+pub const BPF_SKB_CLOCK_MONOTONIC: _bindgen_ty_32 = 1;
+pub const BPF_SKB_CLOCK_TAI: _bindgen_ty_32 = 2;
+pub type _bindgen_ty_32 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct __sk_buff {
+    pub len: __u32,
+    pub pkt_type: __u32,
+    pub mark: __u32,
+    pub queue_mapping: __u32,
+    pub protocol: __u32,
+    pub vlan_present: __u32,
+    pub vlan_tci: __u32,
+    pub vlan_proto: __u32,
+    pub priority: __u32,
+    pub ingress_ifindex: __u32,
+    pub ifindex: __u32,
+    pub tc_index: __u32,
+    pub cb: [__u32; 5usize],
+    pub hash: __u32,
+    pub tc_classid: __u32,
+    pub data: __u32,
+    pub data_end: __u32,
+    pub napi_id: __u32,
+    pub family: __u32,
+    pub remote_ip4: __u32,
+    pub local_ip4: __u32,
+    pub remote_ip6: [__u32; 4usize],
+    pub local_ip6: [__u32; 4usize],
+    pub remote_port: __u32,
+    pub local_port: __u32,
+    pub data_meta: __u32,
+    pub __bindgen_anon_1: __sk_buff__bindgen_ty_1,
+    pub tstamp: __u64,
+    pub wire_len: __u32,
+    pub gso_segs: __u32,
+    pub __bindgen_anon_2: __sk_buff__bindgen_ty_2,
+    pub gso_size: __u32,
+    pub tstamp_type: __u8,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 3usize]>,
+    pub hwtstamp: __u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union __sk_buff__bindgen_ty_1 {
+    pub flow_keys: uref<bpf_flow_keys>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for __sk_buff__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl __sk_buff__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union __sk_buff__bindgen_ty_2 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for __sk_buff__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl __sk_buff__bindgen_ty_2 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for __sk_buff {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl __sk_buff {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 3usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 3usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_tunnel_key {
+    pub tunnel_id: __u32,
+    pub __bindgen_anon_1: bpf_tunnel_key__bindgen_ty_1,
+    pub tunnel_tos: __u8,
+    pub tunnel_ttl: __u8,
+    pub __bindgen_anon_2: bpf_tunnel_key__bindgen_ty_2,
+    pub tunnel_label: __u32,
+    pub __bindgen_anon_3: bpf_tunnel_key__bindgen_ty_3,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_tunnel_key__bindgen_ty_1 {
+    pub remote_ipv4: __u32,
+    pub remote_ipv6: [__u32; 4usize],
+}
+impl Default for bpf_tunnel_key__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_tunnel_key__bindgen_ty_2 {
+    pub tunnel_ext: __u16,
+    pub tunnel_flags: __be16,
+}
+impl Default for bpf_tunnel_key__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_tunnel_key__bindgen_ty_3 {
+    pub local_ipv4: __u32,
+    pub local_ipv6: [__u32; 4usize],
+}
+impl Default for bpf_tunnel_key__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_tunnel_key {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_xfrm_state {
+    pub reqid: __u32,
+    pub spi: __u32,
+    pub family: __u16,
+    pub ext: __u16,
+    pub __bindgen_anon_1: bpf_xfrm_state__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_xfrm_state__bindgen_ty_1 {
+    pub remote_ipv4: __u32,
+    pub remote_ipv6: [__u32; 4usize],
+}
+impl Default for bpf_xfrm_state__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_xfrm_state {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const bpf_ret_code_BPF_OK: bpf_ret_code = 0;
+pub const bpf_ret_code_BPF_DROP: bpf_ret_code = 2;
+pub const bpf_ret_code_BPF_REDIRECT: bpf_ret_code = 7;
+pub const bpf_ret_code_BPF_LWT_REROUTE: bpf_ret_code = 128;
+pub const bpf_ret_code_BPF_FLOW_DISSECTOR_CONTINUE: bpf_ret_code = 129;
+pub type bpf_ret_code = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_sock {
+    pub bound_dev_if: __u32,
+    pub family: __u32,
+    pub type_: __u32,
+    pub protocol: __u32,
+    pub mark: __u32,
+    pub priority: __u32,
+    pub src_ip4: __u32,
+    pub src_ip6: [__u32; 4usize],
+    pub src_port: __u32,
+    pub dst_port: __be16,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 2usize]>,
+    pub dst_ip4: __u32,
+    pub dst_ip6: [__u32; 4usize],
+    pub state: __u32,
+    pub rx_queue_mapping: __s32,
+}
+impl bpf_sock {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 2usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 2usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_tcp_sock {
+    pub snd_cwnd: __u32,
+    pub srtt_us: __u32,
+    pub rtt_min: __u32,
+    pub snd_ssthresh: __u32,
+    pub rcv_nxt: __u32,
+    pub snd_nxt: __u32,
+    pub snd_una: __u32,
+    pub mss_cache: __u32,
+    pub ecn_flags: __u32,
+    pub rate_delivered: __u32,
+    pub rate_interval_us: __u32,
+    pub packets_out: __u32,
+    pub retrans_out: __u32,
+    pub total_retrans: __u32,
+    pub segs_in: __u32,
+    pub data_segs_in: __u32,
+    pub segs_out: __u32,
+    pub data_segs_out: __u32,
+    pub lost_out: __u32,
+    pub sacked_out: __u32,
+    pub bytes_received: __u64,
+    pub bytes_acked: __u64,
+    pub dsack_dups: __u32,
+    pub delivered: __u32,
+    pub delivered_ce: __u32,
+    pub icsk_retransmits: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_sock_tuple {
+    pub __bindgen_anon_1: bpf_sock_tuple__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sock_tuple__bindgen_ty_1 {
+    pub ipv4: bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1,
+    pub ipv6: bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 {
+    pub saddr: __be32,
+    pub daddr: __be32,
+    pub sport: __be16,
+    pub dport: __be16,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 {
+    pub saddr: [__be32; 4usize],
+    pub daddr: [__be32; 4usize],
+    pub sport: __be16,
+    pub dport: __be16,
+}
+impl Default for bpf_sock_tuple__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_sock_tuple {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const tcx_action_base_TCX_NEXT: tcx_action_base = -1;
+pub const tcx_action_base_TCX_PASS: tcx_action_base = 0;
+pub const tcx_action_base_TCX_DROP: tcx_action_base = 2;
+pub const tcx_action_base_TCX_REDIRECT: tcx_action_base = 7;
+pub type tcx_action_base = crate::types::c_int;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_xdp_sock {
+    pub queue_id: __u32,
+}
+pub const xdp_action_XDP_ABORTED: xdp_action = 0;
+pub const xdp_action_XDP_DROP: xdp_action = 1;
+pub const xdp_action_XDP_PASS: xdp_action = 2;
+pub const xdp_action_XDP_TX: xdp_action = 3;
+pub const xdp_action_XDP_REDIRECT: xdp_action = 4;
+pub type xdp_action = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct xdp_md {
+    pub data: __u32,
+    pub data_end: __u32,
+    pub data_meta: __u32,
+    pub ingress_ifindex: __u32,
+    pub rx_queue_index: __u32,
+    pub egress_ifindex: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_devmap_val {
+    pub ifindex: __u32,
+    pub bpf_prog: bpf_devmap_val__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_devmap_val__bindgen_ty_1 {
+    pub fd: crate::types::c_int,
+    pub id: __u32,
+}
+impl Default for bpf_devmap_val__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_devmap_val {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_cpumap_val {
+    pub qsize: __u32,
+    pub bpf_prog: bpf_cpumap_val__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_cpumap_val__bindgen_ty_1 {
+    pub fd: crate::types::c_int,
+    pub id: __u32,
+}
+impl Default for bpf_cpumap_val__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_cpumap_val {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const sk_action_SK_DROP: sk_action = 0;
+pub const sk_action_SK_PASS: sk_action = 1;
+pub type sk_action = crate::types::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct sk_msg_md {
+    pub __bindgen_anon_1: sk_msg_md__bindgen_ty_1,
+    pub __bindgen_anon_2: sk_msg_md__bindgen_ty_2,
+    pub family: __u32,
+    pub remote_ip4: __u32,
+    pub local_ip4: __u32,
+    pub remote_ip6: [__u32; 4usize],
+    pub local_ip6: [__u32; 4usize],
+    pub remote_port: __u32,
+    pub local_port: __u32,
+    pub size: __u32,
+    pub __bindgen_anon_3: sk_msg_md__bindgen_ty_3,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_msg_md__bindgen_ty_1 {
+    pub data: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_msg_md__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_msg_md__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_msg_md__bindgen_ty_2 {
+    pub data_end: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_msg_md__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_msg_md__bindgen_ty_2 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_msg_md__bindgen_ty_3 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_msg_md__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_msg_md__bindgen_ty_3 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for sk_msg_md {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct sk_reuseport_md {
+    pub __bindgen_anon_1: sk_reuseport_md__bindgen_ty_1,
+    pub __bindgen_anon_2: sk_reuseport_md__bindgen_ty_2,
+    pub len: __u32,
+    pub eth_protocol: __u32,
+    pub ip_protocol: __u32,
+    pub bind_inany: __u32,
+    pub hash: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub __bindgen_anon_3: sk_reuseport_md__bindgen_ty_3,
+    pub __bindgen_anon_4: sk_reuseport_md__bindgen_ty_4,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_reuseport_md__bindgen_ty_1 {
+    pub data: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_reuseport_md__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_reuseport_md__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_reuseport_md__bindgen_ty_2 {
+    pub data_end: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_reuseport_md__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_reuseport_md__bindgen_ty_2 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_reuseport_md__bindgen_ty_3 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_reuseport_md__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_reuseport_md__bindgen_ty_3 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sk_reuseport_md__bindgen_ty_4 {
+    pub migrating_sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for sk_reuseport_md__bindgen_ty_4 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl sk_reuseport_md__bindgen_ty_4 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for sk_reuseport_md {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_prog_info {
+    pub type_: __u32,
+    pub id: __u32,
+    pub tag: [__u8; 8usize],
+    pub jited_prog_len: __u32,
+    pub xlated_prog_len: __u32,
+    pub jited_prog_insns: __u64,
+    pub xlated_prog_insns: __u64,
+    pub load_time: __u64,
+    pub created_by_uid: __u32,
+    pub nr_map_ids: __u32,
+    pub map_ids: __u64,
+    pub name: [crate::types::c_char; 16usize],
+    pub ifindex: __u32,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub netns_dev: __u64,
+    pub netns_ino: __u64,
+    pub nr_jited_ksyms: __u32,
+    pub nr_jited_func_lens: __u32,
+    pub jited_ksyms: __u64,
+    pub jited_func_lens: __u64,
+    pub btf_id: __u32,
+    pub func_info_rec_size: __u32,
+    pub func_info: __u64,
+    pub nr_func_info: __u32,
+    pub nr_line_info: __u32,
+    pub line_info: __u64,
+    pub jited_line_info: __u64,
+    pub nr_jited_line_info: __u32,
+    pub line_info_rec_size: __u32,
+    pub jited_line_info_rec_size: __u32,
+    pub nr_prog_tags: __u32,
+    pub prog_tags: __u64,
+    pub run_time_ns: __u64,
+    pub run_cnt: __u64,
+    pub recursion_misses: __u64,
+    pub verified_insns: __u32,
+    pub attach_btf_obj_id: __u32,
+    pub attach_btf_id: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+impl bpf_prog_info {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn gpl_compatible(&self) -> __u32 {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<0usize, 1u8>() as u32) }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn set_gpl_compatible(&mut self, val: __u32) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set_const::<0usize, 1u8>(val as u64)
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn gpl_compatible_raw(this: *const Self) -> __u32 {
+        unsafe {
+            ::std::mem::transmute(
+                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
+                    ::std::ptr::addr_of!((*this)._bitfield_1),
+                ) as u32,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub unsafe fn set_gpl_compatible_raw(this: *mut Self, val: __u32) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1(gpl_compatible: __u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
+            let gpl_compatible: u32 = unsafe { ::std::mem::transmute(gpl_compatible) };
+            gpl_compatible as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_map_info {
+    pub type_: __u32,
+    pub id: __u32,
+    pub key_size: __u32,
+    pub value_size: __u32,
+    pub max_entries: __u32,
+    pub map_flags: __u32,
+    pub name: [crate::types::c_char; 16usize],
+    pub ifindex: __u32,
+    pub btf_vmlinux_value_type_id: __u32,
+    pub netns_dev: __u64,
+    pub netns_ino: __u64,
+    pub btf_id: __u32,
+    pub btf_key_type_id: __u32,
+    pub btf_value_type_id: __u32,
+    pub btf_vmlinux_id: __u32,
+    pub map_extra: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_btf_info {
+    pub btf: __u64,
+    pub btf_size: __u32,
+    pub id: __u32,
+    pub name: __u64,
+    pub name_len: __u32,
+    pub kernel_btf: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_link_info {
+    pub type_: __u32,
+    pub id: __u32,
+    pub prog_id: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_link_info__bindgen_ty_1 {
+    pub raw_tracepoint: bpf_link_info__bindgen_ty_1__bindgen_ty_1,
+    pub tracing: bpf_link_info__bindgen_ty_1__bindgen_ty_2,
+    pub cgroup: bpf_link_info__bindgen_ty_1__bindgen_ty_3,
+    pub iter: bpf_link_info__bindgen_ty_1__bindgen_ty_4,
+    pub netns: bpf_link_info__bindgen_ty_1__bindgen_ty_5,
+    pub xdp: bpf_link_info__bindgen_ty_1__bindgen_ty_6,
+    pub struct_ops: bpf_link_info__bindgen_ty_1__bindgen_ty_7,
+    pub netfilter: bpf_link_info__bindgen_ty_1__bindgen_ty_8,
+    pub kprobe_multi: bpf_link_info__bindgen_ty_1__bindgen_ty_9,
+    pub uprobe_multi: bpf_link_info__bindgen_ty_1__bindgen_ty_10,
+    pub perf_event: bpf_link_info__bindgen_ty_1__bindgen_ty_11,
+    pub tcx: bpf_link_info__bindgen_ty_1__bindgen_ty_12,
+    pub netkit: bpf_link_info__bindgen_ty_1__bindgen_ty_13,
+    pub sockmap: bpf_link_info__bindgen_ty_1__bindgen_ty_14,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_1 {
+    pub tp_name: __u64,
+    pub tp_name_len: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_2 {
+    pub attach_type: __u32,
+    pub target_obj_id: __u32,
+    pub target_btf_id: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_3 {
+    pub cgroup_id: __u64,
+    pub attach_type: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4 {
+    pub target_name: __u64,
+    pub target_name_len: __u32,
+    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1 {
+    pub map: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1__bindgen_ty_1 {
+    pub map_id: __u32,
+}
+impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2 {
+    pub cgroup: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_1,
+    pub task: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_1 {
+    pub cgroup_id: __u64,
+    pub order: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_2 {
+    pub tid: __u32,
+    pub pid: __u32,
+}
+impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_5 {
+    pub netns_ino: __u32,
+    pub attach_type: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_6 {
+    pub ifindex: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_7 {
+    pub map_id: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_8 {
+    pub pf: __u32,
+    pub hooknum: __u32,
+    pub priority: __s32,
+    pub flags: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_9 {
+    pub addrs: __u64,
+    pub count: __u32,
+    pub flags: __u32,
+    pub missed: __u64,
+    pub cookies: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_10 {
+    pub path: __u64,
+    pub offsets: __u64,
+    pub ref_ctr_offsets: __u64,
+    pub cookies: __u64,
+    pub path_size: __u32,
+    pub count: __u32,
+    pub flags: __u32,
+    pub pid: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
+    pub type_: __u32,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1 {
+    pub uprobe: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_1,
+    pub kprobe: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_2,
+    pub tracepoint: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3,
+    pub event: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_1 {
+    pub file_name: __u64,
+    pub name_len: __u32,
+    pub offset: __u32,
+    pub cookie: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_2 {
+    pub func_name: __u64,
+    pub name_len: __u32,
+    pub offset: __u32,
+    pub addr: __u64,
+    pub missed: __u64,
+    pub cookie: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3 {
+    pub tp_name: __u64,
+    pub name_len: __u32,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub cookie: __u64,
+}
+impl bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4 {
+    pub config: __u64,
+    pub type_: __u32,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+    pub cookie: __u64,
+}
+impl bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_12 {
+    pub ifindex: __u32,
+    pub attach_type: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_13 {
+    pub ifindex: __u32,
+    pub attach_type: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_14 {
+    pub map_id: __u32,
+    pub attach_type: __u32,
+}
+impl Default for bpf_link_info__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_link_info {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_sock_addr {
+    pub user_family: __u32,
+    pub user_ip4: __u32,
+    pub user_ip6: [__u32; 4usize],
+    pub user_port: __u32,
+    pub family: __u32,
+    pub type_: __u32,
+    pub protocol: __u32,
+    pub msg_src_ip4: __u32,
+    pub msg_src_ip6: [__u32; 4usize],
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub __bindgen_anon_1: bpf_sock_addr__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_sock_addr__bindgen_ty_1 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sock_addr__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sock_addr__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for bpf_sock_addr {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_sock_ops {
+    pub op: __u32,
+    pub __bindgen_anon_1: bpf_sock_ops__bindgen_ty_1,
+    pub family: __u32,
+    pub remote_ip4: __u32,
+    pub local_ip4: __u32,
+    pub remote_ip6: [__u32; 4usize],
+    pub local_ip6: [__u32; 4usize],
+    pub remote_port: __u32,
+    pub local_port: __u32,
+    pub is_fullsock: __u32,
+    pub snd_cwnd: __u32,
+    pub srtt_us: __u32,
+    pub bpf_sock_ops_cb_flags: __u32,
+    pub state: __u32,
+    pub rtt_min: __u32,
+    pub snd_ssthresh: __u32,
+    pub rcv_nxt: __u32,
+    pub snd_nxt: __u32,
+    pub snd_una: __u32,
+    pub mss_cache: __u32,
+    pub ecn_flags: __u32,
+    pub rate_delivered: __u32,
+    pub rate_interval_us: __u32,
+    pub packets_out: __u32,
+    pub retrans_out: __u32,
+    pub total_retrans: __u32,
+    pub segs_in: __u32,
+    pub data_segs_in: __u32,
+    pub segs_out: __u32,
+    pub data_segs_out: __u32,
+    pub lost_out: __u32,
+    pub sacked_out: __u32,
+    pub sk_txhash: __u32,
+    pub bytes_received: __u64,
+    pub bytes_acked: __u64,
+    pub __bindgen_anon_2: bpf_sock_ops__bindgen_ty_2,
+    pub __bindgen_anon_3: bpf_sock_ops__bindgen_ty_3,
+    pub __bindgen_anon_4: bpf_sock_ops__bindgen_ty_4,
+    pub skb_len: __u32,
+    pub skb_tcp_flags: __u32,
+    pub skb_hwtstamp: __u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sock_ops__bindgen_ty_1 {
+    pub args: [__u32; 4usize],
+    pub reply: __u32,
+    pub replylong: [__u32; 4usize],
+}
+impl Default for bpf_sock_ops__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sock_ops__bindgen_ty_2 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sock_ops__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sock_ops__bindgen_ty_2 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sock_ops__bindgen_ty_3 {
+    pub skb_data: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sock_ops__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sock_ops__bindgen_ty_3 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sock_ops__bindgen_ty_4 {
+    pub skb_data_end: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sock_ops__bindgen_ty_4 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sock_ops__bindgen_ty_4 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for bpf_sock_ops {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const BPF_SOCK_OPS_RTO_CB_FLAG: _bindgen_ty_33 = 1;
+pub const BPF_SOCK_OPS_RETRANS_CB_FLAG: _bindgen_ty_33 = 2;
+pub const BPF_SOCK_OPS_STATE_CB_FLAG: _bindgen_ty_33 = 4;
+pub const BPF_SOCK_OPS_RTT_CB_FLAG: _bindgen_ty_33 = 8;
+pub const BPF_SOCK_OPS_PARSE_ALL_HDR_OPT_CB_FLAG: _bindgen_ty_33 = 16;
+pub const BPF_SOCK_OPS_PARSE_UNKNOWN_HDR_OPT_CB_FLAG: _bindgen_ty_33 = 32;
+pub const BPF_SOCK_OPS_WRITE_HDR_OPT_CB_FLAG: _bindgen_ty_33 = 64;
+pub const BPF_SOCK_OPS_ALL_CB_FLAGS: _bindgen_ty_33 = 127;
+pub type _bindgen_ty_33 = crate::types::c_uint;
+pub const BPF_SOCK_OPS_VOID: _bindgen_ty_34 = 0;
+pub const BPF_SOCK_OPS_TIMEOUT_INIT: _bindgen_ty_34 = 1;
+pub const BPF_SOCK_OPS_RWND_INIT: _bindgen_ty_34 = 2;
+pub const BPF_SOCK_OPS_TCP_CONNECT_CB: _bindgen_ty_34 = 3;
+pub const BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB: _bindgen_ty_34 = 4;
+pub const BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB: _bindgen_ty_34 = 5;
+pub const BPF_SOCK_OPS_NEEDS_ECN: _bindgen_ty_34 = 6;
+pub const BPF_SOCK_OPS_BASE_RTT: _bindgen_ty_34 = 7;
+pub const BPF_SOCK_OPS_RTO_CB: _bindgen_ty_34 = 8;
+pub const BPF_SOCK_OPS_RETRANS_CB: _bindgen_ty_34 = 9;
+pub const BPF_SOCK_OPS_STATE_CB: _bindgen_ty_34 = 10;
+pub const BPF_SOCK_OPS_TCP_LISTEN_CB: _bindgen_ty_34 = 11;
+pub const BPF_SOCK_OPS_RTT_CB: _bindgen_ty_34 = 12;
+pub const BPF_SOCK_OPS_PARSE_HDR_OPT_CB: _bindgen_ty_34 = 13;
+pub const BPF_SOCK_OPS_HDR_OPT_LEN_CB: _bindgen_ty_34 = 14;
+pub const BPF_SOCK_OPS_WRITE_HDR_OPT_CB: _bindgen_ty_34 = 15;
+pub type _bindgen_ty_34 = crate::types::c_uint;
+pub const BPF_TCP_ESTABLISHED: _bindgen_ty_35 = 1;
+pub const BPF_TCP_SYN_SENT: _bindgen_ty_35 = 2;
+pub const BPF_TCP_SYN_RECV: _bindgen_ty_35 = 3;
+pub const BPF_TCP_FIN_WAIT1: _bindgen_ty_35 = 4;
+pub const BPF_TCP_FIN_WAIT2: _bindgen_ty_35 = 5;
+pub const BPF_TCP_TIME_WAIT: _bindgen_ty_35 = 6;
+pub const BPF_TCP_CLOSE: _bindgen_ty_35 = 7;
+pub const BPF_TCP_CLOSE_WAIT: _bindgen_ty_35 = 8;
+pub const BPF_TCP_LAST_ACK: _bindgen_ty_35 = 9;
+pub const BPF_TCP_LISTEN: _bindgen_ty_35 = 10;
+pub const BPF_TCP_CLOSING: _bindgen_ty_35 = 11;
+pub const BPF_TCP_NEW_SYN_RECV: _bindgen_ty_35 = 12;
+pub const BPF_TCP_BOUND_INACTIVE: _bindgen_ty_35 = 13;
+pub const BPF_TCP_MAX_STATES: _bindgen_ty_35 = 14;
+pub type _bindgen_ty_35 = crate::types::c_uint;
+pub const TCP_BPF_IW: _bindgen_ty_36 = 1001;
+pub const TCP_BPF_SNDCWND_CLAMP: _bindgen_ty_36 = 1002;
+pub const TCP_BPF_DELACK_MAX: _bindgen_ty_36 = 1003;
+pub const TCP_BPF_RTO_MIN: _bindgen_ty_36 = 1004;
+pub const TCP_BPF_SYN: _bindgen_ty_36 = 1005;
+pub const TCP_BPF_SYN_IP: _bindgen_ty_36 = 1006;
+pub const TCP_BPF_SYN_MAC: _bindgen_ty_36 = 1007;
+pub const TCP_BPF_SOCK_OPS_CB_FLAGS: _bindgen_ty_36 = 1008;
+pub type _bindgen_ty_36 = crate::types::c_uint;
+pub const BPF_LOAD_HDR_OPT_TCP_SYN: _bindgen_ty_37 = 1;
+pub type _bindgen_ty_37 = crate::types::c_uint;
+pub const BPF_WRITE_HDR_TCP_CURRENT_MSS: _bindgen_ty_38 = 1;
+pub const BPF_WRITE_HDR_TCP_SYNACK_COOKIE: _bindgen_ty_38 = 2;
+pub type _bindgen_ty_38 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_perf_event_value {
+    pub counter: __u64,
+    pub enabled: __u64,
+    pub running: __u64,
+}
+pub const BPF_DEVCG_ACC_MKNOD: _bindgen_ty_39 = 1;
+pub const BPF_DEVCG_ACC_READ: _bindgen_ty_39 = 2;
+pub const BPF_DEVCG_ACC_WRITE: _bindgen_ty_39 = 4;
+pub type _bindgen_ty_39 = crate::types::c_uint;
+pub const BPF_DEVCG_DEV_BLOCK: _bindgen_ty_40 = 1;
+pub const BPF_DEVCG_DEV_CHAR: _bindgen_ty_40 = 2;
+pub type _bindgen_ty_40 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_cgroup_dev_ctx {
+    pub access_type: __u32,
+    pub major: __u32,
+    pub minor: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct bpf_raw_tracepoint_args {
+    pub args: __IncompleteArrayField<__u64>,
+}
+pub const BPF_FIB_LOOKUP_DIRECT: _bindgen_ty_41 = 1;
+pub const BPF_FIB_LOOKUP_OUTPUT: _bindgen_ty_41 = 2;
+pub const BPF_FIB_LOOKUP_SKIP_NEIGH: _bindgen_ty_41 = 4;
+pub const BPF_FIB_LOOKUP_TBID: _bindgen_ty_41 = 8;
+pub const BPF_FIB_LOOKUP_SRC: _bindgen_ty_41 = 16;
+pub const BPF_FIB_LOOKUP_MARK: _bindgen_ty_41 = 32;
+pub type _bindgen_ty_41 = crate::types::c_uint;
+pub const BPF_FIB_LKUP_RET_SUCCESS: _bindgen_ty_42 = 0;
+pub const BPF_FIB_LKUP_RET_BLACKHOLE: _bindgen_ty_42 = 1;
+pub const BPF_FIB_LKUP_RET_UNREACHABLE: _bindgen_ty_42 = 2;
+pub const BPF_FIB_LKUP_RET_PROHIBIT: _bindgen_ty_42 = 3;
+pub const BPF_FIB_LKUP_RET_NOT_FWDED: _bindgen_ty_42 = 4;
+pub const BPF_FIB_LKUP_RET_FWD_DISABLED: _bindgen_ty_42 = 5;
+pub const BPF_FIB_LKUP_RET_UNSUPP_LWT: _bindgen_ty_42 = 6;
+pub const BPF_FIB_LKUP_RET_NO_NEIGH: _bindgen_ty_42 = 7;
+pub const BPF_FIB_LKUP_RET_FRAG_NEEDED: _bindgen_ty_42 = 8;
+pub const BPF_FIB_LKUP_RET_NO_SRC_ADDR: _bindgen_ty_42 = 9;
+pub type _bindgen_ty_42 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_fib_lookup {
+    pub family: __u8,
+    pub l4_protocol: __u8,
+    pub sport: __be16,
+    pub dport: __be16,
+    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_1,
+    pub ifindex: __u32,
+    pub __bindgen_anon_2: bpf_fib_lookup__bindgen_ty_2,
+    pub __bindgen_anon_3: bpf_fib_lookup__bindgen_ty_3,
+    pub __bindgen_anon_4: bpf_fib_lookup__bindgen_ty_4,
+    pub __bindgen_anon_5: bpf_fib_lookup__bindgen_ty_5,
+    pub __bindgen_anon_6: bpf_fib_lookup__bindgen_ty_6,
+}
+#[repr(C, packed(2))]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_1 {
+    pub tot_len: __u16,
+    pub mtu_result: __u16,
+}
+impl Default for bpf_fib_lookup__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_2 {
+    pub tos: __u8,
+    pub flowinfo: __be32,
+    pub rt_metric: __u32,
+}
+impl Default for bpf_fib_lookup__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_3 {
+    pub ipv4_src: __be32,
+    pub ipv6_src: [__u32; 4usize],
+}
+impl Default for bpf_fib_lookup__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_4 {
+    pub ipv4_dst: __be32,
+    pub ipv6_dst: [__u32; 4usize],
+}
+impl Default for bpf_fib_lookup__bindgen_ty_4 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_5 {
+    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_5__bindgen_ty_1,
+    pub tbid: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_fib_lookup__bindgen_ty_5__bindgen_ty_1 {
+    pub h_vlan_proto: __be16,
+    pub h_vlan_TCI: __be16,
+}
+impl Default for bpf_fib_lookup__bindgen_ty_5 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_fib_lookup__bindgen_ty_6 {
+    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_6__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_fib_lookup__bindgen_ty_6__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_fib_lookup__bindgen_ty_6__bindgen_ty_1 {
+    pub mark: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_fib_lookup__bindgen_ty_6__bindgen_ty_2 {
+    pub smac: [__u8; 6usize],
+    pub dmac: [__u8; 6usize],
+}
+impl Default for bpf_fib_lookup__bindgen_ty_6 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_fib_lookup {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_redir_neigh {
+    pub nh_family: __u32,
+    pub __bindgen_anon_1: bpf_redir_neigh__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_redir_neigh__bindgen_ty_1 {
+    pub ipv4_nh: __be32,
+    pub ipv6_nh: [__u32; 4usize],
+}
+impl Default for bpf_redir_neigh__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_redir_neigh {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const bpf_check_mtu_flags_BPF_MTU_CHK_SEGS: bpf_check_mtu_flags = 1;
+pub type bpf_check_mtu_flags = crate::types::c_uint;
+pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_SUCCESS: bpf_check_mtu_ret = 0;
+pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_FRAG_NEEDED: bpf_check_mtu_ret = 1;
+pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_SEGS_TOOBIG: bpf_check_mtu_ret = 2;
+pub type bpf_check_mtu_ret = crate::types::c_uint;
+pub const bpf_task_fd_type_BPF_FD_TYPE_RAW_TRACEPOINT: bpf_task_fd_type = 0;
+pub const bpf_task_fd_type_BPF_FD_TYPE_TRACEPOINT: bpf_task_fd_type = 1;
+pub const bpf_task_fd_type_BPF_FD_TYPE_KPROBE: bpf_task_fd_type = 2;
+pub const bpf_task_fd_type_BPF_FD_TYPE_KRETPROBE: bpf_task_fd_type = 3;
+pub const bpf_task_fd_type_BPF_FD_TYPE_UPROBE: bpf_task_fd_type = 4;
+pub const bpf_task_fd_type_BPF_FD_TYPE_URETPROBE: bpf_task_fd_type = 5;
+pub type bpf_task_fd_type = crate::types::c_uint;
+pub const BPF_FLOW_DISSECTOR_F_PARSE_1ST_FRAG: _bindgen_ty_43 = 1;
+pub const BPF_FLOW_DISSECTOR_F_STOP_AT_FLOW_LABEL: _bindgen_ty_43 = 2;
+pub const BPF_FLOW_DISSECTOR_F_STOP_AT_ENCAP: _bindgen_ty_43 = 4;
+pub type _bindgen_ty_43 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_flow_keys {
+    pub nhoff: __u16,
+    pub thoff: __u16,
+    pub addr_proto: __u16,
+    pub is_frag: __u8,
+    pub is_first_frag: __u8,
+    pub is_encap: __u8,
+    pub ip_proto: __u8,
+    pub n_proto: __be16,
+    pub sport: __be16,
+    pub dport: __be16,
+    pub __bindgen_anon_1: bpf_flow_keys__bindgen_ty_1,
+    pub flags: __u32,
+    pub flow_label: __be32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_flow_keys__bindgen_ty_1 {
+    pub __bindgen_anon_1: bpf_flow_keys__bindgen_ty_1__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_flow_keys__bindgen_ty_1__bindgen_ty_2,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_flow_keys__bindgen_ty_1__bindgen_ty_1 {
+    pub ipv4_src: __be32,
+    pub ipv4_dst: __be32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_flow_keys__bindgen_ty_1__bindgen_ty_2 {
+    pub ipv6_src: [__u32; 4usize],
+    pub ipv6_dst: [__u32; 4usize],
+}
+impl Default for bpf_flow_keys__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_flow_keys {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_func_info {
+    pub insn_off: __u32,
+    pub type_id: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_line_info {
+    pub insn_off: __u32,
+    pub file_name_off: __u32,
+    pub line_off: __u32,
+    pub line_col: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_spin_lock {
+    pub val: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_timer {
+    pub __opaque: [__u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_wq {
+    pub __opaque: [__u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_dynptr {
+    pub __opaque: [__u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_list_head {
+    pub __opaque: [__u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_list_node {
+    pub __opaque: [__u64; 3usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_rb_root {
+    pub __opaque: [__u64; 2usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_rb_node {
+    pub __opaque: [__u64; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_refcount {
+    pub __opaque: [__u32; 1usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_sysctl {
+    pub write: __u32,
+    pub file_pos: __u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct bpf_sockopt {
+    pub __bindgen_anon_1: bpf_sockopt__bindgen_ty_1,
+    pub __bindgen_anon_2: bpf_sockopt__bindgen_ty_2,
+    pub __bindgen_anon_3: bpf_sockopt__bindgen_ty_3,
+    pub level: __s32,
+    pub optname: __s32,
+    pub optlen: __s32,
+    pub retval: __s32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_sockopt__bindgen_ty_1 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sockopt__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sockopt__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_sockopt__bindgen_ty_2 {
+    pub optval: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sockopt__bindgen_ty_2 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sockopt__bindgen_ty_2 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub union bpf_sockopt__bindgen_ty_3 {
+    pub optval_end: uaddr,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sockopt__bindgen_ty_3 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sockopt__bindgen_ty_3 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for bpf_sockopt {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_pidns_info {
+    pub pid: __u32,
+    pub tgid: __u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct bpf_sk_lookup {
+    pub __bindgen_anon_1: bpf_sk_lookup__bindgen_ty_1,
+    pub family: __u32,
+    pub protocol: __u32,
+    pub remote_ip4: __u32,
+    pub remote_ip6: [__u32; 4usize],
+    pub remote_port: __be16,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 2usize]>,
+    pub local_ip4: __u32,
+    pub local_ip6: [__u32; 4usize],
+    pub local_port: __u32,
+    pub ingress_ifindex: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sk_lookup__bindgen_ty_1 {
+    pub __bindgen_anon_1: bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1,
+    pub cookie: __u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
+    pub sk: uref<bpf_sock>,
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
+}
+impl Default for bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+impl Default for bpf_sk_lookup__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for bpf_sk_lookup {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl bpf_sk_lookup {
+    #[inline]
+    #[allow(unnecessary_transmutes)]
+    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 2usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 2usize]> = Default::default();
+        __bindgen_bitfield_unit
+    }
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct btf_ptr {
+    pub ptr: uaddr,
+    pub type_id: __u32,
+    pub flags: __u32,
+}
+impl Default for btf_ptr {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const BTF_F_COMPACT: _bindgen_ty_44 = 1;
+pub const BTF_F_NONAME: _bindgen_ty_44 = 2;
+pub const BTF_F_PTR_RAW: _bindgen_ty_44 = 4;
+pub const BTF_F_ZERO: _bindgen_ty_44 = 8;
+pub type _bindgen_ty_44 = crate::types::c_uint;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_BYTE_OFFSET: bpf_core_relo_kind = 0;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_BYTE_SIZE: bpf_core_relo_kind = 1;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_EXISTS: bpf_core_relo_kind = 2;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_SIGNED: bpf_core_relo_kind = 3;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_LSHIFT_U64: bpf_core_relo_kind = 4;
+pub const bpf_core_relo_kind_BPF_CORE_FIELD_RSHIFT_U64: bpf_core_relo_kind = 5;
+pub const bpf_core_relo_kind_BPF_CORE_TYPE_ID_LOCAL: bpf_core_relo_kind = 6;
+pub const bpf_core_relo_kind_BPF_CORE_TYPE_ID_TARGET: bpf_core_relo_kind = 7;
+pub const bpf_core_relo_kind_BPF_CORE_TYPE_EXISTS: bpf_core_relo_kind = 8;
+pub const bpf_core_relo_kind_BPF_CORE_TYPE_SIZE: bpf_core_relo_kind = 9;
+pub const bpf_core_relo_kind_BPF_CORE_ENUMVAL_EXISTS: bpf_core_relo_kind = 10;
+pub const bpf_core_relo_kind_BPF_CORE_ENUMVAL_VALUE: bpf_core_relo_kind = 11;
+pub const bpf_core_relo_kind_BPF_CORE_TYPE_MATCHES: bpf_core_relo_kind = 12;
+pub type bpf_core_relo_kind = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_core_relo {
+    pub insn_off: __u32,
+    pub type_id: __u32,
+    pub access_str_off: __u32,
+    pub kind: bpf_core_relo_kind,
+}
+impl Default for bpf_core_relo {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub const BPF_F_TIMER_ABS: _bindgen_ty_45 = 1;
+pub const BPF_F_TIMER_CPU_PIN: _bindgen_ty_45 = 2;
+pub type _bindgen_ty_45 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_iter_num {
+    pub __opaque: [__u64; 1usize],
+}
+pub const bpf_kfunc_flags_BPF_F_PAD_ZEROS: bpf_kfunc_flags = 1;
+pub type bpf_kfunc_flags = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_peeksiginfo_args {
+    pub off: __u64,
+    pub flags: __u32,
+    pub nr: __s32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct seccomp_metadata {
+    pub filter_off: __u64,
+    pub flags: __u64,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ptrace_syscall_info {
+    pub op: __u8,
+    pub pad: [__u8; 3usize],
+    pub arch: __u32,
+    pub instruction_pointer: __u64,
+    pub stack_pointer: __u64,
+    pub __bindgen_anon_1: ptrace_syscall_info__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ptrace_syscall_info__bindgen_ty_1 {
+    pub entry: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1,
+    pub exit: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_2,
+    pub seccomp: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_3,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1 {
+    pub nr: __u64,
+    pub args: [__u64; 6usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_2 {
+    pub rval: __s64,
+    pub is_error: __u8,
+    pub __bindgen_padding_0: [u8; 7usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_3 {
+    pub nr: __u64,
+    pub args: [__u64; 6usize],
+    pub ret_data: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+impl Default for ptrace_syscall_info__bindgen_ty_1 {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+impl Default for ptrace_syscall_info {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_rseq_configuration {
+    pub rseq_abi_pointer: __u64,
+    pub rseq_abi_size: __u32,
+    pub signature: __u32,
+    pub flags: __u32,
+    pub pad: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct ptrace_sud_config {
+    pub mode: __u64,
+    pub selector: __u64,
+    pub offset: __u64,
+    pub len: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct pt_regs {
+    pub r15: crate::types::c_ulong,
+    pub r14: crate::types::c_ulong,
+    pub r13: crate::types::c_ulong,
+    pub r12: crate::types::c_ulong,
+    pub rbp: crate::types::c_ulong,
+    pub rbx: crate::types::c_ulong,
+    pub r11: crate::types::c_ulong,
+    pub r10: crate::types::c_ulong,
+    pub r9: crate::types::c_ulong,
+    pub r8: crate::types::c_ulong,
+    pub rax: crate::types::c_ulong,
+    pub rcx: crate::types::c_ulong,
+    pub rdx: crate::types::c_ulong,
+    pub rsi: crate::types::c_ulong,
+    pub rdi: crate::types::c_ulong,
+    pub orig_rax: crate::types::c_ulong,
+    pub rip: crate::types::c_ulong,
+    pub cs: crate::types::c_ulong,
+    pub eflags: crate::types::c_ulong,
+    pub rsp: crate::types::c_ulong,
+    pub ss: crate::types::c_ulong,
+}
+pub type bpf_user_pt_regs_t = pt_regs;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct bpf_perf_event_data {
+    pub regs: bpf_user_pt_regs_t,
+    pub sample_period: __u64,
+    pub addr: __u64,
+}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct __user_cap_header_struct {
@@ -8467,25 +11833,25 @@ pub struct dm_target_msg {
     pub sector: __u64,
     pub message: __IncompleteArrayField<crate::types::c_char>,
 }
-pub const DM_VERSION_CMD: _bindgen_ty_6 = 0;
-pub const DM_REMOVE_ALL_CMD: _bindgen_ty_6 = 1;
-pub const DM_LIST_DEVICES_CMD: _bindgen_ty_6 = 2;
-pub const DM_DEV_CREATE_CMD: _bindgen_ty_6 = 3;
-pub const DM_DEV_REMOVE_CMD: _bindgen_ty_6 = 4;
-pub const DM_DEV_RENAME_CMD: _bindgen_ty_6 = 5;
-pub const DM_DEV_SUSPEND_CMD: _bindgen_ty_6 = 6;
-pub const DM_DEV_STATUS_CMD: _bindgen_ty_6 = 7;
-pub const DM_DEV_WAIT_CMD: _bindgen_ty_6 = 8;
-pub const DM_TABLE_LOAD_CMD: _bindgen_ty_6 = 9;
-pub const DM_TABLE_CLEAR_CMD: _bindgen_ty_6 = 10;
-pub const DM_TABLE_DEPS_CMD: _bindgen_ty_6 = 11;
-pub const DM_TABLE_STATUS_CMD: _bindgen_ty_6 = 12;
-pub const DM_LIST_VERSIONS_CMD: _bindgen_ty_6 = 13;
-pub const DM_TARGET_MSG_CMD: _bindgen_ty_6 = 14;
-pub const DM_DEV_SET_GEOMETRY_CMD: _bindgen_ty_6 = 15;
-pub const DM_DEV_ARM_POLL_CMD: _bindgen_ty_6 = 16;
-pub const DM_GET_TARGET_VERSION_CMD: _bindgen_ty_6 = 17;
-pub type _bindgen_ty_6 = crate::types::c_uint;
+pub const DM_VERSION_CMD: _bindgen_ty_46 = 0;
+pub const DM_REMOVE_ALL_CMD: _bindgen_ty_46 = 1;
+pub const DM_LIST_DEVICES_CMD: _bindgen_ty_46 = 2;
+pub const DM_DEV_CREATE_CMD: _bindgen_ty_46 = 3;
+pub const DM_DEV_REMOVE_CMD: _bindgen_ty_46 = 4;
+pub const DM_DEV_RENAME_CMD: _bindgen_ty_46 = 5;
+pub const DM_DEV_SUSPEND_CMD: _bindgen_ty_46 = 6;
+pub const DM_DEV_STATUS_CMD: _bindgen_ty_46 = 7;
+pub const DM_DEV_WAIT_CMD: _bindgen_ty_46 = 8;
+pub const DM_TABLE_LOAD_CMD: _bindgen_ty_46 = 9;
+pub const DM_TABLE_CLEAR_CMD: _bindgen_ty_46 = 10;
+pub const DM_TABLE_DEPS_CMD: _bindgen_ty_46 = 11;
+pub const DM_TABLE_STATUS_CMD: _bindgen_ty_46 = 12;
+pub const DM_LIST_VERSIONS_CMD: _bindgen_ty_46 = 13;
+pub const DM_TARGET_MSG_CMD: _bindgen_ty_46 = 14;
+pub const DM_DEV_SET_GEOMETRY_CMD: _bindgen_ty_46 = 15;
+pub const DM_DEV_ARM_POLL_CMD: _bindgen_ty_46 = 16;
+pub const DM_GET_TARGET_VERSION_CMD: _bindgen_ty_46 = 17;
+pub type _bindgen_ty_46 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct dma_buf_sync {
@@ -8954,12 +12320,12 @@ pub struct fb_con2fbmap {
     pub console: __u32,
     pub framebuffer: __u32,
 }
-pub const FB_BLANK_UNBLANK: _bindgen_ty_7 = 0;
-pub const FB_BLANK_NORMAL: _bindgen_ty_7 = 1;
-pub const FB_BLANK_VSYNC_SUSPEND: _bindgen_ty_7 = 2;
-pub const FB_BLANK_HSYNC_SUSPEND: _bindgen_ty_7 = 3;
-pub const FB_BLANK_POWERDOWN: _bindgen_ty_7 = 4;
-pub type _bindgen_ty_7 = crate::types::c_uint;
+pub const FB_BLANK_UNBLANK: _bindgen_ty_47 = 0;
+pub const FB_BLANK_NORMAL: _bindgen_ty_47 = 1;
+pub const FB_BLANK_VSYNC_SUSPEND: _bindgen_ty_47 = 2;
+pub const FB_BLANK_HSYNC_SUSPEND: _bindgen_ty_47 = 3;
+pub const FB_BLANK_POWERDOWN: _bindgen_ty_47 = 4;
+pub type _bindgen_ty_47 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fb_vblank {
@@ -9101,9 +12467,9 @@ pub const nl_mmap_status_NL_MMAP_STATUS_VALID: nl_mmap_status = 2;
 pub const nl_mmap_status_NL_MMAP_STATUS_COPY: nl_mmap_status = 3;
 pub const nl_mmap_status_NL_MMAP_STATUS_SKIP: nl_mmap_status = 4;
 pub type nl_mmap_status = crate::types::c_uint;
-pub const NETLINK_UNCONNECTED: _bindgen_ty_8 = 0;
-pub const NETLINK_CONNECTED: _bindgen_ty_8 = 1;
-pub type _bindgen_ty_8 = crate::types::c_uint;
+pub const NETLINK_UNCONNECTED: _bindgen_ty_48 = 0;
+pub const NETLINK_CONNECTED: _bindgen_ty_48 = 1;
+pub type _bindgen_ty_48 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nlattr {
@@ -9233,210 +12599,210 @@ pub struct rtnl_link_ifmap {
     pub port: __u8,
     pub __bindgen_padding_0: [u8; 4usize],
 }
-pub const IFLA_UNSPEC: _bindgen_ty_9 = 0;
-pub const IFLA_ADDRESS: _bindgen_ty_9 = 1;
-pub const IFLA_BROADCAST: _bindgen_ty_9 = 2;
-pub const IFLA_IFNAME: _bindgen_ty_9 = 3;
-pub const IFLA_MTU: _bindgen_ty_9 = 4;
-pub const IFLA_LINK: _bindgen_ty_9 = 5;
-pub const IFLA_QDISC: _bindgen_ty_9 = 6;
-pub const IFLA_STATS: _bindgen_ty_9 = 7;
-pub const IFLA_COST: _bindgen_ty_9 = 8;
-pub const IFLA_PRIORITY: _bindgen_ty_9 = 9;
-pub const IFLA_MASTER: _bindgen_ty_9 = 10;
-pub const IFLA_WIRELESS: _bindgen_ty_9 = 11;
-pub const IFLA_PROTINFO: _bindgen_ty_9 = 12;
-pub const IFLA_TXQLEN: _bindgen_ty_9 = 13;
-pub const IFLA_MAP: _bindgen_ty_9 = 14;
-pub const IFLA_WEIGHT: _bindgen_ty_9 = 15;
-pub const IFLA_OPERSTATE: _bindgen_ty_9 = 16;
-pub const IFLA_LINKMODE: _bindgen_ty_9 = 17;
-pub const IFLA_LINKINFO: _bindgen_ty_9 = 18;
-pub const IFLA_NET_NS_PID: _bindgen_ty_9 = 19;
-pub const IFLA_IFALIAS: _bindgen_ty_9 = 20;
-pub const IFLA_NUM_VF: _bindgen_ty_9 = 21;
-pub const IFLA_VFINFO_LIST: _bindgen_ty_9 = 22;
-pub const IFLA_STATS64: _bindgen_ty_9 = 23;
-pub const IFLA_VF_PORTS: _bindgen_ty_9 = 24;
-pub const IFLA_PORT_SELF: _bindgen_ty_9 = 25;
-pub const IFLA_AF_SPEC: _bindgen_ty_9 = 26;
-pub const IFLA_GROUP: _bindgen_ty_9 = 27;
-pub const IFLA_NET_NS_FD: _bindgen_ty_9 = 28;
-pub const IFLA_EXT_MASK: _bindgen_ty_9 = 29;
-pub const IFLA_PROMISCUITY: _bindgen_ty_9 = 30;
-pub const IFLA_NUM_TX_QUEUES: _bindgen_ty_9 = 31;
-pub const IFLA_NUM_RX_QUEUES: _bindgen_ty_9 = 32;
-pub const IFLA_CARRIER: _bindgen_ty_9 = 33;
-pub const IFLA_PHYS_PORT_ID: _bindgen_ty_9 = 34;
-pub const IFLA_CARRIER_CHANGES: _bindgen_ty_9 = 35;
-pub const IFLA_PHYS_SWITCH_ID: _bindgen_ty_9 = 36;
-pub const IFLA_LINK_NETNSID: _bindgen_ty_9 = 37;
-pub const IFLA_PHYS_PORT_NAME: _bindgen_ty_9 = 38;
-pub const IFLA_PROTO_DOWN: _bindgen_ty_9 = 39;
-pub const IFLA_GSO_MAX_SEGS: _bindgen_ty_9 = 40;
-pub const IFLA_GSO_MAX_SIZE: _bindgen_ty_9 = 41;
-pub const IFLA_PAD: _bindgen_ty_9 = 42;
-pub const IFLA_XDP: _bindgen_ty_9 = 43;
-pub const IFLA_EVENT: _bindgen_ty_9 = 44;
-pub const IFLA_NEW_NETNSID: _bindgen_ty_9 = 45;
-pub const IFLA_IF_NETNSID: _bindgen_ty_9 = 46;
-pub const IFLA_TARGET_NETNSID: _bindgen_ty_9 = 46;
-pub const IFLA_CARRIER_UP_COUNT: _bindgen_ty_9 = 47;
-pub const IFLA_CARRIER_DOWN_COUNT: _bindgen_ty_9 = 48;
-pub const IFLA_NEW_IFINDEX: _bindgen_ty_9 = 49;
-pub const IFLA_MIN_MTU: _bindgen_ty_9 = 50;
-pub const IFLA_MAX_MTU: _bindgen_ty_9 = 51;
-pub const IFLA_PROP_LIST: _bindgen_ty_9 = 52;
-pub const IFLA_ALT_IFNAME: _bindgen_ty_9 = 53;
-pub const IFLA_PERM_ADDRESS: _bindgen_ty_9 = 54;
-pub const IFLA_PROTO_DOWN_REASON: _bindgen_ty_9 = 55;
-pub const IFLA_PARENT_DEV_NAME: _bindgen_ty_9 = 56;
-pub const IFLA_PARENT_DEV_BUS_NAME: _bindgen_ty_9 = 57;
-pub const IFLA_GRO_MAX_SIZE: _bindgen_ty_9 = 58;
-pub const IFLA_TSO_MAX_SIZE: _bindgen_ty_9 = 59;
-pub const IFLA_TSO_MAX_SEGS: _bindgen_ty_9 = 60;
-pub const IFLA_ALLMULTI: _bindgen_ty_9 = 61;
-pub const IFLA_DEVLINK_PORT: _bindgen_ty_9 = 62;
-pub const IFLA_GSO_IPV4_MAX_SIZE: _bindgen_ty_9 = 63;
-pub const IFLA_GRO_IPV4_MAX_SIZE: _bindgen_ty_9 = 64;
-pub const IFLA_DPLL_PIN: _bindgen_ty_9 = 65;
-pub const __IFLA_MAX: _bindgen_ty_9 = 66;
-pub type _bindgen_ty_9 = crate::types::c_uint;
-pub const IFLA_PROTO_DOWN_REASON_UNSPEC: _bindgen_ty_10 = 0;
-pub const IFLA_PROTO_DOWN_REASON_MASK: _bindgen_ty_10 = 1;
-pub const IFLA_PROTO_DOWN_REASON_VALUE: _bindgen_ty_10 = 2;
-pub const __IFLA_PROTO_DOWN_REASON_CNT: _bindgen_ty_10 = 3;
-pub const IFLA_PROTO_DOWN_REASON_MAX: _bindgen_ty_10 = 2;
-pub type _bindgen_ty_10 = crate::types::c_uint;
-pub const IFLA_INET_UNSPEC: _bindgen_ty_11 = 0;
-pub const IFLA_INET_CONF: _bindgen_ty_11 = 1;
-pub const __IFLA_INET_MAX: _bindgen_ty_11 = 2;
-pub type _bindgen_ty_11 = crate::types::c_uint;
-pub const IFLA_INET6_UNSPEC: _bindgen_ty_12 = 0;
-pub const IFLA_INET6_FLAGS: _bindgen_ty_12 = 1;
-pub const IFLA_INET6_CONF: _bindgen_ty_12 = 2;
-pub const IFLA_INET6_STATS: _bindgen_ty_12 = 3;
-pub const IFLA_INET6_MCAST: _bindgen_ty_12 = 4;
-pub const IFLA_INET6_CACHEINFO: _bindgen_ty_12 = 5;
-pub const IFLA_INET6_ICMP6STATS: _bindgen_ty_12 = 6;
-pub const IFLA_INET6_TOKEN: _bindgen_ty_12 = 7;
-pub const IFLA_INET6_ADDR_GEN_MODE: _bindgen_ty_12 = 8;
-pub const IFLA_INET6_RA_MTU: _bindgen_ty_12 = 9;
-pub const __IFLA_INET6_MAX: _bindgen_ty_12 = 10;
-pub type _bindgen_ty_12 = crate::types::c_uint;
+pub const IFLA_UNSPEC: _bindgen_ty_49 = 0;
+pub const IFLA_ADDRESS: _bindgen_ty_49 = 1;
+pub const IFLA_BROADCAST: _bindgen_ty_49 = 2;
+pub const IFLA_IFNAME: _bindgen_ty_49 = 3;
+pub const IFLA_MTU: _bindgen_ty_49 = 4;
+pub const IFLA_LINK: _bindgen_ty_49 = 5;
+pub const IFLA_QDISC: _bindgen_ty_49 = 6;
+pub const IFLA_STATS: _bindgen_ty_49 = 7;
+pub const IFLA_COST: _bindgen_ty_49 = 8;
+pub const IFLA_PRIORITY: _bindgen_ty_49 = 9;
+pub const IFLA_MASTER: _bindgen_ty_49 = 10;
+pub const IFLA_WIRELESS: _bindgen_ty_49 = 11;
+pub const IFLA_PROTINFO: _bindgen_ty_49 = 12;
+pub const IFLA_TXQLEN: _bindgen_ty_49 = 13;
+pub const IFLA_MAP: _bindgen_ty_49 = 14;
+pub const IFLA_WEIGHT: _bindgen_ty_49 = 15;
+pub const IFLA_OPERSTATE: _bindgen_ty_49 = 16;
+pub const IFLA_LINKMODE: _bindgen_ty_49 = 17;
+pub const IFLA_LINKINFO: _bindgen_ty_49 = 18;
+pub const IFLA_NET_NS_PID: _bindgen_ty_49 = 19;
+pub const IFLA_IFALIAS: _bindgen_ty_49 = 20;
+pub const IFLA_NUM_VF: _bindgen_ty_49 = 21;
+pub const IFLA_VFINFO_LIST: _bindgen_ty_49 = 22;
+pub const IFLA_STATS64: _bindgen_ty_49 = 23;
+pub const IFLA_VF_PORTS: _bindgen_ty_49 = 24;
+pub const IFLA_PORT_SELF: _bindgen_ty_49 = 25;
+pub const IFLA_AF_SPEC: _bindgen_ty_49 = 26;
+pub const IFLA_GROUP: _bindgen_ty_49 = 27;
+pub const IFLA_NET_NS_FD: _bindgen_ty_49 = 28;
+pub const IFLA_EXT_MASK: _bindgen_ty_49 = 29;
+pub const IFLA_PROMISCUITY: _bindgen_ty_49 = 30;
+pub const IFLA_NUM_TX_QUEUES: _bindgen_ty_49 = 31;
+pub const IFLA_NUM_RX_QUEUES: _bindgen_ty_49 = 32;
+pub const IFLA_CARRIER: _bindgen_ty_49 = 33;
+pub const IFLA_PHYS_PORT_ID: _bindgen_ty_49 = 34;
+pub const IFLA_CARRIER_CHANGES: _bindgen_ty_49 = 35;
+pub const IFLA_PHYS_SWITCH_ID: _bindgen_ty_49 = 36;
+pub const IFLA_LINK_NETNSID: _bindgen_ty_49 = 37;
+pub const IFLA_PHYS_PORT_NAME: _bindgen_ty_49 = 38;
+pub const IFLA_PROTO_DOWN: _bindgen_ty_49 = 39;
+pub const IFLA_GSO_MAX_SEGS: _bindgen_ty_49 = 40;
+pub const IFLA_GSO_MAX_SIZE: _bindgen_ty_49 = 41;
+pub const IFLA_PAD: _bindgen_ty_49 = 42;
+pub const IFLA_XDP: _bindgen_ty_49 = 43;
+pub const IFLA_EVENT: _bindgen_ty_49 = 44;
+pub const IFLA_NEW_NETNSID: _bindgen_ty_49 = 45;
+pub const IFLA_IF_NETNSID: _bindgen_ty_49 = 46;
+pub const IFLA_TARGET_NETNSID: _bindgen_ty_49 = 46;
+pub const IFLA_CARRIER_UP_COUNT: _bindgen_ty_49 = 47;
+pub const IFLA_CARRIER_DOWN_COUNT: _bindgen_ty_49 = 48;
+pub const IFLA_NEW_IFINDEX: _bindgen_ty_49 = 49;
+pub const IFLA_MIN_MTU: _bindgen_ty_49 = 50;
+pub const IFLA_MAX_MTU: _bindgen_ty_49 = 51;
+pub const IFLA_PROP_LIST: _bindgen_ty_49 = 52;
+pub const IFLA_ALT_IFNAME: _bindgen_ty_49 = 53;
+pub const IFLA_PERM_ADDRESS: _bindgen_ty_49 = 54;
+pub const IFLA_PROTO_DOWN_REASON: _bindgen_ty_49 = 55;
+pub const IFLA_PARENT_DEV_NAME: _bindgen_ty_49 = 56;
+pub const IFLA_PARENT_DEV_BUS_NAME: _bindgen_ty_49 = 57;
+pub const IFLA_GRO_MAX_SIZE: _bindgen_ty_49 = 58;
+pub const IFLA_TSO_MAX_SIZE: _bindgen_ty_49 = 59;
+pub const IFLA_TSO_MAX_SEGS: _bindgen_ty_49 = 60;
+pub const IFLA_ALLMULTI: _bindgen_ty_49 = 61;
+pub const IFLA_DEVLINK_PORT: _bindgen_ty_49 = 62;
+pub const IFLA_GSO_IPV4_MAX_SIZE: _bindgen_ty_49 = 63;
+pub const IFLA_GRO_IPV4_MAX_SIZE: _bindgen_ty_49 = 64;
+pub const IFLA_DPLL_PIN: _bindgen_ty_49 = 65;
+pub const __IFLA_MAX: _bindgen_ty_49 = 66;
+pub type _bindgen_ty_49 = crate::types::c_uint;
+pub const IFLA_PROTO_DOWN_REASON_UNSPEC: _bindgen_ty_50 = 0;
+pub const IFLA_PROTO_DOWN_REASON_MASK: _bindgen_ty_50 = 1;
+pub const IFLA_PROTO_DOWN_REASON_VALUE: _bindgen_ty_50 = 2;
+pub const __IFLA_PROTO_DOWN_REASON_CNT: _bindgen_ty_50 = 3;
+pub const IFLA_PROTO_DOWN_REASON_MAX: _bindgen_ty_50 = 2;
+pub type _bindgen_ty_50 = crate::types::c_uint;
+pub const IFLA_INET_UNSPEC: _bindgen_ty_51 = 0;
+pub const IFLA_INET_CONF: _bindgen_ty_51 = 1;
+pub const __IFLA_INET_MAX: _bindgen_ty_51 = 2;
+pub type _bindgen_ty_51 = crate::types::c_uint;
+pub const IFLA_INET6_UNSPEC: _bindgen_ty_52 = 0;
+pub const IFLA_INET6_FLAGS: _bindgen_ty_52 = 1;
+pub const IFLA_INET6_CONF: _bindgen_ty_52 = 2;
+pub const IFLA_INET6_STATS: _bindgen_ty_52 = 3;
+pub const IFLA_INET6_MCAST: _bindgen_ty_52 = 4;
+pub const IFLA_INET6_CACHEINFO: _bindgen_ty_52 = 5;
+pub const IFLA_INET6_ICMP6STATS: _bindgen_ty_52 = 6;
+pub const IFLA_INET6_TOKEN: _bindgen_ty_52 = 7;
+pub const IFLA_INET6_ADDR_GEN_MODE: _bindgen_ty_52 = 8;
+pub const IFLA_INET6_RA_MTU: _bindgen_ty_52 = 9;
+pub const __IFLA_INET6_MAX: _bindgen_ty_52 = 10;
+pub type _bindgen_ty_52 = crate::types::c_uint;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_EUI64: in6_addr_gen_mode = 0;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_NONE: in6_addr_gen_mode = 1;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_STABLE_PRIVACY: in6_addr_gen_mode = 2;
 pub const in6_addr_gen_mode_IN6_ADDR_GEN_MODE_RANDOM: in6_addr_gen_mode = 3;
 pub type in6_addr_gen_mode = crate::types::c_uint;
-pub const IFLA_BR_UNSPEC: _bindgen_ty_13 = 0;
-pub const IFLA_BR_FORWARD_DELAY: _bindgen_ty_13 = 1;
-pub const IFLA_BR_HELLO_TIME: _bindgen_ty_13 = 2;
-pub const IFLA_BR_MAX_AGE: _bindgen_ty_13 = 3;
-pub const IFLA_BR_AGEING_TIME: _bindgen_ty_13 = 4;
-pub const IFLA_BR_STP_STATE: _bindgen_ty_13 = 5;
-pub const IFLA_BR_PRIORITY: _bindgen_ty_13 = 6;
-pub const IFLA_BR_VLAN_FILTERING: _bindgen_ty_13 = 7;
-pub const IFLA_BR_VLAN_PROTOCOL: _bindgen_ty_13 = 8;
-pub const IFLA_BR_GROUP_FWD_MASK: _bindgen_ty_13 = 9;
-pub const IFLA_BR_ROOT_ID: _bindgen_ty_13 = 10;
-pub const IFLA_BR_BRIDGE_ID: _bindgen_ty_13 = 11;
-pub const IFLA_BR_ROOT_PORT: _bindgen_ty_13 = 12;
-pub const IFLA_BR_ROOT_PATH_COST: _bindgen_ty_13 = 13;
-pub const IFLA_BR_TOPOLOGY_CHANGE: _bindgen_ty_13 = 14;
-pub const IFLA_BR_TOPOLOGY_CHANGE_DETECTED: _bindgen_ty_13 = 15;
-pub const IFLA_BR_HELLO_TIMER: _bindgen_ty_13 = 16;
-pub const IFLA_BR_TCN_TIMER: _bindgen_ty_13 = 17;
-pub const IFLA_BR_TOPOLOGY_CHANGE_TIMER: _bindgen_ty_13 = 18;
-pub const IFLA_BR_GC_TIMER: _bindgen_ty_13 = 19;
-pub const IFLA_BR_GROUP_ADDR: _bindgen_ty_13 = 20;
-pub const IFLA_BR_FDB_FLUSH: _bindgen_ty_13 = 21;
-pub const IFLA_BR_MCAST_ROUTER: _bindgen_ty_13 = 22;
-pub const IFLA_BR_MCAST_SNOOPING: _bindgen_ty_13 = 23;
-pub const IFLA_BR_MCAST_QUERY_USE_IFADDR: _bindgen_ty_13 = 24;
-pub const IFLA_BR_MCAST_QUERIER: _bindgen_ty_13 = 25;
-pub const IFLA_BR_MCAST_HASH_ELASTICITY: _bindgen_ty_13 = 26;
-pub const IFLA_BR_MCAST_HASH_MAX: _bindgen_ty_13 = 27;
-pub const IFLA_BR_MCAST_LAST_MEMBER_CNT: _bindgen_ty_13 = 28;
-pub const IFLA_BR_MCAST_STARTUP_QUERY_CNT: _bindgen_ty_13 = 29;
-pub const IFLA_BR_MCAST_LAST_MEMBER_INTVL: _bindgen_ty_13 = 30;
-pub const IFLA_BR_MCAST_MEMBERSHIP_INTVL: _bindgen_ty_13 = 31;
-pub const IFLA_BR_MCAST_QUERIER_INTVL: _bindgen_ty_13 = 32;
-pub const IFLA_BR_MCAST_QUERY_INTVL: _bindgen_ty_13 = 33;
-pub const IFLA_BR_MCAST_QUERY_RESPONSE_INTVL: _bindgen_ty_13 = 34;
-pub const IFLA_BR_MCAST_STARTUP_QUERY_INTVL: _bindgen_ty_13 = 35;
-pub const IFLA_BR_NF_CALL_IPTABLES: _bindgen_ty_13 = 36;
-pub const IFLA_BR_NF_CALL_IP6TABLES: _bindgen_ty_13 = 37;
-pub const IFLA_BR_NF_CALL_ARPTABLES: _bindgen_ty_13 = 38;
-pub const IFLA_BR_VLAN_DEFAULT_PVID: _bindgen_ty_13 = 39;
-pub const IFLA_BR_PAD: _bindgen_ty_13 = 40;
-pub const IFLA_BR_VLAN_STATS_ENABLED: _bindgen_ty_13 = 41;
-pub const IFLA_BR_MCAST_STATS_ENABLED: _bindgen_ty_13 = 42;
-pub const IFLA_BR_MCAST_IGMP_VERSION: _bindgen_ty_13 = 43;
-pub const IFLA_BR_MCAST_MLD_VERSION: _bindgen_ty_13 = 44;
-pub const IFLA_BR_VLAN_STATS_PER_PORT: _bindgen_ty_13 = 45;
-pub const IFLA_BR_MULTI_BOOLOPT: _bindgen_ty_13 = 46;
-pub const IFLA_BR_MCAST_QUERIER_STATE: _bindgen_ty_13 = 47;
-pub const IFLA_BR_FDB_N_LEARNED: _bindgen_ty_13 = 48;
-pub const IFLA_BR_FDB_MAX_LEARNED: _bindgen_ty_13 = 49;
-pub const __IFLA_BR_MAX: _bindgen_ty_13 = 50;
-pub type _bindgen_ty_13 = crate::types::c_uint;
+pub const IFLA_BR_UNSPEC: _bindgen_ty_53 = 0;
+pub const IFLA_BR_FORWARD_DELAY: _bindgen_ty_53 = 1;
+pub const IFLA_BR_HELLO_TIME: _bindgen_ty_53 = 2;
+pub const IFLA_BR_MAX_AGE: _bindgen_ty_53 = 3;
+pub const IFLA_BR_AGEING_TIME: _bindgen_ty_53 = 4;
+pub const IFLA_BR_STP_STATE: _bindgen_ty_53 = 5;
+pub const IFLA_BR_PRIORITY: _bindgen_ty_53 = 6;
+pub const IFLA_BR_VLAN_FILTERING: _bindgen_ty_53 = 7;
+pub const IFLA_BR_VLAN_PROTOCOL: _bindgen_ty_53 = 8;
+pub const IFLA_BR_GROUP_FWD_MASK: _bindgen_ty_53 = 9;
+pub const IFLA_BR_ROOT_ID: _bindgen_ty_53 = 10;
+pub const IFLA_BR_BRIDGE_ID: _bindgen_ty_53 = 11;
+pub const IFLA_BR_ROOT_PORT: _bindgen_ty_53 = 12;
+pub const IFLA_BR_ROOT_PATH_COST: _bindgen_ty_53 = 13;
+pub const IFLA_BR_TOPOLOGY_CHANGE: _bindgen_ty_53 = 14;
+pub const IFLA_BR_TOPOLOGY_CHANGE_DETECTED: _bindgen_ty_53 = 15;
+pub const IFLA_BR_HELLO_TIMER: _bindgen_ty_53 = 16;
+pub const IFLA_BR_TCN_TIMER: _bindgen_ty_53 = 17;
+pub const IFLA_BR_TOPOLOGY_CHANGE_TIMER: _bindgen_ty_53 = 18;
+pub const IFLA_BR_GC_TIMER: _bindgen_ty_53 = 19;
+pub const IFLA_BR_GROUP_ADDR: _bindgen_ty_53 = 20;
+pub const IFLA_BR_FDB_FLUSH: _bindgen_ty_53 = 21;
+pub const IFLA_BR_MCAST_ROUTER: _bindgen_ty_53 = 22;
+pub const IFLA_BR_MCAST_SNOOPING: _bindgen_ty_53 = 23;
+pub const IFLA_BR_MCAST_QUERY_USE_IFADDR: _bindgen_ty_53 = 24;
+pub const IFLA_BR_MCAST_QUERIER: _bindgen_ty_53 = 25;
+pub const IFLA_BR_MCAST_HASH_ELASTICITY: _bindgen_ty_53 = 26;
+pub const IFLA_BR_MCAST_HASH_MAX: _bindgen_ty_53 = 27;
+pub const IFLA_BR_MCAST_LAST_MEMBER_CNT: _bindgen_ty_53 = 28;
+pub const IFLA_BR_MCAST_STARTUP_QUERY_CNT: _bindgen_ty_53 = 29;
+pub const IFLA_BR_MCAST_LAST_MEMBER_INTVL: _bindgen_ty_53 = 30;
+pub const IFLA_BR_MCAST_MEMBERSHIP_INTVL: _bindgen_ty_53 = 31;
+pub const IFLA_BR_MCAST_QUERIER_INTVL: _bindgen_ty_53 = 32;
+pub const IFLA_BR_MCAST_QUERY_INTVL: _bindgen_ty_53 = 33;
+pub const IFLA_BR_MCAST_QUERY_RESPONSE_INTVL: _bindgen_ty_53 = 34;
+pub const IFLA_BR_MCAST_STARTUP_QUERY_INTVL: _bindgen_ty_53 = 35;
+pub const IFLA_BR_NF_CALL_IPTABLES: _bindgen_ty_53 = 36;
+pub const IFLA_BR_NF_CALL_IP6TABLES: _bindgen_ty_53 = 37;
+pub const IFLA_BR_NF_CALL_ARPTABLES: _bindgen_ty_53 = 38;
+pub const IFLA_BR_VLAN_DEFAULT_PVID: _bindgen_ty_53 = 39;
+pub const IFLA_BR_PAD: _bindgen_ty_53 = 40;
+pub const IFLA_BR_VLAN_STATS_ENABLED: _bindgen_ty_53 = 41;
+pub const IFLA_BR_MCAST_STATS_ENABLED: _bindgen_ty_53 = 42;
+pub const IFLA_BR_MCAST_IGMP_VERSION: _bindgen_ty_53 = 43;
+pub const IFLA_BR_MCAST_MLD_VERSION: _bindgen_ty_53 = 44;
+pub const IFLA_BR_VLAN_STATS_PER_PORT: _bindgen_ty_53 = 45;
+pub const IFLA_BR_MULTI_BOOLOPT: _bindgen_ty_53 = 46;
+pub const IFLA_BR_MCAST_QUERIER_STATE: _bindgen_ty_53 = 47;
+pub const IFLA_BR_FDB_N_LEARNED: _bindgen_ty_53 = 48;
+pub const IFLA_BR_FDB_MAX_LEARNED: _bindgen_ty_53 = 49;
+pub const __IFLA_BR_MAX: _bindgen_ty_53 = 50;
+pub type _bindgen_ty_53 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_bridge_id {
     pub prio: [__u8; 2usize],
     pub addr: [__u8; 6usize],
 }
-pub const BRIDGE_MODE_UNSPEC: _bindgen_ty_14 = 0;
-pub const BRIDGE_MODE_HAIRPIN: _bindgen_ty_14 = 1;
-pub type _bindgen_ty_14 = crate::types::c_uint;
-pub const IFLA_BRPORT_UNSPEC: _bindgen_ty_15 = 0;
-pub const IFLA_BRPORT_STATE: _bindgen_ty_15 = 1;
-pub const IFLA_BRPORT_PRIORITY: _bindgen_ty_15 = 2;
-pub const IFLA_BRPORT_COST: _bindgen_ty_15 = 3;
-pub const IFLA_BRPORT_MODE: _bindgen_ty_15 = 4;
-pub const IFLA_BRPORT_GUARD: _bindgen_ty_15 = 5;
-pub const IFLA_BRPORT_PROTECT: _bindgen_ty_15 = 6;
-pub const IFLA_BRPORT_FAST_LEAVE: _bindgen_ty_15 = 7;
-pub const IFLA_BRPORT_LEARNING: _bindgen_ty_15 = 8;
-pub const IFLA_BRPORT_UNICAST_FLOOD: _bindgen_ty_15 = 9;
-pub const IFLA_BRPORT_PROXYARP: _bindgen_ty_15 = 10;
-pub const IFLA_BRPORT_LEARNING_SYNC: _bindgen_ty_15 = 11;
-pub const IFLA_BRPORT_PROXYARP_WIFI: _bindgen_ty_15 = 12;
-pub const IFLA_BRPORT_ROOT_ID: _bindgen_ty_15 = 13;
-pub const IFLA_BRPORT_BRIDGE_ID: _bindgen_ty_15 = 14;
-pub const IFLA_BRPORT_DESIGNATED_PORT: _bindgen_ty_15 = 15;
-pub const IFLA_BRPORT_DESIGNATED_COST: _bindgen_ty_15 = 16;
-pub const IFLA_BRPORT_ID: _bindgen_ty_15 = 17;
-pub const IFLA_BRPORT_NO: _bindgen_ty_15 = 18;
-pub const IFLA_BRPORT_TOPOLOGY_CHANGE_ACK: _bindgen_ty_15 = 19;
-pub const IFLA_BRPORT_CONFIG_PENDING: _bindgen_ty_15 = 20;
-pub const IFLA_BRPORT_MESSAGE_AGE_TIMER: _bindgen_ty_15 = 21;
-pub const IFLA_BRPORT_FORWARD_DELAY_TIMER: _bindgen_ty_15 = 22;
-pub const IFLA_BRPORT_HOLD_TIMER: _bindgen_ty_15 = 23;
-pub const IFLA_BRPORT_FLUSH: _bindgen_ty_15 = 24;
-pub const IFLA_BRPORT_MULTICAST_ROUTER: _bindgen_ty_15 = 25;
-pub const IFLA_BRPORT_PAD: _bindgen_ty_15 = 26;
-pub const IFLA_BRPORT_MCAST_FLOOD: _bindgen_ty_15 = 27;
-pub const IFLA_BRPORT_MCAST_TO_UCAST: _bindgen_ty_15 = 28;
-pub const IFLA_BRPORT_VLAN_TUNNEL: _bindgen_ty_15 = 29;
-pub const IFLA_BRPORT_BCAST_FLOOD: _bindgen_ty_15 = 30;
-pub const IFLA_BRPORT_GROUP_FWD_MASK: _bindgen_ty_15 = 31;
-pub const IFLA_BRPORT_NEIGH_SUPPRESS: _bindgen_ty_15 = 32;
-pub const IFLA_BRPORT_ISOLATED: _bindgen_ty_15 = 33;
-pub const IFLA_BRPORT_BACKUP_PORT: _bindgen_ty_15 = 34;
-pub const IFLA_BRPORT_MRP_RING_OPEN: _bindgen_ty_15 = 35;
-pub const IFLA_BRPORT_MRP_IN_OPEN: _bindgen_ty_15 = 36;
-pub const IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT: _bindgen_ty_15 = 37;
-pub const IFLA_BRPORT_MCAST_EHT_HOSTS_CNT: _bindgen_ty_15 = 38;
-pub const IFLA_BRPORT_LOCKED: _bindgen_ty_15 = 39;
-pub const IFLA_BRPORT_MAB: _bindgen_ty_15 = 40;
-pub const IFLA_BRPORT_MCAST_N_GROUPS: _bindgen_ty_15 = 41;
-pub const IFLA_BRPORT_MCAST_MAX_GROUPS: _bindgen_ty_15 = 42;
-pub const IFLA_BRPORT_NEIGH_VLAN_SUPPRESS: _bindgen_ty_15 = 43;
-pub const IFLA_BRPORT_BACKUP_NHID: _bindgen_ty_15 = 44;
-pub const __IFLA_BRPORT_MAX: _bindgen_ty_15 = 45;
-pub type _bindgen_ty_15 = crate::types::c_uint;
+pub const BRIDGE_MODE_UNSPEC: _bindgen_ty_54 = 0;
+pub const BRIDGE_MODE_HAIRPIN: _bindgen_ty_54 = 1;
+pub type _bindgen_ty_54 = crate::types::c_uint;
+pub const IFLA_BRPORT_UNSPEC: _bindgen_ty_55 = 0;
+pub const IFLA_BRPORT_STATE: _bindgen_ty_55 = 1;
+pub const IFLA_BRPORT_PRIORITY: _bindgen_ty_55 = 2;
+pub const IFLA_BRPORT_COST: _bindgen_ty_55 = 3;
+pub const IFLA_BRPORT_MODE: _bindgen_ty_55 = 4;
+pub const IFLA_BRPORT_GUARD: _bindgen_ty_55 = 5;
+pub const IFLA_BRPORT_PROTECT: _bindgen_ty_55 = 6;
+pub const IFLA_BRPORT_FAST_LEAVE: _bindgen_ty_55 = 7;
+pub const IFLA_BRPORT_LEARNING: _bindgen_ty_55 = 8;
+pub const IFLA_BRPORT_UNICAST_FLOOD: _bindgen_ty_55 = 9;
+pub const IFLA_BRPORT_PROXYARP: _bindgen_ty_55 = 10;
+pub const IFLA_BRPORT_LEARNING_SYNC: _bindgen_ty_55 = 11;
+pub const IFLA_BRPORT_PROXYARP_WIFI: _bindgen_ty_55 = 12;
+pub const IFLA_BRPORT_ROOT_ID: _bindgen_ty_55 = 13;
+pub const IFLA_BRPORT_BRIDGE_ID: _bindgen_ty_55 = 14;
+pub const IFLA_BRPORT_DESIGNATED_PORT: _bindgen_ty_55 = 15;
+pub const IFLA_BRPORT_DESIGNATED_COST: _bindgen_ty_55 = 16;
+pub const IFLA_BRPORT_ID: _bindgen_ty_55 = 17;
+pub const IFLA_BRPORT_NO: _bindgen_ty_55 = 18;
+pub const IFLA_BRPORT_TOPOLOGY_CHANGE_ACK: _bindgen_ty_55 = 19;
+pub const IFLA_BRPORT_CONFIG_PENDING: _bindgen_ty_55 = 20;
+pub const IFLA_BRPORT_MESSAGE_AGE_TIMER: _bindgen_ty_55 = 21;
+pub const IFLA_BRPORT_FORWARD_DELAY_TIMER: _bindgen_ty_55 = 22;
+pub const IFLA_BRPORT_HOLD_TIMER: _bindgen_ty_55 = 23;
+pub const IFLA_BRPORT_FLUSH: _bindgen_ty_55 = 24;
+pub const IFLA_BRPORT_MULTICAST_ROUTER: _bindgen_ty_55 = 25;
+pub const IFLA_BRPORT_PAD: _bindgen_ty_55 = 26;
+pub const IFLA_BRPORT_MCAST_FLOOD: _bindgen_ty_55 = 27;
+pub const IFLA_BRPORT_MCAST_TO_UCAST: _bindgen_ty_55 = 28;
+pub const IFLA_BRPORT_VLAN_TUNNEL: _bindgen_ty_55 = 29;
+pub const IFLA_BRPORT_BCAST_FLOOD: _bindgen_ty_55 = 30;
+pub const IFLA_BRPORT_GROUP_FWD_MASK: _bindgen_ty_55 = 31;
+pub const IFLA_BRPORT_NEIGH_SUPPRESS: _bindgen_ty_55 = 32;
+pub const IFLA_BRPORT_ISOLATED: _bindgen_ty_55 = 33;
+pub const IFLA_BRPORT_BACKUP_PORT: _bindgen_ty_55 = 34;
+pub const IFLA_BRPORT_MRP_RING_OPEN: _bindgen_ty_55 = 35;
+pub const IFLA_BRPORT_MRP_IN_OPEN: _bindgen_ty_55 = 36;
+pub const IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT: _bindgen_ty_55 = 37;
+pub const IFLA_BRPORT_MCAST_EHT_HOSTS_CNT: _bindgen_ty_55 = 38;
+pub const IFLA_BRPORT_LOCKED: _bindgen_ty_55 = 39;
+pub const IFLA_BRPORT_MAB: _bindgen_ty_55 = 40;
+pub const IFLA_BRPORT_MCAST_N_GROUPS: _bindgen_ty_55 = 41;
+pub const IFLA_BRPORT_MCAST_MAX_GROUPS: _bindgen_ty_55 = 42;
+pub const IFLA_BRPORT_NEIGH_VLAN_SUPPRESS: _bindgen_ty_55 = 43;
+pub const IFLA_BRPORT_BACKUP_NHID: _bindgen_ty_55 = 44;
+pub const __IFLA_BRPORT_MAX: _bindgen_ty_55 = 45;
+pub type _bindgen_ty_55 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_cacheinfo {
@@ -9445,50 +12811,50 @@ pub struct ifla_cacheinfo {
     pub reachable_time: __u32,
     pub retrans_time: __u32,
 }
-pub const IFLA_INFO_UNSPEC: _bindgen_ty_16 = 0;
-pub const IFLA_INFO_KIND: _bindgen_ty_16 = 1;
-pub const IFLA_INFO_DATA: _bindgen_ty_16 = 2;
-pub const IFLA_INFO_XSTATS: _bindgen_ty_16 = 3;
-pub const IFLA_INFO_SLAVE_KIND: _bindgen_ty_16 = 4;
-pub const IFLA_INFO_SLAVE_DATA: _bindgen_ty_16 = 5;
-pub const __IFLA_INFO_MAX: _bindgen_ty_16 = 6;
-pub type _bindgen_ty_16 = crate::types::c_uint;
-pub const IFLA_VLAN_UNSPEC: _bindgen_ty_17 = 0;
-pub const IFLA_VLAN_ID: _bindgen_ty_17 = 1;
-pub const IFLA_VLAN_FLAGS: _bindgen_ty_17 = 2;
-pub const IFLA_VLAN_EGRESS_QOS: _bindgen_ty_17 = 3;
-pub const IFLA_VLAN_INGRESS_QOS: _bindgen_ty_17 = 4;
-pub const IFLA_VLAN_PROTOCOL: _bindgen_ty_17 = 5;
-pub const __IFLA_VLAN_MAX: _bindgen_ty_17 = 6;
-pub type _bindgen_ty_17 = crate::types::c_uint;
+pub const IFLA_INFO_UNSPEC: _bindgen_ty_56 = 0;
+pub const IFLA_INFO_KIND: _bindgen_ty_56 = 1;
+pub const IFLA_INFO_DATA: _bindgen_ty_56 = 2;
+pub const IFLA_INFO_XSTATS: _bindgen_ty_56 = 3;
+pub const IFLA_INFO_SLAVE_KIND: _bindgen_ty_56 = 4;
+pub const IFLA_INFO_SLAVE_DATA: _bindgen_ty_56 = 5;
+pub const __IFLA_INFO_MAX: _bindgen_ty_56 = 6;
+pub type _bindgen_ty_56 = crate::types::c_uint;
+pub const IFLA_VLAN_UNSPEC: _bindgen_ty_57 = 0;
+pub const IFLA_VLAN_ID: _bindgen_ty_57 = 1;
+pub const IFLA_VLAN_FLAGS: _bindgen_ty_57 = 2;
+pub const IFLA_VLAN_EGRESS_QOS: _bindgen_ty_57 = 3;
+pub const IFLA_VLAN_INGRESS_QOS: _bindgen_ty_57 = 4;
+pub const IFLA_VLAN_PROTOCOL: _bindgen_ty_57 = 5;
+pub const __IFLA_VLAN_MAX: _bindgen_ty_57 = 6;
+pub type _bindgen_ty_57 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vlan_flags {
     pub flags: __u32,
     pub mask: __u32,
 }
-pub const IFLA_VLAN_QOS_UNSPEC: _bindgen_ty_18 = 0;
-pub const IFLA_VLAN_QOS_MAPPING: _bindgen_ty_18 = 1;
-pub const __IFLA_VLAN_QOS_MAX: _bindgen_ty_18 = 2;
-pub type _bindgen_ty_18 = crate::types::c_uint;
+pub const IFLA_VLAN_QOS_UNSPEC: _bindgen_ty_58 = 0;
+pub const IFLA_VLAN_QOS_MAPPING: _bindgen_ty_58 = 1;
+pub const __IFLA_VLAN_QOS_MAX: _bindgen_ty_58 = 2;
+pub type _bindgen_ty_58 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vlan_qos_mapping {
     pub from: __u32,
     pub to: __u32,
 }
-pub const IFLA_MACVLAN_UNSPEC: _bindgen_ty_19 = 0;
-pub const IFLA_MACVLAN_MODE: _bindgen_ty_19 = 1;
-pub const IFLA_MACVLAN_FLAGS: _bindgen_ty_19 = 2;
-pub const IFLA_MACVLAN_MACADDR_MODE: _bindgen_ty_19 = 3;
-pub const IFLA_MACVLAN_MACADDR: _bindgen_ty_19 = 4;
-pub const IFLA_MACVLAN_MACADDR_DATA: _bindgen_ty_19 = 5;
-pub const IFLA_MACVLAN_MACADDR_COUNT: _bindgen_ty_19 = 6;
-pub const IFLA_MACVLAN_BC_QUEUE_LEN: _bindgen_ty_19 = 7;
-pub const IFLA_MACVLAN_BC_QUEUE_LEN_USED: _bindgen_ty_19 = 8;
-pub const IFLA_MACVLAN_BC_CUTOFF: _bindgen_ty_19 = 9;
-pub const __IFLA_MACVLAN_MAX: _bindgen_ty_19 = 10;
-pub type _bindgen_ty_19 = crate::types::c_uint;
+pub const IFLA_MACVLAN_UNSPEC: _bindgen_ty_59 = 0;
+pub const IFLA_MACVLAN_MODE: _bindgen_ty_59 = 1;
+pub const IFLA_MACVLAN_FLAGS: _bindgen_ty_59 = 2;
+pub const IFLA_MACVLAN_MACADDR_MODE: _bindgen_ty_59 = 3;
+pub const IFLA_MACVLAN_MACADDR: _bindgen_ty_59 = 4;
+pub const IFLA_MACVLAN_MACADDR_DATA: _bindgen_ty_59 = 5;
+pub const IFLA_MACVLAN_MACADDR_COUNT: _bindgen_ty_59 = 6;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN: _bindgen_ty_59 = 7;
+pub const IFLA_MACVLAN_BC_QUEUE_LEN_USED: _bindgen_ty_59 = 8;
+pub const IFLA_MACVLAN_BC_CUTOFF: _bindgen_ty_59 = 9;
+pub const __IFLA_MACVLAN_MAX: _bindgen_ty_59 = 10;
+pub type _bindgen_ty_59 = crate::types::c_uint;
 pub const macvlan_mode_MACVLAN_MODE_PRIVATE: macvlan_mode = 1;
 pub const macvlan_mode_MACVLAN_MODE_VEPA: macvlan_mode = 2;
 pub const macvlan_mode_MACVLAN_MODE_BRIDGE: macvlan_mode = 4;
@@ -9500,38 +12866,38 @@ pub const macvlan_macaddr_mode_MACVLAN_MACADDR_DEL: macvlan_macaddr_mode = 1;
 pub const macvlan_macaddr_mode_MACVLAN_MACADDR_FLUSH: macvlan_macaddr_mode = 2;
 pub const macvlan_macaddr_mode_MACVLAN_MACADDR_SET: macvlan_macaddr_mode = 3;
 pub type macvlan_macaddr_mode = crate::types::c_uint;
-pub const IFLA_VRF_UNSPEC: _bindgen_ty_20 = 0;
-pub const IFLA_VRF_TABLE: _bindgen_ty_20 = 1;
-pub const __IFLA_VRF_MAX: _bindgen_ty_20 = 2;
-pub type _bindgen_ty_20 = crate::types::c_uint;
-pub const IFLA_VRF_PORT_UNSPEC: _bindgen_ty_21 = 0;
-pub const IFLA_VRF_PORT_TABLE: _bindgen_ty_21 = 1;
-pub const __IFLA_VRF_PORT_MAX: _bindgen_ty_21 = 2;
-pub type _bindgen_ty_21 = crate::types::c_uint;
-pub const IFLA_MACSEC_UNSPEC: _bindgen_ty_22 = 0;
-pub const IFLA_MACSEC_SCI: _bindgen_ty_22 = 1;
-pub const IFLA_MACSEC_PORT: _bindgen_ty_22 = 2;
-pub const IFLA_MACSEC_ICV_LEN: _bindgen_ty_22 = 3;
-pub const IFLA_MACSEC_CIPHER_SUITE: _bindgen_ty_22 = 4;
-pub const IFLA_MACSEC_WINDOW: _bindgen_ty_22 = 5;
-pub const IFLA_MACSEC_ENCODING_SA: _bindgen_ty_22 = 6;
-pub const IFLA_MACSEC_ENCRYPT: _bindgen_ty_22 = 7;
-pub const IFLA_MACSEC_PROTECT: _bindgen_ty_22 = 8;
-pub const IFLA_MACSEC_INC_SCI: _bindgen_ty_22 = 9;
-pub const IFLA_MACSEC_ES: _bindgen_ty_22 = 10;
-pub const IFLA_MACSEC_SCB: _bindgen_ty_22 = 11;
-pub const IFLA_MACSEC_REPLAY_PROTECT: _bindgen_ty_22 = 12;
-pub const IFLA_MACSEC_VALIDATION: _bindgen_ty_22 = 13;
-pub const IFLA_MACSEC_PAD: _bindgen_ty_22 = 14;
-pub const IFLA_MACSEC_OFFLOAD: _bindgen_ty_22 = 15;
-pub const __IFLA_MACSEC_MAX: _bindgen_ty_22 = 16;
-pub type _bindgen_ty_22 = crate::types::c_uint;
-pub const IFLA_XFRM_UNSPEC: _bindgen_ty_23 = 0;
-pub const IFLA_XFRM_LINK: _bindgen_ty_23 = 1;
-pub const IFLA_XFRM_IF_ID: _bindgen_ty_23 = 2;
-pub const IFLA_XFRM_COLLECT_METADATA: _bindgen_ty_23 = 3;
-pub const __IFLA_XFRM_MAX: _bindgen_ty_23 = 4;
-pub type _bindgen_ty_23 = crate::types::c_uint;
+pub const IFLA_VRF_UNSPEC: _bindgen_ty_60 = 0;
+pub const IFLA_VRF_TABLE: _bindgen_ty_60 = 1;
+pub const __IFLA_VRF_MAX: _bindgen_ty_60 = 2;
+pub type _bindgen_ty_60 = crate::types::c_uint;
+pub const IFLA_VRF_PORT_UNSPEC: _bindgen_ty_61 = 0;
+pub const IFLA_VRF_PORT_TABLE: _bindgen_ty_61 = 1;
+pub const __IFLA_VRF_PORT_MAX: _bindgen_ty_61 = 2;
+pub type _bindgen_ty_61 = crate::types::c_uint;
+pub const IFLA_MACSEC_UNSPEC: _bindgen_ty_62 = 0;
+pub const IFLA_MACSEC_SCI: _bindgen_ty_62 = 1;
+pub const IFLA_MACSEC_PORT: _bindgen_ty_62 = 2;
+pub const IFLA_MACSEC_ICV_LEN: _bindgen_ty_62 = 3;
+pub const IFLA_MACSEC_CIPHER_SUITE: _bindgen_ty_62 = 4;
+pub const IFLA_MACSEC_WINDOW: _bindgen_ty_62 = 5;
+pub const IFLA_MACSEC_ENCODING_SA: _bindgen_ty_62 = 6;
+pub const IFLA_MACSEC_ENCRYPT: _bindgen_ty_62 = 7;
+pub const IFLA_MACSEC_PROTECT: _bindgen_ty_62 = 8;
+pub const IFLA_MACSEC_INC_SCI: _bindgen_ty_62 = 9;
+pub const IFLA_MACSEC_ES: _bindgen_ty_62 = 10;
+pub const IFLA_MACSEC_SCB: _bindgen_ty_62 = 11;
+pub const IFLA_MACSEC_REPLAY_PROTECT: _bindgen_ty_62 = 12;
+pub const IFLA_MACSEC_VALIDATION: _bindgen_ty_62 = 13;
+pub const IFLA_MACSEC_PAD: _bindgen_ty_62 = 14;
+pub const IFLA_MACSEC_OFFLOAD: _bindgen_ty_62 = 15;
+pub const __IFLA_MACSEC_MAX: _bindgen_ty_62 = 16;
+pub type _bindgen_ty_62 = crate::types::c_uint;
+pub const IFLA_XFRM_UNSPEC: _bindgen_ty_63 = 0;
+pub const IFLA_XFRM_LINK: _bindgen_ty_63 = 1;
+pub const IFLA_XFRM_IF_ID: _bindgen_ty_63 = 2;
+pub const IFLA_XFRM_COLLECT_METADATA: _bindgen_ty_63 = 3;
+pub const __IFLA_XFRM_MAX: _bindgen_ty_63 = 4;
+pub type _bindgen_ty_63 = crate::types::c_uint;
 pub const macsec_validation_type_MACSEC_VALIDATE_DISABLED: macsec_validation_type = 0;
 pub const macsec_validation_type_MACSEC_VALIDATE_CHECK: macsec_validation_type = 1;
 pub const macsec_validation_type_MACSEC_VALIDATE_STRICT: macsec_validation_type = 2;
@@ -9544,11 +12910,11 @@ pub const macsec_offload_MACSEC_OFFLOAD_MAC: macsec_offload = 2;
 pub const macsec_offload___MACSEC_OFFLOAD_END: macsec_offload = 3;
 pub const macsec_offload_MACSEC_OFFLOAD_MAX: macsec_offload = 2;
 pub type macsec_offload = crate::types::c_uint;
-pub const IFLA_IPVLAN_UNSPEC: _bindgen_ty_24 = 0;
-pub const IFLA_IPVLAN_MODE: _bindgen_ty_24 = 1;
-pub const IFLA_IPVLAN_FLAGS: _bindgen_ty_24 = 2;
-pub const __IFLA_IPVLAN_MAX: _bindgen_ty_24 = 3;
-pub type _bindgen_ty_24 = crate::types::c_uint;
+pub const IFLA_IPVLAN_UNSPEC: _bindgen_ty_64 = 0;
+pub const IFLA_IPVLAN_MODE: _bindgen_ty_64 = 1;
+pub const IFLA_IPVLAN_FLAGS: _bindgen_ty_64 = 2;
+pub const __IFLA_IPVLAN_MAX: _bindgen_ty_64 = 3;
+pub type _bindgen_ty_64 = crate::types::c_uint;
 pub const ipvlan_mode_IPVLAN_MODE_L2: ipvlan_mode = 0;
 pub const ipvlan_mode_IPVLAN_MODE_L3: ipvlan_mode = 1;
 pub const ipvlan_mode_IPVLAN_MODE_L3S: ipvlan_mode = 2;
@@ -9570,73 +12936,73 @@ pub type netkit_action = crate::types::c_int;
 pub const netkit_mode_NETKIT_L2: netkit_mode = 0;
 pub const netkit_mode_NETKIT_L3: netkit_mode = 1;
 pub type netkit_mode = crate::types::c_uint;
-pub const IFLA_NETKIT_UNSPEC: _bindgen_ty_25 = 0;
-pub const IFLA_NETKIT_PEER_INFO: _bindgen_ty_25 = 1;
-pub const IFLA_NETKIT_PRIMARY: _bindgen_ty_25 = 2;
-pub const IFLA_NETKIT_POLICY: _bindgen_ty_25 = 3;
-pub const IFLA_NETKIT_PEER_POLICY: _bindgen_ty_25 = 4;
-pub const IFLA_NETKIT_MODE: _bindgen_ty_25 = 5;
-pub const __IFLA_NETKIT_MAX: _bindgen_ty_25 = 6;
-pub type _bindgen_ty_25 = crate::types::c_uint;
-pub const VNIFILTER_ENTRY_STATS_UNSPEC: _bindgen_ty_26 = 0;
-pub const VNIFILTER_ENTRY_STATS_RX_BYTES: _bindgen_ty_26 = 1;
-pub const VNIFILTER_ENTRY_STATS_RX_PKTS: _bindgen_ty_26 = 2;
-pub const VNIFILTER_ENTRY_STATS_RX_DROPS: _bindgen_ty_26 = 3;
-pub const VNIFILTER_ENTRY_STATS_RX_ERRORS: _bindgen_ty_26 = 4;
-pub const VNIFILTER_ENTRY_STATS_TX_BYTES: _bindgen_ty_26 = 5;
-pub const VNIFILTER_ENTRY_STATS_TX_PKTS: _bindgen_ty_26 = 6;
-pub const VNIFILTER_ENTRY_STATS_TX_DROPS: _bindgen_ty_26 = 7;
-pub const VNIFILTER_ENTRY_STATS_TX_ERRORS: _bindgen_ty_26 = 8;
-pub const VNIFILTER_ENTRY_STATS_PAD: _bindgen_ty_26 = 9;
-pub const __VNIFILTER_ENTRY_STATS_MAX: _bindgen_ty_26 = 10;
-pub type _bindgen_ty_26 = crate::types::c_uint;
-pub const VXLAN_VNIFILTER_ENTRY_UNSPEC: _bindgen_ty_27 = 0;
-pub const VXLAN_VNIFILTER_ENTRY_START: _bindgen_ty_27 = 1;
-pub const VXLAN_VNIFILTER_ENTRY_END: _bindgen_ty_27 = 2;
-pub const VXLAN_VNIFILTER_ENTRY_GROUP: _bindgen_ty_27 = 3;
-pub const VXLAN_VNIFILTER_ENTRY_GROUP6: _bindgen_ty_27 = 4;
-pub const VXLAN_VNIFILTER_ENTRY_STATS: _bindgen_ty_27 = 5;
-pub const __VXLAN_VNIFILTER_ENTRY_MAX: _bindgen_ty_27 = 6;
-pub type _bindgen_ty_27 = crate::types::c_uint;
-pub const VXLAN_VNIFILTER_UNSPEC: _bindgen_ty_28 = 0;
-pub const VXLAN_VNIFILTER_ENTRY: _bindgen_ty_28 = 1;
-pub const __VXLAN_VNIFILTER_MAX: _bindgen_ty_28 = 2;
-pub type _bindgen_ty_28 = crate::types::c_uint;
-pub const IFLA_VXLAN_UNSPEC: _bindgen_ty_29 = 0;
-pub const IFLA_VXLAN_ID: _bindgen_ty_29 = 1;
-pub const IFLA_VXLAN_GROUP: _bindgen_ty_29 = 2;
-pub const IFLA_VXLAN_LINK: _bindgen_ty_29 = 3;
-pub const IFLA_VXLAN_LOCAL: _bindgen_ty_29 = 4;
-pub const IFLA_VXLAN_TTL: _bindgen_ty_29 = 5;
-pub const IFLA_VXLAN_TOS: _bindgen_ty_29 = 6;
-pub const IFLA_VXLAN_LEARNING: _bindgen_ty_29 = 7;
-pub const IFLA_VXLAN_AGEING: _bindgen_ty_29 = 8;
-pub const IFLA_VXLAN_LIMIT: _bindgen_ty_29 = 9;
-pub const IFLA_VXLAN_PORT_RANGE: _bindgen_ty_29 = 10;
-pub const IFLA_VXLAN_PROXY: _bindgen_ty_29 = 11;
-pub const IFLA_VXLAN_RSC: _bindgen_ty_29 = 12;
-pub const IFLA_VXLAN_L2MISS: _bindgen_ty_29 = 13;
-pub const IFLA_VXLAN_L3MISS: _bindgen_ty_29 = 14;
-pub const IFLA_VXLAN_PORT: _bindgen_ty_29 = 15;
-pub const IFLA_VXLAN_GROUP6: _bindgen_ty_29 = 16;
-pub const IFLA_VXLAN_LOCAL6: _bindgen_ty_29 = 17;
-pub const IFLA_VXLAN_UDP_CSUM: _bindgen_ty_29 = 18;
-pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: _bindgen_ty_29 = 19;
-pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: _bindgen_ty_29 = 20;
-pub const IFLA_VXLAN_REMCSUM_TX: _bindgen_ty_29 = 21;
-pub const IFLA_VXLAN_REMCSUM_RX: _bindgen_ty_29 = 22;
-pub const IFLA_VXLAN_GBP: _bindgen_ty_29 = 23;
-pub const IFLA_VXLAN_REMCSUM_NOPARTIAL: _bindgen_ty_29 = 24;
-pub const IFLA_VXLAN_COLLECT_METADATA: _bindgen_ty_29 = 25;
-pub const IFLA_VXLAN_LABEL: _bindgen_ty_29 = 26;
-pub const IFLA_VXLAN_GPE: _bindgen_ty_29 = 27;
-pub const IFLA_VXLAN_TTL_INHERIT: _bindgen_ty_29 = 28;
-pub const IFLA_VXLAN_DF: _bindgen_ty_29 = 29;
-pub const IFLA_VXLAN_VNIFILTER: _bindgen_ty_29 = 30;
-pub const IFLA_VXLAN_LOCALBYPASS: _bindgen_ty_29 = 31;
-pub const IFLA_VXLAN_LABEL_POLICY: _bindgen_ty_29 = 32;
-pub const __IFLA_VXLAN_MAX: _bindgen_ty_29 = 33;
-pub type _bindgen_ty_29 = crate::types::c_uint;
+pub const IFLA_NETKIT_UNSPEC: _bindgen_ty_65 = 0;
+pub const IFLA_NETKIT_PEER_INFO: _bindgen_ty_65 = 1;
+pub const IFLA_NETKIT_PRIMARY: _bindgen_ty_65 = 2;
+pub const IFLA_NETKIT_POLICY: _bindgen_ty_65 = 3;
+pub const IFLA_NETKIT_PEER_POLICY: _bindgen_ty_65 = 4;
+pub const IFLA_NETKIT_MODE: _bindgen_ty_65 = 5;
+pub const __IFLA_NETKIT_MAX: _bindgen_ty_65 = 6;
+pub type _bindgen_ty_65 = crate::types::c_uint;
+pub const VNIFILTER_ENTRY_STATS_UNSPEC: _bindgen_ty_66 = 0;
+pub const VNIFILTER_ENTRY_STATS_RX_BYTES: _bindgen_ty_66 = 1;
+pub const VNIFILTER_ENTRY_STATS_RX_PKTS: _bindgen_ty_66 = 2;
+pub const VNIFILTER_ENTRY_STATS_RX_DROPS: _bindgen_ty_66 = 3;
+pub const VNIFILTER_ENTRY_STATS_RX_ERRORS: _bindgen_ty_66 = 4;
+pub const VNIFILTER_ENTRY_STATS_TX_BYTES: _bindgen_ty_66 = 5;
+pub const VNIFILTER_ENTRY_STATS_TX_PKTS: _bindgen_ty_66 = 6;
+pub const VNIFILTER_ENTRY_STATS_TX_DROPS: _bindgen_ty_66 = 7;
+pub const VNIFILTER_ENTRY_STATS_TX_ERRORS: _bindgen_ty_66 = 8;
+pub const VNIFILTER_ENTRY_STATS_PAD: _bindgen_ty_66 = 9;
+pub const __VNIFILTER_ENTRY_STATS_MAX: _bindgen_ty_66 = 10;
+pub type _bindgen_ty_66 = crate::types::c_uint;
+pub const VXLAN_VNIFILTER_ENTRY_UNSPEC: _bindgen_ty_67 = 0;
+pub const VXLAN_VNIFILTER_ENTRY_START: _bindgen_ty_67 = 1;
+pub const VXLAN_VNIFILTER_ENTRY_END: _bindgen_ty_67 = 2;
+pub const VXLAN_VNIFILTER_ENTRY_GROUP: _bindgen_ty_67 = 3;
+pub const VXLAN_VNIFILTER_ENTRY_GROUP6: _bindgen_ty_67 = 4;
+pub const VXLAN_VNIFILTER_ENTRY_STATS: _bindgen_ty_67 = 5;
+pub const __VXLAN_VNIFILTER_ENTRY_MAX: _bindgen_ty_67 = 6;
+pub type _bindgen_ty_67 = crate::types::c_uint;
+pub const VXLAN_VNIFILTER_UNSPEC: _bindgen_ty_68 = 0;
+pub const VXLAN_VNIFILTER_ENTRY: _bindgen_ty_68 = 1;
+pub const __VXLAN_VNIFILTER_MAX: _bindgen_ty_68 = 2;
+pub type _bindgen_ty_68 = crate::types::c_uint;
+pub const IFLA_VXLAN_UNSPEC: _bindgen_ty_69 = 0;
+pub const IFLA_VXLAN_ID: _bindgen_ty_69 = 1;
+pub const IFLA_VXLAN_GROUP: _bindgen_ty_69 = 2;
+pub const IFLA_VXLAN_LINK: _bindgen_ty_69 = 3;
+pub const IFLA_VXLAN_LOCAL: _bindgen_ty_69 = 4;
+pub const IFLA_VXLAN_TTL: _bindgen_ty_69 = 5;
+pub const IFLA_VXLAN_TOS: _bindgen_ty_69 = 6;
+pub const IFLA_VXLAN_LEARNING: _bindgen_ty_69 = 7;
+pub const IFLA_VXLAN_AGEING: _bindgen_ty_69 = 8;
+pub const IFLA_VXLAN_LIMIT: _bindgen_ty_69 = 9;
+pub const IFLA_VXLAN_PORT_RANGE: _bindgen_ty_69 = 10;
+pub const IFLA_VXLAN_PROXY: _bindgen_ty_69 = 11;
+pub const IFLA_VXLAN_RSC: _bindgen_ty_69 = 12;
+pub const IFLA_VXLAN_L2MISS: _bindgen_ty_69 = 13;
+pub const IFLA_VXLAN_L3MISS: _bindgen_ty_69 = 14;
+pub const IFLA_VXLAN_PORT: _bindgen_ty_69 = 15;
+pub const IFLA_VXLAN_GROUP6: _bindgen_ty_69 = 16;
+pub const IFLA_VXLAN_LOCAL6: _bindgen_ty_69 = 17;
+pub const IFLA_VXLAN_UDP_CSUM: _bindgen_ty_69 = 18;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: _bindgen_ty_69 = 19;
+pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: _bindgen_ty_69 = 20;
+pub const IFLA_VXLAN_REMCSUM_TX: _bindgen_ty_69 = 21;
+pub const IFLA_VXLAN_REMCSUM_RX: _bindgen_ty_69 = 22;
+pub const IFLA_VXLAN_GBP: _bindgen_ty_69 = 23;
+pub const IFLA_VXLAN_REMCSUM_NOPARTIAL: _bindgen_ty_69 = 24;
+pub const IFLA_VXLAN_COLLECT_METADATA: _bindgen_ty_69 = 25;
+pub const IFLA_VXLAN_LABEL: _bindgen_ty_69 = 26;
+pub const IFLA_VXLAN_GPE: _bindgen_ty_69 = 27;
+pub const IFLA_VXLAN_TTL_INHERIT: _bindgen_ty_69 = 28;
+pub const IFLA_VXLAN_DF: _bindgen_ty_69 = 29;
+pub const IFLA_VXLAN_VNIFILTER: _bindgen_ty_69 = 30;
+pub const IFLA_VXLAN_LOCALBYPASS: _bindgen_ty_69 = 31;
+pub const IFLA_VXLAN_LABEL_POLICY: _bindgen_ty_69 = 32;
+pub const __IFLA_VXLAN_MAX: _bindgen_ty_69 = 33;
+pub type _bindgen_ty_69 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vxlan_port_range {
@@ -9654,129 +13020,129 @@ pub const ifla_vxlan_label_policy_VXLAN_LABEL_INHERIT: ifla_vxlan_label_policy =
 pub const ifla_vxlan_label_policy___VXLAN_LABEL_END: ifla_vxlan_label_policy = 2;
 pub const ifla_vxlan_label_policy_VXLAN_LABEL_MAX: ifla_vxlan_label_policy = 1;
 pub type ifla_vxlan_label_policy = crate::types::c_uint;
-pub const IFLA_GENEVE_UNSPEC: _bindgen_ty_30 = 0;
-pub const IFLA_GENEVE_ID: _bindgen_ty_30 = 1;
-pub const IFLA_GENEVE_REMOTE: _bindgen_ty_30 = 2;
-pub const IFLA_GENEVE_TTL: _bindgen_ty_30 = 3;
-pub const IFLA_GENEVE_TOS: _bindgen_ty_30 = 4;
-pub const IFLA_GENEVE_PORT: _bindgen_ty_30 = 5;
-pub const IFLA_GENEVE_COLLECT_METADATA: _bindgen_ty_30 = 6;
-pub const IFLA_GENEVE_REMOTE6: _bindgen_ty_30 = 7;
-pub const IFLA_GENEVE_UDP_CSUM: _bindgen_ty_30 = 8;
-pub const IFLA_GENEVE_UDP_ZERO_CSUM6_TX: _bindgen_ty_30 = 9;
-pub const IFLA_GENEVE_UDP_ZERO_CSUM6_RX: _bindgen_ty_30 = 10;
-pub const IFLA_GENEVE_LABEL: _bindgen_ty_30 = 11;
-pub const IFLA_GENEVE_TTL_INHERIT: _bindgen_ty_30 = 12;
-pub const IFLA_GENEVE_DF: _bindgen_ty_30 = 13;
-pub const IFLA_GENEVE_INNER_PROTO_INHERIT: _bindgen_ty_30 = 14;
-pub const __IFLA_GENEVE_MAX: _bindgen_ty_30 = 15;
-pub type _bindgen_ty_30 = crate::types::c_uint;
+pub const IFLA_GENEVE_UNSPEC: _bindgen_ty_70 = 0;
+pub const IFLA_GENEVE_ID: _bindgen_ty_70 = 1;
+pub const IFLA_GENEVE_REMOTE: _bindgen_ty_70 = 2;
+pub const IFLA_GENEVE_TTL: _bindgen_ty_70 = 3;
+pub const IFLA_GENEVE_TOS: _bindgen_ty_70 = 4;
+pub const IFLA_GENEVE_PORT: _bindgen_ty_70 = 5;
+pub const IFLA_GENEVE_COLLECT_METADATA: _bindgen_ty_70 = 6;
+pub const IFLA_GENEVE_REMOTE6: _bindgen_ty_70 = 7;
+pub const IFLA_GENEVE_UDP_CSUM: _bindgen_ty_70 = 8;
+pub const IFLA_GENEVE_UDP_ZERO_CSUM6_TX: _bindgen_ty_70 = 9;
+pub const IFLA_GENEVE_UDP_ZERO_CSUM6_RX: _bindgen_ty_70 = 10;
+pub const IFLA_GENEVE_LABEL: _bindgen_ty_70 = 11;
+pub const IFLA_GENEVE_TTL_INHERIT: _bindgen_ty_70 = 12;
+pub const IFLA_GENEVE_DF: _bindgen_ty_70 = 13;
+pub const IFLA_GENEVE_INNER_PROTO_INHERIT: _bindgen_ty_70 = 14;
+pub const __IFLA_GENEVE_MAX: _bindgen_ty_70 = 15;
+pub type _bindgen_ty_70 = crate::types::c_uint;
 pub const ifla_geneve_df_GENEVE_DF_UNSET: ifla_geneve_df = 0;
 pub const ifla_geneve_df_GENEVE_DF_SET: ifla_geneve_df = 1;
 pub const ifla_geneve_df_GENEVE_DF_INHERIT: ifla_geneve_df = 2;
 pub const ifla_geneve_df___GENEVE_DF_END: ifla_geneve_df = 3;
 pub const ifla_geneve_df_GENEVE_DF_MAX: ifla_geneve_df = 2;
 pub type ifla_geneve_df = crate::types::c_uint;
-pub const IFLA_BAREUDP_UNSPEC: _bindgen_ty_31 = 0;
-pub const IFLA_BAREUDP_PORT: _bindgen_ty_31 = 1;
-pub const IFLA_BAREUDP_ETHERTYPE: _bindgen_ty_31 = 2;
-pub const IFLA_BAREUDP_SRCPORT_MIN: _bindgen_ty_31 = 3;
-pub const IFLA_BAREUDP_MULTIPROTO_MODE: _bindgen_ty_31 = 4;
-pub const __IFLA_BAREUDP_MAX: _bindgen_ty_31 = 5;
-pub type _bindgen_ty_31 = crate::types::c_uint;
-pub const IFLA_PPP_UNSPEC: _bindgen_ty_32 = 0;
-pub const IFLA_PPP_DEV_FD: _bindgen_ty_32 = 1;
-pub const __IFLA_PPP_MAX: _bindgen_ty_32 = 2;
-pub type _bindgen_ty_32 = crate::types::c_uint;
+pub const IFLA_BAREUDP_UNSPEC: _bindgen_ty_71 = 0;
+pub const IFLA_BAREUDP_PORT: _bindgen_ty_71 = 1;
+pub const IFLA_BAREUDP_ETHERTYPE: _bindgen_ty_71 = 2;
+pub const IFLA_BAREUDP_SRCPORT_MIN: _bindgen_ty_71 = 3;
+pub const IFLA_BAREUDP_MULTIPROTO_MODE: _bindgen_ty_71 = 4;
+pub const __IFLA_BAREUDP_MAX: _bindgen_ty_71 = 5;
+pub type _bindgen_ty_71 = crate::types::c_uint;
+pub const IFLA_PPP_UNSPEC: _bindgen_ty_72 = 0;
+pub const IFLA_PPP_DEV_FD: _bindgen_ty_72 = 1;
+pub const __IFLA_PPP_MAX: _bindgen_ty_72 = 2;
+pub type _bindgen_ty_72 = crate::types::c_uint;
 pub const ifla_gtp_role_GTP_ROLE_GGSN: ifla_gtp_role = 0;
 pub const ifla_gtp_role_GTP_ROLE_SGSN: ifla_gtp_role = 1;
 pub type ifla_gtp_role = crate::types::c_uint;
-pub const IFLA_GTP_UNSPEC: _bindgen_ty_33 = 0;
-pub const IFLA_GTP_FD0: _bindgen_ty_33 = 1;
-pub const IFLA_GTP_FD1: _bindgen_ty_33 = 2;
-pub const IFLA_GTP_PDP_HASHSIZE: _bindgen_ty_33 = 3;
-pub const IFLA_GTP_ROLE: _bindgen_ty_33 = 4;
-pub const IFLA_GTP_CREATE_SOCKETS: _bindgen_ty_33 = 5;
-pub const IFLA_GTP_RESTART_COUNT: _bindgen_ty_33 = 6;
-pub const IFLA_GTP_LOCAL: _bindgen_ty_33 = 7;
-pub const IFLA_GTP_LOCAL6: _bindgen_ty_33 = 8;
-pub const __IFLA_GTP_MAX: _bindgen_ty_33 = 9;
-pub type _bindgen_ty_33 = crate::types::c_uint;
-pub const IFLA_BOND_UNSPEC: _bindgen_ty_34 = 0;
-pub const IFLA_BOND_MODE: _bindgen_ty_34 = 1;
-pub const IFLA_BOND_ACTIVE_SLAVE: _bindgen_ty_34 = 2;
-pub const IFLA_BOND_MIIMON: _bindgen_ty_34 = 3;
-pub const IFLA_BOND_UPDELAY: _bindgen_ty_34 = 4;
-pub const IFLA_BOND_DOWNDELAY: _bindgen_ty_34 = 5;
-pub const IFLA_BOND_USE_CARRIER: _bindgen_ty_34 = 6;
-pub const IFLA_BOND_ARP_INTERVAL: _bindgen_ty_34 = 7;
-pub const IFLA_BOND_ARP_IP_TARGET: _bindgen_ty_34 = 8;
-pub const IFLA_BOND_ARP_VALIDATE: _bindgen_ty_34 = 9;
-pub const IFLA_BOND_ARP_ALL_TARGETS: _bindgen_ty_34 = 10;
-pub const IFLA_BOND_PRIMARY: _bindgen_ty_34 = 11;
-pub const IFLA_BOND_PRIMARY_RESELECT: _bindgen_ty_34 = 12;
-pub const IFLA_BOND_FAIL_OVER_MAC: _bindgen_ty_34 = 13;
-pub const IFLA_BOND_XMIT_HASH_POLICY: _bindgen_ty_34 = 14;
-pub const IFLA_BOND_RESEND_IGMP: _bindgen_ty_34 = 15;
-pub const IFLA_BOND_NUM_PEER_NOTIF: _bindgen_ty_34 = 16;
-pub const IFLA_BOND_ALL_SLAVES_ACTIVE: _bindgen_ty_34 = 17;
-pub const IFLA_BOND_MIN_LINKS: _bindgen_ty_34 = 18;
-pub const IFLA_BOND_LP_INTERVAL: _bindgen_ty_34 = 19;
-pub const IFLA_BOND_PACKETS_PER_SLAVE: _bindgen_ty_34 = 20;
-pub const IFLA_BOND_AD_LACP_RATE: _bindgen_ty_34 = 21;
-pub const IFLA_BOND_AD_SELECT: _bindgen_ty_34 = 22;
-pub const IFLA_BOND_AD_INFO: _bindgen_ty_34 = 23;
-pub const IFLA_BOND_AD_ACTOR_SYS_PRIO: _bindgen_ty_34 = 24;
-pub const IFLA_BOND_AD_USER_PORT_KEY: _bindgen_ty_34 = 25;
-pub const IFLA_BOND_AD_ACTOR_SYSTEM: _bindgen_ty_34 = 26;
-pub const IFLA_BOND_TLB_DYNAMIC_LB: _bindgen_ty_34 = 27;
-pub const IFLA_BOND_PEER_NOTIF_DELAY: _bindgen_ty_34 = 28;
-pub const IFLA_BOND_AD_LACP_ACTIVE: _bindgen_ty_34 = 29;
-pub const IFLA_BOND_MISSED_MAX: _bindgen_ty_34 = 30;
-pub const IFLA_BOND_NS_IP6_TARGET: _bindgen_ty_34 = 31;
-pub const IFLA_BOND_COUPLED_CONTROL: _bindgen_ty_34 = 32;
-pub const __IFLA_BOND_MAX: _bindgen_ty_34 = 33;
-pub type _bindgen_ty_34 = crate::types::c_uint;
-pub const IFLA_BOND_AD_INFO_UNSPEC: _bindgen_ty_35 = 0;
-pub const IFLA_BOND_AD_INFO_AGGREGATOR: _bindgen_ty_35 = 1;
-pub const IFLA_BOND_AD_INFO_NUM_PORTS: _bindgen_ty_35 = 2;
-pub const IFLA_BOND_AD_INFO_ACTOR_KEY: _bindgen_ty_35 = 3;
-pub const IFLA_BOND_AD_INFO_PARTNER_KEY: _bindgen_ty_35 = 4;
-pub const IFLA_BOND_AD_INFO_PARTNER_MAC: _bindgen_ty_35 = 5;
-pub const __IFLA_BOND_AD_INFO_MAX: _bindgen_ty_35 = 6;
-pub type _bindgen_ty_35 = crate::types::c_uint;
-pub const IFLA_BOND_SLAVE_UNSPEC: _bindgen_ty_36 = 0;
-pub const IFLA_BOND_SLAVE_STATE: _bindgen_ty_36 = 1;
-pub const IFLA_BOND_SLAVE_MII_STATUS: _bindgen_ty_36 = 2;
-pub const IFLA_BOND_SLAVE_LINK_FAILURE_COUNT: _bindgen_ty_36 = 3;
-pub const IFLA_BOND_SLAVE_PERM_HWADDR: _bindgen_ty_36 = 4;
-pub const IFLA_BOND_SLAVE_QUEUE_ID: _bindgen_ty_36 = 5;
-pub const IFLA_BOND_SLAVE_AD_AGGREGATOR_ID: _bindgen_ty_36 = 6;
-pub const IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE: _bindgen_ty_36 = 7;
-pub const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: _bindgen_ty_36 = 8;
-pub const IFLA_BOND_SLAVE_PRIO: _bindgen_ty_36 = 9;
-pub const __IFLA_BOND_SLAVE_MAX: _bindgen_ty_36 = 10;
-pub type _bindgen_ty_36 = crate::types::c_uint;
-pub const IFLA_VF_INFO_UNSPEC: _bindgen_ty_37 = 0;
-pub const IFLA_VF_INFO: _bindgen_ty_37 = 1;
-pub const __IFLA_VF_INFO_MAX: _bindgen_ty_37 = 2;
-pub type _bindgen_ty_37 = crate::types::c_uint;
-pub const IFLA_VF_UNSPEC: _bindgen_ty_38 = 0;
-pub const IFLA_VF_MAC: _bindgen_ty_38 = 1;
-pub const IFLA_VF_VLAN: _bindgen_ty_38 = 2;
-pub const IFLA_VF_TX_RATE: _bindgen_ty_38 = 3;
-pub const IFLA_VF_SPOOFCHK: _bindgen_ty_38 = 4;
-pub const IFLA_VF_LINK_STATE: _bindgen_ty_38 = 5;
-pub const IFLA_VF_RATE: _bindgen_ty_38 = 6;
-pub const IFLA_VF_RSS_QUERY_EN: _bindgen_ty_38 = 7;
-pub const IFLA_VF_STATS: _bindgen_ty_38 = 8;
-pub const IFLA_VF_TRUST: _bindgen_ty_38 = 9;
-pub const IFLA_VF_IB_NODE_GUID: _bindgen_ty_38 = 10;
-pub const IFLA_VF_IB_PORT_GUID: _bindgen_ty_38 = 11;
-pub const IFLA_VF_VLAN_LIST: _bindgen_ty_38 = 12;
-pub const IFLA_VF_BROADCAST: _bindgen_ty_38 = 13;
-pub const __IFLA_VF_MAX: _bindgen_ty_38 = 14;
-pub type _bindgen_ty_38 = crate::types::c_uint;
+pub const IFLA_GTP_UNSPEC: _bindgen_ty_73 = 0;
+pub const IFLA_GTP_FD0: _bindgen_ty_73 = 1;
+pub const IFLA_GTP_FD1: _bindgen_ty_73 = 2;
+pub const IFLA_GTP_PDP_HASHSIZE: _bindgen_ty_73 = 3;
+pub const IFLA_GTP_ROLE: _bindgen_ty_73 = 4;
+pub const IFLA_GTP_CREATE_SOCKETS: _bindgen_ty_73 = 5;
+pub const IFLA_GTP_RESTART_COUNT: _bindgen_ty_73 = 6;
+pub const IFLA_GTP_LOCAL: _bindgen_ty_73 = 7;
+pub const IFLA_GTP_LOCAL6: _bindgen_ty_73 = 8;
+pub const __IFLA_GTP_MAX: _bindgen_ty_73 = 9;
+pub type _bindgen_ty_73 = crate::types::c_uint;
+pub const IFLA_BOND_UNSPEC: _bindgen_ty_74 = 0;
+pub const IFLA_BOND_MODE: _bindgen_ty_74 = 1;
+pub const IFLA_BOND_ACTIVE_SLAVE: _bindgen_ty_74 = 2;
+pub const IFLA_BOND_MIIMON: _bindgen_ty_74 = 3;
+pub const IFLA_BOND_UPDELAY: _bindgen_ty_74 = 4;
+pub const IFLA_BOND_DOWNDELAY: _bindgen_ty_74 = 5;
+pub const IFLA_BOND_USE_CARRIER: _bindgen_ty_74 = 6;
+pub const IFLA_BOND_ARP_INTERVAL: _bindgen_ty_74 = 7;
+pub const IFLA_BOND_ARP_IP_TARGET: _bindgen_ty_74 = 8;
+pub const IFLA_BOND_ARP_VALIDATE: _bindgen_ty_74 = 9;
+pub const IFLA_BOND_ARP_ALL_TARGETS: _bindgen_ty_74 = 10;
+pub const IFLA_BOND_PRIMARY: _bindgen_ty_74 = 11;
+pub const IFLA_BOND_PRIMARY_RESELECT: _bindgen_ty_74 = 12;
+pub const IFLA_BOND_FAIL_OVER_MAC: _bindgen_ty_74 = 13;
+pub const IFLA_BOND_XMIT_HASH_POLICY: _bindgen_ty_74 = 14;
+pub const IFLA_BOND_RESEND_IGMP: _bindgen_ty_74 = 15;
+pub const IFLA_BOND_NUM_PEER_NOTIF: _bindgen_ty_74 = 16;
+pub const IFLA_BOND_ALL_SLAVES_ACTIVE: _bindgen_ty_74 = 17;
+pub const IFLA_BOND_MIN_LINKS: _bindgen_ty_74 = 18;
+pub const IFLA_BOND_LP_INTERVAL: _bindgen_ty_74 = 19;
+pub const IFLA_BOND_PACKETS_PER_SLAVE: _bindgen_ty_74 = 20;
+pub const IFLA_BOND_AD_LACP_RATE: _bindgen_ty_74 = 21;
+pub const IFLA_BOND_AD_SELECT: _bindgen_ty_74 = 22;
+pub const IFLA_BOND_AD_INFO: _bindgen_ty_74 = 23;
+pub const IFLA_BOND_AD_ACTOR_SYS_PRIO: _bindgen_ty_74 = 24;
+pub const IFLA_BOND_AD_USER_PORT_KEY: _bindgen_ty_74 = 25;
+pub const IFLA_BOND_AD_ACTOR_SYSTEM: _bindgen_ty_74 = 26;
+pub const IFLA_BOND_TLB_DYNAMIC_LB: _bindgen_ty_74 = 27;
+pub const IFLA_BOND_PEER_NOTIF_DELAY: _bindgen_ty_74 = 28;
+pub const IFLA_BOND_AD_LACP_ACTIVE: _bindgen_ty_74 = 29;
+pub const IFLA_BOND_MISSED_MAX: _bindgen_ty_74 = 30;
+pub const IFLA_BOND_NS_IP6_TARGET: _bindgen_ty_74 = 31;
+pub const IFLA_BOND_COUPLED_CONTROL: _bindgen_ty_74 = 32;
+pub const __IFLA_BOND_MAX: _bindgen_ty_74 = 33;
+pub type _bindgen_ty_74 = crate::types::c_uint;
+pub const IFLA_BOND_AD_INFO_UNSPEC: _bindgen_ty_75 = 0;
+pub const IFLA_BOND_AD_INFO_AGGREGATOR: _bindgen_ty_75 = 1;
+pub const IFLA_BOND_AD_INFO_NUM_PORTS: _bindgen_ty_75 = 2;
+pub const IFLA_BOND_AD_INFO_ACTOR_KEY: _bindgen_ty_75 = 3;
+pub const IFLA_BOND_AD_INFO_PARTNER_KEY: _bindgen_ty_75 = 4;
+pub const IFLA_BOND_AD_INFO_PARTNER_MAC: _bindgen_ty_75 = 5;
+pub const __IFLA_BOND_AD_INFO_MAX: _bindgen_ty_75 = 6;
+pub type _bindgen_ty_75 = crate::types::c_uint;
+pub const IFLA_BOND_SLAVE_UNSPEC: _bindgen_ty_76 = 0;
+pub const IFLA_BOND_SLAVE_STATE: _bindgen_ty_76 = 1;
+pub const IFLA_BOND_SLAVE_MII_STATUS: _bindgen_ty_76 = 2;
+pub const IFLA_BOND_SLAVE_LINK_FAILURE_COUNT: _bindgen_ty_76 = 3;
+pub const IFLA_BOND_SLAVE_PERM_HWADDR: _bindgen_ty_76 = 4;
+pub const IFLA_BOND_SLAVE_QUEUE_ID: _bindgen_ty_76 = 5;
+pub const IFLA_BOND_SLAVE_AD_AGGREGATOR_ID: _bindgen_ty_76 = 6;
+pub const IFLA_BOND_SLAVE_AD_ACTOR_OPER_PORT_STATE: _bindgen_ty_76 = 7;
+pub const IFLA_BOND_SLAVE_AD_PARTNER_OPER_PORT_STATE: _bindgen_ty_76 = 8;
+pub const IFLA_BOND_SLAVE_PRIO: _bindgen_ty_76 = 9;
+pub const __IFLA_BOND_SLAVE_MAX: _bindgen_ty_76 = 10;
+pub type _bindgen_ty_76 = crate::types::c_uint;
+pub const IFLA_VF_INFO_UNSPEC: _bindgen_ty_77 = 0;
+pub const IFLA_VF_INFO: _bindgen_ty_77 = 1;
+pub const __IFLA_VF_INFO_MAX: _bindgen_ty_77 = 2;
+pub type _bindgen_ty_77 = crate::types::c_uint;
+pub const IFLA_VF_UNSPEC: _bindgen_ty_78 = 0;
+pub const IFLA_VF_MAC: _bindgen_ty_78 = 1;
+pub const IFLA_VF_VLAN: _bindgen_ty_78 = 2;
+pub const IFLA_VF_TX_RATE: _bindgen_ty_78 = 3;
+pub const IFLA_VF_SPOOFCHK: _bindgen_ty_78 = 4;
+pub const IFLA_VF_LINK_STATE: _bindgen_ty_78 = 5;
+pub const IFLA_VF_RATE: _bindgen_ty_78 = 6;
+pub const IFLA_VF_RSS_QUERY_EN: _bindgen_ty_78 = 7;
+pub const IFLA_VF_STATS: _bindgen_ty_78 = 8;
+pub const IFLA_VF_TRUST: _bindgen_ty_78 = 9;
+pub const IFLA_VF_IB_NODE_GUID: _bindgen_ty_78 = 10;
+pub const IFLA_VF_IB_PORT_GUID: _bindgen_ty_78 = 11;
+pub const IFLA_VF_VLAN_LIST: _bindgen_ty_78 = 12;
+pub const IFLA_VF_BROADCAST: _bindgen_ty_78 = 13;
+pub const __IFLA_VF_MAX: _bindgen_ty_78 = 14;
+pub type _bindgen_ty_78 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_mac {
@@ -9795,10 +13161,10 @@ pub struct ifla_vf_vlan {
     pub vlan: __u32,
     pub qos: __u32,
 }
-pub const IFLA_VF_VLAN_INFO_UNSPEC: _bindgen_ty_39 = 0;
-pub const IFLA_VF_VLAN_INFO: _bindgen_ty_39 = 1;
-pub const __IFLA_VF_VLAN_INFO_MAX: _bindgen_ty_39 = 2;
-pub type _bindgen_ty_39 = crate::types::c_uint;
+pub const IFLA_VF_VLAN_INFO_UNSPEC: _bindgen_ty_79 = 0;
+pub const IFLA_VF_VLAN_INFO: _bindgen_ty_79 = 1;
+pub const __IFLA_VF_VLAN_INFO_MAX: _bindgen_ty_79 = 2;
+pub type _bindgen_ty_79 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_vlan_info {
@@ -9834,11 +13200,11 @@ pub struct ifla_vf_guid {
     pub __bindgen_padding_0: [u8; 4usize],
     pub guid: __u64,
 }
-pub const IFLA_VF_LINK_STATE_AUTO: _bindgen_ty_40 = 0;
-pub const IFLA_VF_LINK_STATE_ENABLE: _bindgen_ty_40 = 1;
-pub const IFLA_VF_LINK_STATE_DISABLE: _bindgen_ty_40 = 2;
-pub const __IFLA_VF_LINK_STATE_MAX: _bindgen_ty_40 = 3;
-pub type _bindgen_ty_40 = crate::types::c_uint;
+pub const IFLA_VF_LINK_STATE_AUTO: _bindgen_ty_80 = 0;
+pub const IFLA_VF_LINK_STATE_ENABLE: _bindgen_ty_80 = 1;
+pub const IFLA_VF_LINK_STATE_DISABLE: _bindgen_ty_80 = 2;
+pub const __IFLA_VF_LINK_STATE_MAX: _bindgen_ty_80 = 3;
+pub type _bindgen_ty_80 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_link_state {
@@ -9851,56 +13217,56 @@ pub struct ifla_vf_rss_query_en {
     pub vf: __u32,
     pub setting: __u32,
 }
-pub const IFLA_VF_STATS_RX_PACKETS: _bindgen_ty_41 = 0;
-pub const IFLA_VF_STATS_TX_PACKETS: _bindgen_ty_41 = 1;
-pub const IFLA_VF_STATS_RX_BYTES: _bindgen_ty_41 = 2;
-pub const IFLA_VF_STATS_TX_BYTES: _bindgen_ty_41 = 3;
-pub const IFLA_VF_STATS_BROADCAST: _bindgen_ty_41 = 4;
-pub const IFLA_VF_STATS_MULTICAST: _bindgen_ty_41 = 5;
-pub const IFLA_VF_STATS_PAD: _bindgen_ty_41 = 6;
-pub const IFLA_VF_STATS_RX_DROPPED: _bindgen_ty_41 = 7;
-pub const IFLA_VF_STATS_TX_DROPPED: _bindgen_ty_41 = 8;
-pub const __IFLA_VF_STATS_MAX: _bindgen_ty_41 = 9;
-pub type _bindgen_ty_41 = crate::types::c_uint;
+pub const IFLA_VF_STATS_RX_PACKETS: _bindgen_ty_81 = 0;
+pub const IFLA_VF_STATS_TX_PACKETS: _bindgen_ty_81 = 1;
+pub const IFLA_VF_STATS_RX_BYTES: _bindgen_ty_81 = 2;
+pub const IFLA_VF_STATS_TX_BYTES: _bindgen_ty_81 = 3;
+pub const IFLA_VF_STATS_BROADCAST: _bindgen_ty_81 = 4;
+pub const IFLA_VF_STATS_MULTICAST: _bindgen_ty_81 = 5;
+pub const IFLA_VF_STATS_PAD: _bindgen_ty_81 = 6;
+pub const IFLA_VF_STATS_RX_DROPPED: _bindgen_ty_81 = 7;
+pub const IFLA_VF_STATS_TX_DROPPED: _bindgen_ty_81 = 8;
+pub const __IFLA_VF_STATS_MAX: _bindgen_ty_81 = 9;
+pub type _bindgen_ty_81 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_vf_trust {
     pub vf: __u32,
     pub setting: __u32,
 }
-pub const IFLA_VF_PORT_UNSPEC: _bindgen_ty_42 = 0;
-pub const IFLA_VF_PORT: _bindgen_ty_42 = 1;
-pub const __IFLA_VF_PORT_MAX: _bindgen_ty_42 = 2;
-pub type _bindgen_ty_42 = crate::types::c_uint;
-pub const IFLA_PORT_UNSPEC: _bindgen_ty_43 = 0;
-pub const IFLA_PORT_VF: _bindgen_ty_43 = 1;
-pub const IFLA_PORT_PROFILE: _bindgen_ty_43 = 2;
-pub const IFLA_PORT_VSI_TYPE: _bindgen_ty_43 = 3;
-pub const IFLA_PORT_INSTANCE_UUID: _bindgen_ty_43 = 4;
-pub const IFLA_PORT_HOST_UUID: _bindgen_ty_43 = 5;
-pub const IFLA_PORT_REQUEST: _bindgen_ty_43 = 6;
-pub const IFLA_PORT_RESPONSE: _bindgen_ty_43 = 7;
-pub const __IFLA_PORT_MAX: _bindgen_ty_43 = 8;
-pub type _bindgen_ty_43 = crate::types::c_uint;
-pub const PORT_REQUEST_PREASSOCIATE: _bindgen_ty_44 = 0;
-pub const PORT_REQUEST_PREASSOCIATE_RR: _bindgen_ty_44 = 1;
-pub const PORT_REQUEST_ASSOCIATE: _bindgen_ty_44 = 2;
-pub const PORT_REQUEST_DISASSOCIATE: _bindgen_ty_44 = 3;
-pub type _bindgen_ty_44 = crate::types::c_uint;
-pub const PORT_VDP_RESPONSE_SUCCESS: _bindgen_ty_45 = 0;
-pub const PORT_VDP_RESPONSE_INVALID_FORMAT: _bindgen_ty_45 = 1;
-pub const PORT_VDP_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_45 = 2;
-pub const PORT_VDP_RESPONSE_UNUSED_VTID: _bindgen_ty_45 = 3;
-pub const PORT_VDP_RESPONSE_VTID_VIOLATION: _bindgen_ty_45 = 4;
-pub const PORT_VDP_RESPONSE_VTID_VERSION_VIOALTION: _bindgen_ty_45 = 5;
-pub const PORT_VDP_RESPONSE_OUT_OF_SYNC: _bindgen_ty_45 = 6;
-pub const PORT_PROFILE_RESPONSE_SUCCESS: _bindgen_ty_45 = 256;
-pub const PORT_PROFILE_RESPONSE_INPROGRESS: _bindgen_ty_45 = 257;
-pub const PORT_PROFILE_RESPONSE_INVALID: _bindgen_ty_45 = 258;
-pub const PORT_PROFILE_RESPONSE_BADSTATE: _bindgen_ty_45 = 259;
-pub const PORT_PROFILE_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_45 = 260;
-pub const PORT_PROFILE_RESPONSE_ERROR: _bindgen_ty_45 = 261;
-pub type _bindgen_ty_45 = crate::types::c_uint;
+pub const IFLA_VF_PORT_UNSPEC: _bindgen_ty_82 = 0;
+pub const IFLA_VF_PORT: _bindgen_ty_82 = 1;
+pub const __IFLA_VF_PORT_MAX: _bindgen_ty_82 = 2;
+pub type _bindgen_ty_82 = crate::types::c_uint;
+pub const IFLA_PORT_UNSPEC: _bindgen_ty_83 = 0;
+pub const IFLA_PORT_VF: _bindgen_ty_83 = 1;
+pub const IFLA_PORT_PROFILE: _bindgen_ty_83 = 2;
+pub const IFLA_PORT_VSI_TYPE: _bindgen_ty_83 = 3;
+pub const IFLA_PORT_INSTANCE_UUID: _bindgen_ty_83 = 4;
+pub const IFLA_PORT_HOST_UUID: _bindgen_ty_83 = 5;
+pub const IFLA_PORT_REQUEST: _bindgen_ty_83 = 6;
+pub const IFLA_PORT_RESPONSE: _bindgen_ty_83 = 7;
+pub const __IFLA_PORT_MAX: _bindgen_ty_83 = 8;
+pub type _bindgen_ty_83 = crate::types::c_uint;
+pub const PORT_REQUEST_PREASSOCIATE: _bindgen_ty_84 = 0;
+pub const PORT_REQUEST_PREASSOCIATE_RR: _bindgen_ty_84 = 1;
+pub const PORT_REQUEST_ASSOCIATE: _bindgen_ty_84 = 2;
+pub const PORT_REQUEST_DISASSOCIATE: _bindgen_ty_84 = 3;
+pub type _bindgen_ty_84 = crate::types::c_uint;
+pub const PORT_VDP_RESPONSE_SUCCESS: _bindgen_ty_85 = 0;
+pub const PORT_VDP_RESPONSE_INVALID_FORMAT: _bindgen_ty_85 = 1;
+pub const PORT_VDP_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_85 = 2;
+pub const PORT_VDP_RESPONSE_UNUSED_VTID: _bindgen_ty_85 = 3;
+pub const PORT_VDP_RESPONSE_VTID_VIOLATION: _bindgen_ty_85 = 4;
+pub const PORT_VDP_RESPONSE_VTID_VERSION_VIOALTION: _bindgen_ty_85 = 5;
+pub const PORT_VDP_RESPONSE_OUT_OF_SYNC: _bindgen_ty_85 = 6;
+pub const PORT_PROFILE_RESPONSE_SUCCESS: _bindgen_ty_85 = 256;
+pub const PORT_PROFILE_RESPONSE_INPROGRESS: _bindgen_ty_85 = 257;
+pub const PORT_PROFILE_RESPONSE_INVALID: _bindgen_ty_85 = 258;
+pub const PORT_PROFILE_RESPONSE_BADSTATE: _bindgen_ty_85 = 259;
+pub const PORT_PROFILE_RESPONSE_INSUFFICIENT_RESOURCES: _bindgen_ty_85 = 260;
+pub const PORT_PROFILE_RESPONSE_ERROR: _bindgen_ty_85 = 261;
+pub type _bindgen_ty_85 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_port_vsi {
@@ -9909,30 +13275,30 @@ pub struct ifla_port_vsi {
     pub vsi_type_version: __u8,
     pub pad: [__u8; 3usize],
 }
-pub const IFLA_IPOIB_UNSPEC: _bindgen_ty_46 = 0;
-pub const IFLA_IPOIB_PKEY: _bindgen_ty_46 = 1;
-pub const IFLA_IPOIB_MODE: _bindgen_ty_46 = 2;
-pub const IFLA_IPOIB_UMCAST: _bindgen_ty_46 = 3;
-pub const __IFLA_IPOIB_MAX: _bindgen_ty_46 = 4;
-pub type _bindgen_ty_46 = crate::types::c_uint;
-pub const IPOIB_MODE_DATAGRAM: _bindgen_ty_47 = 0;
-pub const IPOIB_MODE_CONNECTED: _bindgen_ty_47 = 1;
-pub type _bindgen_ty_47 = crate::types::c_uint;
-pub const HSR_PROTOCOL_HSR: _bindgen_ty_48 = 0;
-pub const HSR_PROTOCOL_PRP: _bindgen_ty_48 = 1;
-pub const HSR_PROTOCOL_MAX: _bindgen_ty_48 = 2;
-pub type _bindgen_ty_48 = crate::types::c_uint;
-pub const IFLA_HSR_UNSPEC: _bindgen_ty_49 = 0;
-pub const IFLA_HSR_SLAVE1: _bindgen_ty_49 = 1;
-pub const IFLA_HSR_SLAVE2: _bindgen_ty_49 = 2;
-pub const IFLA_HSR_MULTICAST_SPEC: _bindgen_ty_49 = 3;
-pub const IFLA_HSR_SUPERVISION_ADDR: _bindgen_ty_49 = 4;
-pub const IFLA_HSR_SEQ_NR: _bindgen_ty_49 = 5;
-pub const IFLA_HSR_VERSION: _bindgen_ty_49 = 6;
-pub const IFLA_HSR_PROTOCOL: _bindgen_ty_49 = 7;
-pub const IFLA_HSR_INTERLINK: _bindgen_ty_49 = 8;
-pub const __IFLA_HSR_MAX: _bindgen_ty_49 = 9;
-pub type _bindgen_ty_49 = crate::types::c_uint;
+pub const IFLA_IPOIB_UNSPEC: _bindgen_ty_86 = 0;
+pub const IFLA_IPOIB_PKEY: _bindgen_ty_86 = 1;
+pub const IFLA_IPOIB_MODE: _bindgen_ty_86 = 2;
+pub const IFLA_IPOIB_UMCAST: _bindgen_ty_86 = 3;
+pub const __IFLA_IPOIB_MAX: _bindgen_ty_86 = 4;
+pub type _bindgen_ty_86 = crate::types::c_uint;
+pub const IPOIB_MODE_DATAGRAM: _bindgen_ty_87 = 0;
+pub const IPOIB_MODE_CONNECTED: _bindgen_ty_87 = 1;
+pub type _bindgen_ty_87 = crate::types::c_uint;
+pub const HSR_PROTOCOL_HSR: _bindgen_ty_88 = 0;
+pub const HSR_PROTOCOL_PRP: _bindgen_ty_88 = 1;
+pub const HSR_PROTOCOL_MAX: _bindgen_ty_88 = 2;
+pub type _bindgen_ty_88 = crate::types::c_uint;
+pub const IFLA_HSR_UNSPEC: _bindgen_ty_89 = 0;
+pub const IFLA_HSR_SLAVE1: _bindgen_ty_89 = 1;
+pub const IFLA_HSR_SLAVE2: _bindgen_ty_89 = 2;
+pub const IFLA_HSR_MULTICAST_SPEC: _bindgen_ty_89 = 3;
+pub const IFLA_HSR_SUPERVISION_ADDR: _bindgen_ty_89 = 4;
+pub const IFLA_HSR_SEQ_NR: _bindgen_ty_89 = 5;
+pub const IFLA_HSR_VERSION: _bindgen_ty_89 = 6;
+pub const IFLA_HSR_PROTOCOL: _bindgen_ty_89 = 7;
+pub const IFLA_HSR_INTERLINK: _bindgen_ty_89 = 8;
+pub const __IFLA_HSR_MAX: _bindgen_ty_89 = 9;
+pub type _bindgen_ty_89 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct if_stats_msg {
@@ -9942,92 +13308,92 @@ pub struct if_stats_msg {
     pub ifindex: __u32,
     pub filter_mask: __u32,
 }
-pub const IFLA_STATS_UNSPEC: _bindgen_ty_50 = 0;
-pub const IFLA_STATS_LINK_64: _bindgen_ty_50 = 1;
-pub const IFLA_STATS_LINK_XSTATS: _bindgen_ty_50 = 2;
-pub const IFLA_STATS_LINK_XSTATS_SLAVE: _bindgen_ty_50 = 3;
-pub const IFLA_STATS_LINK_OFFLOAD_XSTATS: _bindgen_ty_50 = 4;
-pub const IFLA_STATS_AF_SPEC: _bindgen_ty_50 = 5;
-pub const __IFLA_STATS_MAX: _bindgen_ty_50 = 6;
-pub type _bindgen_ty_50 = crate::types::c_uint;
-pub const IFLA_STATS_GETSET_UNSPEC: _bindgen_ty_51 = 0;
-pub const IFLA_STATS_GET_FILTERS: _bindgen_ty_51 = 1;
-pub const IFLA_STATS_SET_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_51 = 2;
-pub const __IFLA_STATS_GETSET_MAX: _bindgen_ty_51 = 3;
-pub type _bindgen_ty_51 = crate::types::c_uint;
-pub const LINK_XSTATS_TYPE_UNSPEC: _bindgen_ty_52 = 0;
-pub const LINK_XSTATS_TYPE_BRIDGE: _bindgen_ty_52 = 1;
-pub const LINK_XSTATS_TYPE_BOND: _bindgen_ty_52 = 2;
-pub const __LINK_XSTATS_TYPE_MAX: _bindgen_ty_52 = 3;
-pub type _bindgen_ty_52 = crate::types::c_uint;
-pub const IFLA_OFFLOAD_XSTATS_UNSPEC: _bindgen_ty_53 = 0;
-pub const IFLA_OFFLOAD_XSTATS_CPU_HIT: _bindgen_ty_53 = 1;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO: _bindgen_ty_53 = 2;
-pub const IFLA_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_53 = 3;
-pub const __IFLA_OFFLOAD_XSTATS_MAX: _bindgen_ty_53 = 4;
-pub type _bindgen_ty_53 = crate::types::c_uint;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_UNSPEC: _bindgen_ty_54 = 0;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_REQUEST: _bindgen_ty_54 = 1;
-pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_USED: _bindgen_ty_54 = 2;
-pub const __IFLA_OFFLOAD_XSTATS_HW_S_INFO_MAX: _bindgen_ty_54 = 3;
-pub type _bindgen_ty_54 = crate::types::c_uint;
-pub const XDP_ATTACHED_NONE: _bindgen_ty_55 = 0;
-pub const XDP_ATTACHED_DRV: _bindgen_ty_55 = 1;
-pub const XDP_ATTACHED_SKB: _bindgen_ty_55 = 2;
-pub const XDP_ATTACHED_HW: _bindgen_ty_55 = 3;
-pub const XDP_ATTACHED_MULTI: _bindgen_ty_55 = 4;
-pub type _bindgen_ty_55 = crate::types::c_uint;
-pub const IFLA_XDP_UNSPEC: _bindgen_ty_56 = 0;
-pub const IFLA_XDP_FD: _bindgen_ty_56 = 1;
-pub const IFLA_XDP_ATTACHED: _bindgen_ty_56 = 2;
-pub const IFLA_XDP_FLAGS: _bindgen_ty_56 = 3;
-pub const IFLA_XDP_PROG_ID: _bindgen_ty_56 = 4;
-pub const IFLA_XDP_DRV_PROG_ID: _bindgen_ty_56 = 5;
-pub const IFLA_XDP_SKB_PROG_ID: _bindgen_ty_56 = 6;
-pub const IFLA_XDP_HW_PROG_ID: _bindgen_ty_56 = 7;
-pub const IFLA_XDP_EXPECTED_FD: _bindgen_ty_56 = 8;
-pub const __IFLA_XDP_MAX: _bindgen_ty_56 = 9;
-pub type _bindgen_ty_56 = crate::types::c_uint;
-pub const IFLA_EVENT_NONE: _bindgen_ty_57 = 0;
-pub const IFLA_EVENT_REBOOT: _bindgen_ty_57 = 1;
-pub const IFLA_EVENT_FEATURES: _bindgen_ty_57 = 2;
-pub const IFLA_EVENT_BONDING_FAILOVER: _bindgen_ty_57 = 3;
-pub const IFLA_EVENT_NOTIFY_PEERS: _bindgen_ty_57 = 4;
-pub const IFLA_EVENT_IGMP_RESEND: _bindgen_ty_57 = 5;
-pub const IFLA_EVENT_BONDING_OPTIONS: _bindgen_ty_57 = 6;
-pub type _bindgen_ty_57 = crate::types::c_uint;
-pub const IFLA_TUN_UNSPEC: _bindgen_ty_58 = 0;
-pub const IFLA_TUN_OWNER: _bindgen_ty_58 = 1;
-pub const IFLA_TUN_GROUP: _bindgen_ty_58 = 2;
-pub const IFLA_TUN_TYPE: _bindgen_ty_58 = 3;
-pub const IFLA_TUN_PI: _bindgen_ty_58 = 4;
-pub const IFLA_TUN_VNET_HDR: _bindgen_ty_58 = 5;
-pub const IFLA_TUN_PERSIST: _bindgen_ty_58 = 6;
-pub const IFLA_TUN_MULTI_QUEUE: _bindgen_ty_58 = 7;
-pub const IFLA_TUN_NUM_QUEUES: _bindgen_ty_58 = 8;
-pub const IFLA_TUN_NUM_DISABLED_QUEUES: _bindgen_ty_58 = 9;
-pub const __IFLA_TUN_MAX: _bindgen_ty_58 = 10;
-pub type _bindgen_ty_58 = crate::types::c_uint;
-pub const IFLA_RMNET_UNSPEC: _bindgen_ty_59 = 0;
-pub const IFLA_RMNET_MUX_ID: _bindgen_ty_59 = 1;
-pub const IFLA_RMNET_FLAGS: _bindgen_ty_59 = 2;
-pub const __IFLA_RMNET_MAX: _bindgen_ty_59 = 3;
-pub type _bindgen_ty_59 = crate::types::c_uint;
+pub const IFLA_STATS_UNSPEC: _bindgen_ty_90 = 0;
+pub const IFLA_STATS_LINK_64: _bindgen_ty_90 = 1;
+pub const IFLA_STATS_LINK_XSTATS: _bindgen_ty_90 = 2;
+pub const IFLA_STATS_LINK_XSTATS_SLAVE: _bindgen_ty_90 = 3;
+pub const IFLA_STATS_LINK_OFFLOAD_XSTATS: _bindgen_ty_90 = 4;
+pub const IFLA_STATS_AF_SPEC: _bindgen_ty_90 = 5;
+pub const __IFLA_STATS_MAX: _bindgen_ty_90 = 6;
+pub type _bindgen_ty_90 = crate::types::c_uint;
+pub const IFLA_STATS_GETSET_UNSPEC: _bindgen_ty_91 = 0;
+pub const IFLA_STATS_GET_FILTERS: _bindgen_ty_91 = 1;
+pub const IFLA_STATS_SET_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_91 = 2;
+pub const __IFLA_STATS_GETSET_MAX: _bindgen_ty_91 = 3;
+pub type _bindgen_ty_91 = crate::types::c_uint;
+pub const LINK_XSTATS_TYPE_UNSPEC: _bindgen_ty_92 = 0;
+pub const LINK_XSTATS_TYPE_BRIDGE: _bindgen_ty_92 = 1;
+pub const LINK_XSTATS_TYPE_BOND: _bindgen_ty_92 = 2;
+pub const __LINK_XSTATS_TYPE_MAX: _bindgen_ty_92 = 3;
+pub type _bindgen_ty_92 = crate::types::c_uint;
+pub const IFLA_OFFLOAD_XSTATS_UNSPEC: _bindgen_ty_93 = 0;
+pub const IFLA_OFFLOAD_XSTATS_CPU_HIT: _bindgen_ty_93 = 1;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO: _bindgen_ty_93 = 2;
+pub const IFLA_OFFLOAD_XSTATS_L3_STATS: _bindgen_ty_93 = 3;
+pub const __IFLA_OFFLOAD_XSTATS_MAX: _bindgen_ty_93 = 4;
+pub type _bindgen_ty_93 = crate::types::c_uint;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_UNSPEC: _bindgen_ty_94 = 0;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_REQUEST: _bindgen_ty_94 = 1;
+pub const IFLA_OFFLOAD_XSTATS_HW_S_INFO_USED: _bindgen_ty_94 = 2;
+pub const __IFLA_OFFLOAD_XSTATS_HW_S_INFO_MAX: _bindgen_ty_94 = 3;
+pub type _bindgen_ty_94 = crate::types::c_uint;
+pub const XDP_ATTACHED_NONE: _bindgen_ty_95 = 0;
+pub const XDP_ATTACHED_DRV: _bindgen_ty_95 = 1;
+pub const XDP_ATTACHED_SKB: _bindgen_ty_95 = 2;
+pub const XDP_ATTACHED_HW: _bindgen_ty_95 = 3;
+pub const XDP_ATTACHED_MULTI: _bindgen_ty_95 = 4;
+pub type _bindgen_ty_95 = crate::types::c_uint;
+pub const IFLA_XDP_UNSPEC: _bindgen_ty_96 = 0;
+pub const IFLA_XDP_FD: _bindgen_ty_96 = 1;
+pub const IFLA_XDP_ATTACHED: _bindgen_ty_96 = 2;
+pub const IFLA_XDP_FLAGS: _bindgen_ty_96 = 3;
+pub const IFLA_XDP_PROG_ID: _bindgen_ty_96 = 4;
+pub const IFLA_XDP_DRV_PROG_ID: _bindgen_ty_96 = 5;
+pub const IFLA_XDP_SKB_PROG_ID: _bindgen_ty_96 = 6;
+pub const IFLA_XDP_HW_PROG_ID: _bindgen_ty_96 = 7;
+pub const IFLA_XDP_EXPECTED_FD: _bindgen_ty_96 = 8;
+pub const __IFLA_XDP_MAX: _bindgen_ty_96 = 9;
+pub type _bindgen_ty_96 = crate::types::c_uint;
+pub const IFLA_EVENT_NONE: _bindgen_ty_97 = 0;
+pub const IFLA_EVENT_REBOOT: _bindgen_ty_97 = 1;
+pub const IFLA_EVENT_FEATURES: _bindgen_ty_97 = 2;
+pub const IFLA_EVENT_BONDING_FAILOVER: _bindgen_ty_97 = 3;
+pub const IFLA_EVENT_NOTIFY_PEERS: _bindgen_ty_97 = 4;
+pub const IFLA_EVENT_IGMP_RESEND: _bindgen_ty_97 = 5;
+pub const IFLA_EVENT_BONDING_OPTIONS: _bindgen_ty_97 = 6;
+pub type _bindgen_ty_97 = crate::types::c_uint;
+pub const IFLA_TUN_UNSPEC: _bindgen_ty_98 = 0;
+pub const IFLA_TUN_OWNER: _bindgen_ty_98 = 1;
+pub const IFLA_TUN_GROUP: _bindgen_ty_98 = 2;
+pub const IFLA_TUN_TYPE: _bindgen_ty_98 = 3;
+pub const IFLA_TUN_PI: _bindgen_ty_98 = 4;
+pub const IFLA_TUN_VNET_HDR: _bindgen_ty_98 = 5;
+pub const IFLA_TUN_PERSIST: _bindgen_ty_98 = 6;
+pub const IFLA_TUN_MULTI_QUEUE: _bindgen_ty_98 = 7;
+pub const IFLA_TUN_NUM_QUEUES: _bindgen_ty_98 = 8;
+pub const IFLA_TUN_NUM_DISABLED_QUEUES: _bindgen_ty_98 = 9;
+pub const __IFLA_TUN_MAX: _bindgen_ty_98 = 10;
+pub type _bindgen_ty_98 = crate::types::c_uint;
+pub const IFLA_RMNET_UNSPEC: _bindgen_ty_99 = 0;
+pub const IFLA_RMNET_MUX_ID: _bindgen_ty_99 = 1;
+pub const IFLA_RMNET_FLAGS: _bindgen_ty_99 = 2;
+pub const __IFLA_RMNET_MAX: _bindgen_ty_99 = 3;
+pub type _bindgen_ty_99 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifla_rmnet_flags {
     pub flags: __u32,
     pub mask: __u32,
 }
-pub const IFLA_MCTP_UNSPEC: _bindgen_ty_60 = 0;
-pub const IFLA_MCTP_NET: _bindgen_ty_60 = 1;
-pub const __IFLA_MCTP_MAX: _bindgen_ty_60 = 2;
-pub type _bindgen_ty_60 = crate::types::c_uint;
-pub const IFLA_DSA_UNSPEC: _bindgen_ty_61 = 0;
-pub const IFLA_DSA_CONDUIT: _bindgen_ty_61 = 1;
-pub const IFLA_DSA_MASTER: _bindgen_ty_61 = 1;
-pub const __IFLA_DSA_MAX: _bindgen_ty_61 = 2;
-pub type _bindgen_ty_61 = crate::types::c_uint;
+pub const IFLA_MCTP_UNSPEC: _bindgen_ty_100 = 0;
+pub const IFLA_MCTP_NET: _bindgen_ty_100 = 1;
+pub const __IFLA_MCTP_MAX: _bindgen_ty_100 = 2;
+pub type _bindgen_ty_100 = crate::types::c_uint;
+pub const IFLA_DSA_UNSPEC: _bindgen_ty_101 = 0;
+pub const IFLA_DSA_CONDUIT: _bindgen_ty_101 = 1;
+pub const IFLA_DSA_MASTER: _bindgen_ty_101 = 1;
+pub const __IFLA_DSA_MAX: _bindgen_ty_101 = 2;
+pub type _bindgen_ty_101 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifaddrmsg {
@@ -10037,20 +13403,20 @@ pub struct ifaddrmsg {
     pub ifa_scope: __u8,
     pub ifa_index: __u32,
 }
-pub const IFA_UNSPEC: _bindgen_ty_62 = 0;
-pub const IFA_ADDRESS: _bindgen_ty_62 = 1;
-pub const IFA_LOCAL: _bindgen_ty_62 = 2;
-pub const IFA_LABEL: _bindgen_ty_62 = 3;
-pub const IFA_BROADCAST: _bindgen_ty_62 = 4;
-pub const IFA_ANYCAST: _bindgen_ty_62 = 5;
-pub const IFA_CACHEINFO: _bindgen_ty_62 = 6;
-pub const IFA_MULTICAST: _bindgen_ty_62 = 7;
-pub const IFA_FLAGS: _bindgen_ty_62 = 8;
-pub const IFA_RT_PRIORITY: _bindgen_ty_62 = 9;
-pub const IFA_TARGET_NETNSID: _bindgen_ty_62 = 10;
-pub const IFA_PROTO: _bindgen_ty_62 = 11;
-pub const __IFA_MAX: _bindgen_ty_62 = 12;
-pub type _bindgen_ty_62 = crate::types::c_uint;
+pub const IFA_UNSPEC: _bindgen_ty_102 = 0;
+pub const IFA_ADDRESS: _bindgen_ty_102 = 1;
+pub const IFA_LOCAL: _bindgen_ty_102 = 2;
+pub const IFA_LABEL: _bindgen_ty_102 = 3;
+pub const IFA_BROADCAST: _bindgen_ty_102 = 4;
+pub const IFA_ANYCAST: _bindgen_ty_102 = 5;
+pub const IFA_CACHEINFO: _bindgen_ty_102 = 6;
+pub const IFA_MULTICAST: _bindgen_ty_102 = 7;
+pub const IFA_FLAGS: _bindgen_ty_102 = 8;
+pub const IFA_RT_PRIORITY: _bindgen_ty_102 = 9;
+pub const IFA_TARGET_NETNSID: _bindgen_ty_102 = 10;
+pub const IFA_PROTO: _bindgen_ty_102 = 11;
+pub const __IFA_MAX: _bindgen_ty_102 = 12;
+pub type _bindgen_ty_102 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifa_cacheinfo {
@@ -10070,26 +13436,26 @@ pub struct ndmsg {
     pub ndm_flags: __u8,
     pub ndm_type: __u8,
 }
-pub const NDA_UNSPEC: _bindgen_ty_63 = 0;
-pub const NDA_DST: _bindgen_ty_63 = 1;
-pub const NDA_LLADDR: _bindgen_ty_63 = 2;
-pub const NDA_CACHEINFO: _bindgen_ty_63 = 3;
-pub const NDA_PROBES: _bindgen_ty_63 = 4;
-pub const NDA_VLAN: _bindgen_ty_63 = 5;
-pub const NDA_PORT: _bindgen_ty_63 = 6;
-pub const NDA_VNI: _bindgen_ty_63 = 7;
-pub const NDA_IFINDEX: _bindgen_ty_63 = 8;
-pub const NDA_MASTER: _bindgen_ty_63 = 9;
-pub const NDA_LINK_NETNSID: _bindgen_ty_63 = 10;
-pub const NDA_SRC_VNI: _bindgen_ty_63 = 11;
-pub const NDA_PROTOCOL: _bindgen_ty_63 = 12;
-pub const NDA_NH_ID: _bindgen_ty_63 = 13;
-pub const NDA_FDB_EXT_ATTRS: _bindgen_ty_63 = 14;
-pub const NDA_FLAGS_EXT: _bindgen_ty_63 = 15;
-pub const NDA_NDM_STATE_MASK: _bindgen_ty_63 = 16;
-pub const NDA_NDM_FLAGS_MASK: _bindgen_ty_63 = 17;
-pub const __NDA_MAX: _bindgen_ty_63 = 18;
-pub type _bindgen_ty_63 = crate::types::c_uint;
+pub const NDA_UNSPEC: _bindgen_ty_103 = 0;
+pub const NDA_DST: _bindgen_ty_103 = 1;
+pub const NDA_LLADDR: _bindgen_ty_103 = 2;
+pub const NDA_CACHEINFO: _bindgen_ty_103 = 3;
+pub const NDA_PROBES: _bindgen_ty_103 = 4;
+pub const NDA_VLAN: _bindgen_ty_103 = 5;
+pub const NDA_PORT: _bindgen_ty_103 = 6;
+pub const NDA_VNI: _bindgen_ty_103 = 7;
+pub const NDA_IFINDEX: _bindgen_ty_103 = 8;
+pub const NDA_MASTER: _bindgen_ty_103 = 9;
+pub const NDA_LINK_NETNSID: _bindgen_ty_103 = 10;
+pub const NDA_SRC_VNI: _bindgen_ty_103 = 11;
+pub const NDA_PROTOCOL: _bindgen_ty_103 = 12;
+pub const NDA_NH_ID: _bindgen_ty_103 = 13;
+pub const NDA_FDB_EXT_ATTRS: _bindgen_ty_103 = 14;
+pub const NDA_FLAGS_EXT: _bindgen_ty_103 = 15;
+pub const NDA_NDM_STATE_MASK: _bindgen_ty_103 = 16;
+pub const NDA_NDM_FLAGS_MASK: _bindgen_ty_103 = 17;
+pub const __NDA_MAX: _bindgen_ty_103 = 18;
+pub type _bindgen_ty_103 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nda_cacheinfo {
@@ -10113,28 +13479,28 @@ pub struct ndt_stats {
     pub ndts_forced_gc_runs: __u64,
     pub ndts_table_fulls: __u64,
 }
-pub const NDTPA_UNSPEC: _bindgen_ty_64 = 0;
-pub const NDTPA_IFINDEX: _bindgen_ty_64 = 1;
-pub const NDTPA_REFCNT: _bindgen_ty_64 = 2;
-pub const NDTPA_REACHABLE_TIME: _bindgen_ty_64 = 3;
-pub const NDTPA_BASE_REACHABLE_TIME: _bindgen_ty_64 = 4;
-pub const NDTPA_RETRANS_TIME: _bindgen_ty_64 = 5;
-pub const NDTPA_GC_STALETIME: _bindgen_ty_64 = 6;
-pub const NDTPA_DELAY_PROBE_TIME: _bindgen_ty_64 = 7;
-pub const NDTPA_QUEUE_LEN: _bindgen_ty_64 = 8;
-pub const NDTPA_APP_PROBES: _bindgen_ty_64 = 9;
-pub const NDTPA_UCAST_PROBES: _bindgen_ty_64 = 10;
-pub const NDTPA_MCAST_PROBES: _bindgen_ty_64 = 11;
-pub const NDTPA_ANYCAST_DELAY: _bindgen_ty_64 = 12;
-pub const NDTPA_PROXY_DELAY: _bindgen_ty_64 = 13;
-pub const NDTPA_PROXY_QLEN: _bindgen_ty_64 = 14;
-pub const NDTPA_LOCKTIME: _bindgen_ty_64 = 15;
-pub const NDTPA_QUEUE_LENBYTES: _bindgen_ty_64 = 16;
-pub const NDTPA_MCAST_REPROBES: _bindgen_ty_64 = 17;
-pub const NDTPA_PAD: _bindgen_ty_64 = 18;
-pub const NDTPA_INTERVAL_PROBE_TIME_MS: _bindgen_ty_64 = 19;
-pub const __NDTPA_MAX: _bindgen_ty_64 = 20;
-pub type _bindgen_ty_64 = crate::types::c_uint;
+pub const NDTPA_UNSPEC: _bindgen_ty_104 = 0;
+pub const NDTPA_IFINDEX: _bindgen_ty_104 = 1;
+pub const NDTPA_REFCNT: _bindgen_ty_104 = 2;
+pub const NDTPA_REACHABLE_TIME: _bindgen_ty_104 = 3;
+pub const NDTPA_BASE_REACHABLE_TIME: _bindgen_ty_104 = 4;
+pub const NDTPA_RETRANS_TIME: _bindgen_ty_104 = 5;
+pub const NDTPA_GC_STALETIME: _bindgen_ty_104 = 6;
+pub const NDTPA_DELAY_PROBE_TIME: _bindgen_ty_104 = 7;
+pub const NDTPA_QUEUE_LEN: _bindgen_ty_104 = 8;
+pub const NDTPA_APP_PROBES: _bindgen_ty_104 = 9;
+pub const NDTPA_UCAST_PROBES: _bindgen_ty_104 = 10;
+pub const NDTPA_MCAST_PROBES: _bindgen_ty_104 = 11;
+pub const NDTPA_ANYCAST_DELAY: _bindgen_ty_104 = 12;
+pub const NDTPA_PROXY_DELAY: _bindgen_ty_104 = 13;
+pub const NDTPA_PROXY_QLEN: _bindgen_ty_104 = 14;
+pub const NDTPA_LOCKTIME: _bindgen_ty_104 = 15;
+pub const NDTPA_QUEUE_LENBYTES: _bindgen_ty_104 = 16;
+pub const NDTPA_MCAST_REPROBES: _bindgen_ty_104 = 17;
+pub const NDTPA_PAD: _bindgen_ty_104 = 18;
+pub const NDTPA_INTERVAL_PROBE_TIME_MS: _bindgen_ty_104 = 19;
+pub const __NDTPA_MAX: _bindgen_ty_104 = 20;
+pub type _bindgen_ty_104 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ndtmsg {
@@ -10155,100 +13521,100 @@ pub struct ndt_config {
     pub ndtc_hash_chain_gc: __u32,
     pub ndtc_proxy_qlen: __u32,
 }
-pub const NDTA_UNSPEC: _bindgen_ty_65 = 0;
-pub const NDTA_NAME: _bindgen_ty_65 = 1;
-pub const NDTA_THRESH1: _bindgen_ty_65 = 2;
-pub const NDTA_THRESH2: _bindgen_ty_65 = 3;
-pub const NDTA_THRESH3: _bindgen_ty_65 = 4;
-pub const NDTA_CONFIG: _bindgen_ty_65 = 5;
-pub const NDTA_PARMS: _bindgen_ty_65 = 6;
-pub const NDTA_STATS: _bindgen_ty_65 = 7;
-pub const NDTA_GC_INTERVAL: _bindgen_ty_65 = 8;
-pub const NDTA_PAD: _bindgen_ty_65 = 9;
-pub const __NDTA_MAX: _bindgen_ty_65 = 10;
-pub type _bindgen_ty_65 = crate::types::c_uint;
-pub const FDB_NOTIFY_BIT: _bindgen_ty_66 = 1;
-pub const FDB_NOTIFY_INACTIVE_BIT: _bindgen_ty_66 = 2;
-pub type _bindgen_ty_66 = crate::types::c_uint;
-pub const NFEA_UNSPEC: _bindgen_ty_67 = 0;
-pub const NFEA_ACTIVITY_NOTIFY: _bindgen_ty_67 = 1;
-pub const NFEA_DONT_REFRESH: _bindgen_ty_67 = 2;
-pub const __NFEA_MAX: _bindgen_ty_67 = 3;
-pub type _bindgen_ty_67 = crate::types::c_uint;
-pub const RTM_BASE: _bindgen_ty_68 = 16;
-pub const RTM_NEWLINK: _bindgen_ty_68 = 16;
-pub const RTM_DELLINK: _bindgen_ty_68 = 17;
-pub const RTM_GETLINK: _bindgen_ty_68 = 18;
-pub const RTM_SETLINK: _bindgen_ty_68 = 19;
-pub const RTM_NEWADDR: _bindgen_ty_68 = 20;
-pub const RTM_DELADDR: _bindgen_ty_68 = 21;
-pub const RTM_GETADDR: _bindgen_ty_68 = 22;
-pub const RTM_NEWROUTE: _bindgen_ty_68 = 24;
-pub const RTM_DELROUTE: _bindgen_ty_68 = 25;
-pub const RTM_GETROUTE: _bindgen_ty_68 = 26;
-pub const RTM_NEWNEIGH: _bindgen_ty_68 = 28;
-pub const RTM_DELNEIGH: _bindgen_ty_68 = 29;
-pub const RTM_GETNEIGH: _bindgen_ty_68 = 30;
-pub const RTM_NEWRULE: _bindgen_ty_68 = 32;
-pub const RTM_DELRULE: _bindgen_ty_68 = 33;
-pub const RTM_GETRULE: _bindgen_ty_68 = 34;
-pub const RTM_NEWQDISC: _bindgen_ty_68 = 36;
-pub const RTM_DELQDISC: _bindgen_ty_68 = 37;
-pub const RTM_GETQDISC: _bindgen_ty_68 = 38;
-pub const RTM_NEWTCLASS: _bindgen_ty_68 = 40;
-pub const RTM_DELTCLASS: _bindgen_ty_68 = 41;
-pub const RTM_GETTCLASS: _bindgen_ty_68 = 42;
-pub const RTM_NEWTFILTER: _bindgen_ty_68 = 44;
-pub const RTM_DELTFILTER: _bindgen_ty_68 = 45;
-pub const RTM_GETTFILTER: _bindgen_ty_68 = 46;
-pub const RTM_NEWACTION: _bindgen_ty_68 = 48;
-pub const RTM_DELACTION: _bindgen_ty_68 = 49;
-pub const RTM_GETACTION: _bindgen_ty_68 = 50;
-pub const RTM_NEWPREFIX: _bindgen_ty_68 = 52;
-pub const RTM_GETMULTICAST: _bindgen_ty_68 = 58;
-pub const RTM_GETANYCAST: _bindgen_ty_68 = 62;
-pub const RTM_NEWNEIGHTBL: _bindgen_ty_68 = 64;
-pub const RTM_GETNEIGHTBL: _bindgen_ty_68 = 66;
-pub const RTM_SETNEIGHTBL: _bindgen_ty_68 = 67;
-pub const RTM_NEWNDUSEROPT: _bindgen_ty_68 = 68;
-pub const RTM_NEWADDRLABEL: _bindgen_ty_68 = 72;
-pub const RTM_DELADDRLABEL: _bindgen_ty_68 = 73;
-pub const RTM_GETADDRLABEL: _bindgen_ty_68 = 74;
-pub const RTM_GETDCB: _bindgen_ty_68 = 78;
-pub const RTM_SETDCB: _bindgen_ty_68 = 79;
-pub const RTM_NEWNETCONF: _bindgen_ty_68 = 80;
-pub const RTM_DELNETCONF: _bindgen_ty_68 = 81;
-pub const RTM_GETNETCONF: _bindgen_ty_68 = 82;
-pub const RTM_NEWMDB: _bindgen_ty_68 = 84;
-pub const RTM_DELMDB: _bindgen_ty_68 = 85;
-pub const RTM_GETMDB: _bindgen_ty_68 = 86;
-pub const RTM_NEWNSID: _bindgen_ty_68 = 88;
-pub const RTM_DELNSID: _bindgen_ty_68 = 89;
-pub const RTM_GETNSID: _bindgen_ty_68 = 90;
-pub const RTM_NEWSTATS: _bindgen_ty_68 = 92;
-pub const RTM_GETSTATS: _bindgen_ty_68 = 94;
-pub const RTM_SETSTATS: _bindgen_ty_68 = 95;
-pub const RTM_NEWCACHEREPORT: _bindgen_ty_68 = 96;
-pub const RTM_NEWCHAIN: _bindgen_ty_68 = 100;
-pub const RTM_DELCHAIN: _bindgen_ty_68 = 101;
-pub const RTM_GETCHAIN: _bindgen_ty_68 = 102;
-pub const RTM_NEWNEXTHOP: _bindgen_ty_68 = 104;
-pub const RTM_DELNEXTHOP: _bindgen_ty_68 = 105;
-pub const RTM_GETNEXTHOP: _bindgen_ty_68 = 106;
-pub const RTM_NEWLINKPROP: _bindgen_ty_68 = 108;
-pub const RTM_DELLINKPROP: _bindgen_ty_68 = 109;
-pub const RTM_GETLINKPROP: _bindgen_ty_68 = 110;
-pub const RTM_NEWVLAN: _bindgen_ty_68 = 112;
-pub const RTM_DELVLAN: _bindgen_ty_68 = 113;
-pub const RTM_GETVLAN: _bindgen_ty_68 = 114;
-pub const RTM_NEWNEXTHOPBUCKET: _bindgen_ty_68 = 116;
-pub const RTM_DELNEXTHOPBUCKET: _bindgen_ty_68 = 117;
-pub const RTM_GETNEXTHOPBUCKET: _bindgen_ty_68 = 118;
-pub const RTM_NEWTUNNEL: _bindgen_ty_68 = 120;
-pub const RTM_DELTUNNEL: _bindgen_ty_68 = 121;
-pub const RTM_GETTUNNEL: _bindgen_ty_68 = 122;
-pub const __RTM_MAX: _bindgen_ty_68 = 123;
-pub type _bindgen_ty_68 = crate::types::c_uint;
+pub const NDTA_UNSPEC: _bindgen_ty_105 = 0;
+pub const NDTA_NAME: _bindgen_ty_105 = 1;
+pub const NDTA_THRESH1: _bindgen_ty_105 = 2;
+pub const NDTA_THRESH2: _bindgen_ty_105 = 3;
+pub const NDTA_THRESH3: _bindgen_ty_105 = 4;
+pub const NDTA_CONFIG: _bindgen_ty_105 = 5;
+pub const NDTA_PARMS: _bindgen_ty_105 = 6;
+pub const NDTA_STATS: _bindgen_ty_105 = 7;
+pub const NDTA_GC_INTERVAL: _bindgen_ty_105 = 8;
+pub const NDTA_PAD: _bindgen_ty_105 = 9;
+pub const __NDTA_MAX: _bindgen_ty_105 = 10;
+pub type _bindgen_ty_105 = crate::types::c_uint;
+pub const FDB_NOTIFY_BIT: _bindgen_ty_106 = 1;
+pub const FDB_NOTIFY_INACTIVE_BIT: _bindgen_ty_106 = 2;
+pub type _bindgen_ty_106 = crate::types::c_uint;
+pub const NFEA_UNSPEC: _bindgen_ty_107 = 0;
+pub const NFEA_ACTIVITY_NOTIFY: _bindgen_ty_107 = 1;
+pub const NFEA_DONT_REFRESH: _bindgen_ty_107 = 2;
+pub const __NFEA_MAX: _bindgen_ty_107 = 3;
+pub type _bindgen_ty_107 = crate::types::c_uint;
+pub const RTM_BASE: _bindgen_ty_108 = 16;
+pub const RTM_NEWLINK: _bindgen_ty_108 = 16;
+pub const RTM_DELLINK: _bindgen_ty_108 = 17;
+pub const RTM_GETLINK: _bindgen_ty_108 = 18;
+pub const RTM_SETLINK: _bindgen_ty_108 = 19;
+pub const RTM_NEWADDR: _bindgen_ty_108 = 20;
+pub const RTM_DELADDR: _bindgen_ty_108 = 21;
+pub const RTM_GETADDR: _bindgen_ty_108 = 22;
+pub const RTM_NEWROUTE: _bindgen_ty_108 = 24;
+pub const RTM_DELROUTE: _bindgen_ty_108 = 25;
+pub const RTM_GETROUTE: _bindgen_ty_108 = 26;
+pub const RTM_NEWNEIGH: _bindgen_ty_108 = 28;
+pub const RTM_DELNEIGH: _bindgen_ty_108 = 29;
+pub const RTM_GETNEIGH: _bindgen_ty_108 = 30;
+pub const RTM_NEWRULE: _bindgen_ty_108 = 32;
+pub const RTM_DELRULE: _bindgen_ty_108 = 33;
+pub const RTM_GETRULE: _bindgen_ty_108 = 34;
+pub const RTM_NEWQDISC: _bindgen_ty_108 = 36;
+pub const RTM_DELQDISC: _bindgen_ty_108 = 37;
+pub const RTM_GETQDISC: _bindgen_ty_108 = 38;
+pub const RTM_NEWTCLASS: _bindgen_ty_108 = 40;
+pub const RTM_DELTCLASS: _bindgen_ty_108 = 41;
+pub const RTM_GETTCLASS: _bindgen_ty_108 = 42;
+pub const RTM_NEWTFILTER: _bindgen_ty_108 = 44;
+pub const RTM_DELTFILTER: _bindgen_ty_108 = 45;
+pub const RTM_GETTFILTER: _bindgen_ty_108 = 46;
+pub const RTM_NEWACTION: _bindgen_ty_108 = 48;
+pub const RTM_DELACTION: _bindgen_ty_108 = 49;
+pub const RTM_GETACTION: _bindgen_ty_108 = 50;
+pub const RTM_NEWPREFIX: _bindgen_ty_108 = 52;
+pub const RTM_GETMULTICAST: _bindgen_ty_108 = 58;
+pub const RTM_GETANYCAST: _bindgen_ty_108 = 62;
+pub const RTM_NEWNEIGHTBL: _bindgen_ty_108 = 64;
+pub const RTM_GETNEIGHTBL: _bindgen_ty_108 = 66;
+pub const RTM_SETNEIGHTBL: _bindgen_ty_108 = 67;
+pub const RTM_NEWNDUSEROPT: _bindgen_ty_108 = 68;
+pub const RTM_NEWADDRLABEL: _bindgen_ty_108 = 72;
+pub const RTM_DELADDRLABEL: _bindgen_ty_108 = 73;
+pub const RTM_GETADDRLABEL: _bindgen_ty_108 = 74;
+pub const RTM_GETDCB: _bindgen_ty_108 = 78;
+pub const RTM_SETDCB: _bindgen_ty_108 = 79;
+pub const RTM_NEWNETCONF: _bindgen_ty_108 = 80;
+pub const RTM_DELNETCONF: _bindgen_ty_108 = 81;
+pub const RTM_GETNETCONF: _bindgen_ty_108 = 82;
+pub const RTM_NEWMDB: _bindgen_ty_108 = 84;
+pub const RTM_DELMDB: _bindgen_ty_108 = 85;
+pub const RTM_GETMDB: _bindgen_ty_108 = 86;
+pub const RTM_NEWNSID: _bindgen_ty_108 = 88;
+pub const RTM_DELNSID: _bindgen_ty_108 = 89;
+pub const RTM_GETNSID: _bindgen_ty_108 = 90;
+pub const RTM_NEWSTATS: _bindgen_ty_108 = 92;
+pub const RTM_GETSTATS: _bindgen_ty_108 = 94;
+pub const RTM_SETSTATS: _bindgen_ty_108 = 95;
+pub const RTM_NEWCACHEREPORT: _bindgen_ty_108 = 96;
+pub const RTM_NEWCHAIN: _bindgen_ty_108 = 100;
+pub const RTM_DELCHAIN: _bindgen_ty_108 = 101;
+pub const RTM_GETCHAIN: _bindgen_ty_108 = 102;
+pub const RTM_NEWNEXTHOP: _bindgen_ty_108 = 104;
+pub const RTM_DELNEXTHOP: _bindgen_ty_108 = 105;
+pub const RTM_GETNEXTHOP: _bindgen_ty_108 = 106;
+pub const RTM_NEWLINKPROP: _bindgen_ty_108 = 108;
+pub const RTM_DELLINKPROP: _bindgen_ty_108 = 109;
+pub const RTM_GETLINKPROP: _bindgen_ty_108 = 110;
+pub const RTM_NEWVLAN: _bindgen_ty_108 = 112;
+pub const RTM_DELVLAN: _bindgen_ty_108 = 113;
+pub const RTM_GETVLAN: _bindgen_ty_108 = 114;
+pub const RTM_NEWNEXTHOPBUCKET: _bindgen_ty_108 = 116;
+pub const RTM_DELNEXTHOPBUCKET: _bindgen_ty_108 = 117;
+pub const RTM_GETNEXTHOPBUCKET: _bindgen_ty_108 = 118;
+pub const RTM_NEWTUNNEL: _bindgen_ty_108 = 120;
+pub const RTM_DELTUNNEL: _bindgen_ty_108 = 121;
+pub const RTM_GETTUNNEL: _bindgen_ty_108 = 122;
+pub const __RTM_MAX: _bindgen_ty_108 = 123;
+pub type _bindgen_ty_108 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct rtattr {
@@ -10268,20 +13634,20 @@ pub struct rtmsg {
     pub rtm_type: crate::types::c_uchar,
     pub rtm_flags: crate::types::c_uint,
 }
-pub const RTN_UNSPEC: _bindgen_ty_69 = 0;
-pub const RTN_UNICAST: _bindgen_ty_69 = 1;
-pub const RTN_LOCAL: _bindgen_ty_69 = 2;
-pub const RTN_BROADCAST: _bindgen_ty_69 = 3;
-pub const RTN_ANYCAST: _bindgen_ty_69 = 4;
-pub const RTN_MULTICAST: _bindgen_ty_69 = 5;
-pub const RTN_BLACKHOLE: _bindgen_ty_69 = 6;
-pub const RTN_UNREACHABLE: _bindgen_ty_69 = 7;
-pub const RTN_PROHIBIT: _bindgen_ty_69 = 8;
-pub const RTN_THROW: _bindgen_ty_69 = 9;
-pub const RTN_NAT: _bindgen_ty_69 = 10;
-pub const RTN_XRESOLVE: _bindgen_ty_69 = 11;
-pub const __RTN_MAX: _bindgen_ty_69 = 12;
-pub type _bindgen_ty_69 = crate::types::c_uint;
+pub const RTN_UNSPEC: _bindgen_ty_109 = 0;
+pub const RTN_UNICAST: _bindgen_ty_109 = 1;
+pub const RTN_LOCAL: _bindgen_ty_109 = 2;
+pub const RTN_BROADCAST: _bindgen_ty_109 = 3;
+pub const RTN_ANYCAST: _bindgen_ty_109 = 4;
+pub const RTN_MULTICAST: _bindgen_ty_109 = 5;
+pub const RTN_BLACKHOLE: _bindgen_ty_109 = 6;
+pub const RTN_UNREACHABLE: _bindgen_ty_109 = 7;
+pub const RTN_PROHIBIT: _bindgen_ty_109 = 8;
+pub const RTN_THROW: _bindgen_ty_109 = 9;
+pub const RTN_NAT: _bindgen_ty_109 = 10;
+pub const RTN_XRESOLVE: _bindgen_ty_109 = 11;
+pub const __RTN_MAX: _bindgen_ty_109 = 12;
+pub type _bindgen_ty_109 = crate::types::c_uint;
 pub const rt_scope_t_RT_SCOPE_UNIVERSE: rt_scope_t = 0;
 pub const rt_scope_t_RT_SCOPE_SITE: rt_scope_t = 200;
 pub const rt_scope_t_RT_SCOPE_LINK: rt_scope_t = 253;
@@ -10354,26 +13720,26 @@ pub struct rta_cacheinfo {
     pub rta_ts: __u32,
     pub rta_tsage: __u32,
 }
-pub const RTAX_UNSPEC: _bindgen_ty_70 = 0;
-pub const RTAX_LOCK: _bindgen_ty_70 = 1;
-pub const RTAX_MTU: _bindgen_ty_70 = 2;
-pub const RTAX_WINDOW: _bindgen_ty_70 = 3;
-pub const RTAX_RTT: _bindgen_ty_70 = 4;
-pub const RTAX_RTTVAR: _bindgen_ty_70 = 5;
-pub const RTAX_SSTHRESH: _bindgen_ty_70 = 6;
-pub const RTAX_CWND: _bindgen_ty_70 = 7;
-pub const RTAX_ADVMSS: _bindgen_ty_70 = 8;
-pub const RTAX_REORDERING: _bindgen_ty_70 = 9;
-pub const RTAX_HOPLIMIT: _bindgen_ty_70 = 10;
-pub const RTAX_INITCWND: _bindgen_ty_70 = 11;
-pub const RTAX_FEATURES: _bindgen_ty_70 = 12;
-pub const RTAX_RTO_MIN: _bindgen_ty_70 = 13;
-pub const RTAX_INITRWND: _bindgen_ty_70 = 14;
-pub const RTAX_QUICKACK: _bindgen_ty_70 = 15;
-pub const RTAX_CC_ALGO: _bindgen_ty_70 = 16;
-pub const RTAX_FASTOPEN_NO_COOKIE: _bindgen_ty_70 = 17;
-pub const __RTAX_MAX: _bindgen_ty_70 = 18;
-pub type _bindgen_ty_70 = crate::types::c_uint;
+pub const RTAX_UNSPEC: _bindgen_ty_110 = 0;
+pub const RTAX_LOCK: _bindgen_ty_110 = 1;
+pub const RTAX_MTU: _bindgen_ty_110 = 2;
+pub const RTAX_WINDOW: _bindgen_ty_110 = 3;
+pub const RTAX_RTT: _bindgen_ty_110 = 4;
+pub const RTAX_RTTVAR: _bindgen_ty_110 = 5;
+pub const RTAX_SSTHRESH: _bindgen_ty_110 = 6;
+pub const RTAX_CWND: _bindgen_ty_110 = 7;
+pub const RTAX_ADVMSS: _bindgen_ty_110 = 8;
+pub const RTAX_REORDERING: _bindgen_ty_110 = 9;
+pub const RTAX_HOPLIMIT: _bindgen_ty_110 = 10;
+pub const RTAX_INITCWND: _bindgen_ty_110 = 11;
+pub const RTAX_FEATURES: _bindgen_ty_110 = 12;
+pub const RTAX_RTO_MIN: _bindgen_ty_110 = 13;
+pub const RTAX_INITRWND: _bindgen_ty_110 = 14;
+pub const RTAX_QUICKACK: _bindgen_ty_110 = 15;
+pub const RTAX_CC_ALGO: _bindgen_ty_110 = 16;
+pub const RTAX_FASTOPEN_NO_COOKIE: _bindgen_ty_110 = 17;
+pub const __RTAX_MAX: _bindgen_ty_110 = 18;
+pub type _bindgen_ty_110 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct rta_session {
@@ -10454,11 +13820,11 @@ pub struct prefixmsg {
     pub prefix_flags: crate::types::c_uchar,
     pub prefix_pad3: crate::types::c_uchar,
 }
-pub const PREFIX_UNSPEC: _bindgen_ty_71 = 0;
-pub const PREFIX_ADDRESS: _bindgen_ty_71 = 1;
-pub const PREFIX_CACHEINFO: _bindgen_ty_71 = 2;
-pub const __PREFIX_MAX: _bindgen_ty_71 = 3;
-pub type _bindgen_ty_71 = crate::types::c_uint;
+pub const PREFIX_UNSPEC: _bindgen_ty_111 = 0;
+pub const PREFIX_ADDRESS: _bindgen_ty_111 = 1;
+pub const PREFIX_CACHEINFO: _bindgen_ty_111 = 2;
+pub const __PREFIX_MAX: _bindgen_ty_111 = 3;
+pub type _bindgen_ty_111 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct prefix_cacheinfo {
@@ -10476,25 +13842,25 @@ pub struct tcmsg {
     pub tcm_parent: __u32,
     pub tcm_info: __u32,
 }
-pub const TCA_UNSPEC: _bindgen_ty_72 = 0;
-pub const TCA_KIND: _bindgen_ty_72 = 1;
-pub const TCA_OPTIONS: _bindgen_ty_72 = 2;
-pub const TCA_STATS: _bindgen_ty_72 = 3;
-pub const TCA_XSTATS: _bindgen_ty_72 = 4;
-pub const TCA_RATE: _bindgen_ty_72 = 5;
-pub const TCA_FCNT: _bindgen_ty_72 = 6;
-pub const TCA_STATS2: _bindgen_ty_72 = 7;
-pub const TCA_STAB: _bindgen_ty_72 = 8;
-pub const TCA_PAD: _bindgen_ty_72 = 9;
-pub const TCA_DUMP_INVISIBLE: _bindgen_ty_72 = 10;
-pub const TCA_CHAIN: _bindgen_ty_72 = 11;
-pub const TCA_HW_OFFLOAD: _bindgen_ty_72 = 12;
-pub const TCA_INGRESS_BLOCK: _bindgen_ty_72 = 13;
-pub const TCA_EGRESS_BLOCK: _bindgen_ty_72 = 14;
-pub const TCA_DUMP_FLAGS: _bindgen_ty_72 = 15;
-pub const TCA_EXT_WARN_MSG: _bindgen_ty_72 = 16;
-pub const __TCA_MAX: _bindgen_ty_72 = 17;
-pub type _bindgen_ty_72 = crate::types::c_uint;
+pub const TCA_UNSPEC: _bindgen_ty_112 = 0;
+pub const TCA_KIND: _bindgen_ty_112 = 1;
+pub const TCA_OPTIONS: _bindgen_ty_112 = 2;
+pub const TCA_STATS: _bindgen_ty_112 = 3;
+pub const TCA_XSTATS: _bindgen_ty_112 = 4;
+pub const TCA_RATE: _bindgen_ty_112 = 5;
+pub const TCA_FCNT: _bindgen_ty_112 = 6;
+pub const TCA_STATS2: _bindgen_ty_112 = 7;
+pub const TCA_STAB: _bindgen_ty_112 = 8;
+pub const TCA_PAD: _bindgen_ty_112 = 9;
+pub const TCA_DUMP_INVISIBLE: _bindgen_ty_112 = 10;
+pub const TCA_CHAIN: _bindgen_ty_112 = 11;
+pub const TCA_HW_OFFLOAD: _bindgen_ty_112 = 12;
+pub const TCA_INGRESS_BLOCK: _bindgen_ty_112 = 13;
+pub const TCA_EGRESS_BLOCK: _bindgen_ty_112 = 14;
+pub const TCA_DUMP_FLAGS: _bindgen_ty_112 = 15;
+pub const TCA_EXT_WARN_MSG: _bindgen_ty_112 = 16;
+pub const __TCA_MAX: _bindgen_ty_112 = 17;
+pub type _bindgen_ty_112 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct nduseroptmsg {
@@ -10507,10 +13873,10 @@ pub struct nduseroptmsg {
     pub nduseropt_pad2: crate::types::c_ushort,
     pub nduseropt_pad3: crate::types::c_uint,
 }
-pub const NDUSEROPT_UNSPEC: _bindgen_ty_73 = 0;
-pub const NDUSEROPT_SRCADDR: _bindgen_ty_73 = 1;
-pub const __NDUSEROPT_MAX: _bindgen_ty_73 = 2;
-pub type _bindgen_ty_73 = crate::types::c_uint;
+pub const NDUSEROPT_UNSPEC: _bindgen_ty_113 = 0;
+pub const NDUSEROPT_SRCADDR: _bindgen_ty_113 = 1;
+pub const __NDUSEROPT_MAX: _bindgen_ty_113 = 2;
+pub type _bindgen_ty_113 = crate::types::c_uint;
 pub const rtnetlink_groups_RTNLGRP_NONE: rtnetlink_groups = 0;
 pub const rtnetlink_groups_RTNLGRP_LINK: rtnetlink_groups = 1;
 pub const rtnetlink_groups_RTNLGRP_NOTIFY: rtnetlink_groups = 2;
@@ -10557,14 +13923,14 @@ pub struct tcamsg {
     pub tca__pad1: crate::types::c_uchar,
     pub tca__pad2: crate::types::c_ushort,
 }
-pub const TCA_ROOT_UNSPEC: _bindgen_ty_74 = 0;
-pub const TCA_ROOT_TAB: _bindgen_ty_74 = 1;
-pub const TCA_ROOT_FLAGS: _bindgen_ty_74 = 2;
-pub const TCA_ROOT_COUNT: _bindgen_ty_74 = 3;
-pub const TCA_ROOT_TIME_DELTA: _bindgen_ty_74 = 4;
-pub const TCA_ROOT_EXT_WARN_MSG: _bindgen_ty_74 = 5;
-pub const __TCA_ROOT_MAX: _bindgen_ty_74 = 6;
-pub type _bindgen_ty_74 = crate::types::c_uint;
+pub const TCA_ROOT_UNSPEC: _bindgen_ty_114 = 0;
+pub const TCA_ROOT_TAB: _bindgen_ty_114 = 1;
+pub const TCA_ROOT_FLAGS: _bindgen_ty_114 = 2;
+pub const TCA_ROOT_COUNT: _bindgen_ty_114 = 3;
+pub const TCA_ROOT_TIME_DELTA: _bindgen_ty_114 = 4;
+pub const TCA_ROOT_EXT_WARN_MSG: _bindgen_ty_114 = 5;
+pub const __TCA_ROOT_MAX: _bindgen_ty_114 = 6;
+pub type _bindgen_ty_114 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fib_rule_hdr {
@@ -10590,45 +13956,45 @@ pub struct fib_rule_port_range {
     pub start: __u16,
     pub end: __u16,
 }
-pub const FRA_UNSPEC: _bindgen_ty_75 = 0;
-pub const FRA_DST: _bindgen_ty_75 = 1;
-pub const FRA_SRC: _bindgen_ty_75 = 2;
-pub const FRA_IIFNAME: _bindgen_ty_75 = 3;
-pub const FRA_GOTO: _bindgen_ty_75 = 4;
-pub const FRA_UNUSED2: _bindgen_ty_75 = 5;
-pub const FRA_PRIORITY: _bindgen_ty_75 = 6;
-pub const FRA_UNUSED3: _bindgen_ty_75 = 7;
-pub const FRA_UNUSED4: _bindgen_ty_75 = 8;
-pub const FRA_UNUSED5: _bindgen_ty_75 = 9;
-pub const FRA_FWMARK: _bindgen_ty_75 = 10;
-pub const FRA_FLOW: _bindgen_ty_75 = 11;
-pub const FRA_TUN_ID: _bindgen_ty_75 = 12;
-pub const FRA_SUPPRESS_IFGROUP: _bindgen_ty_75 = 13;
-pub const FRA_SUPPRESS_PREFIXLEN: _bindgen_ty_75 = 14;
-pub const FRA_TABLE: _bindgen_ty_75 = 15;
-pub const FRA_FWMASK: _bindgen_ty_75 = 16;
-pub const FRA_OIFNAME: _bindgen_ty_75 = 17;
-pub const FRA_PAD: _bindgen_ty_75 = 18;
-pub const FRA_L3MDEV: _bindgen_ty_75 = 19;
-pub const FRA_UID_RANGE: _bindgen_ty_75 = 20;
-pub const FRA_PROTOCOL: _bindgen_ty_75 = 21;
-pub const FRA_IP_PROTO: _bindgen_ty_75 = 22;
-pub const FRA_SPORT_RANGE: _bindgen_ty_75 = 23;
-pub const FRA_DPORT_RANGE: _bindgen_ty_75 = 24;
-pub const FRA_DSCP: _bindgen_ty_75 = 25;
-pub const __FRA_MAX: _bindgen_ty_75 = 26;
-pub type _bindgen_ty_75 = crate::types::c_uint;
-pub const FR_ACT_UNSPEC: _bindgen_ty_76 = 0;
-pub const FR_ACT_TO_TBL: _bindgen_ty_76 = 1;
-pub const FR_ACT_GOTO: _bindgen_ty_76 = 2;
-pub const FR_ACT_NOP: _bindgen_ty_76 = 3;
-pub const FR_ACT_RES3: _bindgen_ty_76 = 4;
-pub const FR_ACT_RES4: _bindgen_ty_76 = 5;
-pub const FR_ACT_BLACKHOLE: _bindgen_ty_76 = 6;
-pub const FR_ACT_UNREACHABLE: _bindgen_ty_76 = 7;
-pub const FR_ACT_PROHIBIT: _bindgen_ty_76 = 8;
-pub const __FR_ACT_MAX: _bindgen_ty_76 = 9;
-pub type _bindgen_ty_76 = crate::types::c_uint;
+pub const FRA_UNSPEC: _bindgen_ty_115 = 0;
+pub const FRA_DST: _bindgen_ty_115 = 1;
+pub const FRA_SRC: _bindgen_ty_115 = 2;
+pub const FRA_IIFNAME: _bindgen_ty_115 = 3;
+pub const FRA_GOTO: _bindgen_ty_115 = 4;
+pub const FRA_UNUSED2: _bindgen_ty_115 = 5;
+pub const FRA_PRIORITY: _bindgen_ty_115 = 6;
+pub const FRA_UNUSED3: _bindgen_ty_115 = 7;
+pub const FRA_UNUSED4: _bindgen_ty_115 = 8;
+pub const FRA_UNUSED5: _bindgen_ty_115 = 9;
+pub const FRA_FWMARK: _bindgen_ty_115 = 10;
+pub const FRA_FLOW: _bindgen_ty_115 = 11;
+pub const FRA_TUN_ID: _bindgen_ty_115 = 12;
+pub const FRA_SUPPRESS_IFGROUP: _bindgen_ty_115 = 13;
+pub const FRA_SUPPRESS_PREFIXLEN: _bindgen_ty_115 = 14;
+pub const FRA_TABLE: _bindgen_ty_115 = 15;
+pub const FRA_FWMASK: _bindgen_ty_115 = 16;
+pub const FRA_OIFNAME: _bindgen_ty_115 = 17;
+pub const FRA_PAD: _bindgen_ty_115 = 18;
+pub const FRA_L3MDEV: _bindgen_ty_115 = 19;
+pub const FRA_UID_RANGE: _bindgen_ty_115 = 20;
+pub const FRA_PROTOCOL: _bindgen_ty_115 = 21;
+pub const FRA_IP_PROTO: _bindgen_ty_115 = 22;
+pub const FRA_SPORT_RANGE: _bindgen_ty_115 = 23;
+pub const FRA_DPORT_RANGE: _bindgen_ty_115 = 24;
+pub const FRA_DSCP: _bindgen_ty_115 = 25;
+pub const __FRA_MAX: _bindgen_ty_115 = 26;
+pub type _bindgen_ty_115 = crate::types::c_uint;
+pub const FR_ACT_UNSPEC: _bindgen_ty_116 = 0;
+pub const FR_ACT_TO_TBL: _bindgen_ty_116 = 1;
+pub const FR_ACT_GOTO: _bindgen_ty_116 = 2;
+pub const FR_ACT_NOP: _bindgen_ty_116 = 3;
+pub const FR_ACT_RES3: _bindgen_ty_116 = 4;
+pub const FR_ACT_RES4: _bindgen_ty_116 = 5;
+pub const FR_ACT_BLACKHOLE: _bindgen_ty_116 = 6;
+pub const FR_ACT_UNREACHABLE: _bindgen_ty_116 = 7;
+pub const FR_ACT_PROHIBIT: _bindgen_ty_116 = 8;
+pub const __FR_ACT_MAX: _bindgen_ty_116 = 9;
+pub type _bindgen_ty_116 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct sock_filter {
@@ -10832,18 +14198,18 @@ pub const net_device_flags_IFF_LOWER_UP: net_device_flags = 65536;
 pub const net_device_flags_IFF_DORMANT: net_device_flags = 131072;
 pub const net_device_flags_IFF_ECHO: net_device_flags = 262144;
 pub type net_device_flags = crate::types::c_uint;
-pub const IF_OPER_UNKNOWN: _bindgen_ty_77 = 0;
-pub const IF_OPER_NOTPRESENT: _bindgen_ty_77 = 1;
-pub const IF_OPER_DOWN: _bindgen_ty_77 = 2;
-pub const IF_OPER_LOWERLAYERDOWN: _bindgen_ty_77 = 3;
-pub const IF_OPER_TESTING: _bindgen_ty_77 = 4;
-pub const IF_OPER_DORMANT: _bindgen_ty_77 = 5;
-pub const IF_OPER_UP: _bindgen_ty_77 = 6;
-pub type _bindgen_ty_77 = crate::types::c_uint;
-pub const IF_LINK_MODE_DEFAULT: _bindgen_ty_78 = 0;
-pub const IF_LINK_MODE_DORMANT: _bindgen_ty_78 = 1;
-pub const IF_LINK_MODE_TESTING: _bindgen_ty_78 = 2;
-pub type _bindgen_ty_78 = crate::types::c_uint;
+pub const IF_OPER_UNKNOWN: _bindgen_ty_117 = 0;
+pub const IF_OPER_NOTPRESENT: _bindgen_ty_117 = 1;
+pub const IF_OPER_DOWN: _bindgen_ty_117 = 2;
+pub const IF_OPER_LOWERLAYERDOWN: _bindgen_ty_117 = 3;
+pub const IF_OPER_TESTING: _bindgen_ty_117 = 4;
+pub const IF_OPER_DORMANT: _bindgen_ty_117 = 5;
+pub const IF_OPER_UP: _bindgen_ty_117 = 6;
+pub type _bindgen_ty_117 = crate::types::c_uint;
+pub const IF_LINK_MODE_DEFAULT: _bindgen_ty_118 = 0;
+pub const IF_LINK_MODE_DORMANT: _bindgen_ty_118 = 1;
+pub const IF_LINK_MODE_TESTING: _bindgen_ty_118 = 2;
+pub type _bindgen_ty_118 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ifmap {
@@ -11253,14 +14619,14 @@ pub struct fanout_args {
     pub type_flags: __u16,
     pub max_num_members: __u32,
 }
-pub const IF_PORT_UNKNOWN: _bindgen_ty_79 = 0;
-pub const IF_PORT_10BASE2: _bindgen_ty_79 = 1;
-pub const IF_PORT_10BASET: _bindgen_ty_79 = 2;
-pub const IF_PORT_AUI: _bindgen_ty_79 = 3;
-pub const IF_PORT_100BASET: _bindgen_ty_79 = 4;
-pub const IF_PORT_100BASETX: _bindgen_ty_79 = 5;
-pub const IF_PORT_100BASEFX: _bindgen_ty_79 = 6;
-pub type _bindgen_ty_79 = crate::types::c_uint;
+pub const IF_PORT_UNKNOWN: _bindgen_ty_119 = 0;
+pub const IF_PORT_10BASE2: _bindgen_ty_119 = 1;
+pub const IF_PORT_10BASET: _bindgen_ty_119 = 2;
+pub const IF_PORT_AUI: _bindgen_ty_119 = 3;
+pub const IF_PORT_100BASET: _bindgen_ty_119 = 4;
+pub const IF_PORT_100BASETX: _bindgen_ty_119 = 5;
+pub const IF_PORT_100BASEFX: _bindgen_ty_119 = 6;
+pub type _bindgen_ty_119 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct arpreq {
@@ -11925,8 +15291,8 @@ pub struct io_uring_clock_register {
     pub clockid: __u32,
     pub __resv: [__u32; 3usize],
 }
-pub const IORING_REGISTER_SRC_REGISTERED: _bindgen_ty_80 = 1;
-pub type _bindgen_ty_80 = crate::types::c_uint;
+pub const IORING_REGISTER_SRC_REGISTERED: _bindgen_ty_120 = 1;
+pub type _bindgen_ty_120 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct io_uring_clone_buffers {
@@ -12233,41 +15599,41 @@ pub struct ip_beet_phdr {
     pub padlen: __u8,
     pub reserved: __u8,
 }
-pub const IPV4_DEVCONF_FORWARDING: _bindgen_ty_81 = 1;
-pub const IPV4_DEVCONF_MC_FORWARDING: _bindgen_ty_81 = 2;
-pub const IPV4_DEVCONF_PROXY_ARP: _bindgen_ty_81 = 3;
-pub const IPV4_DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_81 = 4;
-pub const IPV4_DEVCONF_SECURE_REDIRECTS: _bindgen_ty_81 = 5;
-pub const IPV4_DEVCONF_SEND_REDIRECTS: _bindgen_ty_81 = 6;
-pub const IPV4_DEVCONF_SHARED_MEDIA: _bindgen_ty_81 = 7;
-pub const IPV4_DEVCONF_RP_FILTER: _bindgen_ty_81 = 8;
-pub const IPV4_DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_81 = 9;
-pub const IPV4_DEVCONF_BOOTP_RELAY: _bindgen_ty_81 = 10;
-pub const IPV4_DEVCONF_LOG_MARTIANS: _bindgen_ty_81 = 11;
-pub const IPV4_DEVCONF_TAG: _bindgen_ty_81 = 12;
-pub const IPV4_DEVCONF_ARPFILTER: _bindgen_ty_81 = 13;
-pub const IPV4_DEVCONF_MEDIUM_ID: _bindgen_ty_81 = 14;
-pub const IPV4_DEVCONF_NOXFRM: _bindgen_ty_81 = 15;
-pub const IPV4_DEVCONF_NOPOLICY: _bindgen_ty_81 = 16;
-pub const IPV4_DEVCONF_FORCE_IGMP_VERSION: _bindgen_ty_81 = 17;
-pub const IPV4_DEVCONF_ARP_ANNOUNCE: _bindgen_ty_81 = 18;
-pub const IPV4_DEVCONF_ARP_IGNORE: _bindgen_ty_81 = 19;
-pub const IPV4_DEVCONF_PROMOTE_SECONDARIES: _bindgen_ty_81 = 20;
-pub const IPV4_DEVCONF_ARP_ACCEPT: _bindgen_ty_81 = 21;
-pub const IPV4_DEVCONF_ARP_NOTIFY: _bindgen_ty_81 = 22;
-pub const IPV4_DEVCONF_ACCEPT_LOCAL: _bindgen_ty_81 = 23;
-pub const IPV4_DEVCONF_SRC_VMARK: _bindgen_ty_81 = 24;
-pub const IPV4_DEVCONF_PROXY_ARP_PVLAN: _bindgen_ty_81 = 25;
-pub const IPV4_DEVCONF_ROUTE_LOCALNET: _bindgen_ty_81 = 26;
-pub const IPV4_DEVCONF_IGMPV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_81 = 27;
-pub const IPV4_DEVCONF_IGMPV3_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_81 = 28;
-pub const IPV4_DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_81 = 29;
-pub const IPV4_DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_81 = 30;
-pub const IPV4_DEVCONF_DROP_GRATUITOUS_ARP: _bindgen_ty_81 = 31;
-pub const IPV4_DEVCONF_BC_FORWARDING: _bindgen_ty_81 = 32;
-pub const IPV4_DEVCONF_ARP_EVICT_NOCARRIER: _bindgen_ty_81 = 33;
-pub const __IPV4_DEVCONF_MAX: _bindgen_ty_81 = 34;
-pub type _bindgen_ty_81 = crate::types::c_uint;
+pub const IPV4_DEVCONF_FORWARDING: _bindgen_ty_121 = 1;
+pub const IPV4_DEVCONF_MC_FORWARDING: _bindgen_ty_121 = 2;
+pub const IPV4_DEVCONF_PROXY_ARP: _bindgen_ty_121 = 3;
+pub const IPV4_DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_121 = 4;
+pub const IPV4_DEVCONF_SECURE_REDIRECTS: _bindgen_ty_121 = 5;
+pub const IPV4_DEVCONF_SEND_REDIRECTS: _bindgen_ty_121 = 6;
+pub const IPV4_DEVCONF_SHARED_MEDIA: _bindgen_ty_121 = 7;
+pub const IPV4_DEVCONF_RP_FILTER: _bindgen_ty_121 = 8;
+pub const IPV4_DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_121 = 9;
+pub const IPV4_DEVCONF_BOOTP_RELAY: _bindgen_ty_121 = 10;
+pub const IPV4_DEVCONF_LOG_MARTIANS: _bindgen_ty_121 = 11;
+pub const IPV4_DEVCONF_TAG: _bindgen_ty_121 = 12;
+pub const IPV4_DEVCONF_ARPFILTER: _bindgen_ty_121 = 13;
+pub const IPV4_DEVCONF_MEDIUM_ID: _bindgen_ty_121 = 14;
+pub const IPV4_DEVCONF_NOXFRM: _bindgen_ty_121 = 15;
+pub const IPV4_DEVCONF_NOPOLICY: _bindgen_ty_121 = 16;
+pub const IPV4_DEVCONF_FORCE_IGMP_VERSION: _bindgen_ty_121 = 17;
+pub const IPV4_DEVCONF_ARP_ANNOUNCE: _bindgen_ty_121 = 18;
+pub const IPV4_DEVCONF_ARP_IGNORE: _bindgen_ty_121 = 19;
+pub const IPV4_DEVCONF_PROMOTE_SECONDARIES: _bindgen_ty_121 = 20;
+pub const IPV4_DEVCONF_ARP_ACCEPT: _bindgen_ty_121 = 21;
+pub const IPV4_DEVCONF_ARP_NOTIFY: _bindgen_ty_121 = 22;
+pub const IPV4_DEVCONF_ACCEPT_LOCAL: _bindgen_ty_121 = 23;
+pub const IPV4_DEVCONF_SRC_VMARK: _bindgen_ty_121 = 24;
+pub const IPV4_DEVCONF_PROXY_ARP_PVLAN: _bindgen_ty_121 = 25;
+pub const IPV4_DEVCONF_ROUTE_LOCALNET: _bindgen_ty_121 = 26;
+pub const IPV4_DEVCONF_IGMPV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_121 = 27;
+pub const IPV4_DEVCONF_IGMPV3_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_121 = 28;
+pub const IPV4_DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_121 = 29;
+pub const IPV4_DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_121 = 30;
+pub const IPV4_DEVCONF_DROP_GRATUITOUS_ARP: _bindgen_ty_121 = 31;
+pub const IPV4_DEVCONF_BC_FORWARDING: _bindgen_ty_121 = 32;
+pub const IPV4_DEVCONF_ARP_EVICT_NOCARRIER: _bindgen_ty_121 = 33;
+pub const __IPV4_DEVCONF_MAX: _bindgen_ty_121 = 34;
+pub type _bindgen_ty_121 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
 pub struct in6_addr {
@@ -12609,67 +15975,67 @@ impl ipv6hdr {
         __bindgen_bitfield_unit
     }
 }
-pub const DEVCONF_FORWARDING: _bindgen_ty_82 = 0;
-pub const DEVCONF_HOPLIMIT: _bindgen_ty_82 = 1;
-pub const DEVCONF_MTU6: _bindgen_ty_82 = 2;
-pub const DEVCONF_ACCEPT_RA: _bindgen_ty_82 = 3;
-pub const DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_82 = 4;
-pub const DEVCONF_AUTOCONF: _bindgen_ty_82 = 5;
-pub const DEVCONF_DAD_TRANSMITS: _bindgen_ty_82 = 6;
-pub const DEVCONF_RTR_SOLICITS: _bindgen_ty_82 = 7;
-pub const DEVCONF_RTR_SOLICIT_INTERVAL: _bindgen_ty_82 = 8;
-pub const DEVCONF_RTR_SOLICIT_DELAY: _bindgen_ty_82 = 9;
-pub const DEVCONF_USE_TEMPADDR: _bindgen_ty_82 = 10;
-pub const DEVCONF_TEMP_VALID_LFT: _bindgen_ty_82 = 11;
-pub const DEVCONF_TEMP_PREFERED_LFT: _bindgen_ty_82 = 12;
-pub const DEVCONF_REGEN_MAX_RETRY: _bindgen_ty_82 = 13;
-pub const DEVCONF_MAX_DESYNC_FACTOR: _bindgen_ty_82 = 14;
-pub const DEVCONF_MAX_ADDRESSES: _bindgen_ty_82 = 15;
-pub const DEVCONF_FORCE_MLD_VERSION: _bindgen_ty_82 = 16;
-pub const DEVCONF_ACCEPT_RA_DEFRTR: _bindgen_ty_82 = 17;
-pub const DEVCONF_ACCEPT_RA_PINFO: _bindgen_ty_82 = 18;
-pub const DEVCONF_ACCEPT_RA_RTR_PREF: _bindgen_ty_82 = 19;
-pub const DEVCONF_RTR_PROBE_INTERVAL: _bindgen_ty_82 = 20;
-pub const DEVCONF_ACCEPT_RA_RT_INFO_MAX_PLEN: _bindgen_ty_82 = 21;
-pub const DEVCONF_PROXY_NDP: _bindgen_ty_82 = 22;
-pub const DEVCONF_OPTIMISTIC_DAD: _bindgen_ty_82 = 23;
-pub const DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_82 = 24;
-pub const DEVCONF_MC_FORWARDING: _bindgen_ty_82 = 25;
-pub const DEVCONF_DISABLE_IPV6: _bindgen_ty_82 = 26;
-pub const DEVCONF_ACCEPT_DAD: _bindgen_ty_82 = 27;
-pub const DEVCONF_FORCE_TLLAO: _bindgen_ty_82 = 28;
-pub const DEVCONF_NDISC_NOTIFY: _bindgen_ty_82 = 29;
-pub const DEVCONF_MLDV1_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_82 = 30;
-pub const DEVCONF_MLDV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_82 = 31;
-pub const DEVCONF_SUPPRESS_FRAG_NDISC: _bindgen_ty_82 = 32;
-pub const DEVCONF_ACCEPT_RA_FROM_LOCAL: _bindgen_ty_82 = 33;
-pub const DEVCONF_USE_OPTIMISTIC: _bindgen_ty_82 = 34;
-pub const DEVCONF_ACCEPT_RA_MTU: _bindgen_ty_82 = 35;
-pub const DEVCONF_STABLE_SECRET: _bindgen_ty_82 = 36;
-pub const DEVCONF_USE_OIF_ADDRS_ONLY: _bindgen_ty_82 = 37;
-pub const DEVCONF_ACCEPT_RA_MIN_HOP_LIMIT: _bindgen_ty_82 = 38;
-pub const DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_82 = 39;
-pub const DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_82 = 40;
-pub const DEVCONF_DROP_UNSOLICITED_NA: _bindgen_ty_82 = 41;
-pub const DEVCONF_KEEP_ADDR_ON_DOWN: _bindgen_ty_82 = 42;
-pub const DEVCONF_RTR_SOLICIT_MAX_INTERVAL: _bindgen_ty_82 = 43;
-pub const DEVCONF_SEG6_ENABLED: _bindgen_ty_82 = 44;
-pub const DEVCONF_SEG6_REQUIRE_HMAC: _bindgen_ty_82 = 45;
-pub const DEVCONF_ENHANCED_DAD: _bindgen_ty_82 = 46;
-pub const DEVCONF_ADDR_GEN_MODE: _bindgen_ty_82 = 47;
-pub const DEVCONF_DISABLE_POLICY: _bindgen_ty_82 = 48;
-pub const DEVCONF_ACCEPT_RA_RT_INFO_MIN_PLEN: _bindgen_ty_82 = 49;
-pub const DEVCONF_NDISC_TCLASS: _bindgen_ty_82 = 50;
-pub const DEVCONF_RPL_SEG_ENABLED: _bindgen_ty_82 = 51;
-pub const DEVCONF_RA_DEFRTR_METRIC: _bindgen_ty_82 = 52;
-pub const DEVCONF_IOAM6_ENABLED: _bindgen_ty_82 = 53;
-pub const DEVCONF_IOAM6_ID: _bindgen_ty_82 = 54;
-pub const DEVCONF_IOAM6_ID_WIDE: _bindgen_ty_82 = 55;
-pub const DEVCONF_NDISC_EVICT_NOCARRIER: _bindgen_ty_82 = 56;
-pub const DEVCONF_ACCEPT_UNTRACKED_NA: _bindgen_ty_82 = 57;
-pub const DEVCONF_ACCEPT_RA_MIN_LFT: _bindgen_ty_82 = 58;
-pub const DEVCONF_MAX: _bindgen_ty_82 = 59;
-pub type _bindgen_ty_82 = crate::types::c_uint;
+pub const DEVCONF_FORWARDING: _bindgen_ty_122 = 0;
+pub const DEVCONF_HOPLIMIT: _bindgen_ty_122 = 1;
+pub const DEVCONF_MTU6: _bindgen_ty_122 = 2;
+pub const DEVCONF_ACCEPT_RA: _bindgen_ty_122 = 3;
+pub const DEVCONF_ACCEPT_REDIRECTS: _bindgen_ty_122 = 4;
+pub const DEVCONF_AUTOCONF: _bindgen_ty_122 = 5;
+pub const DEVCONF_DAD_TRANSMITS: _bindgen_ty_122 = 6;
+pub const DEVCONF_RTR_SOLICITS: _bindgen_ty_122 = 7;
+pub const DEVCONF_RTR_SOLICIT_INTERVAL: _bindgen_ty_122 = 8;
+pub const DEVCONF_RTR_SOLICIT_DELAY: _bindgen_ty_122 = 9;
+pub const DEVCONF_USE_TEMPADDR: _bindgen_ty_122 = 10;
+pub const DEVCONF_TEMP_VALID_LFT: _bindgen_ty_122 = 11;
+pub const DEVCONF_TEMP_PREFERED_LFT: _bindgen_ty_122 = 12;
+pub const DEVCONF_REGEN_MAX_RETRY: _bindgen_ty_122 = 13;
+pub const DEVCONF_MAX_DESYNC_FACTOR: _bindgen_ty_122 = 14;
+pub const DEVCONF_MAX_ADDRESSES: _bindgen_ty_122 = 15;
+pub const DEVCONF_FORCE_MLD_VERSION: _bindgen_ty_122 = 16;
+pub const DEVCONF_ACCEPT_RA_DEFRTR: _bindgen_ty_122 = 17;
+pub const DEVCONF_ACCEPT_RA_PINFO: _bindgen_ty_122 = 18;
+pub const DEVCONF_ACCEPT_RA_RTR_PREF: _bindgen_ty_122 = 19;
+pub const DEVCONF_RTR_PROBE_INTERVAL: _bindgen_ty_122 = 20;
+pub const DEVCONF_ACCEPT_RA_RT_INFO_MAX_PLEN: _bindgen_ty_122 = 21;
+pub const DEVCONF_PROXY_NDP: _bindgen_ty_122 = 22;
+pub const DEVCONF_OPTIMISTIC_DAD: _bindgen_ty_122 = 23;
+pub const DEVCONF_ACCEPT_SOURCE_ROUTE: _bindgen_ty_122 = 24;
+pub const DEVCONF_MC_FORWARDING: _bindgen_ty_122 = 25;
+pub const DEVCONF_DISABLE_IPV6: _bindgen_ty_122 = 26;
+pub const DEVCONF_ACCEPT_DAD: _bindgen_ty_122 = 27;
+pub const DEVCONF_FORCE_TLLAO: _bindgen_ty_122 = 28;
+pub const DEVCONF_NDISC_NOTIFY: _bindgen_ty_122 = 29;
+pub const DEVCONF_MLDV1_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_122 = 30;
+pub const DEVCONF_MLDV2_UNSOLICITED_REPORT_INTERVAL: _bindgen_ty_122 = 31;
+pub const DEVCONF_SUPPRESS_FRAG_NDISC: _bindgen_ty_122 = 32;
+pub const DEVCONF_ACCEPT_RA_FROM_LOCAL: _bindgen_ty_122 = 33;
+pub const DEVCONF_USE_OPTIMISTIC: _bindgen_ty_122 = 34;
+pub const DEVCONF_ACCEPT_RA_MTU: _bindgen_ty_122 = 35;
+pub const DEVCONF_STABLE_SECRET: _bindgen_ty_122 = 36;
+pub const DEVCONF_USE_OIF_ADDRS_ONLY: _bindgen_ty_122 = 37;
+pub const DEVCONF_ACCEPT_RA_MIN_HOP_LIMIT: _bindgen_ty_122 = 38;
+pub const DEVCONF_IGNORE_ROUTES_WITH_LINKDOWN: _bindgen_ty_122 = 39;
+pub const DEVCONF_DROP_UNICAST_IN_L2_MULTICAST: _bindgen_ty_122 = 40;
+pub const DEVCONF_DROP_UNSOLICITED_NA: _bindgen_ty_122 = 41;
+pub const DEVCONF_KEEP_ADDR_ON_DOWN: _bindgen_ty_122 = 42;
+pub const DEVCONF_RTR_SOLICIT_MAX_INTERVAL: _bindgen_ty_122 = 43;
+pub const DEVCONF_SEG6_ENABLED: _bindgen_ty_122 = 44;
+pub const DEVCONF_SEG6_REQUIRE_HMAC: _bindgen_ty_122 = 45;
+pub const DEVCONF_ENHANCED_DAD: _bindgen_ty_122 = 46;
+pub const DEVCONF_ADDR_GEN_MODE: _bindgen_ty_122 = 47;
+pub const DEVCONF_DISABLE_POLICY: _bindgen_ty_122 = 48;
+pub const DEVCONF_ACCEPT_RA_RT_INFO_MIN_PLEN: _bindgen_ty_122 = 49;
+pub const DEVCONF_NDISC_TCLASS: _bindgen_ty_122 = 50;
+pub const DEVCONF_RPL_SEG_ENABLED: _bindgen_ty_122 = 51;
+pub const DEVCONF_RA_DEFRTR_METRIC: _bindgen_ty_122 = 52;
+pub const DEVCONF_IOAM6_ENABLED: _bindgen_ty_122 = 53;
+pub const DEVCONF_IOAM6_ID: _bindgen_ty_122 = 54;
+pub const DEVCONF_IOAM6_ID_WIDE: _bindgen_ty_122 = 55;
+pub const DEVCONF_NDISC_EVICT_NOCARRIER: _bindgen_ty_122 = 56;
+pub const DEVCONF_ACCEPT_UNTRACKED_NA: _bindgen_ty_122 = 57;
+pub const DEVCONF_ACCEPT_RA_MIN_LFT: _bindgen_ty_122 = 58;
+pub const DEVCONF_MAX: _bindgen_ty_122 = 59;
+pub type _bindgen_ty_122 = crate::types::c_uint;
 pub const kcmp_type_KCMP_FILE: kcmp_type = 0;
 pub const kcmp_type_KCMP_VM: kcmp_type = 1;
 pub const kcmp_type_KCMP_FILES: kcmp_type = 2;
@@ -12687,11 +16053,11 @@ pub struct kcmp_epoll_slot {
     pub tfd: __u32,
     pub toff: __u32,
 }
-pub const LO_FLAGS_READ_ONLY: _bindgen_ty_83 = 1;
-pub const LO_FLAGS_AUTOCLEAR: _bindgen_ty_83 = 4;
-pub const LO_FLAGS_PARTSCAN: _bindgen_ty_83 = 8;
-pub const LO_FLAGS_DIRECT_IO: _bindgen_ty_83 = 16;
-pub type _bindgen_ty_83 = crate::types::c_uint;
+pub const LO_FLAGS_READ_ONLY: _bindgen_ty_123 = 1;
+pub const LO_FLAGS_AUTOCLEAR: _bindgen_ty_123 = 4;
+pub const LO_FLAGS_PARTSCAN: _bindgen_ty_123 = 8;
+pub const LO_FLAGS_DIRECT_IO: _bindgen_ty_123 = 16;
+pub type _bindgen_ty_123 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct loop_info {
@@ -12809,37 +16175,37 @@ pub type in_addr_t = u32;
 pub struct in_addr {
     pub s_addr: in_addr_t,
 }
-pub const IPPROTO_IP: _bindgen_ty_84 = 0;
-pub const IPPROTO_ICMP: _bindgen_ty_84 = 1;
-pub const IPPROTO_IGMP: _bindgen_ty_84 = 2;
-pub const IPPROTO_IPIP: _bindgen_ty_84 = 4;
-pub const IPPROTO_TCP: _bindgen_ty_84 = 6;
-pub const IPPROTO_EGP: _bindgen_ty_84 = 8;
-pub const IPPROTO_PUP: _bindgen_ty_84 = 12;
-pub const IPPROTO_UDP: _bindgen_ty_84 = 17;
-pub const IPPROTO_IDP: _bindgen_ty_84 = 22;
-pub const IPPROTO_TP: _bindgen_ty_84 = 29;
-pub const IPPROTO_DCCP: _bindgen_ty_84 = 33;
-pub const IPPROTO_IPV6: _bindgen_ty_84 = 41;
-pub const IPPROTO_RSVP: _bindgen_ty_84 = 46;
-pub const IPPROTO_GRE: _bindgen_ty_84 = 47;
-pub const IPPROTO_ESP: _bindgen_ty_84 = 50;
-pub const IPPROTO_AH: _bindgen_ty_84 = 51;
-pub const IPPROTO_MTP: _bindgen_ty_84 = 92;
-pub const IPPROTO_BEETPH: _bindgen_ty_84 = 94;
-pub const IPPROTO_ENCAP: _bindgen_ty_84 = 98;
-pub const IPPROTO_PIM: _bindgen_ty_84 = 103;
-pub const IPPROTO_COMP: _bindgen_ty_84 = 108;
-pub const IPPROTO_L2TP: _bindgen_ty_84 = 115;
-pub const IPPROTO_SCTP: _bindgen_ty_84 = 132;
-pub const IPPROTO_UDPLITE: _bindgen_ty_84 = 136;
-pub const IPPROTO_MPLS: _bindgen_ty_84 = 137;
-pub const IPPROTO_ETHERNET: _bindgen_ty_84 = 143;
-pub const IPPROTO_RAW: _bindgen_ty_84 = 255;
-pub const IPPROTO_SMC: _bindgen_ty_84 = 256;
-pub const IPPROTO_MPTCP: _bindgen_ty_84 = 262;
-pub const IPPROTO_MAX: _bindgen_ty_84 = 263;
-pub type _bindgen_ty_84 = crate::types::c_uint;
+pub const IPPROTO_IP: _bindgen_ty_124 = 0;
+pub const IPPROTO_ICMP: _bindgen_ty_124 = 1;
+pub const IPPROTO_IGMP: _bindgen_ty_124 = 2;
+pub const IPPROTO_IPIP: _bindgen_ty_124 = 4;
+pub const IPPROTO_TCP: _bindgen_ty_124 = 6;
+pub const IPPROTO_EGP: _bindgen_ty_124 = 8;
+pub const IPPROTO_PUP: _bindgen_ty_124 = 12;
+pub const IPPROTO_UDP: _bindgen_ty_124 = 17;
+pub const IPPROTO_IDP: _bindgen_ty_124 = 22;
+pub const IPPROTO_TP: _bindgen_ty_124 = 29;
+pub const IPPROTO_DCCP: _bindgen_ty_124 = 33;
+pub const IPPROTO_IPV6: _bindgen_ty_124 = 41;
+pub const IPPROTO_RSVP: _bindgen_ty_124 = 46;
+pub const IPPROTO_GRE: _bindgen_ty_124 = 47;
+pub const IPPROTO_ESP: _bindgen_ty_124 = 50;
+pub const IPPROTO_AH: _bindgen_ty_124 = 51;
+pub const IPPROTO_MTP: _bindgen_ty_124 = 92;
+pub const IPPROTO_BEETPH: _bindgen_ty_124 = 94;
+pub const IPPROTO_ENCAP: _bindgen_ty_124 = 98;
+pub const IPPROTO_PIM: _bindgen_ty_124 = 103;
+pub const IPPROTO_COMP: _bindgen_ty_124 = 108;
+pub const IPPROTO_L2TP: _bindgen_ty_124 = 115;
+pub const IPPROTO_SCTP: _bindgen_ty_124 = 132;
+pub const IPPROTO_UDPLITE: _bindgen_ty_124 = 136;
+pub const IPPROTO_MPLS: _bindgen_ty_124 = 137;
+pub const IPPROTO_ETHERNET: _bindgen_ty_124 = 143;
+pub const IPPROTO_RAW: _bindgen_ty_124 = 255;
+pub const IPPROTO_SMC: _bindgen_ty_124 = 256;
+pub const IPPROTO_MPTCP: _bindgen_ty_124 = 262;
+pub const IPPROTO_MAX: _bindgen_ty_124 = 263;
+pub type _bindgen_ty_124 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct ip_mreq {
@@ -12946,16 +16312,16 @@ pub const nf_dev_hooks_NF_NETDEV_INGRESS: nf_dev_hooks = 0;
 pub const nf_dev_hooks_NF_NETDEV_EGRESS: nf_dev_hooks = 1;
 pub const nf_dev_hooks_NF_NETDEV_NUMHOOKS: nf_dev_hooks = 2;
 pub type nf_dev_hooks = crate::types::c_uint;
-pub const NFPROTO_UNSPEC: _bindgen_ty_85 = 0;
-pub const NFPROTO_INET: _bindgen_ty_85 = 1;
-pub const NFPROTO_IPV4: _bindgen_ty_85 = 2;
-pub const NFPROTO_ARP: _bindgen_ty_85 = 3;
-pub const NFPROTO_NETDEV: _bindgen_ty_85 = 5;
-pub const NFPROTO_BRIDGE: _bindgen_ty_85 = 7;
-pub const NFPROTO_IPV6: _bindgen_ty_85 = 10;
-pub const NFPROTO_DECNET: _bindgen_ty_85 = 12;
-pub const NFPROTO_NUMPROTO: _bindgen_ty_85 = 13;
-pub type _bindgen_ty_85 = crate::types::c_uint;
+pub const NFPROTO_UNSPEC: _bindgen_ty_125 = 0;
+pub const NFPROTO_INET: _bindgen_ty_125 = 1;
+pub const NFPROTO_IPV4: _bindgen_ty_125 = 2;
+pub const NFPROTO_ARP: _bindgen_ty_125 = 3;
+pub const NFPROTO_NETDEV: _bindgen_ty_125 = 5;
+pub const NFPROTO_BRIDGE: _bindgen_ty_125 = 7;
+pub const NFPROTO_IPV6: _bindgen_ty_125 = 10;
+pub const NFPROTO_DECNET: _bindgen_ty_125 = 12;
+pub const NFPROTO_NUMPROTO: _bindgen_ty_125 = 13;
+pub type _bindgen_ty_125 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
 pub union nf_inet_addr {
@@ -13866,61 +17232,61 @@ pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_PRIV_SAVE: perf_branch_samp
 pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_COUNTERS: perf_branch_sample_type = 524288;
 pub const perf_branch_sample_type_PERF_SAMPLE_BRANCH_MAX: perf_branch_sample_type = 1048576;
 pub type perf_branch_sample_type = crate::types::c_uint;
-pub const PERF_BR_UNKNOWN: _bindgen_ty_86 = 0;
-pub const PERF_BR_COND: _bindgen_ty_86 = 1;
-pub const PERF_BR_UNCOND: _bindgen_ty_86 = 2;
-pub const PERF_BR_IND: _bindgen_ty_86 = 3;
-pub const PERF_BR_CALL: _bindgen_ty_86 = 4;
-pub const PERF_BR_IND_CALL: _bindgen_ty_86 = 5;
-pub const PERF_BR_RET: _bindgen_ty_86 = 6;
-pub const PERF_BR_SYSCALL: _bindgen_ty_86 = 7;
-pub const PERF_BR_SYSRET: _bindgen_ty_86 = 8;
-pub const PERF_BR_COND_CALL: _bindgen_ty_86 = 9;
-pub const PERF_BR_COND_RET: _bindgen_ty_86 = 10;
-pub const PERF_BR_ERET: _bindgen_ty_86 = 11;
-pub const PERF_BR_IRQ: _bindgen_ty_86 = 12;
-pub const PERF_BR_SERROR: _bindgen_ty_86 = 13;
-pub const PERF_BR_NO_TX: _bindgen_ty_86 = 14;
-pub const PERF_BR_EXTEND_ABI: _bindgen_ty_86 = 15;
-pub const PERF_BR_MAX: _bindgen_ty_86 = 16;
-pub type _bindgen_ty_86 = crate::types::c_uint;
-pub const PERF_BR_SPEC_NA: _bindgen_ty_87 = 0;
-pub const PERF_BR_SPEC_WRONG_PATH: _bindgen_ty_87 = 1;
-pub const PERF_BR_NON_SPEC_CORRECT_PATH: _bindgen_ty_87 = 2;
-pub const PERF_BR_SPEC_CORRECT_PATH: _bindgen_ty_87 = 3;
-pub const PERF_BR_SPEC_MAX: _bindgen_ty_87 = 4;
-pub type _bindgen_ty_87 = crate::types::c_uint;
-pub const PERF_BR_NEW_FAULT_ALGN: _bindgen_ty_88 = 0;
-pub const PERF_BR_NEW_FAULT_DATA: _bindgen_ty_88 = 1;
-pub const PERF_BR_NEW_FAULT_INST: _bindgen_ty_88 = 2;
-pub const PERF_BR_NEW_ARCH_1: _bindgen_ty_88 = 3;
-pub const PERF_BR_NEW_ARCH_2: _bindgen_ty_88 = 4;
-pub const PERF_BR_NEW_ARCH_3: _bindgen_ty_88 = 5;
-pub const PERF_BR_NEW_ARCH_4: _bindgen_ty_88 = 6;
-pub const PERF_BR_NEW_ARCH_5: _bindgen_ty_88 = 7;
-pub const PERF_BR_NEW_MAX: _bindgen_ty_88 = 8;
-pub type _bindgen_ty_88 = crate::types::c_uint;
-pub const PERF_BR_PRIV_UNKNOWN: _bindgen_ty_89 = 0;
-pub const PERF_BR_PRIV_USER: _bindgen_ty_89 = 1;
-pub const PERF_BR_PRIV_KERNEL: _bindgen_ty_89 = 2;
-pub const PERF_BR_PRIV_HV: _bindgen_ty_89 = 3;
-pub type _bindgen_ty_89 = crate::types::c_uint;
+pub const PERF_BR_UNKNOWN: _bindgen_ty_126 = 0;
+pub const PERF_BR_COND: _bindgen_ty_126 = 1;
+pub const PERF_BR_UNCOND: _bindgen_ty_126 = 2;
+pub const PERF_BR_IND: _bindgen_ty_126 = 3;
+pub const PERF_BR_CALL: _bindgen_ty_126 = 4;
+pub const PERF_BR_IND_CALL: _bindgen_ty_126 = 5;
+pub const PERF_BR_RET: _bindgen_ty_126 = 6;
+pub const PERF_BR_SYSCALL: _bindgen_ty_126 = 7;
+pub const PERF_BR_SYSRET: _bindgen_ty_126 = 8;
+pub const PERF_BR_COND_CALL: _bindgen_ty_126 = 9;
+pub const PERF_BR_COND_RET: _bindgen_ty_126 = 10;
+pub const PERF_BR_ERET: _bindgen_ty_126 = 11;
+pub const PERF_BR_IRQ: _bindgen_ty_126 = 12;
+pub const PERF_BR_SERROR: _bindgen_ty_126 = 13;
+pub const PERF_BR_NO_TX: _bindgen_ty_126 = 14;
+pub const PERF_BR_EXTEND_ABI: _bindgen_ty_126 = 15;
+pub const PERF_BR_MAX: _bindgen_ty_126 = 16;
+pub type _bindgen_ty_126 = crate::types::c_uint;
+pub const PERF_BR_SPEC_NA: _bindgen_ty_127 = 0;
+pub const PERF_BR_SPEC_WRONG_PATH: _bindgen_ty_127 = 1;
+pub const PERF_BR_NON_SPEC_CORRECT_PATH: _bindgen_ty_127 = 2;
+pub const PERF_BR_SPEC_CORRECT_PATH: _bindgen_ty_127 = 3;
+pub const PERF_BR_SPEC_MAX: _bindgen_ty_127 = 4;
+pub type _bindgen_ty_127 = crate::types::c_uint;
+pub const PERF_BR_NEW_FAULT_ALGN: _bindgen_ty_128 = 0;
+pub const PERF_BR_NEW_FAULT_DATA: _bindgen_ty_128 = 1;
+pub const PERF_BR_NEW_FAULT_INST: _bindgen_ty_128 = 2;
+pub const PERF_BR_NEW_ARCH_1: _bindgen_ty_128 = 3;
+pub const PERF_BR_NEW_ARCH_2: _bindgen_ty_128 = 4;
+pub const PERF_BR_NEW_ARCH_3: _bindgen_ty_128 = 5;
+pub const PERF_BR_NEW_ARCH_4: _bindgen_ty_128 = 6;
+pub const PERF_BR_NEW_ARCH_5: _bindgen_ty_128 = 7;
+pub const PERF_BR_NEW_MAX: _bindgen_ty_128 = 8;
+pub type _bindgen_ty_128 = crate::types::c_uint;
+pub const PERF_BR_PRIV_UNKNOWN: _bindgen_ty_129 = 0;
+pub const PERF_BR_PRIV_USER: _bindgen_ty_129 = 1;
+pub const PERF_BR_PRIV_KERNEL: _bindgen_ty_129 = 2;
+pub const PERF_BR_PRIV_HV: _bindgen_ty_129 = 3;
+pub type _bindgen_ty_129 = crate::types::c_uint;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE: perf_sample_regs_abi = 0;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32: perf_sample_regs_abi = 1;
 pub const perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64: perf_sample_regs_abi = 2;
 pub type perf_sample_regs_abi = crate::types::c_uint;
-pub const PERF_TXN_ELISION: _bindgen_ty_90 = 1;
-pub const PERF_TXN_TRANSACTION: _bindgen_ty_90 = 2;
-pub const PERF_TXN_SYNC: _bindgen_ty_90 = 4;
-pub const PERF_TXN_ASYNC: _bindgen_ty_90 = 8;
-pub const PERF_TXN_RETRY: _bindgen_ty_90 = 16;
-pub const PERF_TXN_CONFLICT: _bindgen_ty_90 = 32;
-pub const PERF_TXN_CAPACITY_WRITE: _bindgen_ty_90 = 64;
-pub const PERF_TXN_CAPACITY_READ: _bindgen_ty_90 = 128;
-pub const PERF_TXN_MAX: _bindgen_ty_90 = 256;
-pub const PERF_TXN_ABORT_MASK: _bindgen_ty_90 = 18446744069414584320;
-pub const PERF_TXN_ABORT_SHIFT: _bindgen_ty_90 = 32;
-pub type _bindgen_ty_90 = crate::types::c_ulong;
+pub const PERF_TXN_ELISION: _bindgen_ty_130 = 1;
+pub const PERF_TXN_TRANSACTION: _bindgen_ty_130 = 2;
+pub const PERF_TXN_SYNC: _bindgen_ty_130 = 4;
+pub const PERF_TXN_ASYNC: _bindgen_ty_130 = 8;
+pub const PERF_TXN_RETRY: _bindgen_ty_130 = 16;
+pub const PERF_TXN_CONFLICT: _bindgen_ty_130 = 32;
+pub const PERF_TXN_CAPACITY_WRITE: _bindgen_ty_130 = 64;
+pub const PERF_TXN_CAPACITY_READ: _bindgen_ty_130 = 128;
+pub const PERF_TXN_MAX: _bindgen_ty_130 = 256;
+pub const PERF_TXN_ABORT_MASK: _bindgen_ty_130 = 18446744069414584320;
+pub const PERF_TXN_ABORT_SHIFT: _bindgen_ty_130 = 32;
+pub type _bindgen_ty_130 = crate::types::c_ulong;
 pub const perf_event_read_format_PERF_FORMAT_TOTAL_TIME_ENABLED: perf_event_read_format = 1;
 pub const perf_event_read_format_PERF_FORMAT_TOTAL_TIME_RUNNING: perf_event_read_format = 2;
 pub const perf_event_read_format_PERF_FORMAT_ID: perf_event_read_format = 4;
@@ -15930,15 +19296,15 @@ pub struct perf_ns_link_info {
     pub dev: __u64,
     pub ino: __u64,
 }
-pub const NET_NS_INDEX: _bindgen_ty_91 = 0;
-pub const UTS_NS_INDEX: _bindgen_ty_91 = 1;
-pub const IPC_NS_INDEX: _bindgen_ty_91 = 2;
-pub const PID_NS_INDEX: _bindgen_ty_91 = 3;
-pub const USER_NS_INDEX: _bindgen_ty_91 = 4;
-pub const MNT_NS_INDEX: _bindgen_ty_91 = 5;
-pub const CGROUP_NS_INDEX: _bindgen_ty_91 = 6;
-pub const NR_NAMESPACES: _bindgen_ty_91 = 7;
-pub type _bindgen_ty_91 = crate::types::c_uint;
+pub const NET_NS_INDEX: _bindgen_ty_131 = 0;
+pub const UTS_NS_INDEX: _bindgen_ty_131 = 1;
+pub const IPC_NS_INDEX: _bindgen_ty_131 = 2;
+pub const PID_NS_INDEX: _bindgen_ty_131 = 3;
+pub const USER_NS_INDEX: _bindgen_ty_131 = 4;
+pub const MNT_NS_INDEX: _bindgen_ty_131 = 5;
+pub const CGROUP_NS_INDEX: _bindgen_ty_131 = 6;
+pub const NR_NAMESPACES: _bindgen_ty_131 = 7;
+pub type _bindgen_ty_131 = crate::types::c_uint;
 pub const perf_event_type_PERF_RECORD_MMAP: perf_event_type = 1;
 pub const perf_event_type_PERF_RECORD_LOST: perf_event_type = 2;
 pub const perf_event_type_PERF_RECORD_COMM: perf_event_type = 3;
@@ -16888,42 +20254,42 @@ impl Default for perf_sample_weight {
         }
     }
 }
-pub const UNAME26: _bindgen_ty_92 = 131072;
-pub const ADDR_NO_RANDOMIZE: _bindgen_ty_92 = 262144;
-pub const FDPIC_FUNCPTRS: _bindgen_ty_92 = 524288;
-pub const MMAP_PAGE_ZERO: _bindgen_ty_92 = 1048576;
-pub const ADDR_COMPAT_LAYOUT: _bindgen_ty_92 = 2097152;
-pub const READ_IMPLIES_EXEC: _bindgen_ty_92 = 4194304;
-pub const ADDR_LIMIT_32BIT: _bindgen_ty_92 = 8388608;
-pub const SHORT_INODE: _bindgen_ty_92 = 16777216;
-pub const WHOLE_SECONDS: _bindgen_ty_92 = 33554432;
-pub const STICKY_TIMEOUTS: _bindgen_ty_92 = 67108864;
-pub const ADDR_LIMIT_3GB: _bindgen_ty_92 = 134217728;
-pub type _bindgen_ty_92 = crate::types::c_uint;
-pub const PER_LINUX: _bindgen_ty_93 = 0;
-pub const PER_LINUX_32BIT: _bindgen_ty_93 = 8388608;
-pub const PER_LINUX_FDPIC: _bindgen_ty_93 = 524288;
-pub const PER_SVR4: _bindgen_ty_93 = 68157441;
-pub const PER_SVR3: _bindgen_ty_93 = 83886082;
-pub const PER_SCOSVR3: _bindgen_ty_93 = 117440515;
-pub const PER_OSR5: _bindgen_ty_93 = 100663299;
-pub const PER_WYSEV386: _bindgen_ty_93 = 83886084;
-pub const PER_ISCR4: _bindgen_ty_93 = 67108869;
-pub const PER_BSD: _bindgen_ty_93 = 6;
-pub const PER_SUNOS: _bindgen_ty_93 = 67108870;
-pub const PER_XENIX: _bindgen_ty_93 = 83886087;
-pub const PER_LINUX32: _bindgen_ty_93 = 8;
-pub const PER_LINUX32_3GB: _bindgen_ty_93 = 134217736;
-pub const PER_IRIX32: _bindgen_ty_93 = 67108873;
-pub const PER_IRIXN32: _bindgen_ty_93 = 67108874;
-pub const PER_IRIX64: _bindgen_ty_93 = 67108875;
-pub const PER_RISCOS: _bindgen_ty_93 = 12;
-pub const PER_SOLARIS: _bindgen_ty_93 = 67108877;
-pub const PER_UW7: _bindgen_ty_93 = 68157454;
-pub const PER_OSF4: _bindgen_ty_93 = 15;
-pub const PER_HPUX: _bindgen_ty_93 = 16;
-pub const PER_MASK: _bindgen_ty_93 = 255;
-pub type _bindgen_ty_93 = crate::types::c_uint;
+pub const UNAME26: _bindgen_ty_132 = 131072;
+pub const ADDR_NO_RANDOMIZE: _bindgen_ty_132 = 262144;
+pub const FDPIC_FUNCPTRS: _bindgen_ty_132 = 524288;
+pub const MMAP_PAGE_ZERO: _bindgen_ty_132 = 1048576;
+pub const ADDR_COMPAT_LAYOUT: _bindgen_ty_132 = 2097152;
+pub const READ_IMPLIES_EXEC: _bindgen_ty_132 = 4194304;
+pub const ADDR_LIMIT_32BIT: _bindgen_ty_132 = 8388608;
+pub const SHORT_INODE: _bindgen_ty_132 = 16777216;
+pub const WHOLE_SECONDS: _bindgen_ty_132 = 33554432;
+pub const STICKY_TIMEOUTS: _bindgen_ty_132 = 67108864;
+pub const ADDR_LIMIT_3GB: _bindgen_ty_132 = 134217728;
+pub type _bindgen_ty_132 = crate::types::c_uint;
+pub const PER_LINUX: _bindgen_ty_133 = 0;
+pub const PER_LINUX_32BIT: _bindgen_ty_133 = 8388608;
+pub const PER_LINUX_FDPIC: _bindgen_ty_133 = 524288;
+pub const PER_SVR4: _bindgen_ty_133 = 68157441;
+pub const PER_SVR3: _bindgen_ty_133 = 83886082;
+pub const PER_SCOSVR3: _bindgen_ty_133 = 117440515;
+pub const PER_OSR5: _bindgen_ty_133 = 100663299;
+pub const PER_WYSEV386: _bindgen_ty_133 = 83886084;
+pub const PER_ISCR4: _bindgen_ty_133 = 67108869;
+pub const PER_BSD: _bindgen_ty_133 = 6;
+pub const PER_SUNOS: _bindgen_ty_133 = 67108870;
+pub const PER_XENIX: _bindgen_ty_133 = 83886087;
+pub const PER_LINUX32: _bindgen_ty_133 = 8;
+pub const PER_LINUX32_3GB: _bindgen_ty_133 = 134217736;
+pub const PER_IRIX32: _bindgen_ty_133 = 67108873;
+pub const PER_IRIXN32: _bindgen_ty_133 = 67108874;
+pub const PER_IRIX64: _bindgen_ty_133 = 67108875;
+pub const PER_RISCOS: _bindgen_ty_133 = 12;
+pub const PER_SOLARIS: _bindgen_ty_133 = 67108877;
+pub const PER_UW7: _bindgen_ty_133 = 68157454;
+pub const PER_OSF4: _bindgen_ty_133 = 15;
+pub const PER_HPUX: _bindgen_ty_133 = 16;
+pub const PER_MASK: _bindgen_ty_133 = 255;
+pub type _bindgen_ty_133 = crate::types::c_uint;
 #[repr(C, packed)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct sadb_msg {
@@ -17176,117 +20542,6 @@ impl Default for prctl_mm_map {
             s.assume_init()
         }
     }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_peeksiginfo_args {
-    pub off: __u64,
-    pub flags: __u32,
-    pub nr: __s32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct seccomp_metadata {
-    pub filter_off: __u64,
-    pub flags: __u64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct ptrace_syscall_info {
-    pub op: __u8,
-    pub pad: [__u8; 3usize],
-    pub arch: __u32,
-    pub instruction_pointer: __u64,
-    pub stack_pointer: __u64,
-    pub __bindgen_anon_1: ptrace_syscall_info__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union ptrace_syscall_info__bindgen_ty_1 {
-    pub entry: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1,
-    pub exit: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_2,
-    pub seccomp: ptrace_syscall_info__bindgen_ty_1__bindgen_ty_3,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1 {
-    pub nr: __u64,
-    pub args: [__u64; 6usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_2 {
-    pub rval: __s64,
-    pub is_error: __u8,
-    pub __bindgen_padding_0: [u8; 7usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_syscall_info__bindgen_ty_1__bindgen_ty_3 {
-    pub nr: __u64,
-    pub args: [__u64; 6usize],
-    pub ret_data: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-impl Default for ptrace_syscall_info__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for ptrace_syscall_info {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_rseq_configuration {
-    pub rseq_abi_pointer: __u64,
-    pub rseq_abi_size: __u32,
-    pub signature: __u32,
-    pub flags: __u32,
-    pub pad: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct ptrace_sud_config {
-    pub mode: __u64,
-    pub selector: __u64,
-    pub offset: __u64,
-    pub len: __u64,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct pt_regs {
-    pub r15: crate::types::c_ulong,
-    pub r14: crate::types::c_ulong,
-    pub r13: crate::types::c_ulong,
-    pub r12: crate::types::c_ulong,
-    pub rbp: crate::types::c_ulong,
-    pub rbx: crate::types::c_ulong,
-    pub r11: crate::types::c_ulong,
-    pub r10: crate::types::c_ulong,
-    pub r9: crate::types::c_ulong,
-    pub r8: crate::types::c_ulong,
-    pub rax: crate::types::c_ulong,
-    pub rcx: crate::types::c_ulong,
-    pub rdx: crate::types::c_ulong,
-    pub rsi: crate::types::c_ulong,
-    pub rdi: crate::types::c_ulong,
-    pub orig_rax: crate::types::c_ulong,
-    pub rip: crate::types::c_ulong,
-    pub cs: crate::types::c_ulong,
-    pub eflags: crate::types::c_ulong,
-    pub rsp: crate::types::c_ulong,
-    pub ss: crate::types::c_ulong,
 }
 #[repr(C)]
 #[derive(Debug, Default)]
@@ -17751,17 +21006,17 @@ pub struct sock_diag_req {
     pub sdiag_family: __u8,
     pub sdiag_protocol: __u8,
 }
-pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_94 = 0;
-pub const SK_MEMINFO_RCVBUF: _bindgen_ty_94 = 1;
-pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_94 = 2;
-pub const SK_MEMINFO_SNDBUF: _bindgen_ty_94 = 3;
-pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_94 = 4;
-pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_94 = 5;
-pub const SK_MEMINFO_OPTMEM: _bindgen_ty_94 = 6;
-pub const SK_MEMINFO_BACKLOG: _bindgen_ty_94 = 7;
-pub const SK_MEMINFO_DROPS: _bindgen_ty_94 = 8;
-pub const SK_MEMINFO_VARS: _bindgen_ty_94 = 9;
-pub type _bindgen_ty_94 = crate::types::c_uint;
+pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_134 = 0;
+pub const SK_MEMINFO_RCVBUF: _bindgen_ty_134 = 1;
+pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_134 = 2;
+pub const SK_MEMINFO_SNDBUF: _bindgen_ty_134 = 3;
+pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_134 = 4;
+pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_134 = 5;
+pub const SK_MEMINFO_OPTMEM: _bindgen_ty_134 = 6;
+pub const SK_MEMINFO_BACKLOG: _bindgen_ty_134 = 7;
+pub const SK_MEMINFO_DROPS: _bindgen_ty_134 = 8;
+pub const SK_MEMINFO_VARS: _bindgen_ty_134 = 9;
+pub type _bindgen_ty_134 = crate::types::c_uint;
 pub const sknetlink_groups_SKNLGRP_NONE: sknetlink_groups = 0;
 pub const sknetlink_groups_SKNLGRP_INET_TCP_DESTROY: sknetlink_groups = 1;
 pub const sknetlink_groups_SKNLGRP_INET_UDP_DESTROY: sknetlink_groups = 2;
@@ -17769,20 +21024,20 @@ pub const sknetlink_groups_SKNLGRP_INET6_TCP_DESTROY: sknetlink_groups = 3;
 pub const sknetlink_groups_SKNLGRP_INET6_UDP_DESTROY: sknetlink_groups = 4;
 pub const sknetlink_groups___SKNLGRP_MAX: sknetlink_groups = 5;
 pub type sknetlink_groups = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_95 = 0;
-pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_95 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_95 = 2;
-pub type _bindgen_ty_95 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_96 = 0;
-pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_96 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_96 = 2;
-pub type _bindgen_ty_96 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_97 = 0;
-pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_97 = 1;
-pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_97 = 2;
-pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_97 = 3;
-pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_97 = 4;
-pub type _bindgen_ty_97 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_135 = 0;
+pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_135 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_135 = 2;
+pub type _bindgen_ty_135 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_136 = 0;
+pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_136 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_136 = 2;
+pub type _bindgen_ty_136 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_137 = 0;
+pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_137 = 1;
+pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_137 = 2;
+pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_137 = 3;
+pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_137 = 4;
+pub type _bindgen_ty_137 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct statx_timestamp {
@@ -17942,27 +21197,27 @@ pub struct taskstats {
     pub irq_count: __u64,
     pub irq_delay_total: __u64,
 }
-pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_98 = 0;
-pub const TASKSTATS_CMD_GET: _bindgen_ty_98 = 1;
-pub const TASKSTATS_CMD_NEW: _bindgen_ty_98 = 2;
-pub const __TASKSTATS_CMD_MAX: _bindgen_ty_98 = 3;
-pub type _bindgen_ty_98 = crate::types::c_uint;
-pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_99 = 0;
-pub const TASKSTATS_TYPE_PID: _bindgen_ty_99 = 1;
-pub const TASKSTATS_TYPE_TGID: _bindgen_ty_99 = 2;
-pub const TASKSTATS_TYPE_STATS: _bindgen_ty_99 = 3;
-pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_99 = 4;
-pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_99 = 5;
-pub const TASKSTATS_TYPE_NULL: _bindgen_ty_99 = 6;
-pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_99 = 7;
-pub type _bindgen_ty_99 = crate::types::c_uint;
-pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_100 = 0;
-pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_100 = 1;
-pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_100 = 2;
-pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_100 = 3;
-pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_100 = 4;
-pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_100 = 5;
-pub type _bindgen_ty_100 = crate::types::c_uint;
+pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_138 = 0;
+pub const TASKSTATS_CMD_GET: _bindgen_ty_138 = 1;
+pub const TASKSTATS_CMD_NEW: _bindgen_ty_138 = 2;
+pub const __TASKSTATS_CMD_MAX: _bindgen_ty_138 = 3;
+pub type _bindgen_ty_138 = crate::types::c_uint;
+pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_139 = 0;
+pub const TASKSTATS_TYPE_PID: _bindgen_ty_139 = 1;
+pub const TASKSTATS_TYPE_TGID: _bindgen_ty_139 = 2;
+pub const TASKSTATS_TYPE_STATS: _bindgen_ty_139 = 3;
+pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_139 = 4;
+pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_139 = 5;
+pub const TASKSTATS_TYPE_NULL: _bindgen_ty_139 = 6;
+pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_139 = 7;
+pub type _bindgen_ty_139 = crate::types::c_uint;
+pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_140 = 0;
+pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_140 = 1;
+pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_140 = 2;
+pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_140 = 3;
+pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_140 = 4;
+pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_140 = 5;
+pub type _bindgen_ty_140 = crate::types::c_uint;
 pub type cc_t = crate::types::c_uchar;
 pub type speed_t = crate::types::c_uint;
 pub type tcflag_t = crate::types::c_uint;
@@ -18665,10 +21920,10 @@ pub struct usb_set_sel_req {
     pub u2_sel: __le16,
     pub u2_pel: __le16,
 }
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_101 = 1;
-pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_101 = 2;
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_101 = 3;
-pub type _bindgen_ty_101 = crate::types::c_uint;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_141 = 1;
+pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_141 = 2;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_141 = 3;
+pub type _bindgen_ty_141 = crate::types::c_uint;
 pub const functionfs_flags_FUNCTIONFS_HAS_FS_DESC: functionfs_flags = 1;
 pub const functionfs_flags_FUNCTIONFS_HAS_HS_DESC: functionfs_flags = 2;
 pub const functionfs_flags_FUNCTIONFS_HAS_SS_DESC: functionfs_flags = 4;
@@ -19566,53 +22821,53 @@ pub struct xfrm_stats {
     pub replay: __u32,
     pub integrity_failed: __u32,
 }
-pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_102 = 0;
-pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_102 = 1;
-pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_102 = 2;
-pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_102 = 255;
-pub type _bindgen_ty_102 = crate::types::c_uint;
-pub const XFRM_POLICY_IN: _bindgen_ty_103 = 0;
-pub const XFRM_POLICY_OUT: _bindgen_ty_103 = 1;
-pub const XFRM_POLICY_FWD: _bindgen_ty_103 = 2;
-pub const XFRM_POLICY_MASK: _bindgen_ty_103 = 3;
-pub const XFRM_POLICY_MAX: _bindgen_ty_103 = 3;
-pub type _bindgen_ty_103 = crate::types::c_uint;
+pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_142 = 0;
+pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_142 = 1;
+pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_142 = 2;
+pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_142 = 255;
+pub type _bindgen_ty_142 = crate::types::c_uint;
+pub const XFRM_POLICY_IN: _bindgen_ty_143 = 0;
+pub const XFRM_POLICY_OUT: _bindgen_ty_143 = 1;
+pub const XFRM_POLICY_FWD: _bindgen_ty_143 = 2;
+pub const XFRM_POLICY_MASK: _bindgen_ty_143 = 3;
+pub const XFRM_POLICY_MAX: _bindgen_ty_143 = 3;
+pub type _bindgen_ty_143 = crate::types::c_uint;
 pub const xfrm_sa_dir_XFRM_SA_DIR_IN: xfrm_sa_dir = 1;
 pub const xfrm_sa_dir_XFRM_SA_DIR_OUT: xfrm_sa_dir = 2;
 pub type xfrm_sa_dir = crate::types::c_uint;
-pub const XFRM_SHARE_ANY: _bindgen_ty_104 = 0;
-pub const XFRM_SHARE_SESSION: _bindgen_ty_104 = 1;
-pub const XFRM_SHARE_USER: _bindgen_ty_104 = 2;
-pub const XFRM_SHARE_UNIQUE: _bindgen_ty_104 = 3;
-pub type _bindgen_ty_104 = crate::types::c_uint;
-pub const XFRM_MSG_BASE: _bindgen_ty_105 = 16;
-pub const XFRM_MSG_NEWSA: _bindgen_ty_105 = 16;
-pub const XFRM_MSG_DELSA: _bindgen_ty_105 = 17;
-pub const XFRM_MSG_GETSA: _bindgen_ty_105 = 18;
-pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_105 = 19;
-pub const XFRM_MSG_DELPOLICY: _bindgen_ty_105 = 20;
-pub const XFRM_MSG_GETPOLICY: _bindgen_ty_105 = 21;
-pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_105 = 22;
-pub const XFRM_MSG_ACQUIRE: _bindgen_ty_105 = 23;
-pub const XFRM_MSG_EXPIRE: _bindgen_ty_105 = 24;
-pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_105 = 25;
-pub const XFRM_MSG_UPDSA: _bindgen_ty_105 = 26;
-pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_105 = 27;
-pub const XFRM_MSG_FLUSHSA: _bindgen_ty_105 = 28;
-pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_105 = 29;
-pub const XFRM_MSG_NEWAE: _bindgen_ty_105 = 30;
-pub const XFRM_MSG_GETAE: _bindgen_ty_105 = 31;
-pub const XFRM_MSG_REPORT: _bindgen_ty_105 = 32;
-pub const XFRM_MSG_MIGRATE: _bindgen_ty_105 = 33;
-pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_105 = 34;
-pub const XFRM_MSG_GETSADINFO: _bindgen_ty_105 = 35;
-pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_105 = 36;
-pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_105 = 37;
-pub const XFRM_MSG_MAPPING: _bindgen_ty_105 = 38;
-pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_105 = 39;
-pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_105 = 40;
-pub const __XFRM_MSG_MAX: _bindgen_ty_105 = 41;
-pub type _bindgen_ty_105 = crate::types::c_uint;
+pub const XFRM_SHARE_ANY: _bindgen_ty_144 = 0;
+pub const XFRM_SHARE_SESSION: _bindgen_ty_144 = 1;
+pub const XFRM_SHARE_USER: _bindgen_ty_144 = 2;
+pub const XFRM_SHARE_UNIQUE: _bindgen_ty_144 = 3;
+pub type _bindgen_ty_144 = crate::types::c_uint;
+pub const XFRM_MSG_BASE: _bindgen_ty_145 = 16;
+pub const XFRM_MSG_NEWSA: _bindgen_ty_145 = 16;
+pub const XFRM_MSG_DELSA: _bindgen_ty_145 = 17;
+pub const XFRM_MSG_GETSA: _bindgen_ty_145 = 18;
+pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_145 = 19;
+pub const XFRM_MSG_DELPOLICY: _bindgen_ty_145 = 20;
+pub const XFRM_MSG_GETPOLICY: _bindgen_ty_145 = 21;
+pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_145 = 22;
+pub const XFRM_MSG_ACQUIRE: _bindgen_ty_145 = 23;
+pub const XFRM_MSG_EXPIRE: _bindgen_ty_145 = 24;
+pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_145 = 25;
+pub const XFRM_MSG_UPDSA: _bindgen_ty_145 = 26;
+pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_145 = 27;
+pub const XFRM_MSG_FLUSHSA: _bindgen_ty_145 = 28;
+pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_145 = 29;
+pub const XFRM_MSG_NEWAE: _bindgen_ty_145 = 30;
+pub const XFRM_MSG_GETAE: _bindgen_ty_145 = 31;
+pub const XFRM_MSG_REPORT: _bindgen_ty_145 = 32;
+pub const XFRM_MSG_MIGRATE: _bindgen_ty_145 = 33;
+pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_145 = 34;
+pub const XFRM_MSG_GETSADINFO: _bindgen_ty_145 = 35;
+pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_145 = 36;
+pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_145 = 37;
+pub const XFRM_MSG_MAPPING: _bindgen_ty_145 = 38;
+pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_145 = 39;
+pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_145 = 40;
+pub const __XFRM_MSG_MAX: _bindgen_ty_145 = 41;
+pub type _bindgen_ty_145 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct xfrm_user_sec_ctx {
@@ -20061,3261 +23316,6 @@ pub const xfrm_nlgroups_XFRMNLGRP_MIGRATE: xfrm_nlgroups = 7;
 pub const xfrm_nlgroups_XFRMNLGRP_MAPPING: xfrm_nlgroups = 8;
 pub const xfrm_nlgroups___XFRMNLGRP_MAX: xfrm_nlgroups = 9;
 pub type xfrm_nlgroups = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct ucontext {
-    pub uc_flags: crate::types::c_ulong,
-    pub uc_link: uref<ucontext>,
-    pub uc_stack: stack_t,
-    pub uc_mcontext: sigcontext,
-    pub uc_sigmask: sigset_t,
-}
-impl Default for ucontext {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const bpf_cond_pseudo_jmp_BPF_MAY_GOTO: bpf_cond_pseudo_jmp = 0;
-pub type bpf_cond_pseudo_jmp = crate::types::c_uint;
-pub const BPF_REG_0: _bindgen_ty_106 = 0;
-pub const BPF_REG_1: _bindgen_ty_106 = 1;
-pub const BPF_REG_2: _bindgen_ty_106 = 2;
-pub const BPF_REG_3: _bindgen_ty_106 = 3;
-pub const BPF_REG_4: _bindgen_ty_106 = 4;
-pub const BPF_REG_5: _bindgen_ty_106 = 5;
-pub const BPF_REG_6: _bindgen_ty_106 = 6;
-pub const BPF_REG_7: _bindgen_ty_106 = 7;
-pub const BPF_REG_8: _bindgen_ty_106 = 8;
-pub const BPF_REG_9: _bindgen_ty_106 = 9;
-pub const BPF_REG_10: _bindgen_ty_106 = 10;
-pub const __MAX_BPF_REG: _bindgen_ty_106 = 11;
-pub type _bindgen_ty_106 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout, PartialEq)]
-pub struct bpf_insn {
-    pub code: __u8,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 1usize]>,
-    pub off: __s16,
-    pub imm: __s32,
-}
-impl bpf_insn {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn dst_reg(&self) -> __u8 {
-        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<0usize, 4u8>() as u8) }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn set_dst_reg(&mut self, val: __u8) {
-        unsafe {
-            let val: u8 = ::std::mem::transmute(val);
-            self._bitfield_1.set_const::<0usize, 4u8>(val as u64)
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn dst_reg_raw(this: *const Self) -> __u8 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get_const::<0usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u8,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn set_dst_reg_raw(this: *mut Self, val: __u8) {
-        unsafe {
-            let val: u8 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set_const::<0usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn src_reg(&self) -> __u8 {
-        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<4usize, 4u8>() as u8) }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn set_src_reg(&mut self, val: __u8) {
-        unsafe {
-            let val: u8 = ::std::mem::transmute(val);
-            self._bitfield_1.set_const::<4usize, 4u8>(val as u64)
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn src_reg_raw(this: *const Self) -> __u8 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get_const::<4usize, 4u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u8,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn set_src_reg_raw(this: *mut Self, val: __u8) {
-        unsafe {
-            let val: u8 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set_const::<4usize, 4u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(dst_reg: __u8, src_reg: __u8) -> __BindgenBitfieldUnit<[u8; 1usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 1usize]> = Default::default();
-        __bindgen_bitfield_unit.set_const::<0usize, 4u8>({
-            let dst_reg: u8 = unsafe { ::std::mem::transmute(dst_reg) };
-            dst_reg as u64
-        });
-        __bindgen_bitfield_unit.set_const::<4usize, 4u8>({
-            let src_reg: u8 = unsafe { ::std::mem::transmute(src_reg) };
-            src_reg as u64
-        });
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default)]
-pub struct bpf_lpm_trie_key {
-    pub prefixlen: __u32,
-    pub data: __IncompleteArrayField<__u8>,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_lpm_trie_key_hdr {
-    pub prefixlen: __u32,
-}
-#[repr(C)]
-pub struct bpf_lpm_trie_key_u8 {
-    pub __bindgen_anon_1: bpf_lpm_trie_key_u8__bindgen_ty_1,
-    pub data: __IncompleteArrayField<__u8>,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_lpm_trie_key_u8__bindgen_ty_1 {
-    pub hdr: bpf_lpm_trie_key_hdr,
-    pub prefixlen: __u32,
-}
-impl Default for bpf_lpm_trie_key_u8__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_lpm_trie_key_u8 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_cgroup_storage_key {
-    pub cgroup_inode_id: __u64,
-    pub attach_type: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_ORDER_UNSPEC: bpf_cgroup_iter_order = 0;
-pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_SELF_ONLY: bpf_cgroup_iter_order = 1;
-pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_DESCENDANTS_PRE: bpf_cgroup_iter_order = 2;
-pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_DESCENDANTS_POST: bpf_cgroup_iter_order = 3;
-pub const bpf_cgroup_iter_order_BPF_CGROUP_ITER_ANCESTORS_UP: bpf_cgroup_iter_order = 4;
-pub type bpf_cgroup_iter_order = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_iter_link_info {
-    pub map: bpf_iter_link_info__bindgen_ty_1,
-    pub cgroup: bpf_iter_link_info__bindgen_ty_2,
-    pub task: bpf_iter_link_info__bindgen_ty_3,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_iter_link_info__bindgen_ty_1 {
-    pub map_fd: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_iter_link_info__bindgen_ty_2 {
-    pub order: bpf_cgroup_iter_order,
-    pub cgroup_fd: __u32,
-    pub cgroup_id: __u64,
-}
-impl Default for bpf_iter_link_info__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_iter_link_info__bindgen_ty_3 {
-    pub tid: __u32,
-    pub pid: __u32,
-    pub pid_fd: __u32,
-}
-impl Default for bpf_iter_link_info {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const bpf_cmd_BPF_MAP_CREATE: bpf_cmd = 0;
-pub const bpf_cmd_BPF_MAP_LOOKUP_ELEM: bpf_cmd = 1;
-pub const bpf_cmd_BPF_MAP_UPDATE_ELEM: bpf_cmd = 2;
-pub const bpf_cmd_BPF_MAP_DELETE_ELEM: bpf_cmd = 3;
-pub const bpf_cmd_BPF_MAP_GET_NEXT_KEY: bpf_cmd = 4;
-pub const bpf_cmd_BPF_PROG_LOAD: bpf_cmd = 5;
-pub const bpf_cmd_BPF_OBJ_PIN: bpf_cmd = 6;
-pub const bpf_cmd_BPF_OBJ_GET: bpf_cmd = 7;
-pub const bpf_cmd_BPF_PROG_ATTACH: bpf_cmd = 8;
-pub const bpf_cmd_BPF_PROG_DETACH: bpf_cmd = 9;
-pub const bpf_cmd_BPF_PROG_TEST_RUN: bpf_cmd = 10;
-pub const bpf_cmd_BPF_PROG_RUN: bpf_cmd = 10;
-pub const bpf_cmd_BPF_PROG_GET_NEXT_ID: bpf_cmd = 11;
-pub const bpf_cmd_BPF_MAP_GET_NEXT_ID: bpf_cmd = 12;
-pub const bpf_cmd_BPF_PROG_GET_FD_BY_ID: bpf_cmd = 13;
-pub const bpf_cmd_BPF_MAP_GET_FD_BY_ID: bpf_cmd = 14;
-pub const bpf_cmd_BPF_OBJ_GET_INFO_BY_FD: bpf_cmd = 15;
-pub const bpf_cmd_BPF_PROG_QUERY: bpf_cmd = 16;
-pub const bpf_cmd_BPF_RAW_TRACEPOINT_OPEN: bpf_cmd = 17;
-pub const bpf_cmd_BPF_BTF_LOAD: bpf_cmd = 18;
-pub const bpf_cmd_BPF_BTF_GET_FD_BY_ID: bpf_cmd = 19;
-pub const bpf_cmd_BPF_TASK_FD_QUERY: bpf_cmd = 20;
-pub const bpf_cmd_BPF_MAP_LOOKUP_AND_DELETE_ELEM: bpf_cmd = 21;
-pub const bpf_cmd_BPF_MAP_FREEZE: bpf_cmd = 22;
-pub const bpf_cmd_BPF_BTF_GET_NEXT_ID: bpf_cmd = 23;
-pub const bpf_cmd_BPF_MAP_LOOKUP_BATCH: bpf_cmd = 24;
-pub const bpf_cmd_BPF_MAP_LOOKUP_AND_DELETE_BATCH: bpf_cmd = 25;
-pub const bpf_cmd_BPF_MAP_UPDATE_BATCH: bpf_cmd = 26;
-pub const bpf_cmd_BPF_MAP_DELETE_BATCH: bpf_cmd = 27;
-pub const bpf_cmd_BPF_LINK_CREATE: bpf_cmd = 28;
-pub const bpf_cmd_BPF_LINK_UPDATE: bpf_cmd = 29;
-pub const bpf_cmd_BPF_LINK_GET_FD_BY_ID: bpf_cmd = 30;
-pub const bpf_cmd_BPF_LINK_GET_NEXT_ID: bpf_cmd = 31;
-pub const bpf_cmd_BPF_ENABLE_STATS: bpf_cmd = 32;
-pub const bpf_cmd_BPF_ITER_CREATE: bpf_cmd = 33;
-pub const bpf_cmd_BPF_LINK_DETACH: bpf_cmd = 34;
-pub const bpf_cmd_BPF_PROG_BIND_MAP: bpf_cmd = 35;
-pub const bpf_cmd_BPF_TOKEN_CREATE: bpf_cmd = 36;
-pub const bpf_cmd___MAX_BPF_CMD: bpf_cmd = 37;
-pub type bpf_cmd = crate::types::c_uint;
-pub const bpf_map_type_BPF_MAP_TYPE_UNSPEC: bpf_map_type = 0;
-pub const bpf_map_type_BPF_MAP_TYPE_HASH: bpf_map_type = 1;
-pub const bpf_map_type_BPF_MAP_TYPE_ARRAY: bpf_map_type = 2;
-pub const bpf_map_type_BPF_MAP_TYPE_PROG_ARRAY: bpf_map_type = 3;
-pub const bpf_map_type_BPF_MAP_TYPE_PERF_EVENT_ARRAY: bpf_map_type = 4;
-pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_HASH: bpf_map_type = 5;
-pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_ARRAY: bpf_map_type = 6;
-pub const bpf_map_type_BPF_MAP_TYPE_STACK_TRACE: bpf_map_type = 7;
-pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_ARRAY: bpf_map_type = 8;
-pub const bpf_map_type_BPF_MAP_TYPE_LRU_HASH: bpf_map_type = 9;
-pub const bpf_map_type_BPF_MAP_TYPE_LRU_PERCPU_HASH: bpf_map_type = 10;
-pub const bpf_map_type_BPF_MAP_TYPE_LPM_TRIE: bpf_map_type = 11;
-pub const bpf_map_type_BPF_MAP_TYPE_ARRAY_OF_MAPS: bpf_map_type = 12;
-pub const bpf_map_type_BPF_MAP_TYPE_HASH_OF_MAPS: bpf_map_type = 13;
-pub const bpf_map_type_BPF_MAP_TYPE_DEVMAP: bpf_map_type = 14;
-pub const bpf_map_type_BPF_MAP_TYPE_SOCKMAP: bpf_map_type = 15;
-pub const bpf_map_type_BPF_MAP_TYPE_CPUMAP: bpf_map_type = 16;
-pub const bpf_map_type_BPF_MAP_TYPE_XSKMAP: bpf_map_type = 17;
-pub const bpf_map_type_BPF_MAP_TYPE_SOCKHASH: bpf_map_type = 18;
-pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_STORAGE_DEPRECATED: bpf_map_type = 19;
-pub const bpf_map_type_BPF_MAP_TYPE_CGROUP_STORAGE: bpf_map_type = 19;
-pub const bpf_map_type_BPF_MAP_TYPE_REUSEPORT_SOCKARRAY: bpf_map_type = 20;
-pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE_DEPRECATED: bpf_map_type = 21;
-pub const bpf_map_type_BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE: bpf_map_type = 21;
-pub const bpf_map_type_BPF_MAP_TYPE_QUEUE: bpf_map_type = 22;
-pub const bpf_map_type_BPF_MAP_TYPE_STACK: bpf_map_type = 23;
-pub const bpf_map_type_BPF_MAP_TYPE_SK_STORAGE: bpf_map_type = 24;
-pub const bpf_map_type_BPF_MAP_TYPE_DEVMAP_HASH: bpf_map_type = 25;
-pub const bpf_map_type_BPF_MAP_TYPE_STRUCT_OPS: bpf_map_type = 26;
-pub const bpf_map_type_BPF_MAP_TYPE_RINGBUF: bpf_map_type = 27;
-pub const bpf_map_type_BPF_MAP_TYPE_INODE_STORAGE: bpf_map_type = 28;
-pub const bpf_map_type_BPF_MAP_TYPE_TASK_STORAGE: bpf_map_type = 29;
-pub const bpf_map_type_BPF_MAP_TYPE_BLOOM_FILTER: bpf_map_type = 30;
-pub const bpf_map_type_BPF_MAP_TYPE_USER_RINGBUF: bpf_map_type = 31;
-pub const bpf_map_type_BPF_MAP_TYPE_CGRP_STORAGE: bpf_map_type = 32;
-pub const bpf_map_type_BPF_MAP_TYPE_ARENA: bpf_map_type = 33;
-pub const bpf_map_type___MAX_BPF_MAP_TYPE: bpf_map_type = 34;
-pub type bpf_map_type = crate::types::c_uint;
-pub const bpf_prog_type_BPF_PROG_TYPE_UNSPEC: bpf_prog_type = 0;
-pub const bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER: bpf_prog_type = 1;
-pub const bpf_prog_type_BPF_PROG_TYPE_KPROBE: bpf_prog_type = 2;
-pub const bpf_prog_type_BPF_PROG_TYPE_SCHED_CLS: bpf_prog_type = 3;
-pub const bpf_prog_type_BPF_PROG_TYPE_SCHED_ACT: bpf_prog_type = 4;
-pub const bpf_prog_type_BPF_PROG_TYPE_TRACEPOINT: bpf_prog_type = 5;
-pub const bpf_prog_type_BPF_PROG_TYPE_XDP: bpf_prog_type = 6;
-pub const bpf_prog_type_BPF_PROG_TYPE_PERF_EVENT: bpf_prog_type = 7;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB: bpf_prog_type = 8;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK: bpf_prog_type = 9;
-pub const bpf_prog_type_BPF_PROG_TYPE_LWT_IN: bpf_prog_type = 10;
-pub const bpf_prog_type_BPF_PROG_TYPE_LWT_OUT: bpf_prog_type = 11;
-pub const bpf_prog_type_BPF_PROG_TYPE_LWT_XMIT: bpf_prog_type = 12;
-pub const bpf_prog_type_BPF_PROG_TYPE_SOCK_OPS: bpf_prog_type = 13;
-pub const bpf_prog_type_BPF_PROG_TYPE_SK_SKB: bpf_prog_type = 14;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_DEVICE: bpf_prog_type = 15;
-pub const bpf_prog_type_BPF_PROG_TYPE_SK_MSG: bpf_prog_type = 16;
-pub const bpf_prog_type_BPF_PROG_TYPE_RAW_TRACEPOINT: bpf_prog_type = 17;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK_ADDR: bpf_prog_type = 18;
-pub const bpf_prog_type_BPF_PROG_TYPE_LWT_SEG6LOCAL: bpf_prog_type = 19;
-pub const bpf_prog_type_BPF_PROG_TYPE_LIRC_MODE2: bpf_prog_type = 20;
-pub const bpf_prog_type_BPF_PROG_TYPE_SK_REUSEPORT: bpf_prog_type = 21;
-pub const bpf_prog_type_BPF_PROG_TYPE_FLOW_DISSECTOR: bpf_prog_type = 22;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SYSCTL: bpf_prog_type = 23;
-pub const bpf_prog_type_BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE: bpf_prog_type = 24;
-pub const bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCKOPT: bpf_prog_type = 25;
-pub const bpf_prog_type_BPF_PROG_TYPE_TRACING: bpf_prog_type = 26;
-pub const bpf_prog_type_BPF_PROG_TYPE_STRUCT_OPS: bpf_prog_type = 27;
-pub const bpf_prog_type_BPF_PROG_TYPE_EXT: bpf_prog_type = 28;
-pub const bpf_prog_type_BPF_PROG_TYPE_LSM: bpf_prog_type = 29;
-pub const bpf_prog_type_BPF_PROG_TYPE_SK_LOOKUP: bpf_prog_type = 30;
-pub const bpf_prog_type_BPF_PROG_TYPE_SYSCALL: bpf_prog_type = 31;
-pub const bpf_prog_type_BPF_PROG_TYPE_NETFILTER: bpf_prog_type = 32;
-pub const bpf_prog_type___MAX_BPF_PROG_TYPE: bpf_prog_type = 33;
-pub type bpf_prog_type = crate::types::c_uint;
-pub const bpf_attach_type_BPF_CGROUP_INET_INGRESS: bpf_attach_type = 0;
-pub const bpf_attach_type_BPF_CGROUP_INET_EGRESS: bpf_attach_type = 1;
-pub const bpf_attach_type_BPF_CGROUP_INET_SOCK_CREATE: bpf_attach_type = 2;
-pub const bpf_attach_type_BPF_CGROUP_SOCK_OPS: bpf_attach_type = 3;
-pub const bpf_attach_type_BPF_SK_SKB_STREAM_PARSER: bpf_attach_type = 4;
-pub const bpf_attach_type_BPF_SK_SKB_STREAM_VERDICT: bpf_attach_type = 5;
-pub const bpf_attach_type_BPF_CGROUP_DEVICE: bpf_attach_type = 6;
-pub const bpf_attach_type_BPF_SK_MSG_VERDICT: bpf_attach_type = 7;
-pub const bpf_attach_type_BPF_CGROUP_INET4_BIND: bpf_attach_type = 8;
-pub const bpf_attach_type_BPF_CGROUP_INET6_BIND: bpf_attach_type = 9;
-pub const bpf_attach_type_BPF_CGROUP_INET4_CONNECT: bpf_attach_type = 10;
-pub const bpf_attach_type_BPF_CGROUP_INET6_CONNECT: bpf_attach_type = 11;
-pub const bpf_attach_type_BPF_CGROUP_INET4_POST_BIND: bpf_attach_type = 12;
-pub const bpf_attach_type_BPF_CGROUP_INET6_POST_BIND: bpf_attach_type = 13;
-pub const bpf_attach_type_BPF_CGROUP_UDP4_SENDMSG: bpf_attach_type = 14;
-pub const bpf_attach_type_BPF_CGROUP_UDP6_SENDMSG: bpf_attach_type = 15;
-pub const bpf_attach_type_BPF_LIRC_MODE2: bpf_attach_type = 16;
-pub const bpf_attach_type_BPF_FLOW_DISSECTOR: bpf_attach_type = 17;
-pub const bpf_attach_type_BPF_CGROUP_SYSCTL: bpf_attach_type = 18;
-pub const bpf_attach_type_BPF_CGROUP_UDP4_RECVMSG: bpf_attach_type = 19;
-pub const bpf_attach_type_BPF_CGROUP_UDP6_RECVMSG: bpf_attach_type = 20;
-pub const bpf_attach_type_BPF_CGROUP_GETSOCKOPT: bpf_attach_type = 21;
-pub const bpf_attach_type_BPF_CGROUP_SETSOCKOPT: bpf_attach_type = 22;
-pub const bpf_attach_type_BPF_TRACE_RAW_TP: bpf_attach_type = 23;
-pub const bpf_attach_type_BPF_TRACE_FENTRY: bpf_attach_type = 24;
-pub const bpf_attach_type_BPF_TRACE_FEXIT: bpf_attach_type = 25;
-pub const bpf_attach_type_BPF_MODIFY_RETURN: bpf_attach_type = 26;
-pub const bpf_attach_type_BPF_LSM_MAC: bpf_attach_type = 27;
-pub const bpf_attach_type_BPF_TRACE_ITER: bpf_attach_type = 28;
-pub const bpf_attach_type_BPF_CGROUP_INET4_GETPEERNAME: bpf_attach_type = 29;
-pub const bpf_attach_type_BPF_CGROUP_INET6_GETPEERNAME: bpf_attach_type = 30;
-pub const bpf_attach_type_BPF_CGROUP_INET4_GETSOCKNAME: bpf_attach_type = 31;
-pub const bpf_attach_type_BPF_CGROUP_INET6_GETSOCKNAME: bpf_attach_type = 32;
-pub const bpf_attach_type_BPF_XDP_DEVMAP: bpf_attach_type = 33;
-pub const bpf_attach_type_BPF_CGROUP_INET_SOCK_RELEASE: bpf_attach_type = 34;
-pub const bpf_attach_type_BPF_XDP_CPUMAP: bpf_attach_type = 35;
-pub const bpf_attach_type_BPF_SK_LOOKUP: bpf_attach_type = 36;
-pub const bpf_attach_type_BPF_XDP: bpf_attach_type = 37;
-pub const bpf_attach_type_BPF_SK_SKB_VERDICT: bpf_attach_type = 38;
-pub const bpf_attach_type_BPF_SK_REUSEPORT_SELECT: bpf_attach_type = 39;
-pub const bpf_attach_type_BPF_SK_REUSEPORT_SELECT_OR_MIGRATE: bpf_attach_type = 40;
-pub const bpf_attach_type_BPF_PERF_EVENT: bpf_attach_type = 41;
-pub const bpf_attach_type_BPF_TRACE_KPROBE_MULTI: bpf_attach_type = 42;
-pub const bpf_attach_type_BPF_LSM_CGROUP: bpf_attach_type = 43;
-pub const bpf_attach_type_BPF_STRUCT_OPS: bpf_attach_type = 44;
-pub const bpf_attach_type_BPF_NETFILTER: bpf_attach_type = 45;
-pub const bpf_attach_type_BPF_TCX_INGRESS: bpf_attach_type = 46;
-pub const bpf_attach_type_BPF_TCX_EGRESS: bpf_attach_type = 47;
-pub const bpf_attach_type_BPF_TRACE_UPROBE_MULTI: bpf_attach_type = 48;
-pub const bpf_attach_type_BPF_CGROUP_UNIX_CONNECT: bpf_attach_type = 49;
-pub const bpf_attach_type_BPF_CGROUP_UNIX_SENDMSG: bpf_attach_type = 50;
-pub const bpf_attach_type_BPF_CGROUP_UNIX_RECVMSG: bpf_attach_type = 51;
-pub const bpf_attach_type_BPF_CGROUP_UNIX_GETPEERNAME: bpf_attach_type = 52;
-pub const bpf_attach_type_BPF_CGROUP_UNIX_GETSOCKNAME: bpf_attach_type = 53;
-pub const bpf_attach_type_BPF_NETKIT_PRIMARY: bpf_attach_type = 54;
-pub const bpf_attach_type_BPF_NETKIT_PEER: bpf_attach_type = 55;
-pub const bpf_attach_type_BPF_TRACE_KPROBE_SESSION: bpf_attach_type = 56;
-pub const bpf_attach_type___MAX_BPF_ATTACH_TYPE: bpf_attach_type = 57;
-pub type bpf_attach_type = crate::types::c_uint;
-pub const bpf_link_type_BPF_LINK_TYPE_UNSPEC: bpf_link_type = 0;
-pub const bpf_link_type_BPF_LINK_TYPE_RAW_TRACEPOINT: bpf_link_type = 1;
-pub const bpf_link_type_BPF_LINK_TYPE_TRACING: bpf_link_type = 2;
-pub const bpf_link_type_BPF_LINK_TYPE_CGROUP: bpf_link_type = 3;
-pub const bpf_link_type_BPF_LINK_TYPE_ITER: bpf_link_type = 4;
-pub const bpf_link_type_BPF_LINK_TYPE_NETNS: bpf_link_type = 5;
-pub const bpf_link_type_BPF_LINK_TYPE_XDP: bpf_link_type = 6;
-pub const bpf_link_type_BPF_LINK_TYPE_PERF_EVENT: bpf_link_type = 7;
-pub const bpf_link_type_BPF_LINK_TYPE_KPROBE_MULTI: bpf_link_type = 8;
-pub const bpf_link_type_BPF_LINK_TYPE_STRUCT_OPS: bpf_link_type = 9;
-pub const bpf_link_type_BPF_LINK_TYPE_NETFILTER: bpf_link_type = 10;
-pub const bpf_link_type_BPF_LINK_TYPE_TCX: bpf_link_type = 11;
-pub const bpf_link_type_BPF_LINK_TYPE_UPROBE_MULTI: bpf_link_type = 12;
-pub const bpf_link_type_BPF_LINK_TYPE_NETKIT: bpf_link_type = 13;
-pub const bpf_link_type_BPF_LINK_TYPE_SOCKMAP: bpf_link_type = 14;
-pub const bpf_link_type___MAX_BPF_LINK_TYPE: bpf_link_type = 15;
-pub type bpf_link_type = crate::types::c_uint;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_UNSPEC: bpf_perf_event_type = 0;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_UPROBE: bpf_perf_event_type = 1;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_URETPROBE: bpf_perf_event_type = 2;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_KPROBE: bpf_perf_event_type = 3;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_KRETPROBE: bpf_perf_event_type = 4;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_TRACEPOINT: bpf_perf_event_type = 5;
-pub const bpf_perf_event_type_BPF_PERF_EVENT_EVENT: bpf_perf_event_type = 6;
-pub type bpf_perf_event_type = crate::types::c_uint;
-pub const BPF_F_KPROBE_MULTI_RETURN: _bindgen_ty_107 = 1;
-pub type _bindgen_ty_107 = crate::types::c_uint;
-pub const BPF_F_UPROBE_MULTI_RETURN: _bindgen_ty_108 = 1;
-pub type _bindgen_ty_108 = crate::types::c_uint;
-pub const bpf_addr_space_cast_BPF_ADDR_SPACE_CAST: bpf_addr_space_cast = 1;
-pub type bpf_addr_space_cast = crate::types::c_uint;
-pub const BPF_ANY: _bindgen_ty_109 = 0;
-pub const BPF_NOEXIST: _bindgen_ty_109 = 1;
-pub const BPF_EXIST: _bindgen_ty_109 = 2;
-pub const BPF_F_LOCK: _bindgen_ty_109 = 4;
-pub type _bindgen_ty_109 = crate::types::c_uint;
-pub const BPF_F_NO_PREALLOC: _bindgen_ty_110 = 1;
-pub const BPF_F_NO_COMMON_LRU: _bindgen_ty_110 = 2;
-pub const BPF_F_NUMA_NODE: _bindgen_ty_110 = 4;
-pub const BPF_F_RDONLY: _bindgen_ty_110 = 8;
-pub const BPF_F_WRONLY: _bindgen_ty_110 = 16;
-pub const BPF_F_STACK_BUILD_ID: _bindgen_ty_110 = 32;
-pub const BPF_F_ZERO_SEED: _bindgen_ty_110 = 64;
-pub const BPF_F_RDONLY_PROG: _bindgen_ty_110 = 128;
-pub const BPF_F_WRONLY_PROG: _bindgen_ty_110 = 256;
-pub const BPF_F_CLONE: _bindgen_ty_110 = 512;
-pub const BPF_F_MMAPABLE: _bindgen_ty_110 = 1024;
-pub const BPF_F_PRESERVE_ELEMS: _bindgen_ty_110 = 2048;
-pub const BPF_F_INNER_MAP: _bindgen_ty_110 = 4096;
-pub const BPF_F_LINK: _bindgen_ty_110 = 8192;
-pub const BPF_F_PATH_FD: _bindgen_ty_110 = 16384;
-pub const BPF_F_VTYPE_BTF_OBJ_FD: _bindgen_ty_110 = 32768;
-pub const BPF_F_TOKEN_FD: _bindgen_ty_110 = 65536;
-pub const BPF_F_SEGV_ON_FAULT: _bindgen_ty_110 = 131072;
-pub const BPF_F_NO_USER_CONV: _bindgen_ty_110 = 262144;
-pub type _bindgen_ty_110 = crate::types::c_uint;
-pub const bpf_stats_type_BPF_STATS_RUN_TIME: bpf_stats_type = 0;
-pub type bpf_stats_type = crate::types::c_uint;
-pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_EMPTY: bpf_stack_build_id_status = 0;
-pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_VALID: bpf_stack_build_id_status = 1;
-pub const bpf_stack_build_id_status_BPF_STACK_BUILD_ID_IP: bpf_stack_build_id_status = 2;
-pub type bpf_stack_build_id_status = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_stack_build_id {
-    pub status: __s32,
-    pub build_id: [crate::types::c_uchar; 20usize],
-    pub __bindgen_anon_1: bpf_stack_build_id__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_stack_build_id__bindgen_ty_1 {
-    pub offset: __u64,
-    pub ip: __u64,
-}
-impl Default for bpf_stack_build_id__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_stack_build_id {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_attr__bindgen_ty_2,
-    pub batch: bpf_attr__bindgen_ty_3,
-    pub __bindgen_anon_3: bpf_attr__bindgen_ty_4,
-    pub __bindgen_anon_4: bpf_attr__bindgen_ty_5,
-    pub __bindgen_anon_5: bpf_attr__bindgen_ty_6,
-    pub test: bpf_attr__bindgen_ty_7,
-    pub __bindgen_anon_6: bpf_attr__bindgen_ty_8,
-    pub info: bpf_attr__bindgen_ty_9,
-    pub query: bpf_attr__bindgen_ty_10,
-    pub raw_tracepoint: bpf_attr__bindgen_ty_11,
-    pub __bindgen_anon_7: bpf_attr__bindgen_ty_12,
-    pub task_fd_query: bpf_attr__bindgen_ty_13,
-    pub link_create: bpf_attr__bindgen_ty_14,
-    pub link_update: bpf_attr__bindgen_ty_15,
-    pub link_detach: bpf_attr__bindgen_ty_16,
-    pub enable_stats: bpf_attr__bindgen_ty_17,
-    pub iter_create: bpf_attr__bindgen_ty_18,
-    pub prog_bind_map: bpf_attr__bindgen_ty_19,
-    pub token_create: bpf_attr__bindgen_ty_20,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_1 {
-    pub map_type: __u32,
-    pub key_size: __u32,
-    pub value_size: __u32,
-    pub max_entries: __u32,
-    pub map_flags: __u32,
-    pub inner_map_fd: __u32,
-    pub numa_node: __u32,
-    pub map_name: [crate::types::c_char; 16usize],
-    pub map_ifindex: __u32,
-    pub btf_fd: __u32,
-    pub btf_key_type_id: __u32,
-    pub btf_value_type_id: __u32,
-    pub btf_vmlinux_value_type_id: __u32,
-    pub map_extra: __u64,
-    pub value_type_btf_obj_fd: __s32,
-    pub map_token_fd: __s32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_2 {
-    pub map_fd: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub key: __u64,
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_2__bindgen_ty_1,
-    pub flags: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_2__bindgen_ty_1 {
-    pub value: __u64,
-    pub next_key: __u64,
-}
-impl Default for bpf_attr__bindgen_ty_2__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_3 {
-    pub in_batch: __u64,
-    pub out_batch: __u64,
-    pub keys: __u64,
-    pub values: __u64,
-    pub count: __u32,
-    pub map_fd: __u32,
-    pub elem_flags: __u64,
-    pub flags: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_4 {
-    pub prog_type: __u32,
-    pub insn_cnt: __u32,
-    pub insns: __u64,
-    pub license: __u64,
-    pub log_level: __u32,
-    pub log_size: __u32,
-    pub log_buf: __u64,
-    pub kern_version: __u32,
-    pub prog_flags: __u32,
-    pub prog_name: [crate::types::c_char; 16usize],
-    pub prog_ifindex: __u32,
-    pub expected_attach_type: __u32,
-    pub prog_btf_fd: __u32,
-    pub func_info_rec_size: __u32,
-    pub func_info: __u64,
-    pub func_info_cnt: __u32,
-    pub line_info_rec_size: __u32,
-    pub line_info: __u64,
-    pub line_info_cnt: __u32,
-    pub attach_btf_id: __u32,
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_4__bindgen_ty_1,
-    pub core_relo_cnt: __u32,
-    pub fd_array: __u64,
-    pub core_relos: __u64,
-    pub core_relo_rec_size: __u32,
-    pub log_true_size: __u32,
-    pub prog_token_fd: __s32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_4__bindgen_ty_1 {
-    pub attach_prog_fd: __u32,
-    pub attach_btf_obj_fd: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_4__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_4 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_5 {
-    pub pathname: __u64,
-    pub bpf_fd: __u32,
-    pub file_flags: __u32,
-    pub path_fd: __s32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_6 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_6__bindgen_ty_1,
-    pub attach_bpf_fd: __u32,
-    pub attach_type: __u32,
-    pub attach_flags: __u32,
-    pub replace_bpf_fd: __u32,
-    pub __bindgen_anon_2: bpf_attr__bindgen_ty_6__bindgen_ty_2,
-    pub expected_revision: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_attr__bindgen_ty_6__bindgen_ty_1 {
-    pub target_fd: __u32,
-    pub target_ifindex: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_6__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_attr__bindgen_ty_6__bindgen_ty_2 {
-    pub relative_fd: __u32,
-    pub relative_id: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_6__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_6 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_7 {
-    pub prog_fd: __u32,
-    pub retval: __u32,
-    pub data_size_in: __u32,
-    pub data_size_out: __u32,
-    pub data_in: __u64,
-    pub data_out: __u64,
-    pub repeat: __u32,
-    pub duration: __u32,
-    pub ctx_size_in: __u32,
-    pub ctx_size_out: __u32,
-    pub ctx_in: __u64,
-    pub ctx_out: __u64,
-    pub flags: __u32,
-    pub cpu: __u32,
-    pub batch_size: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_8 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_8__bindgen_ty_1,
-    pub next_id: __u32,
-    pub open_flags: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_attr__bindgen_ty_8__bindgen_ty_1 {
-    pub start_id: __u32,
-    pub prog_id: __u32,
-    pub map_id: __u32,
-    pub btf_id: __u32,
-    pub link_id: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_8__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_8 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_9 {
-    pub bpf_fd: __u32,
-    pub info_len: __u32,
-    pub info: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_10 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_10__bindgen_ty_1,
-    pub attach_type: __u32,
-    pub query_flags: __u32,
-    pub attach_flags: __u32,
-    pub prog_ids: __u64,
-    pub __bindgen_anon_2: bpf_attr__bindgen_ty_10__bindgen_ty_2,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub prog_attach_flags: __u64,
-    pub link_ids: __u64,
-    pub link_attach_flags: __u64,
-    pub revision: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_attr__bindgen_ty_10__bindgen_ty_1 {
-    pub target_fd: __u32,
-    pub target_ifindex: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_10__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_attr__bindgen_ty_10__bindgen_ty_2 {
-    pub prog_cnt: __u32,
-    pub count: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_10__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_10 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_attr__bindgen_ty_10 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_11 {
-    pub name: __u64,
-    pub prog_fd: __u32,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub cookie: __u64,
-}
-impl bpf_attr__bindgen_ty_11 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_12 {
-    pub btf: __u64,
-    pub btf_log_buf: __u64,
-    pub btf_size: __u32,
-    pub btf_log_size: __u32,
-    pub btf_log_level: __u32,
-    pub btf_log_true_size: __u32,
-    pub btf_flags: __u32,
-    pub btf_token_fd: __s32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_13 {
-    pub pid: __u32,
-    pub fd: __u32,
-    pub flags: __u32,
-    pub buf_len: __u32,
-    pub buf: __u64,
-    pub prog_id: __u32,
-    pub fd_type: __u32,
-    pub probe_offset: __u64,
-    pub probe_addr: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_attr__bindgen_ty_14__bindgen_ty_2,
-    pub attach_type: __u32,
-    pub flags: __u32,
-    pub __bindgen_anon_3: bpf_attr__bindgen_ty_14__bindgen_ty_3,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_14__bindgen_ty_1 {
-    pub prog_fd: __u32,
-    pub map_fd: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_14__bindgen_ty_2 {
-    pub target_fd: __u32,
-    pub target_ifindex: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_14__bindgen_ty_3 {
-    pub target_btf_id: __u32,
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_1,
-    pub perf_event: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_2,
-    pub kprobe_multi: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_3,
-    pub tracing: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_4,
-    pub netfilter: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_5,
-    pub tcx: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6,
-    pub uprobe_multi: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_7,
-    pub netkit: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_1 {
-    pub iter_info: __u64,
-    pub iter_info_len: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_2 {
-    pub bpf_cookie: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_3 {
-    pub flags: __u32,
-    pub cnt: __u32,
-    pub syms: __u64,
-    pub addrs: __u64,
-    pub cookies: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_4 {
-    pub target_btf_id: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub cookie: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_5 {
-    pub pf: __u32,
-    pub hooknum: __u32,
-    pub priority: __s32,
-    pub flags: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub expected_revision: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1 {
-    pub relative_fd: __u32,
-    pub relative_id: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_6 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_7 {
-    pub path: __u64,
-    pub offsets: __u64,
-    pub ref_ctr_offsets: __u64,
-    pub cookies: __u64,
-    pub cnt: __u32,
-    pub flags: __u32,
-    pub pid: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8 {
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub expected_revision: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1 {
-    pub relative_fd: __u32,
-    pub relative_id: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3__bindgen_ty_8 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_14__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_14 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_15 {
-    pub link_fd: __u32,
-    pub __bindgen_anon_1: bpf_attr__bindgen_ty_15__bindgen_ty_1,
-    pub flags: __u32,
-    pub __bindgen_anon_2: bpf_attr__bindgen_ty_15__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_15__bindgen_ty_1 {
-    pub new_prog_fd: __u32,
-    pub new_map_fd: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_15__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
-pub union bpf_attr__bindgen_ty_15__bindgen_ty_2 {
-    pub old_prog_fd: __u32,
-    pub old_map_fd: __u32,
-}
-impl Default for bpf_attr__bindgen_ty_15__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_attr__bindgen_ty_15 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_16 {
-    pub link_fd: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_17 {
-    pub type_: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_18 {
-    pub link_fd: __u32,
-    pub flags: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_19 {
-    pub prog_fd: __u32,
-    pub map_fd: __u32,
-    pub flags: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, KnownLayout)]
-pub struct bpf_attr__bindgen_ty_20 {
-    pub flags: __u32,
-    pub bpffs_fd: __u32,
-}
-impl Default for bpf_attr {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const bpf_func_id_BPF_FUNC_unspec: bpf_func_id = 0;
-pub const bpf_func_id_BPF_FUNC_map_lookup_elem: bpf_func_id = 1;
-pub const bpf_func_id_BPF_FUNC_map_update_elem: bpf_func_id = 2;
-pub const bpf_func_id_BPF_FUNC_map_delete_elem: bpf_func_id = 3;
-pub const bpf_func_id_BPF_FUNC_probe_read: bpf_func_id = 4;
-pub const bpf_func_id_BPF_FUNC_ktime_get_ns: bpf_func_id = 5;
-pub const bpf_func_id_BPF_FUNC_trace_printk: bpf_func_id = 6;
-pub const bpf_func_id_BPF_FUNC_get_prandom_u32: bpf_func_id = 7;
-pub const bpf_func_id_BPF_FUNC_get_smp_processor_id: bpf_func_id = 8;
-pub const bpf_func_id_BPF_FUNC_skb_store_bytes: bpf_func_id = 9;
-pub const bpf_func_id_BPF_FUNC_l3_csum_replace: bpf_func_id = 10;
-pub const bpf_func_id_BPF_FUNC_l4_csum_replace: bpf_func_id = 11;
-pub const bpf_func_id_BPF_FUNC_tail_call: bpf_func_id = 12;
-pub const bpf_func_id_BPF_FUNC_clone_redirect: bpf_func_id = 13;
-pub const bpf_func_id_BPF_FUNC_get_current_pid_tgid: bpf_func_id = 14;
-pub const bpf_func_id_BPF_FUNC_get_current_uid_gid: bpf_func_id = 15;
-pub const bpf_func_id_BPF_FUNC_get_current_comm: bpf_func_id = 16;
-pub const bpf_func_id_BPF_FUNC_get_cgroup_classid: bpf_func_id = 17;
-pub const bpf_func_id_BPF_FUNC_skb_vlan_push: bpf_func_id = 18;
-pub const bpf_func_id_BPF_FUNC_skb_vlan_pop: bpf_func_id = 19;
-pub const bpf_func_id_BPF_FUNC_skb_get_tunnel_key: bpf_func_id = 20;
-pub const bpf_func_id_BPF_FUNC_skb_set_tunnel_key: bpf_func_id = 21;
-pub const bpf_func_id_BPF_FUNC_perf_event_read: bpf_func_id = 22;
-pub const bpf_func_id_BPF_FUNC_redirect: bpf_func_id = 23;
-pub const bpf_func_id_BPF_FUNC_get_route_realm: bpf_func_id = 24;
-pub const bpf_func_id_BPF_FUNC_perf_event_output: bpf_func_id = 25;
-pub const bpf_func_id_BPF_FUNC_skb_load_bytes: bpf_func_id = 26;
-pub const bpf_func_id_BPF_FUNC_get_stackid: bpf_func_id = 27;
-pub const bpf_func_id_BPF_FUNC_csum_diff: bpf_func_id = 28;
-pub const bpf_func_id_BPF_FUNC_skb_get_tunnel_opt: bpf_func_id = 29;
-pub const bpf_func_id_BPF_FUNC_skb_set_tunnel_opt: bpf_func_id = 30;
-pub const bpf_func_id_BPF_FUNC_skb_change_proto: bpf_func_id = 31;
-pub const bpf_func_id_BPF_FUNC_skb_change_type: bpf_func_id = 32;
-pub const bpf_func_id_BPF_FUNC_skb_under_cgroup: bpf_func_id = 33;
-pub const bpf_func_id_BPF_FUNC_get_hash_recalc: bpf_func_id = 34;
-pub const bpf_func_id_BPF_FUNC_get_current_task: bpf_func_id = 35;
-pub const bpf_func_id_BPF_FUNC_probe_write_user: bpf_func_id = 36;
-pub const bpf_func_id_BPF_FUNC_current_task_under_cgroup: bpf_func_id = 37;
-pub const bpf_func_id_BPF_FUNC_skb_change_tail: bpf_func_id = 38;
-pub const bpf_func_id_BPF_FUNC_skb_pull_data: bpf_func_id = 39;
-pub const bpf_func_id_BPF_FUNC_csum_update: bpf_func_id = 40;
-pub const bpf_func_id_BPF_FUNC_set_hash_invalid: bpf_func_id = 41;
-pub const bpf_func_id_BPF_FUNC_get_numa_node_id: bpf_func_id = 42;
-pub const bpf_func_id_BPF_FUNC_skb_change_head: bpf_func_id = 43;
-pub const bpf_func_id_BPF_FUNC_xdp_adjust_head: bpf_func_id = 44;
-pub const bpf_func_id_BPF_FUNC_probe_read_str: bpf_func_id = 45;
-pub const bpf_func_id_BPF_FUNC_get_socket_cookie: bpf_func_id = 46;
-pub const bpf_func_id_BPF_FUNC_get_socket_uid: bpf_func_id = 47;
-pub const bpf_func_id_BPF_FUNC_set_hash: bpf_func_id = 48;
-pub const bpf_func_id_BPF_FUNC_setsockopt: bpf_func_id = 49;
-pub const bpf_func_id_BPF_FUNC_skb_adjust_room: bpf_func_id = 50;
-pub const bpf_func_id_BPF_FUNC_redirect_map: bpf_func_id = 51;
-pub const bpf_func_id_BPF_FUNC_sk_redirect_map: bpf_func_id = 52;
-pub const bpf_func_id_BPF_FUNC_sock_map_update: bpf_func_id = 53;
-pub const bpf_func_id_BPF_FUNC_xdp_adjust_meta: bpf_func_id = 54;
-pub const bpf_func_id_BPF_FUNC_perf_event_read_value: bpf_func_id = 55;
-pub const bpf_func_id_BPF_FUNC_perf_prog_read_value: bpf_func_id = 56;
-pub const bpf_func_id_BPF_FUNC_getsockopt: bpf_func_id = 57;
-pub const bpf_func_id_BPF_FUNC_override_return: bpf_func_id = 58;
-pub const bpf_func_id_BPF_FUNC_sock_ops_cb_flags_set: bpf_func_id = 59;
-pub const bpf_func_id_BPF_FUNC_msg_redirect_map: bpf_func_id = 60;
-pub const bpf_func_id_BPF_FUNC_msg_apply_bytes: bpf_func_id = 61;
-pub const bpf_func_id_BPF_FUNC_msg_cork_bytes: bpf_func_id = 62;
-pub const bpf_func_id_BPF_FUNC_msg_pull_data: bpf_func_id = 63;
-pub const bpf_func_id_BPF_FUNC_bind: bpf_func_id = 64;
-pub const bpf_func_id_BPF_FUNC_xdp_adjust_tail: bpf_func_id = 65;
-pub const bpf_func_id_BPF_FUNC_skb_get_xfrm_state: bpf_func_id = 66;
-pub const bpf_func_id_BPF_FUNC_get_stack: bpf_func_id = 67;
-pub const bpf_func_id_BPF_FUNC_skb_load_bytes_relative: bpf_func_id = 68;
-pub const bpf_func_id_BPF_FUNC_fib_lookup: bpf_func_id = 69;
-pub const bpf_func_id_BPF_FUNC_sock_hash_update: bpf_func_id = 70;
-pub const bpf_func_id_BPF_FUNC_msg_redirect_hash: bpf_func_id = 71;
-pub const bpf_func_id_BPF_FUNC_sk_redirect_hash: bpf_func_id = 72;
-pub const bpf_func_id_BPF_FUNC_lwt_push_encap: bpf_func_id = 73;
-pub const bpf_func_id_BPF_FUNC_lwt_seg6_store_bytes: bpf_func_id = 74;
-pub const bpf_func_id_BPF_FUNC_lwt_seg6_adjust_srh: bpf_func_id = 75;
-pub const bpf_func_id_BPF_FUNC_lwt_seg6_action: bpf_func_id = 76;
-pub const bpf_func_id_BPF_FUNC_rc_repeat: bpf_func_id = 77;
-pub const bpf_func_id_BPF_FUNC_rc_keydown: bpf_func_id = 78;
-pub const bpf_func_id_BPF_FUNC_skb_cgroup_id: bpf_func_id = 79;
-pub const bpf_func_id_BPF_FUNC_get_current_cgroup_id: bpf_func_id = 80;
-pub const bpf_func_id_BPF_FUNC_get_local_storage: bpf_func_id = 81;
-pub const bpf_func_id_BPF_FUNC_sk_select_reuseport: bpf_func_id = 82;
-pub const bpf_func_id_BPF_FUNC_skb_ancestor_cgroup_id: bpf_func_id = 83;
-pub const bpf_func_id_BPF_FUNC_sk_lookup_tcp: bpf_func_id = 84;
-pub const bpf_func_id_BPF_FUNC_sk_lookup_udp: bpf_func_id = 85;
-pub const bpf_func_id_BPF_FUNC_sk_release: bpf_func_id = 86;
-pub const bpf_func_id_BPF_FUNC_map_push_elem: bpf_func_id = 87;
-pub const bpf_func_id_BPF_FUNC_map_pop_elem: bpf_func_id = 88;
-pub const bpf_func_id_BPF_FUNC_map_peek_elem: bpf_func_id = 89;
-pub const bpf_func_id_BPF_FUNC_msg_push_data: bpf_func_id = 90;
-pub const bpf_func_id_BPF_FUNC_msg_pop_data: bpf_func_id = 91;
-pub const bpf_func_id_BPF_FUNC_rc_pointer_rel: bpf_func_id = 92;
-pub const bpf_func_id_BPF_FUNC_spin_lock: bpf_func_id = 93;
-pub const bpf_func_id_BPF_FUNC_spin_unlock: bpf_func_id = 94;
-pub const bpf_func_id_BPF_FUNC_sk_fullsock: bpf_func_id = 95;
-pub const bpf_func_id_BPF_FUNC_tcp_sock: bpf_func_id = 96;
-pub const bpf_func_id_BPF_FUNC_skb_ecn_set_ce: bpf_func_id = 97;
-pub const bpf_func_id_BPF_FUNC_get_listener_sock: bpf_func_id = 98;
-pub const bpf_func_id_BPF_FUNC_skc_lookup_tcp: bpf_func_id = 99;
-pub const bpf_func_id_BPF_FUNC_tcp_check_syncookie: bpf_func_id = 100;
-pub const bpf_func_id_BPF_FUNC_sysctl_get_name: bpf_func_id = 101;
-pub const bpf_func_id_BPF_FUNC_sysctl_get_current_value: bpf_func_id = 102;
-pub const bpf_func_id_BPF_FUNC_sysctl_get_new_value: bpf_func_id = 103;
-pub const bpf_func_id_BPF_FUNC_sysctl_set_new_value: bpf_func_id = 104;
-pub const bpf_func_id_BPF_FUNC_strtol: bpf_func_id = 105;
-pub const bpf_func_id_BPF_FUNC_strtoul: bpf_func_id = 106;
-pub const bpf_func_id_BPF_FUNC_sk_storage_get: bpf_func_id = 107;
-pub const bpf_func_id_BPF_FUNC_sk_storage_delete: bpf_func_id = 108;
-pub const bpf_func_id_BPF_FUNC_send_signal: bpf_func_id = 109;
-pub const bpf_func_id_BPF_FUNC_tcp_gen_syncookie: bpf_func_id = 110;
-pub const bpf_func_id_BPF_FUNC_skb_output: bpf_func_id = 111;
-pub const bpf_func_id_BPF_FUNC_probe_read_user: bpf_func_id = 112;
-pub const bpf_func_id_BPF_FUNC_probe_read_kernel: bpf_func_id = 113;
-pub const bpf_func_id_BPF_FUNC_probe_read_user_str: bpf_func_id = 114;
-pub const bpf_func_id_BPF_FUNC_probe_read_kernel_str: bpf_func_id = 115;
-pub const bpf_func_id_BPF_FUNC_tcp_send_ack: bpf_func_id = 116;
-pub const bpf_func_id_BPF_FUNC_send_signal_thread: bpf_func_id = 117;
-pub const bpf_func_id_BPF_FUNC_jiffies64: bpf_func_id = 118;
-pub const bpf_func_id_BPF_FUNC_read_branch_records: bpf_func_id = 119;
-pub const bpf_func_id_BPF_FUNC_get_ns_current_pid_tgid: bpf_func_id = 120;
-pub const bpf_func_id_BPF_FUNC_xdp_output: bpf_func_id = 121;
-pub const bpf_func_id_BPF_FUNC_get_netns_cookie: bpf_func_id = 122;
-pub const bpf_func_id_BPF_FUNC_get_current_ancestor_cgroup_id: bpf_func_id = 123;
-pub const bpf_func_id_BPF_FUNC_sk_assign: bpf_func_id = 124;
-pub const bpf_func_id_BPF_FUNC_ktime_get_boot_ns: bpf_func_id = 125;
-pub const bpf_func_id_BPF_FUNC_seq_printf: bpf_func_id = 126;
-pub const bpf_func_id_BPF_FUNC_seq_write: bpf_func_id = 127;
-pub const bpf_func_id_BPF_FUNC_sk_cgroup_id: bpf_func_id = 128;
-pub const bpf_func_id_BPF_FUNC_sk_ancestor_cgroup_id: bpf_func_id = 129;
-pub const bpf_func_id_BPF_FUNC_ringbuf_output: bpf_func_id = 130;
-pub const bpf_func_id_BPF_FUNC_ringbuf_reserve: bpf_func_id = 131;
-pub const bpf_func_id_BPF_FUNC_ringbuf_submit: bpf_func_id = 132;
-pub const bpf_func_id_BPF_FUNC_ringbuf_discard: bpf_func_id = 133;
-pub const bpf_func_id_BPF_FUNC_ringbuf_query: bpf_func_id = 134;
-pub const bpf_func_id_BPF_FUNC_csum_level: bpf_func_id = 135;
-pub const bpf_func_id_BPF_FUNC_skc_to_tcp6_sock: bpf_func_id = 136;
-pub const bpf_func_id_BPF_FUNC_skc_to_tcp_sock: bpf_func_id = 137;
-pub const bpf_func_id_BPF_FUNC_skc_to_tcp_timewait_sock: bpf_func_id = 138;
-pub const bpf_func_id_BPF_FUNC_skc_to_tcp_request_sock: bpf_func_id = 139;
-pub const bpf_func_id_BPF_FUNC_skc_to_udp6_sock: bpf_func_id = 140;
-pub const bpf_func_id_BPF_FUNC_get_task_stack: bpf_func_id = 141;
-pub const bpf_func_id_BPF_FUNC_load_hdr_opt: bpf_func_id = 142;
-pub const bpf_func_id_BPF_FUNC_store_hdr_opt: bpf_func_id = 143;
-pub const bpf_func_id_BPF_FUNC_reserve_hdr_opt: bpf_func_id = 144;
-pub const bpf_func_id_BPF_FUNC_inode_storage_get: bpf_func_id = 145;
-pub const bpf_func_id_BPF_FUNC_inode_storage_delete: bpf_func_id = 146;
-pub const bpf_func_id_BPF_FUNC_d_path: bpf_func_id = 147;
-pub const bpf_func_id_BPF_FUNC_copy_from_user: bpf_func_id = 148;
-pub const bpf_func_id_BPF_FUNC_snprintf_btf: bpf_func_id = 149;
-pub const bpf_func_id_BPF_FUNC_seq_printf_btf: bpf_func_id = 150;
-pub const bpf_func_id_BPF_FUNC_skb_cgroup_classid: bpf_func_id = 151;
-pub const bpf_func_id_BPF_FUNC_redirect_neigh: bpf_func_id = 152;
-pub const bpf_func_id_BPF_FUNC_per_cpu_ptr: bpf_func_id = 153;
-pub const bpf_func_id_BPF_FUNC_this_cpu_ptr: bpf_func_id = 154;
-pub const bpf_func_id_BPF_FUNC_redirect_peer: bpf_func_id = 155;
-pub const bpf_func_id_BPF_FUNC_task_storage_get: bpf_func_id = 156;
-pub const bpf_func_id_BPF_FUNC_task_storage_delete: bpf_func_id = 157;
-pub const bpf_func_id_BPF_FUNC_get_current_task_btf: bpf_func_id = 158;
-pub const bpf_func_id_BPF_FUNC_bprm_opts_set: bpf_func_id = 159;
-pub const bpf_func_id_BPF_FUNC_ktime_get_coarse_ns: bpf_func_id = 160;
-pub const bpf_func_id_BPF_FUNC_ima_inode_hash: bpf_func_id = 161;
-pub const bpf_func_id_BPF_FUNC_sock_from_file: bpf_func_id = 162;
-pub const bpf_func_id_BPF_FUNC_check_mtu: bpf_func_id = 163;
-pub const bpf_func_id_BPF_FUNC_for_each_map_elem: bpf_func_id = 164;
-pub const bpf_func_id_BPF_FUNC_snprintf: bpf_func_id = 165;
-pub const bpf_func_id_BPF_FUNC_sys_bpf: bpf_func_id = 166;
-pub const bpf_func_id_BPF_FUNC_btf_find_by_name_kind: bpf_func_id = 167;
-pub const bpf_func_id_BPF_FUNC_sys_close: bpf_func_id = 168;
-pub const bpf_func_id_BPF_FUNC_timer_init: bpf_func_id = 169;
-pub const bpf_func_id_BPF_FUNC_timer_set_callback: bpf_func_id = 170;
-pub const bpf_func_id_BPF_FUNC_timer_start: bpf_func_id = 171;
-pub const bpf_func_id_BPF_FUNC_timer_cancel: bpf_func_id = 172;
-pub const bpf_func_id_BPF_FUNC_get_func_ip: bpf_func_id = 173;
-pub const bpf_func_id_BPF_FUNC_get_attach_cookie: bpf_func_id = 174;
-pub const bpf_func_id_BPF_FUNC_task_pt_regs: bpf_func_id = 175;
-pub const bpf_func_id_BPF_FUNC_get_branch_snapshot: bpf_func_id = 176;
-pub const bpf_func_id_BPF_FUNC_trace_vprintk: bpf_func_id = 177;
-pub const bpf_func_id_BPF_FUNC_skc_to_unix_sock: bpf_func_id = 178;
-pub const bpf_func_id_BPF_FUNC_kallsyms_lookup_name: bpf_func_id = 179;
-pub const bpf_func_id_BPF_FUNC_find_vma: bpf_func_id = 180;
-pub const bpf_func_id_BPF_FUNC_loop: bpf_func_id = 181;
-pub const bpf_func_id_BPF_FUNC_strncmp: bpf_func_id = 182;
-pub const bpf_func_id_BPF_FUNC_get_func_arg: bpf_func_id = 183;
-pub const bpf_func_id_BPF_FUNC_get_func_ret: bpf_func_id = 184;
-pub const bpf_func_id_BPF_FUNC_get_func_arg_cnt: bpf_func_id = 185;
-pub const bpf_func_id_BPF_FUNC_get_retval: bpf_func_id = 186;
-pub const bpf_func_id_BPF_FUNC_set_retval: bpf_func_id = 187;
-pub const bpf_func_id_BPF_FUNC_xdp_get_buff_len: bpf_func_id = 188;
-pub const bpf_func_id_BPF_FUNC_xdp_load_bytes: bpf_func_id = 189;
-pub const bpf_func_id_BPF_FUNC_xdp_store_bytes: bpf_func_id = 190;
-pub const bpf_func_id_BPF_FUNC_copy_from_user_task: bpf_func_id = 191;
-pub const bpf_func_id_BPF_FUNC_skb_set_tstamp: bpf_func_id = 192;
-pub const bpf_func_id_BPF_FUNC_ima_file_hash: bpf_func_id = 193;
-pub const bpf_func_id_BPF_FUNC_kptr_xchg: bpf_func_id = 194;
-pub const bpf_func_id_BPF_FUNC_map_lookup_percpu_elem: bpf_func_id = 195;
-pub const bpf_func_id_BPF_FUNC_skc_to_mptcp_sock: bpf_func_id = 196;
-pub const bpf_func_id_BPF_FUNC_dynptr_from_mem: bpf_func_id = 197;
-pub const bpf_func_id_BPF_FUNC_ringbuf_reserve_dynptr: bpf_func_id = 198;
-pub const bpf_func_id_BPF_FUNC_ringbuf_submit_dynptr: bpf_func_id = 199;
-pub const bpf_func_id_BPF_FUNC_ringbuf_discard_dynptr: bpf_func_id = 200;
-pub const bpf_func_id_BPF_FUNC_dynptr_read: bpf_func_id = 201;
-pub const bpf_func_id_BPF_FUNC_dynptr_write: bpf_func_id = 202;
-pub const bpf_func_id_BPF_FUNC_dynptr_data: bpf_func_id = 203;
-pub const bpf_func_id_BPF_FUNC_tcp_raw_gen_syncookie_ipv4: bpf_func_id = 204;
-pub const bpf_func_id_BPF_FUNC_tcp_raw_gen_syncookie_ipv6: bpf_func_id = 205;
-pub const bpf_func_id_BPF_FUNC_tcp_raw_check_syncookie_ipv4: bpf_func_id = 206;
-pub const bpf_func_id_BPF_FUNC_tcp_raw_check_syncookie_ipv6: bpf_func_id = 207;
-pub const bpf_func_id_BPF_FUNC_ktime_get_tai_ns: bpf_func_id = 208;
-pub const bpf_func_id_BPF_FUNC_user_ringbuf_drain: bpf_func_id = 209;
-pub const bpf_func_id_BPF_FUNC_cgrp_storage_get: bpf_func_id = 210;
-pub const bpf_func_id_BPF_FUNC_cgrp_storage_delete: bpf_func_id = 211;
-pub const bpf_func_id___BPF_FUNC_MAX_ID: bpf_func_id = 212;
-pub type bpf_func_id = crate::types::c_uint;
-pub const BPF_F_RECOMPUTE_CSUM: _bindgen_ty_111 = 1;
-pub const BPF_F_INVALIDATE_HASH: _bindgen_ty_111 = 2;
-pub type _bindgen_ty_111 = crate::types::c_uint;
-pub const BPF_F_HDR_FIELD_MASK: _bindgen_ty_112 = 15;
-pub type _bindgen_ty_112 = crate::types::c_uint;
-pub const BPF_F_PSEUDO_HDR: _bindgen_ty_113 = 16;
-pub const BPF_F_MARK_MANGLED_0: _bindgen_ty_113 = 32;
-pub const BPF_F_MARK_ENFORCE: _bindgen_ty_113 = 64;
-pub type _bindgen_ty_113 = crate::types::c_uint;
-pub const BPF_F_TUNINFO_IPV6: _bindgen_ty_114 = 1;
-pub type _bindgen_ty_114 = crate::types::c_uint;
-pub const BPF_F_SKIP_FIELD_MASK: _bindgen_ty_115 = 255;
-pub const BPF_F_USER_STACK: _bindgen_ty_115 = 256;
-pub const BPF_F_FAST_STACK_CMP: _bindgen_ty_115 = 512;
-pub const BPF_F_REUSE_STACKID: _bindgen_ty_115 = 1024;
-pub const BPF_F_USER_BUILD_ID: _bindgen_ty_115 = 2048;
-pub type _bindgen_ty_115 = crate::types::c_uint;
-pub const BPF_F_ZERO_CSUM_TX: _bindgen_ty_116 = 2;
-pub const BPF_F_DONT_FRAGMENT: _bindgen_ty_116 = 4;
-pub const BPF_F_SEQ_NUMBER: _bindgen_ty_116 = 8;
-pub const BPF_F_NO_TUNNEL_KEY: _bindgen_ty_116 = 16;
-pub type _bindgen_ty_116 = crate::types::c_uint;
-pub const BPF_F_TUNINFO_FLAGS: _bindgen_ty_117 = 16;
-pub type _bindgen_ty_117 = crate::types::c_uint;
-pub const BPF_F_INDEX_MASK: _bindgen_ty_118 = 4294967295;
-pub const BPF_F_CURRENT_CPU: _bindgen_ty_118 = 4294967295;
-pub const BPF_F_CTXLEN_MASK: _bindgen_ty_118 = 4503595332403200;
-pub type _bindgen_ty_118 = crate::types::c_ulong;
-pub const BPF_F_CURRENT_NETNS: _bindgen_ty_119 = -1;
-pub type _bindgen_ty_119 = crate::types::c_int;
-pub const BPF_CSUM_LEVEL_QUERY: _bindgen_ty_120 = 0;
-pub const BPF_CSUM_LEVEL_INC: _bindgen_ty_120 = 1;
-pub const BPF_CSUM_LEVEL_DEC: _bindgen_ty_120 = 2;
-pub const BPF_CSUM_LEVEL_RESET: _bindgen_ty_120 = 3;
-pub type _bindgen_ty_120 = crate::types::c_uint;
-pub const BPF_F_ADJ_ROOM_FIXED_GSO: _bindgen_ty_121 = 1;
-pub const BPF_F_ADJ_ROOM_ENCAP_L3_IPV4: _bindgen_ty_121 = 2;
-pub const BPF_F_ADJ_ROOM_ENCAP_L3_IPV6: _bindgen_ty_121 = 4;
-pub const BPF_F_ADJ_ROOM_ENCAP_L4_GRE: _bindgen_ty_121 = 8;
-pub const BPF_F_ADJ_ROOM_ENCAP_L4_UDP: _bindgen_ty_121 = 16;
-pub const BPF_F_ADJ_ROOM_NO_CSUM_RESET: _bindgen_ty_121 = 32;
-pub const BPF_F_ADJ_ROOM_ENCAP_L2_ETH: _bindgen_ty_121 = 64;
-pub const BPF_F_ADJ_ROOM_DECAP_L3_IPV4: _bindgen_ty_121 = 128;
-pub const BPF_F_ADJ_ROOM_DECAP_L3_IPV6: _bindgen_ty_121 = 256;
-pub type _bindgen_ty_121 = crate::types::c_uint;
-pub const BPF_ADJ_ROOM_ENCAP_L2_MASK: _bindgen_ty_122 = 255;
-pub const BPF_ADJ_ROOM_ENCAP_L2_SHIFT: _bindgen_ty_122 = 56;
-pub type _bindgen_ty_122 = crate::types::c_uint;
-pub const BPF_F_SYSCTL_BASE_NAME: _bindgen_ty_123 = 1;
-pub type _bindgen_ty_123 = crate::types::c_uint;
-pub const BPF_LOCAL_STORAGE_GET_F_CREATE: _bindgen_ty_124 = 1;
-pub const BPF_SK_STORAGE_GET_F_CREATE: _bindgen_ty_124 = 1;
-pub type _bindgen_ty_124 = crate::types::c_uint;
-pub const BPF_F_GET_BRANCH_RECORDS_SIZE: _bindgen_ty_125 = 1;
-pub type _bindgen_ty_125 = crate::types::c_uint;
-pub const BPF_RB_NO_WAKEUP: _bindgen_ty_126 = 1;
-pub const BPF_RB_FORCE_WAKEUP: _bindgen_ty_126 = 2;
-pub type _bindgen_ty_126 = crate::types::c_uint;
-pub const BPF_RB_AVAIL_DATA: _bindgen_ty_127 = 0;
-pub const BPF_RB_RING_SIZE: _bindgen_ty_127 = 1;
-pub const BPF_RB_CONS_POS: _bindgen_ty_127 = 2;
-pub const BPF_RB_PROD_POS: _bindgen_ty_127 = 3;
-pub type _bindgen_ty_127 = crate::types::c_uint;
-pub const BPF_RINGBUF_BUSY_BIT: _bindgen_ty_128 = 2147483648;
-pub const BPF_RINGBUF_DISCARD_BIT: _bindgen_ty_128 = 1073741824;
-pub const BPF_RINGBUF_HDR_SZ: _bindgen_ty_128 = 8;
-pub type _bindgen_ty_128 = crate::types::c_uint;
-pub const BPF_SK_LOOKUP_F_REPLACE: _bindgen_ty_129 = 1;
-pub const BPF_SK_LOOKUP_F_NO_REUSEPORT: _bindgen_ty_129 = 2;
-pub type _bindgen_ty_129 = crate::types::c_uint;
-pub const bpf_adj_room_mode_BPF_ADJ_ROOM_NET: bpf_adj_room_mode = 0;
-pub const bpf_adj_room_mode_BPF_ADJ_ROOM_MAC: bpf_adj_room_mode = 1;
-pub type bpf_adj_room_mode = crate::types::c_uint;
-pub const bpf_hdr_start_off_BPF_HDR_START_MAC: bpf_hdr_start_off = 0;
-pub const bpf_hdr_start_off_BPF_HDR_START_NET: bpf_hdr_start_off = 1;
-pub type bpf_hdr_start_off = crate::types::c_uint;
-pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_SEG6: bpf_lwt_encap_mode = 0;
-pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_SEG6_INLINE: bpf_lwt_encap_mode = 1;
-pub const bpf_lwt_encap_mode_BPF_LWT_ENCAP_IP: bpf_lwt_encap_mode = 2;
-pub type bpf_lwt_encap_mode = crate::types::c_uint;
-pub const BPF_F_BPRM_SECUREEXEC: _bindgen_ty_130 = 1;
-pub type _bindgen_ty_130 = crate::types::c_uint;
-pub const BPF_F_INGRESS: _bindgen_ty_131 = 1;
-pub const BPF_F_BROADCAST: _bindgen_ty_131 = 8;
-pub const BPF_F_EXCLUDE_INGRESS: _bindgen_ty_131 = 16;
-pub type _bindgen_ty_131 = crate::types::c_uint;
-pub const BPF_SKB_TSTAMP_UNSPEC: _bindgen_ty_132 = 0;
-pub const BPF_SKB_TSTAMP_DELIVERY_MONO: _bindgen_ty_132 = 1;
-pub const BPF_SKB_CLOCK_REALTIME: _bindgen_ty_132 = 0;
-pub const BPF_SKB_CLOCK_MONOTONIC: _bindgen_ty_132 = 1;
-pub const BPF_SKB_CLOCK_TAI: _bindgen_ty_132 = 2;
-pub type _bindgen_ty_132 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct __sk_buff {
-    pub len: __u32,
-    pub pkt_type: __u32,
-    pub mark: __u32,
-    pub queue_mapping: __u32,
-    pub protocol: __u32,
-    pub vlan_present: __u32,
-    pub vlan_tci: __u32,
-    pub vlan_proto: __u32,
-    pub priority: __u32,
-    pub ingress_ifindex: __u32,
-    pub ifindex: __u32,
-    pub tc_index: __u32,
-    pub cb: [__u32; 5usize],
-    pub hash: __u32,
-    pub tc_classid: __u32,
-    pub data: __u32,
-    pub data_end: __u32,
-    pub napi_id: __u32,
-    pub family: __u32,
-    pub remote_ip4: __u32,
-    pub local_ip4: __u32,
-    pub remote_ip6: [__u32; 4usize],
-    pub local_ip6: [__u32; 4usize],
-    pub remote_port: __u32,
-    pub local_port: __u32,
-    pub data_meta: __u32,
-    pub __bindgen_anon_1: __sk_buff__bindgen_ty_1,
-    pub tstamp: __u64,
-    pub wire_len: __u32,
-    pub gso_segs: __u32,
-    pub __bindgen_anon_2: __sk_buff__bindgen_ty_2,
-    pub gso_size: __u32,
-    pub tstamp_type: __u8,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 3usize]>,
-    pub hwtstamp: __u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union __sk_buff__bindgen_ty_1 {
-    pub flow_keys: uref<bpf_flow_keys>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for __sk_buff__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl __sk_buff__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union __sk_buff__bindgen_ty_2 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for __sk_buff__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl __sk_buff__bindgen_ty_2 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for __sk_buff {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl __sk_buff {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 3usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 3usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_tunnel_key {
-    pub tunnel_id: __u32,
-    pub __bindgen_anon_1: bpf_tunnel_key__bindgen_ty_1,
-    pub tunnel_tos: __u8,
-    pub tunnel_ttl: __u8,
-    pub __bindgen_anon_2: bpf_tunnel_key__bindgen_ty_2,
-    pub tunnel_label: __u32,
-    pub __bindgen_anon_3: bpf_tunnel_key__bindgen_ty_3,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_tunnel_key__bindgen_ty_1 {
-    pub remote_ipv4: __u32,
-    pub remote_ipv6: [__u32; 4usize],
-}
-impl Default for bpf_tunnel_key__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_tunnel_key__bindgen_ty_2 {
-    pub tunnel_ext: __u16,
-    pub tunnel_flags: __be16,
-}
-impl Default for bpf_tunnel_key__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_tunnel_key__bindgen_ty_3 {
-    pub local_ipv4: __u32,
-    pub local_ipv6: [__u32; 4usize],
-}
-impl Default for bpf_tunnel_key__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_tunnel_key {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_xfrm_state {
-    pub reqid: __u32,
-    pub spi: __u32,
-    pub family: __u16,
-    pub ext: __u16,
-    pub __bindgen_anon_1: bpf_xfrm_state__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_xfrm_state__bindgen_ty_1 {
-    pub remote_ipv4: __u32,
-    pub remote_ipv6: [__u32; 4usize],
-}
-impl Default for bpf_xfrm_state__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_xfrm_state {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const bpf_ret_code_BPF_OK: bpf_ret_code = 0;
-pub const bpf_ret_code_BPF_DROP: bpf_ret_code = 2;
-pub const bpf_ret_code_BPF_REDIRECT: bpf_ret_code = 7;
-pub const bpf_ret_code_BPF_LWT_REROUTE: bpf_ret_code = 128;
-pub const bpf_ret_code_BPF_FLOW_DISSECTOR_CONTINUE: bpf_ret_code = 129;
-pub type bpf_ret_code = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_sock {
-    pub bound_dev_if: __u32,
-    pub family: __u32,
-    pub type_: __u32,
-    pub protocol: __u32,
-    pub mark: __u32,
-    pub priority: __u32,
-    pub src_ip4: __u32,
-    pub src_ip6: [__u32; 4usize],
-    pub src_port: __u32,
-    pub dst_port: __be16,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 2usize]>,
-    pub dst_ip4: __u32,
-    pub dst_ip6: [__u32; 4usize],
-    pub state: __u32,
-    pub rx_queue_mapping: __s32,
-}
-impl bpf_sock {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 2usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 2usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_tcp_sock {
-    pub snd_cwnd: __u32,
-    pub srtt_us: __u32,
-    pub rtt_min: __u32,
-    pub snd_ssthresh: __u32,
-    pub rcv_nxt: __u32,
-    pub snd_nxt: __u32,
-    pub snd_una: __u32,
-    pub mss_cache: __u32,
-    pub ecn_flags: __u32,
-    pub rate_delivered: __u32,
-    pub rate_interval_us: __u32,
-    pub packets_out: __u32,
-    pub retrans_out: __u32,
-    pub total_retrans: __u32,
-    pub segs_in: __u32,
-    pub data_segs_in: __u32,
-    pub segs_out: __u32,
-    pub data_segs_out: __u32,
-    pub lost_out: __u32,
-    pub sacked_out: __u32,
-    pub bytes_received: __u64,
-    pub bytes_acked: __u64,
-    pub dsack_dups: __u32,
-    pub delivered: __u32,
-    pub delivered_ce: __u32,
-    pub icsk_retransmits: __u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_sock_tuple {
-    pub __bindgen_anon_1: bpf_sock_tuple__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sock_tuple__bindgen_ty_1 {
-    pub ipv4: bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1,
-    pub ipv6: bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1 {
-    pub saddr: __be32,
-    pub daddr: __be32,
-    pub sport: __be16,
-    pub dport: __be16,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2 {
-    pub saddr: [__be32; 4usize],
-    pub daddr: [__be32; 4usize],
-    pub sport: __be16,
-    pub dport: __be16,
-}
-impl Default for bpf_sock_tuple__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_sock_tuple {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const tcx_action_base_TCX_NEXT: tcx_action_base = -1;
-pub const tcx_action_base_TCX_PASS: tcx_action_base = 0;
-pub const tcx_action_base_TCX_DROP: tcx_action_base = 2;
-pub const tcx_action_base_TCX_REDIRECT: tcx_action_base = 7;
-pub type tcx_action_base = crate::types::c_int;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_xdp_sock {
-    pub queue_id: __u32,
-}
-pub const xdp_action_XDP_ABORTED: xdp_action = 0;
-pub const xdp_action_XDP_DROP: xdp_action = 1;
-pub const xdp_action_XDP_PASS: xdp_action = 2;
-pub const xdp_action_XDP_TX: xdp_action = 3;
-pub const xdp_action_XDP_REDIRECT: xdp_action = 4;
-pub type xdp_action = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct xdp_md {
-    pub data: __u32,
-    pub data_end: __u32,
-    pub data_meta: __u32,
-    pub ingress_ifindex: __u32,
-    pub rx_queue_index: __u32,
-    pub egress_ifindex: __u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_devmap_val {
-    pub ifindex: __u32,
-    pub bpf_prog: bpf_devmap_val__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_devmap_val__bindgen_ty_1 {
-    pub fd: crate::types::c_int,
-    pub id: __u32,
-}
-impl Default for bpf_devmap_val__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_devmap_val {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_cpumap_val {
-    pub qsize: __u32,
-    pub bpf_prog: bpf_cpumap_val__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_cpumap_val__bindgen_ty_1 {
-    pub fd: crate::types::c_int,
-    pub id: __u32,
-}
-impl Default for bpf_cpumap_val__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_cpumap_val {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const sk_action_SK_DROP: sk_action = 0;
-pub const sk_action_SK_PASS: sk_action = 1;
-pub type sk_action = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct sk_msg_md {
-    pub __bindgen_anon_1: sk_msg_md__bindgen_ty_1,
-    pub __bindgen_anon_2: sk_msg_md__bindgen_ty_2,
-    pub family: __u32,
-    pub remote_ip4: __u32,
-    pub local_ip4: __u32,
-    pub remote_ip6: [__u32; 4usize],
-    pub local_ip6: [__u32; 4usize],
-    pub remote_port: __u32,
-    pub local_port: __u32,
-    pub size: __u32,
-    pub __bindgen_anon_3: sk_msg_md__bindgen_ty_3,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_msg_md__bindgen_ty_1 {
-    pub data: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_msg_md__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_msg_md__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_msg_md__bindgen_ty_2 {
-    pub data_end: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_msg_md__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_msg_md__bindgen_ty_2 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_msg_md__bindgen_ty_3 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_msg_md__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_msg_md__bindgen_ty_3 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for sk_msg_md {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct sk_reuseport_md {
-    pub __bindgen_anon_1: sk_reuseport_md__bindgen_ty_1,
-    pub __bindgen_anon_2: sk_reuseport_md__bindgen_ty_2,
-    pub len: __u32,
-    pub eth_protocol: __u32,
-    pub ip_protocol: __u32,
-    pub bind_inany: __u32,
-    pub hash: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub __bindgen_anon_3: sk_reuseport_md__bindgen_ty_3,
-    pub __bindgen_anon_4: sk_reuseport_md__bindgen_ty_4,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_reuseport_md__bindgen_ty_1 {
-    pub data: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_reuseport_md__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_reuseport_md__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_reuseport_md__bindgen_ty_2 {
-    pub data_end: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_reuseport_md__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_reuseport_md__bindgen_ty_2 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_reuseport_md__bindgen_ty_3 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_reuseport_md__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_reuseport_md__bindgen_ty_3 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sk_reuseport_md__bindgen_ty_4 {
-    pub migrating_sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for sk_reuseport_md__bindgen_ty_4 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl sk_reuseport_md__bindgen_ty_4 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for sk_reuseport_md {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_prog_info {
-    pub type_: __u32,
-    pub id: __u32,
-    pub tag: [__u8; 8usize],
-    pub jited_prog_len: __u32,
-    pub xlated_prog_len: __u32,
-    pub jited_prog_insns: __u64,
-    pub xlated_prog_insns: __u64,
-    pub load_time: __u64,
-    pub created_by_uid: __u32,
-    pub nr_map_ids: __u32,
-    pub map_ids: __u64,
-    pub name: [crate::types::c_char; 16usize],
-    pub ifindex: __u32,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub netns_dev: __u64,
-    pub netns_ino: __u64,
-    pub nr_jited_ksyms: __u32,
-    pub nr_jited_func_lens: __u32,
-    pub jited_ksyms: __u64,
-    pub jited_func_lens: __u64,
-    pub btf_id: __u32,
-    pub func_info_rec_size: __u32,
-    pub func_info: __u64,
-    pub nr_func_info: __u32,
-    pub nr_line_info: __u32,
-    pub line_info: __u64,
-    pub jited_line_info: __u64,
-    pub nr_jited_line_info: __u32,
-    pub line_info_rec_size: __u32,
-    pub jited_line_info_rec_size: __u32,
-    pub nr_prog_tags: __u32,
-    pub prog_tags: __u64,
-    pub run_time_ns: __u64,
-    pub run_cnt: __u64,
-    pub recursion_misses: __u64,
-    pub verified_insns: __u32,
-    pub attach_btf_obj_id: __u32,
-    pub attach_btf_id: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-impl bpf_prog_info {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn gpl_compatible(&self) -> __u32 {
-        unsafe { ::std::mem::transmute(self._bitfield_1.get_const::<0usize, 1u8>() as u32) }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn set_gpl_compatible(&mut self, val: __u32) {
-        unsafe {
-            let val: u32 = ::std::mem::transmute(val);
-            self._bitfield_1.set_const::<0usize, 1u8>(val as u64)
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn gpl_compatible_raw(this: *const Self) -> __u32 {
-        unsafe {
-            ::std::mem::transmute(
-                <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get_const::<0usize, 1u8>(
-                    ::std::ptr::addr_of!((*this)._bitfield_1),
-                ) as u32,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub unsafe fn set_gpl_compatible_raw(this: *mut Self, val: __u32) {
-        unsafe {
-            let val: u32 = ::std::mem::transmute(val);
-            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set_const::<0usize, 1u8>(
-                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
-                val as u64,
-            )
-        }
-    }
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1(gpl_compatible: __u32) -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit.set_const::<0usize, 1u8>({
-            let gpl_compatible: u32 = unsafe { ::std::mem::transmute(gpl_compatible) };
-            gpl_compatible as u64
-        });
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_map_info {
-    pub type_: __u32,
-    pub id: __u32,
-    pub key_size: __u32,
-    pub value_size: __u32,
-    pub max_entries: __u32,
-    pub map_flags: __u32,
-    pub name: [crate::types::c_char; 16usize],
-    pub ifindex: __u32,
-    pub btf_vmlinux_value_type_id: __u32,
-    pub netns_dev: __u64,
-    pub netns_ino: __u64,
-    pub btf_id: __u32,
-    pub btf_key_type_id: __u32,
-    pub btf_value_type_id: __u32,
-    pub btf_vmlinux_id: __u32,
-    pub map_extra: __u64,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_btf_info {
-    pub btf: __u64,
-    pub btf_size: __u32,
-    pub id: __u32,
-    pub name: __u64,
-    pub name_len: __u32,
-    pub kernel_btf: __u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_link_info {
-    pub type_: __u32,
-    pub id: __u32,
-    pub prog_id: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_link_info__bindgen_ty_1 {
-    pub raw_tracepoint: bpf_link_info__bindgen_ty_1__bindgen_ty_1,
-    pub tracing: bpf_link_info__bindgen_ty_1__bindgen_ty_2,
-    pub cgroup: bpf_link_info__bindgen_ty_1__bindgen_ty_3,
-    pub iter: bpf_link_info__bindgen_ty_1__bindgen_ty_4,
-    pub netns: bpf_link_info__bindgen_ty_1__bindgen_ty_5,
-    pub xdp: bpf_link_info__bindgen_ty_1__bindgen_ty_6,
-    pub struct_ops: bpf_link_info__bindgen_ty_1__bindgen_ty_7,
-    pub netfilter: bpf_link_info__bindgen_ty_1__bindgen_ty_8,
-    pub kprobe_multi: bpf_link_info__bindgen_ty_1__bindgen_ty_9,
-    pub uprobe_multi: bpf_link_info__bindgen_ty_1__bindgen_ty_10,
-    pub perf_event: bpf_link_info__bindgen_ty_1__bindgen_ty_11,
-    pub tcx: bpf_link_info__bindgen_ty_1__bindgen_ty_12,
-    pub netkit: bpf_link_info__bindgen_ty_1__bindgen_ty_13,
-    pub sockmap: bpf_link_info__bindgen_ty_1__bindgen_ty_14,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_1 {
-    pub tp_name: __u64,
-    pub tp_name_len: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_2 {
-    pub attach_type: __u32,
-    pub target_obj_id: __u32,
-    pub target_btf_id: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_3 {
-    pub cgroup_id: __u64,
-    pub attach_type: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4 {
-    pub target_name: __u64,
-    pub target_name_len: __u32,
-    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1 {
-    pub map: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1__bindgen_ty_1 {
-    pub map_id: __u32,
-}
-impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2 {
-    pub cgroup: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_1,
-    pub task: bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_1 {
-    pub cgroup_id: __u64,
-    pub order: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2__bindgen_ty_2 {
-    pub tid: __u32,
-    pub pid: __u32,
-}
-impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_4 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_5 {
-    pub netns_ino: __u32,
-    pub attach_type: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_6 {
-    pub ifindex: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_7 {
-    pub map_id: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_8 {
-    pub pf: __u32,
-    pub hooknum: __u32,
-    pub priority: __s32,
-    pub flags: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_9 {
-    pub addrs: __u64,
-    pub count: __u32,
-    pub flags: __u32,
-    pub missed: __u64,
-    pub cookies: __u64,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_10 {
-    pub path: __u64,
-    pub offsets: __u64,
-    pub ref_ctr_offsets: __u64,
-    pub cookies: __u64,
-    pub path_size: __u32,
-    pub count: __u32,
-    pub flags: __u32,
-    pub pid: __u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
-    pub type_: __u32,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub __bindgen_anon_1: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1 {
-    pub uprobe: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_1,
-    pub kprobe: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_2,
-    pub tracepoint: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3,
-    pub event: bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_1 {
-    pub file_name: __u64,
-    pub name_len: __u32,
-    pub offset: __u32,
-    pub cookie: __u64,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_2 {
-    pub func_name: __u64,
-    pub name_len: __u32,
-    pub offset: __u32,
-    pub addr: __u64,
-    pub missed: __u64,
-    pub cookie: __u64,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3 {
-    pub tp_name: __u64,
-    pub name_len: __u32,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub cookie: __u64,
-}
-impl bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_3 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4 {
-    pub config: __u64,
-    pub type_: __u32,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
-    pub cookie: __u64,
-}
-impl bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1__bindgen_ty_4 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_11__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_link_info__bindgen_ty_1__bindgen_ty_11 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 4usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_12 {
-    pub ifindex: __u32,
-    pub attach_type: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_13 {
-    pub ifindex: __u32,
-    pub attach_type: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_link_info__bindgen_ty_1__bindgen_ty_14 {
-    pub map_id: __u32,
-    pub attach_type: __u32,
-}
-impl Default for bpf_link_info__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_link_info {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_sock_addr {
-    pub user_family: __u32,
-    pub user_ip4: __u32,
-    pub user_ip6: [__u32; 4usize],
-    pub user_port: __u32,
-    pub family: __u32,
-    pub type_: __u32,
-    pub protocol: __u32,
-    pub msg_src_ip4: __u32,
-    pub msg_src_ip6: [__u32; 4usize],
-    pub __bindgen_padding_0: [u8; 4usize],
-    pub __bindgen_anon_1: bpf_sock_addr__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_sock_addr__bindgen_ty_1 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sock_addr__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sock_addr__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for bpf_sock_addr {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_sock_ops {
-    pub op: __u32,
-    pub __bindgen_anon_1: bpf_sock_ops__bindgen_ty_1,
-    pub family: __u32,
-    pub remote_ip4: __u32,
-    pub local_ip4: __u32,
-    pub remote_ip6: [__u32; 4usize],
-    pub local_ip6: [__u32; 4usize],
-    pub remote_port: __u32,
-    pub local_port: __u32,
-    pub is_fullsock: __u32,
-    pub snd_cwnd: __u32,
-    pub srtt_us: __u32,
-    pub bpf_sock_ops_cb_flags: __u32,
-    pub state: __u32,
-    pub rtt_min: __u32,
-    pub snd_ssthresh: __u32,
-    pub rcv_nxt: __u32,
-    pub snd_nxt: __u32,
-    pub snd_una: __u32,
-    pub mss_cache: __u32,
-    pub ecn_flags: __u32,
-    pub rate_delivered: __u32,
-    pub rate_interval_us: __u32,
-    pub packets_out: __u32,
-    pub retrans_out: __u32,
-    pub total_retrans: __u32,
-    pub segs_in: __u32,
-    pub data_segs_in: __u32,
-    pub segs_out: __u32,
-    pub data_segs_out: __u32,
-    pub lost_out: __u32,
-    pub sacked_out: __u32,
-    pub sk_txhash: __u32,
-    pub bytes_received: __u64,
-    pub bytes_acked: __u64,
-    pub __bindgen_anon_2: bpf_sock_ops__bindgen_ty_2,
-    pub __bindgen_anon_3: bpf_sock_ops__bindgen_ty_3,
-    pub __bindgen_anon_4: bpf_sock_ops__bindgen_ty_4,
-    pub skb_len: __u32,
-    pub skb_tcp_flags: __u32,
-    pub skb_hwtstamp: __u64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sock_ops__bindgen_ty_1 {
-    pub args: [__u32; 4usize],
-    pub reply: __u32,
-    pub replylong: [__u32; 4usize],
-}
-impl Default for bpf_sock_ops__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sock_ops__bindgen_ty_2 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sock_ops__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sock_ops__bindgen_ty_2 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sock_ops__bindgen_ty_3 {
-    pub skb_data: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sock_ops__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sock_ops__bindgen_ty_3 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sock_ops__bindgen_ty_4 {
-    pub skb_data_end: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sock_ops__bindgen_ty_4 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sock_ops__bindgen_ty_4 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for bpf_sock_ops {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const BPF_SOCK_OPS_RTO_CB_FLAG: _bindgen_ty_133 = 1;
-pub const BPF_SOCK_OPS_RETRANS_CB_FLAG: _bindgen_ty_133 = 2;
-pub const BPF_SOCK_OPS_STATE_CB_FLAG: _bindgen_ty_133 = 4;
-pub const BPF_SOCK_OPS_RTT_CB_FLAG: _bindgen_ty_133 = 8;
-pub const BPF_SOCK_OPS_PARSE_ALL_HDR_OPT_CB_FLAG: _bindgen_ty_133 = 16;
-pub const BPF_SOCK_OPS_PARSE_UNKNOWN_HDR_OPT_CB_FLAG: _bindgen_ty_133 = 32;
-pub const BPF_SOCK_OPS_WRITE_HDR_OPT_CB_FLAG: _bindgen_ty_133 = 64;
-pub const BPF_SOCK_OPS_ALL_CB_FLAGS: _bindgen_ty_133 = 127;
-pub type _bindgen_ty_133 = crate::types::c_uint;
-pub const BPF_SOCK_OPS_VOID: _bindgen_ty_134 = 0;
-pub const BPF_SOCK_OPS_TIMEOUT_INIT: _bindgen_ty_134 = 1;
-pub const BPF_SOCK_OPS_RWND_INIT: _bindgen_ty_134 = 2;
-pub const BPF_SOCK_OPS_TCP_CONNECT_CB: _bindgen_ty_134 = 3;
-pub const BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB: _bindgen_ty_134 = 4;
-pub const BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB: _bindgen_ty_134 = 5;
-pub const BPF_SOCK_OPS_NEEDS_ECN: _bindgen_ty_134 = 6;
-pub const BPF_SOCK_OPS_BASE_RTT: _bindgen_ty_134 = 7;
-pub const BPF_SOCK_OPS_RTO_CB: _bindgen_ty_134 = 8;
-pub const BPF_SOCK_OPS_RETRANS_CB: _bindgen_ty_134 = 9;
-pub const BPF_SOCK_OPS_STATE_CB: _bindgen_ty_134 = 10;
-pub const BPF_SOCK_OPS_TCP_LISTEN_CB: _bindgen_ty_134 = 11;
-pub const BPF_SOCK_OPS_RTT_CB: _bindgen_ty_134 = 12;
-pub const BPF_SOCK_OPS_PARSE_HDR_OPT_CB: _bindgen_ty_134 = 13;
-pub const BPF_SOCK_OPS_HDR_OPT_LEN_CB: _bindgen_ty_134 = 14;
-pub const BPF_SOCK_OPS_WRITE_HDR_OPT_CB: _bindgen_ty_134 = 15;
-pub type _bindgen_ty_134 = crate::types::c_uint;
-pub const BPF_TCP_ESTABLISHED: _bindgen_ty_135 = 1;
-pub const BPF_TCP_SYN_SENT: _bindgen_ty_135 = 2;
-pub const BPF_TCP_SYN_RECV: _bindgen_ty_135 = 3;
-pub const BPF_TCP_FIN_WAIT1: _bindgen_ty_135 = 4;
-pub const BPF_TCP_FIN_WAIT2: _bindgen_ty_135 = 5;
-pub const BPF_TCP_TIME_WAIT: _bindgen_ty_135 = 6;
-pub const BPF_TCP_CLOSE: _bindgen_ty_135 = 7;
-pub const BPF_TCP_CLOSE_WAIT: _bindgen_ty_135 = 8;
-pub const BPF_TCP_LAST_ACK: _bindgen_ty_135 = 9;
-pub const BPF_TCP_LISTEN: _bindgen_ty_135 = 10;
-pub const BPF_TCP_CLOSING: _bindgen_ty_135 = 11;
-pub const BPF_TCP_NEW_SYN_RECV: _bindgen_ty_135 = 12;
-pub const BPF_TCP_BOUND_INACTIVE: _bindgen_ty_135 = 13;
-pub const BPF_TCP_MAX_STATES: _bindgen_ty_135 = 14;
-pub type _bindgen_ty_135 = crate::types::c_uint;
-pub const TCP_BPF_IW: _bindgen_ty_136 = 1001;
-pub const TCP_BPF_SNDCWND_CLAMP: _bindgen_ty_136 = 1002;
-pub const TCP_BPF_DELACK_MAX: _bindgen_ty_136 = 1003;
-pub const TCP_BPF_RTO_MIN: _bindgen_ty_136 = 1004;
-pub const TCP_BPF_SYN: _bindgen_ty_136 = 1005;
-pub const TCP_BPF_SYN_IP: _bindgen_ty_136 = 1006;
-pub const TCP_BPF_SYN_MAC: _bindgen_ty_136 = 1007;
-pub const TCP_BPF_SOCK_OPS_CB_FLAGS: _bindgen_ty_136 = 1008;
-pub type _bindgen_ty_136 = crate::types::c_uint;
-pub const BPF_LOAD_HDR_OPT_TCP_SYN: _bindgen_ty_137 = 1;
-pub type _bindgen_ty_137 = crate::types::c_uint;
-pub const BPF_WRITE_HDR_TCP_CURRENT_MSS: _bindgen_ty_138 = 1;
-pub const BPF_WRITE_HDR_TCP_SYNACK_COOKIE: _bindgen_ty_138 = 2;
-pub type _bindgen_ty_138 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_perf_event_value {
-    pub counter: __u64,
-    pub enabled: __u64,
-    pub running: __u64,
-}
-pub const BPF_DEVCG_ACC_MKNOD: _bindgen_ty_139 = 1;
-pub const BPF_DEVCG_ACC_READ: _bindgen_ty_139 = 2;
-pub const BPF_DEVCG_ACC_WRITE: _bindgen_ty_139 = 4;
-pub type _bindgen_ty_139 = crate::types::c_uint;
-pub const BPF_DEVCG_DEV_BLOCK: _bindgen_ty_140 = 1;
-pub const BPF_DEVCG_DEV_CHAR: _bindgen_ty_140 = 2;
-pub type _bindgen_ty_140 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_cgroup_dev_ctx {
-    pub access_type: __u32,
-    pub major: __u32,
-    pub minor: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default)]
-pub struct bpf_raw_tracepoint_args {
-    pub args: __IncompleteArrayField<__u64>,
-}
-pub const BPF_FIB_LOOKUP_DIRECT: _bindgen_ty_141 = 1;
-pub const BPF_FIB_LOOKUP_OUTPUT: _bindgen_ty_141 = 2;
-pub const BPF_FIB_LOOKUP_SKIP_NEIGH: _bindgen_ty_141 = 4;
-pub const BPF_FIB_LOOKUP_TBID: _bindgen_ty_141 = 8;
-pub const BPF_FIB_LOOKUP_SRC: _bindgen_ty_141 = 16;
-pub const BPF_FIB_LOOKUP_MARK: _bindgen_ty_141 = 32;
-pub type _bindgen_ty_141 = crate::types::c_uint;
-pub const BPF_FIB_LKUP_RET_SUCCESS: _bindgen_ty_142 = 0;
-pub const BPF_FIB_LKUP_RET_BLACKHOLE: _bindgen_ty_142 = 1;
-pub const BPF_FIB_LKUP_RET_UNREACHABLE: _bindgen_ty_142 = 2;
-pub const BPF_FIB_LKUP_RET_PROHIBIT: _bindgen_ty_142 = 3;
-pub const BPF_FIB_LKUP_RET_NOT_FWDED: _bindgen_ty_142 = 4;
-pub const BPF_FIB_LKUP_RET_FWD_DISABLED: _bindgen_ty_142 = 5;
-pub const BPF_FIB_LKUP_RET_UNSUPP_LWT: _bindgen_ty_142 = 6;
-pub const BPF_FIB_LKUP_RET_NO_NEIGH: _bindgen_ty_142 = 7;
-pub const BPF_FIB_LKUP_RET_FRAG_NEEDED: _bindgen_ty_142 = 8;
-pub const BPF_FIB_LKUP_RET_NO_SRC_ADDR: _bindgen_ty_142 = 9;
-pub type _bindgen_ty_142 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_fib_lookup {
-    pub family: __u8,
-    pub l4_protocol: __u8,
-    pub sport: __be16,
-    pub dport: __be16,
-    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_1,
-    pub ifindex: __u32,
-    pub __bindgen_anon_2: bpf_fib_lookup__bindgen_ty_2,
-    pub __bindgen_anon_3: bpf_fib_lookup__bindgen_ty_3,
-    pub __bindgen_anon_4: bpf_fib_lookup__bindgen_ty_4,
-    pub __bindgen_anon_5: bpf_fib_lookup__bindgen_ty_5,
-    pub __bindgen_anon_6: bpf_fib_lookup__bindgen_ty_6,
-}
-#[repr(C, packed(2))]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_1 {
-    pub tot_len: __u16,
-    pub mtu_result: __u16,
-}
-impl Default for bpf_fib_lookup__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_2 {
-    pub tos: __u8,
-    pub flowinfo: __be32,
-    pub rt_metric: __u32,
-}
-impl Default for bpf_fib_lookup__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_3 {
-    pub ipv4_src: __be32,
-    pub ipv6_src: [__u32; 4usize],
-}
-impl Default for bpf_fib_lookup__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_4 {
-    pub ipv4_dst: __be32,
-    pub ipv6_dst: [__u32; 4usize],
-}
-impl Default for bpf_fib_lookup__bindgen_ty_4 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_5 {
-    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_5__bindgen_ty_1,
-    pub tbid: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_fib_lookup__bindgen_ty_5__bindgen_ty_1 {
-    pub h_vlan_proto: __be16,
-    pub h_vlan_TCI: __be16,
-}
-impl Default for bpf_fib_lookup__bindgen_ty_5 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_fib_lookup__bindgen_ty_6 {
-    pub __bindgen_anon_1: bpf_fib_lookup__bindgen_ty_6__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_fib_lookup__bindgen_ty_6__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_fib_lookup__bindgen_ty_6__bindgen_ty_1 {
-    pub mark: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_fib_lookup__bindgen_ty_6__bindgen_ty_2 {
-    pub smac: [__u8; 6usize],
-    pub dmac: [__u8; 6usize],
-}
-impl Default for bpf_fib_lookup__bindgen_ty_6 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_fib_lookup {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_redir_neigh {
-    pub nh_family: __u32,
-    pub __bindgen_anon_1: bpf_redir_neigh__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_redir_neigh__bindgen_ty_1 {
-    pub ipv4_nh: __be32,
-    pub ipv6_nh: [__u32; 4usize],
-}
-impl Default for bpf_redir_neigh__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_redir_neigh {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const bpf_check_mtu_flags_BPF_MTU_CHK_SEGS: bpf_check_mtu_flags = 1;
-pub type bpf_check_mtu_flags = crate::types::c_uint;
-pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_SUCCESS: bpf_check_mtu_ret = 0;
-pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_FRAG_NEEDED: bpf_check_mtu_ret = 1;
-pub const bpf_check_mtu_ret_BPF_MTU_CHK_RET_SEGS_TOOBIG: bpf_check_mtu_ret = 2;
-pub type bpf_check_mtu_ret = crate::types::c_uint;
-pub const bpf_task_fd_type_BPF_FD_TYPE_RAW_TRACEPOINT: bpf_task_fd_type = 0;
-pub const bpf_task_fd_type_BPF_FD_TYPE_TRACEPOINT: bpf_task_fd_type = 1;
-pub const bpf_task_fd_type_BPF_FD_TYPE_KPROBE: bpf_task_fd_type = 2;
-pub const bpf_task_fd_type_BPF_FD_TYPE_KRETPROBE: bpf_task_fd_type = 3;
-pub const bpf_task_fd_type_BPF_FD_TYPE_UPROBE: bpf_task_fd_type = 4;
-pub const bpf_task_fd_type_BPF_FD_TYPE_URETPROBE: bpf_task_fd_type = 5;
-pub type bpf_task_fd_type = crate::types::c_uint;
-pub const BPF_FLOW_DISSECTOR_F_PARSE_1ST_FRAG: _bindgen_ty_143 = 1;
-pub const BPF_FLOW_DISSECTOR_F_STOP_AT_FLOW_LABEL: _bindgen_ty_143 = 2;
-pub const BPF_FLOW_DISSECTOR_F_STOP_AT_ENCAP: _bindgen_ty_143 = 4;
-pub type _bindgen_ty_143 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_flow_keys {
-    pub nhoff: __u16,
-    pub thoff: __u16,
-    pub addr_proto: __u16,
-    pub is_frag: __u8,
-    pub is_first_frag: __u8,
-    pub is_encap: __u8,
-    pub ip_proto: __u8,
-    pub n_proto: __be16,
-    pub sport: __be16,
-    pub dport: __be16,
-    pub __bindgen_anon_1: bpf_flow_keys__bindgen_ty_1,
-    pub flags: __u32,
-    pub flow_label: __be32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_flow_keys__bindgen_ty_1 {
-    pub __bindgen_anon_1: bpf_flow_keys__bindgen_ty_1__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_flow_keys__bindgen_ty_1__bindgen_ty_2,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_flow_keys__bindgen_ty_1__bindgen_ty_1 {
-    pub ipv4_src: __be32,
-    pub ipv4_dst: __be32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_flow_keys__bindgen_ty_1__bindgen_ty_2 {
-    pub ipv6_src: [__u32; 4usize],
-    pub ipv6_dst: [__u32; 4usize],
-}
-impl Default for bpf_flow_keys__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_flow_keys {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_func_info {
-    pub insn_off: __u32,
-    pub type_id: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_line_info {
-    pub insn_off: __u32,
-    pub file_name_off: __u32,
-    pub line_off: __u32,
-    pub line_col: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_spin_lock {
-    pub val: __u32,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_timer {
-    pub __opaque: [__u64; 2usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_wq {
-    pub __opaque: [__u64; 2usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_dynptr {
-    pub __opaque: [__u64; 2usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_list_head {
-    pub __opaque: [__u64; 2usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_list_node {
-    pub __opaque: [__u64; 3usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_rb_root {
-    pub __opaque: [__u64; 2usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_rb_node {
-    pub __opaque: [__u64; 4usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_refcount {
-    pub __opaque: [__u32; 1usize],
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_sysctl {
-    pub write: __u32,
-    pub file_pos: __u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub struct bpf_sockopt {
-    pub __bindgen_anon_1: bpf_sockopt__bindgen_ty_1,
-    pub __bindgen_anon_2: bpf_sockopt__bindgen_ty_2,
-    pub __bindgen_anon_3: bpf_sockopt__bindgen_ty_3,
-    pub level: __s32,
-    pub optname: __s32,
-    pub optlen: __s32,
-    pub retval: __s32,
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_sockopt__bindgen_ty_1 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sockopt__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sockopt__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_sockopt__bindgen_ty_2 {
-    pub optval: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sockopt__bindgen_ty_2 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sockopt__bindgen_ty_2 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
-pub union bpf_sockopt__bindgen_ty_3 {
-    pub optval_end: uaddr,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sockopt__bindgen_ty_3 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sockopt__bindgen_ty_3 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for bpf_sockopt {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_pidns_info {
-    pub pid: __u32,
-    pub tgid: __u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct bpf_sk_lookup {
-    pub __bindgen_anon_1: bpf_sk_lookup__bindgen_ty_1,
-    pub family: __u32,
-    pub protocol: __u32,
-    pub remote_ip4: __u32,
-    pub remote_ip6: [__u32; 4usize],
-    pub remote_port: __be16,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 2usize]>,
-    pub local_ip4: __u32,
-    pub local_ip6: [__u32; 4usize],
-    pub local_port: __u32,
-    pub ingress_ifindex: __u32,
-    pub __bindgen_padding_0: [u8; 4usize],
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sk_lookup__bindgen_ty_1 {
-    pub __bindgen_anon_1: bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1,
-    pub cookie: __u64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
-    pub sk: uref<bpf_sock>,
-    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 8usize]>,
-}
-impl Default for bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sk_lookup__bindgen_ty_1__bindgen_ty_1 {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 8usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 8usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-impl Default for bpf_sk_lookup__bindgen_ty_1 {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl Default for bpf_sk_lookup {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-impl bpf_sk_lookup {
-    #[inline]
-    #[allow(unnecessary_transmutes)]
-    pub fn new_bitfield_1() -> __BindgenBitfieldUnit<[u8; 2usize]> {
-        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 2usize]> = Default::default();
-        __bindgen_bitfield_unit
-    }
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct btf_ptr {
-    pub ptr: uaddr,
-    pub type_id: __u32,
-    pub flags: __u32,
-}
-impl Default for btf_ptr {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const BTF_F_COMPACT: _bindgen_ty_144 = 1;
-pub const BTF_F_NONAME: _bindgen_ty_144 = 2;
-pub const BTF_F_PTR_RAW: _bindgen_ty_144 = 4;
-pub const BTF_F_ZERO: _bindgen_ty_144 = 8;
-pub type _bindgen_ty_144 = crate::types::c_uint;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_BYTE_OFFSET: bpf_core_relo_kind = 0;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_BYTE_SIZE: bpf_core_relo_kind = 1;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_EXISTS: bpf_core_relo_kind = 2;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_SIGNED: bpf_core_relo_kind = 3;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_LSHIFT_U64: bpf_core_relo_kind = 4;
-pub const bpf_core_relo_kind_BPF_CORE_FIELD_RSHIFT_U64: bpf_core_relo_kind = 5;
-pub const bpf_core_relo_kind_BPF_CORE_TYPE_ID_LOCAL: bpf_core_relo_kind = 6;
-pub const bpf_core_relo_kind_BPF_CORE_TYPE_ID_TARGET: bpf_core_relo_kind = 7;
-pub const bpf_core_relo_kind_BPF_CORE_TYPE_EXISTS: bpf_core_relo_kind = 8;
-pub const bpf_core_relo_kind_BPF_CORE_TYPE_SIZE: bpf_core_relo_kind = 9;
-pub const bpf_core_relo_kind_BPF_CORE_ENUMVAL_EXISTS: bpf_core_relo_kind = 10;
-pub const bpf_core_relo_kind_BPF_CORE_ENUMVAL_VALUE: bpf_core_relo_kind = 11;
-pub const bpf_core_relo_kind_BPF_CORE_TYPE_MATCHES: bpf_core_relo_kind = 12;
-pub type bpf_core_relo_kind = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_core_relo {
-    pub insn_off: __u32,
-    pub type_id: __u32,
-    pub access_str_off: __u32,
-    pub kind: bpf_core_relo_kind,
-}
-impl Default for bpf_core_relo {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
-pub const BPF_F_TIMER_ABS: _bindgen_ty_145 = 1;
-pub const BPF_F_TIMER_CPU_PIN: _bindgen_ty_145 = 2;
-pub type _bindgen_ty_145 = crate::types::c_uint;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_iter_num {
-    pub __opaque: [__u64; 1usize],
-}
-pub const bpf_kfunc_flags_BPF_F_PAD_ZEROS: bpf_kfunc_flags = 1;
-pub type bpf_kfunc_flags = crate::types::c_uint;
-pub type bpf_user_pt_regs_t = pt_regs;
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct bpf_perf_event_data {
-    pub regs: bpf_user_pt_regs_t,
-    pub sample_period: __u64,
-    pub addr: __u64,
-}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct fuse_attr {
