@@ -83,17 +83,34 @@ soundness directly through Lean's parser, kernel replay tool, and compiled
    repository `.olean`s at runtime via
    `Lean.importModules (importAll := true, loadExts := false)`
    (so macros, `set_option`, and `initialize` hooks in audited modules cannot
-   interfere with the audit):
+   interfere with the audit; note that Lean still executes an imported module's
+   `initialize` hook inside downstream importers' compile actions, so the
+   post-compile audit fails the build afterwards rather than preventing
+   execution during importer compilation):
    * All roles reject `axiom` declarations, `@[extern]`, `@[implemented_by]`,
-     and any transitive axiom outside `allowed_axioms` (default
-     `propext`, `Classical.choice`, `Quot.sound` -- rejecting `sorryAx` and
-     `native_decide` even if a dependency set `warnings_as_errors = False` or
-     `set_option warningAsError false`).
+     `unsafe` declarations (outside compiler-generated `ctorIdx._impl`),
+     `initialize` / `@[init]` (`Lean.regularInitAttr`),
+     `builtin_initialize` / `@[builtin_init]` (`Lean.builtinInitAttr`), and any
+     transitive axiom outside `allowed_axioms` (default `propext`,
+     `Classical.choice`, `Quot.sound` -- unconditionally refusing `sorryAx` and
+     `lcProof`, and rejecting `native_decide` even if a dependency set
+     `warnings_as_errors = False` or `set_option warningAsError false`).
+     Rejecting `unsafe` across all roles closes the nullary-constant module-init
+     route (e.g. `unsafe def ... := unsafeIO (IO.Process.exit 0)` running before
+     `main`), while unconditionally refusing `lcProof` in `allowed_axioms` adds
+     belt-and-braces defense (on Lean 4.37 the kernel already refuses `lcProof`
+     in safe declarations). The `ctorIdx` / `ctorIdx._impl` exemption only
+     accepts compiler-generated pairs for multi-constructor non-`Prop`
+     inductives in the same module whose `ctorIdx` body is the exact generated
+     `casesOn` mapping each constructor `c` to `c` (and verified via
+     `Kernel.isDefEq` to reduce to literal `c` on every kernel constructor `c`,
+     blocking hand-written `casesOn` swaps), and whose `_impl` body is literally
+     `getObjTagNat`.
    * `trusted` and `spec` modules additionally reject `Lean`/`Lake` imports,
      any non-stdlib (`Init`/`Std`) import in `md.imports` whose audited role is
      not `trusted` (for `trusted`) or `trusted`/`spec` (for `spec`, acting as an
      `.olean`-level backstop behind `lean_roles.bzl` and `lean --deps`), and
-     `unsafe`, `opaque`, and `partial` declarations.
+     `opaque` and `partial` declarations.
 
 ### Choosing Between `lean_proof_test` and `lean_test`
 

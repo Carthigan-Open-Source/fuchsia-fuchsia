@@ -265,6 +265,19 @@ def _lean_roles_test_impl(ctx):
     )
     asserts.true(env, dup_err != None, "expected duplicate module collision to fail")
 
+    # `sorryAx` and `lcProof` must never be permitted in `allowed_axioms`.
+    for banned_ax in ("sorryAx", "lcProof"):
+        _, ax_err = build_lean_env_audit_args(
+            "//pkg:test",
+            [("sdk.vx.tcb.unicode.Utf8", "trusted", "sdk/vx/tcb/unicode/Utf8.olean")],
+            list(DEFAULT_ALLOWED_AXIOMS) + [banned_ax],
+        )
+        asserts.true(
+            env,
+            ax_err != None,
+            "expected `{}` in allowed_axioms to fail".format(banned_ax),
+        )
+
     valid_module_paths = [
         ("sdk/vx/tcb/unicode", "Utf8", "", "sdk.vx.tcb.unicode.Utf8", "sdk/vx/tcb/unicode/Utf8.lean", ""),
         (

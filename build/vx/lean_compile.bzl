@@ -330,8 +330,8 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
       module_roles: Sequence of `(module_name, role, olean_short_path)` triples
         to audit. Fails if two distinct `.olean` outputs claim the same
         `module_name`.
-      allowed_axioms: Sequence of permitted kernel axiom names (`sorryAx` is
-        always rejected).
+      allowed_axioms: Sequence of permitted kernel axiom names (`sorryAx` and
+        `lcProof` are always rejected).
 
     Returns:
       A `(cli_args, err)` pair where `err` is `None` on success (or an error
@@ -344,8 +344,8 @@ def build_lean_env_audit_args(label_str, module_roles, allowed_axioms):
     cli_args = []
     for ax in allowed_axioms:
         _validate_lean_ident(label_str, "axiom", ax)
-        if ax == "sorryAx":
-            return None, "{}: `sorryAx` can never be added to `allowed_axioms`.".format(label_str)
+        if ax in ("sorryAx", "lcProof"):
+            return None, "{}: `{}` can never be added to `allowed_axioms`.".format(label_str, ax)
         cli_args.append("--allow-axiom=" + ax)
 
     seen = {}

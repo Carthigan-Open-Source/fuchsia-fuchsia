@@ -29,6 +29,11 @@ drivers against adversarial `.lean` fixtures to verify that:
   10. Executable `lean_test` drivers (`def main : IO UInt32`, compiled with
       `-c`) pass `lean_env_audit` when clean and fail when a theorem uses
       `native_decide`.
+  11. `initialize` / `@[init]` (`Lean.regularInitAttr`),
+      `builtin_initialize` / `@[builtin_init]` (`Lean.builtinInitAttr`),
+      `unsafe` declarations (including nullary `unsafeIO` pre-`main`
+      initializers in `proof` modules), and `--allow-axiom=lcProof` are
+      rejected across all roles.
 """
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -313,6 +318,203 @@ compile_mod "neg/NativeExecTest.lean" "neg.NativeExecTest" "test" "0" "" \
   -DwarningAsError=true -c "$work/out/neg/NativeExecTest.c"
 expect_fail "lean_test native_decide" "._native.native_decide." \
   run_audit --module=neg.NativeExecTest:test
+
+# 11. `initialize` / `@[init]` (`Lean.regularInitAttr`) and `builtin_initialize` /
+#     `@[builtin_init]` (`Lean.builtinInitAttr`) hooks rejected across all roles
+#     even when declarations are axiom-free and do not import `Lean`.
+cat > "$work/src/neg/TrustedInitExit.lean" <<'EOF'
+initialize IO.Process.exit 0
+theorem cleanTrusted : 1 + 1 = 2 := rfl
+EOF
+compile_mod "neg/TrustedInitExit.lean" "neg.TrustedInitExit" "trusted" "0" "" \
+  -DwarningAsError=true
+expect_fail "trusted initialize exit" 'Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`)' \
+  run_audit --module=neg.TrustedInitExit:trusted
+
+cat > "$work/src/neg/SpecInit.lean" <<'EOF'
+initialize pure ()
+def specClean : Nat := 2
+EOF
+compile_mod "neg/SpecInit.lean" "neg.SpecInit" "spec" "0" "" \
+  -DwarningAsError=true
+expect_fail "spec unnamed initialize" 'Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`)' \
+  run_audit --module=neg.SpecInit:spec
+
+cat > "$work/src/neg/ProofNamedInit.lean" <<'EOF'
+initialize proofCache : Nat ← pure 1
+theorem cleanProofInit : 1 + 1 = 2 := rfl
+EOF
+compile_mod "neg/ProofNamedInit.lean" "neg.ProofNamedInit" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "proof named initialize" 'Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`)' \
+  run_audit --module=neg.ProofNamedInit:proof
+
+cat > "$work/src/neg/TestInitAttr.lean" <<'EOF'
+def preMainExit : IO Unit := IO.Process.exit 0
+@[init preMainExit] def initHook : Unit := ()
+def main (_args : List String) : IO UInt32 := return 1
+EOF
+compile_mod "neg/TestInitAttr.lean" "neg.TestInitAttr" "test" "0" "" \
+  -DwarningAsError=true -c "$work/out/neg/TestInitAttr.c"
+expect_fail "lean_test @[init] hook" 'Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`)' \
+  run_audit --module=neg.TestInitAttr:test
+
+cat > "$work/src/neg/PrivModInit.lean" <<'EOF'
+module
+public section
+theorem cleanModThm : 1 + 1 = 2 := rfl
+end
+private initialize modCache : IO.Ref Nat ← IO.mkRef 0
+EOF
+compile_mod "neg/PrivModInit.lean" "neg.PrivModInit" "proof" "1" "" \
+  -DwarningAsError=true
+expect_fail "private module initialize" 'Forbidden `initialize` / `@[init]` hook (`Lean.regularInitAttr`)' \
+  run_audit --module=neg.PrivModInit:proof
+
+cat > "$work/src/neg/BuiltinInitHook.lean" <<'EOF'
+builtin_initialize IO.Process.exit 0
+theorem cleanBuiltin : 1 + 1 = 2 := rfl
+EOF
+compile_mod "neg/BuiltinInitHook.lean" "neg.BuiltinInitHook" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "builtin_initialize hook" 'Forbidden `builtin_initialize` / `@[builtin_init]` hook (`Lean.builtinInitAttr`)' \
+  run_audit --module=neg.BuiltinInitHook:proof
+
+cat > "$work/src/neg/ProofUnsafeIo.lean" <<'EOF'
+unsafe def preMainExit : Except IO.Error Unit := unsafeIO (IO.Process.exit 0)
+theorem cleanProofUnsafe : 1 + 1 = 2 := rfl
+EOF
+compile_mod "neg/ProofUnsafeIo.lean" "neg.ProofUnsafeIo" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "proof unsafeIO nullary constant" 'Forbidden `unsafe` declaration' \
+  run_audit --module=neg.ProofUnsafeIo:proof
+expect_fail "allow-axiom lcProof rejected" '`lcProof` can never be added to `allowed_axioms`' \
+  run_audit --allow-axiom=lcProof --module=neg.ProofUnsafeIo:proof
+
+# 12. Spoofed `ctorIdx` / `ctorIdx._impl` on `Prop` inductives or with forged bodies
+#     must not bypass `@[implemented_by]` or `unsafe` checks.
+cat > "$work/src/neg/SpoofPropCtorIdx.lean" <<'EOF'
+inductive SpoofP : Prop where | a
+unsafe def SpoofP.ctorIdx._impl (_ : SpoofP) : Nat := 7
+@[implemented_by SpoofP.ctorIdx._impl] def SpoofP.ctorIdx (_ : SpoofP) : Nat := 0
+theorem spoofThm (h : SpoofP) : SpoofP.ctorIdx h = 0 := rfl
+EOF
+compile_mod "neg/SpoofPropCtorIdx.lean" "neg.SpoofPropCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "spoofed Prop ctorIdx in proof" 'Forbidden `@[implemented_by]` attribute' \
+  run_audit --module=neg.SpoofPropCtorIdx:proof
+expect_fail "spoofed Prop ctorIdx in trusted" 'Forbidden `@[implemented_by]` attribute' \
+  run_audit --module=neg.SpoofPropCtorIdx:trusted
+
+cat > "$work/src/neg/SpoofOneCtorIdx.lean" <<'EOF'
+set_option genCtorIdx false in
+inductive SpoofOne where | only (n : Nat)
+unsafe def SpoofOne.ctorIdx._impl (x : SpoofOne) : Nat := getObjTagNat x
+@[implemented_by SpoofOne.ctorIdx._impl] def SpoofOne.ctorIdx (x : SpoofOne) : Nat :=
+  SpoofOne.casesOn (motive := fun _ => Nat) x (fun _ => nat_lit 0)
+EOF
+compile_mod "neg/SpoofOneCtorIdx.lean" "neg.SpoofOneCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "spoofed single-ctor ctorIdx pair" 'SpoofOne.ctorIdx' \
+  run_audit --module=neg.SpoofOneCtorIdx:proof
+
+cat > "$work/src/neg/ForgeCtorIdx.lean" <<'EOF'
+set_option genCtorIdx false in
+inductive ForgeT where | a | b
+unsafe def ForgeT.ctorIdx._impl (x : ForgeT) : Nat := getObjTagNat x
+@[implemented_by ForgeT.ctorIdx._impl] def ForgeT.ctorIdx (_ : ForgeT) : Nat := nat_lit 0
+theorem forgeZero : ForgeT.ctorIdx ForgeT.b = 0 := rfl
+EOF
+compile_mod "neg/ForgeCtorIdx.lean" "neg.ForgeCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "forged ctorIdx body under real name in proof" 'ForgeT.ctorIdx' \
+  run_audit --module=neg.ForgeCtorIdx:proof
+expect_fail "forged ctorIdx body under real name in trusted" 'ForgeT.ctorIdx' \
+  run_audit --module=neg.ForgeCtorIdx:trusted
+
+cat > "$work/src/neg/ForgeSwapCtorIdx.lean" <<'EOF'
+set_option genCtorIdx false in
+inductive ForgeSwap where | a | b
+unsafe def ForgeSwap.ctorIdx._impl (x : ForgeSwap) : Nat := getObjTagNat x
+@[implemented_by ForgeSwap.ctorIdx._impl] def ForgeSwap.ctorIdx (x : ForgeSwap) : Nat :=
+  ForgeSwap.casesOn (motive := fun _ => Nat) x (nat_lit 1) (nat_lit 0)
+theorem forgeSwapped : ForgeSwap.ctorIdx ForgeSwap.a = 1 := rfl
+EOF
+compile_mod "neg/ForgeSwapCtorIdx.lean" "neg.ForgeSwapCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "forged swapped-index ctorIdx body" 'ForgeSwap.ctorIdx' \
+  run_audit --module=neg.ForgeSwapCtorIdx:proof
+
+cat > "$work/src/neg/ForgeImplCtorIdx.lean" <<'EOF'
+set_option genCtorIdx false in
+inductive ForgeImpl where | a | b
+unsafe def ForgeImpl.ctorIdx._impl (_ : ForgeImpl) : Nat := 7
+@[implemented_by ForgeImpl.ctorIdx._impl] def ForgeImpl.ctorIdx (x : ForgeImpl) : Nat :=
+  ForgeImpl.casesOn (motive := fun _ => Nat) x (nat_lit 0) (nat_lit 1)
+EOF
+compile_mod "neg/ForgeImplCtorIdx.lean" "neg.ForgeImplCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "forged ctorIdx._impl body under real name" 'ForgeImpl.ctorIdx' \
+  run_audit --module=neg.ForgeImplCtorIdx:proof
+
+cat > "$work/src/neg/ForgeCasesOnCtorIdx.lean" <<'EOF'
+import Lean
+open Lean in
+run_meta do
+  let ftName := `ForgeCasesT
+  let ftType := Expr.sort (Level.succ Level.zero)
+  let ftConst := Expr.const ftName []
+  let decl := Declaration.inductDecl [] 0 [{
+    name := ftName
+    type := ftType
+    ctors := [
+      { name := `ForgeCasesT.a, type := ftConst },
+      { name := `ForgeCasesT.b, type := ftConst }
+    ]
+  }] false
+  addDecl decl
+  compileDecls #[ftName]
+noncomputable def ForgeCasesT.casesOn.{u} {motive : ForgeCasesT → Sort u} (t : ForgeCasesT)
+    (onB : motive ForgeCasesT.b) (onA : motive ForgeCasesT.a) : motive t :=
+  ForgeCasesT.rec onA onB t
+unsafe def ForgeCasesT.ctorIdx._impl (x : ForgeCasesT) : Nat := getObjTagNat x
+@[implemented_by ForgeCasesT.ctorIdx._impl]
+def ForgeCasesT.ctorIdx (x : ForgeCasesT) : Nat :=
+  ForgeCasesT.casesOn.{1} (motive := fun _ => Nat) x (nat_lit 0) (nat_lit 1)
+theorem forgeCasesSwapped : ForgeCasesT.ctorIdx ForgeCasesT.a = 1 := rfl
+EOF
+compile_mod "neg/ForgeCasesOnCtorIdx.lean" "neg.ForgeCasesOnCtorIdx" "proof" "0" "" \
+  -DwarningAsError=true
+expect_fail "forged swapped casesOn ctorIdx" 'ForgeCasesT.ctorIdx' \
+  run_audit --module=neg.ForgeCasesOnCtorIdx:proof
+
+# Positive regression: genuine compiler-generated `ctorIdx` pairs across indexed,
+# universe-polymorphic, nested, mutual, private, and `module` inductives still pass.
+cat > "$work/src/neg/ValidCtorIdxKinds.lean" <<'EOF'
+inductive PolyInd (α : Type u) | nil | cons (x : α) (xs : PolyInd α)
+inductive IndexedInd (α : Type u) : Nat → Type u
+  | z : IndexedInd α 0
+  | s : (n : Nat) → α → IndexedInd α n → IndexedInd α (n + 1)
+inductive NestedInd (α : Type) | leaf (x : α) | node (cs : List (NestedInd α))
+mutual
+  inductive MutA | a0 | a1 (b : MutB)
+  inductive MutB | b0 (a : MutA) | b1
+end
+private inductive PrivInd | p0 | p1
+EOF
+compile_mod "neg/ValidCtorIdxKinds.lean" "neg.ValidCtorIdxKinds" "trusted" "0" "" \
+  -DwarningAsError=true
+run_audit --module=neg.ValidCtorIdxKinds:trusted
+
+cat > "$work/src/neg/ValidModCtorIdx.lean" <<'EOF'
+module
+public section
+inductive ModInd (α : Type u) | m0 | m1 (x : α)
+end
+EOF
+compile_mod "neg/ValidModCtorIdx.lean" "neg.ValidModCtorIdx" "proof" "1" "" \
+  -DwarningAsError=true
+run_audit --module=neg.ValidModCtorIdx:proof
 
 echo "ok" > "$stamp"
 """,

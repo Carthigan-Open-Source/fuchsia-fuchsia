@@ -161,10 +161,11 @@ lean_proof_test = macro(
 
     Enforces `role = "test"`, strict direct imports (`lean --deps`),
     independent kernel replay (`leanchecker`), and a standalone `lean --run`
-    `Lean.Environment` audit rejecting `sorryAx`, `axiom`, `@[extern]`,
-    `@[implemented_by]`, unapproved axioms (such as `native_decide`), and (in
-    `trusted`/`spec` dependencies) `Lean`/`Lake` imports, `unsafe`, `opaque`,
-    and `partial`.
+    `Lean.Environment` audit rejecting `sorryAx`, `lcProof`, `axiom`,
+    `@[extern]`, `@[implemented_by]`, `unsafe`, `initialize` / `@[init]` /
+    `builtin_initialize` / `@[builtin_init]` hooks, unapproved axioms (such as
+    `native_decide`), and (in `trusted`/`spec` dependencies) `Lean`/`Lake`
+    imports, `opaque`, and `partial`.
     """,
     implementation = _lean_proof_test_impl,
     inherit_attrs = host_test,

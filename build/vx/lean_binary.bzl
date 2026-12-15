@@ -364,10 +364,12 @@ lean_test = macro(
 
     Compiles `src` and its `lean_library` `deps` via `lean_binary` with
     `role = "test"`, runs `//build/vx:lean_env_audit.lean` over `src` and all
-    transitive `deps` (rejecting `sorryAx`, `native_decide`, unapproved `axiom`s,
-    `@[extern]`, `@[implemented_by]`, and role-hygiene violations in `trusted` or
-    `spec` dependencies), and executes the linked binary under `host_test()`
-    (supporting `test_args`, `data`, `env`, and `size`).
+    transitive `deps` (rejecting `sorryAx`, `lcProof`, `native_decide`,
+    unapproved `axiom`s, `@[extern]`, `@[implemented_by]`, `unsafe`,
+    `initialize` / `@[init]` / `builtin_initialize` / `@[builtin_init]` hooks,
+    and role-hygiene violations in `trusted` or `spec` dependencies), and
+    executes the linked binary under `host_test()` (supporting `test_args`,
+    `data`, `env`, and `size`).
 
     Prefer `lean_proof_test` for pure kernel-checked theorem and specification
     tests that need no runtime `main`, CLI arguments, or `data` runfiles (skipping
