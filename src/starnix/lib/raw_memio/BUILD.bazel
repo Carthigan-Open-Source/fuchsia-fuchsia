@@ -21,6 +21,7 @@ rustc_library(
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = [
         "//src/starnix/lib/ebpf:__pkg__",
+        "//src/starnix/lib/kernel_mapped_vmo:__pkg__",
         "//src/starnix/lib/seq_lock:__pkg__",
     ],
     deps = [

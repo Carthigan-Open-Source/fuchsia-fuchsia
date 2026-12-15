@@ -37,6 +37,7 @@ group("tests") {
     "features:tests",
     "fs_args:tests",
     "iptables_utils:tests",
+    "kernel_mapped_vmo:tests",
     "line_discipline:tests",
     "linux_uapi:tests",
     "memory_pinning:tests",

@@ -47,6 +47,7 @@ rustc_library("raw_memio") {
   visibility = [
     ":*",
     "//src/starnix/lib/ebpf:*",
+    "//src/starnix/lib/kernel_mapped_vmo:*",
     "//src/starnix/lib/seq_lock:*",
   ]
   deps = [ "//third_party/rust_crates:zerocopy" ]
