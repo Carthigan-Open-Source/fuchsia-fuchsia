@@ -176,22 +176,22 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
         this.ptr.as_ptr()
     }
 
-    /// Consumes the `Box`, returning a mutable reference to `T`.
-    ///
-    /// The memory will be leaked, and never deallocated.
-    ///
-    /// # Note
-    ///
-    /// The allocator `A` is also leaked. This is intentional and matches the
-    /// behavior of `std::boxed::Box::leak`, ensuring that a stateful allocator
-    /// remains valid as long as the leaked reference.
-    ///
     /// Consumes the `Box`, returning a raw pointer and the allocator.
     ///
     /// The memory will be leaked, and never deallocated unless reconstructed.
     pub fn into_raw_with_allocator(this: Self) -> (*mut T, A) {
+        let (ptr, allocator) = Self::into_non_null_with_allocator(this);
+        (ptr.as_ptr(), allocator)
+    }
+
+    /// Consumes the `Box`, returning its pointer and the allocator.
+    ///
+    /// The memory will be leaked, and never deallocated unless reconstructed.
+    #[inline]
+    #[must_use = "losing the pointer will leak memory"]
+    pub fn into_non_null_with_allocator(this: Self) -> (NonNull<T>, A) {
         let me = core::mem::ManuallyDrop::new(this);
-        let ptr = me.ptr.as_ptr();
+        let ptr = me.ptr;
         // SAFETY: We are moving the allocator out of `me`, and `me` is ManuallyDrop
         // so its Drop implementation (which would deallocate) will not run.
         let allocator = unsafe { core::ptr::read(&me.allocator) };
@@ -230,6 +230,15 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     pub fn into_raw(this: Self) -> *mut T {
         let (ptr, _) = Box::into_raw_with_allocator(this);
         ptr
+    }
+
+    /// Consumes the `Box`, returning its pointer.
+    ///
+    /// The memory will be leaked, and never deallocated unless reconstructed.
+    #[inline]
+    #[must_use = "losing the pointer will leak memory"]
+    pub fn into_non_null(this: Self) -> NonNull<T> {
+        Self::into_non_null_with_allocator(this).0
     }
 }
 
@@ -369,10 +378,10 @@ impl<T, A: Allocator> Box<[MaybeUninit<T>], A> {
     ///
     /// The caller must guarantee that the values are initialized.
     pub unsafe fn assume_init(self) -> Box<[T], A> {
-        let (ptr, allocator) = Box::into_raw_with_allocator(self);
-        let ptr = ptr as *mut [T];
+        let (ptr, allocator) = Box::into_non_null_with_allocator(self);
+        let ptr = NonNull::slice_from_raw_parts(ptr.cast::<T>(), ptr.len());
         // SAFETY: The caller must guarantee that the values are initialized.
-        unsafe { Box::from_raw_in(ptr, allocator) }
+        unsafe { Box::from_non_null_in(ptr, allocator) }
     }
 
     /// Tries to grow the slice to a new length.
@@ -531,9 +540,9 @@ impl<T, A: Allocator> Box<MaybeUninit<T>, A> {
     ///
     /// The caller must guarantee that the value is initialized.
     pub unsafe fn assume_init(self) -> Box<T, A> {
-        let (ptr, allocator) = Box::into_raw_with_allocator(self);
+        let (ptr, allocator) = Box::into_non_null_with_allocator(self);
         // SAFETY: The caller must guarantee that the value is initialized.
-        unsafe { Box::from_raw_in(ptr as *mut T, allocator) }
+        unsafe { Box::from_non_null_in(ptr.cast::<T>(), allocator) }
     }
 }
 
