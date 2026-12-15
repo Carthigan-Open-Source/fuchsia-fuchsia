@@ -495,7 +495,7 @@ void BLEManagerImpl::DriveBLEState() {
     advertising_data.set_name(device_name_);
     advertising_data.set_service_uuids({{uuid}});
 
-    advertising_parameters.set_connectable(true);
+    advertising_parameters.set_connection_options(fuchsia::bluetooth::le::ConnectionOptions());
     advertising_parameters.set_data(std::move(advertising_data));
     advertising_parameters.set_mode_hint(fuchsia::bluetooth::le::AdvertisingModeHint::SLOW);
 

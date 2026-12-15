@@ -6,6 +6,10 @@
 #define SRC_CONNECTIVITY_WEAVE_ADAPTATION_TESTS_FAKE_BLE_PERIPHERAL_H_
 
 #include <fuchsia/bluetooth/le/cpp/fidl_test_base.h>
+#include <lib/fidl/cpp/clone.h>
+
+#include <mutex>
+#include <optional>
 
 #include <gtest/gtest.h>
 
@@ -23,8 +27,20 @@ class FakeBLEPeripheral : public fuchsia::bluetooth::le::testing::Peripheral_Tes
     fuchsia::bluetooth::le::Peripheral_StartAdvertising_Result result;
     result.set_response(resp);
     ASSERT_TRUE(handle.is_valid());
+    {
+      std::scoped_lock lock(mutex_);
+      last_advertising_parameters_ = std::move(parameters);
+    }
     adv_handle_ = std::move(handle);
     callback(std::move(result));
+  }
+
+  std::optional<fuchsia::bluetooth::le::AdvertisingParameters> LastAdvertisingParameters() const {
+    std::scoped_lock lock(mutex_);
+    if (!last_advertising_parameters_.has_value()) {
+      return std::nullopt;
+    }
+    return fidl::Clone(*last_advertising_parameters_);
   }
 
   fidl::InterfaceRequestHandler<fuchsia::bluetooth::le::Peripheral> GetHandler(
@@ -37,6 +53,8 @@ class FakeBLEPeripheral : public fuchsia::bluetooth::le::testing::Peripheral_Tes
  private:
   fidl::Binding<fuchsia::bluetooth::le::Peripheral> binding_{this};
   fidl::InterfaceRequest<fuchsia::bluetooth::le::AdvertisingHandle> adv_handle_;
+  mutable std::mutex mutex_;
+  std::optional<fuchsia::bluetooth::le::AdvertisingParameters> last_advertising_parameters_;
 };
 
 }  // namespace weave::adaptation::testing
