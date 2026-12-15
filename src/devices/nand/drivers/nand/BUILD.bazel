@@ -70,7 +70,10 @@ driver_component(
     name = "nand-component",
     component_name = "nand",
     dml = ":nand-dml",
-    visibility = ["//src/devices/nand/drivers/ram-nand:__pkg__"],
+    visibility = [
+        "//src/devices/nand/drivers/ram-nand:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
     deps = [
         ":nand-bind",
         ":nand-driver",

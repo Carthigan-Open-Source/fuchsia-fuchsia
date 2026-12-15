@@ -337,7 +337,10 @@ fx_component_manifest(
 
 exports_files(
     ["meta/client.shard.cml"],
-    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+    visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
 )
 
 expect_includes(
