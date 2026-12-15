@@ -56,7 +56,7 @@ VnodeF2fs::VnodeF2fs(F2fs* fs, ino_t ino, umode_t mode, LockedPage node_page)
   superblock_info_.IncNextGeneration();
   if (superblock_info_.TestOpt(MountOption::kInlineXattr)) {
     SetFlag(InodeInfoFlag::kInlineXattr);
-    inline_xattr_size_ = kInlineXattrAddrs;
+    SetInlineXattrSize(kInlineXattrAddrs);
   }
 
   if (superblock_info_.TestOpt(MountOption::kInlineDentry) && IsDir()) {
@@ -448,11 +448,12 @@ void VnodeF2fs::UpdateInodePageUnsafe(LockedPage& inode_page, bool update_size) 
   } else {
     inode.i_inline &= ~kInlineDentry;
   }
-  if (extra_isize_) {
+  if (const size_t extra_isize = inode_layout_.ExtraISize(); extra_isize) {
     inode.i_inline |= kExtraAttr;
-    inode.i_extra_isize = extra_isize_;
+    inode.i_extra_isize = safemath::checked_cast<uint16_t>(extra_isize);
     if (TestFlag(InodeInfoFlag::kInlineXattr)) {
-      inode.i_inline_xattr_size = inline_xattr_size_;
+      inode.i_inline_xattr_size =
+          safemath::checked_cast<uint16_t>(inode_layout_.InlineXattrAddrs());
     }
   }
   if (TestFlag(InodeInfoFlag::kDataExist)) {
@@ -658,21 +659,14 @@ void VnodeF2fs::InitializeFromPage(LockedPage& node_page) {
 
   if (inode.i_inline & kInlineDentry) {
     SetFlag(InodeInfoFlag::kInlineDentry);
-    inline_xattr_size_ = kInlineXattrAddrs;
   }
   if (inode.i_inline & kInlineData) {
     SetFlag(InodeInfoFlag::kInlineData);
   }
   if (inode.i_inline & kInlineXattr) {
     SetFlag(InodeInfoFlag::kInlineXattr);
-    inline_xattr_size_ = kInlineXattrAddrs;
   }
-  if (inode.i_inline & kExtraAttr) {
-    extra_isize_ = inode.i_extra_isize;
-    if (inode.i_inline & kInlineXattr) {
-      inline_xattr_size_ = inode.i_inline_xattr_size;
-    }
-  }
+  inode_layout_ = InodeLayout::FromInode(inode);
   if (inode.i_inline & kDataExist) {
     SetFlag(InodeInfoFlag::kDataExist);
   }

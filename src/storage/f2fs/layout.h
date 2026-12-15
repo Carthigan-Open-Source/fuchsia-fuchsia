@@ -604,8 +604,8 @@ struct DentryBlock {
 
 // The layout of the area of |i_addr| in an inode block. The area keeps the extra attributes, then
 // the block addresses or the inline area for the inline data or the inline dentries, and then the
-// inline xattrs. Two values decide where they are. f2fs gets the values from a vnode, which keeps
-// them in memory, and fsck gets them from an inode on a device.
+// inline xattrs. Two values decide where they are. A vnode keeps the layout in memory for f2fs, and
+// fsck gets it from an inode on a device.
 class InodeLayout {
  public:
   // |extra_isize| is the size of the extra attributes in bytes, and |inline_xattr_addrs| is the
@@ -614,6 +614,11 @@ class InodeLayout {
       : extra_addrs_(extra_isize / sizeof(uint32_t)), inline_xattr_addrs_(inline_xattr_addrs) {}
   // It gets the values from |inode|, which should have a valid inline layout.
   static InodeLayout FromInode(const Inode &inode);
+
+  // The size of the extra attributes in bytes, and the number of the address entries for the
+  // inline xattrs.
+  constexpr size_t ExtraISize() const { return extra_addrs_ * sizeof(uint32_t); }
+  constexpr size_t InlineXattrAddrs() const { return inline_xattr_addrs_; }
 
   // The index of the first block address in |i_addr|, and the number of the block addresses.
   constexpr size_t FirstAddrIndex() const { return extra_addrs_; }

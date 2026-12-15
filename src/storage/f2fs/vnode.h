@@ -69,7 +69,7 @@ class VnodeF2fs : public fs::PagedVnode,
 
   // The layout of the inode block. The inode page gets the values for it only when the vnode is
   // written to the page, so f2fs gets them from the vnode.
-  InodeLayout GetInodeLayout() const { return InodeLayout(extra_isize_, inline_xattr_size_); }
+  InodeLayout GetInodeLayout() const { return inode_layout_; }
   size_t InlineDataOffset() const { return GetInodeLayout().InlineDataOffset(); }
   size_t MaxInlineData() const { return GetInodeLayout().MaxInlineData(); }
   size_t MaxInlineDentry() const { return GetInodeLayout().MaxInlineDentry(); }
@@ -281,7 +281,9 @@ class VnodeF2fs : public fs::PagedVnode,
   bool ClearDirty();
   bool IsDirty();
 
-  void SetInlineXattrSize(const uint16_t num_addrs) { inline_xattr_size_ = num_addrs; }
+  void SetInlineXattrSize(const uint16_t num_addrs) {
+    inode_layout_ = InodeLayout(inode_layout_.ExtraISize(), num_addrs);
+  }
 
   // Release-acquire ordering for Set/ClearFlag and TestFlag
   bool SetFlag(const InodeInfoFlag& flag) {
@@ -414,7 +416,6 @@ class VnodeF2fs : public fs::PagedVnode,
       __TA_REQUIRES(mutex_);
   void SetPagedVmoName() __TA_REQUIRES(mutex_);
   const SuperblockInfo& GetSuperblockInfo() const { return superblock_info_; }
-  uint16_t GetExtraSize() const { return extra_isize_; }
   uint64_t GetCurrentDepth() const __TA_REQUIRES_SHARED(mutex_) { return current_depth_; }
   void SetCurrentDepth(uint64_t depth) __TA_REQUIRES(mutex_) { current_depth_ = depth; }
 
@@ -444,8 +445,7 @@ class VnodeF2fs : public fs::PagedVnode,
 
   uint32_t inode_flags_ = 0;                // keep an inode flags for ioctl
   std::atomic<uint64_t> data_version_ = 0;  // data version from the most recent fsync
-  uint16_t extra_isize_ = 0;                // extra inode attribute size in bytes
-  uint16_t inline_xattr_size_ = 0;          // inline xattr size
+  InodeLayout inode_layout_{0, 0};          // layout of |i_addr| in the inode block
   uint8_t advise_ = 0;                      // use to give file attribute hints
   uint8_t dir_level_ = 0;                   // use for dentry level for large dir
   // TODO: revisit thread annotation when xattr is available.

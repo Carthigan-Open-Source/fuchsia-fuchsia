@@ -121,6 +121,8 @@ TEST(InodeLayoutTest, Sizes) {
   // Extra attributes move the first block address, and inline xattrs take the last ones.
   constexpr size_t kExtraSize = 2 * sizeof(uint32_t);
   constexpr InodeLayout kLayout(kExtraSize, kInlineXattrAddrs);
+  EXPECT_EQ(kLayout.ExtraISize(), kExtraSize);
+  EXPECT_EQ(kLayout.InlineXattrAddrs(), size_t{kInlineXattrAddrs});
   EXPECT_EQ(kLayout.FirstAddrIndex(), 2U);
   EXPECT_EQ(kLayout.AddrsPerInode(), size_t{kAddrsPerInode} - 2 - kInlineXattrAddrs);
   EXPECT_EQ(kLayout.InlineDataOffset(), kPlain.InlineDataOffset() + kExtraSize);
