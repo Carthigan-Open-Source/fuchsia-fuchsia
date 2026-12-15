@@ -10,7 +10,6 @@
                     "prebuilt/third_party/android/aemu/release/linux-x64/LICENSE",
                     "prebuilt/third_party/android/aemu/release/linux-x64/NOTICE.csv",
                     "third_party/android/device/generic/goldfish-opengl/system/include/MODULE_LICENSE_MIT",
-                    "third_party/android/device/generic/vulkan-cereal/third-party/stb/include/stb/LICENSE",
                     "third_party/android/platform/bionic/libc/MODULE_LICENSE_BSD",
                     "third_party/android/platform/bionic/libc/tools/generate_notice.py",
                     "third_party/android/platform/bionic/libdl/MODULE_LICENSE_APACHE2",
