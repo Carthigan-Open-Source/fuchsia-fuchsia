@@ -16,6 +16,7 @@ cml_shard(
     visibility = [
         "//sdk/ctf/tests/pkg/vulkan:__pkg__",
         "//src/chromium/web_engine/meta/shards:__pkg__",
+        "//src/graphics/examples/vkproto/init_only:__pkg__",
         "//src/graphics/tests/icd_conformance:__pkg__",
         "//src/graphics/tests/vkpriority:__pkg__",
         "//src/lib/ui/fuchsia-vulkan:__pkg__",

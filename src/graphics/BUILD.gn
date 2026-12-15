@@ -36,6 +36,7 @@ bazel_test_suite("bazel_tests") {
   # HWASan.
   if (is_hwasan) {
     exclude_tests += [
+      "//src/graphics/examples/vkproto/init_only/...",
       "//src/graphics/tests/libvulkan/...",
 
       # TODO(https://fxbug.dev/570694755): VkLayer_khronos_validation fails
