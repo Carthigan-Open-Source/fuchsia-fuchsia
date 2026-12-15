@@ -20,7 +20,7 @@ pub enum Error {
     #[error("{:?} cannot be added with {:?}", .0, .1)]
     IncompatibleHeaders(HeaderIdentifier, HeaderIdentifier),
     #[error("Encountered an IO Error: {}", .0)]
-    IOError(#[from] zx::Status),
+    IOError(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Invalid OBEX object: {:?}", .0)]
     Object(#[from] ObexObjectError),
     #[error("Internal error during {:?}: {:?}", .operation, .msg)]
@@ -42,6 +42,10 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn io(e: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::IOError(Box::new(e))
+    }
+
     pub fn peer_rejected(operation: OpCode, response: ResponseCode) -> Self {
         Self::PeerRejected { operation, response }
     }
@@ -83,6 +87,14 @@ impl Error {
             | Self::PeerResponse { .. }
             | Self::Other(_) => "Could not process the request",
         }
+    }
+}
+
+// TODO(https://fxbug.dev/595294910): Remove once ObexTransport is generic over the channel type.
+#[cfg(target_os = "fuchsia")]
+impl From<zx::Status> for Error {
+    fn from(status: zx::Status) -> Self {
+        Self::io(status)
     }
 }
 
@@ -180,7 +192,7 @@ mod tests {
             "Invalid OBEX object",
         );
         for error in [
-            Error::from(zx::Status::IO),
+            Error::io(std::io::Error::other(INTERNAL)),
             Error::PeerDisconnected,
             Error::peer_rejected(OpCode::Get, ResponseCode::Forbidden),
             Error::response(OpCode::Get, INTERNAL),
