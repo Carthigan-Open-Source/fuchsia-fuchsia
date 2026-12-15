@@ -851,7 +851,10 @@ so `bazel2gn` translates test rules too:
     smoke tests. `fuzzer_component()` maps `manifest` to a GN `.cml` path and
     omits Bazel-only `includes`. `fuzzer_package()` appends `-gn` to
     `package_name` (like `fx_unittest_package()` and `fx_package()` with
-    `test_components`), merges `components` and `resources` into `deps`, maps
+    `test_components`) and sets `package_target_name` to
+    `<package_name>_package` so the underlying `fuchsia_package()` label
+    continues to match `//build/fuzzing/fuzzer_packages.gni`, merges
+    `components` and `resources` into `deps`, maps
     `validate_elf_binaries` to `!disable_elf_binaries_checks`, and translates
     log settings, `parallel`, `build_only`, and `environments` into
     `test_specs`. All fuzzer rules are always `testonly` (`testonly = False` is

@@ -72,6 +72,7 @@ fuchsia_fuzzer_component("syslog-fuzzer-component") {
 }
 fuchsia_fuzzer_package("syslog-fuzzers") {
 	package_name = "syslog-fuzzers-gn"
+	package_target_name = "syslog-fuzzers_package"
 	cpp_fuzzer_components = [
 		":syslog-fuzzer-component",
 	]
@@ -184,6 +185,7 @@ fuchsia_fuzzer_component("bind-fuzzer-component") {
 if (is_fuchsia) {
 	fuchsia_fuzzer_package("bind-fuzzers-pkg") {
 		package_name = "bind-fuzzers-gn"
+		package_target_name = "bind-fuzzers_package"
 		rust_fuzzer_components = [
 			":bind-fuzzer-component",
 		]
@@ -218,6 +220,7 @@ fuzzer_package(
 `,
 			wantGN: `fuchsia_fuzzer_package("env-fuzzers") {
 	package_name = "env-fuzzers-gn"
+	package_target_name = "env-fuzzers_package"
 	cpp_fuzzer_components = [
 		":comp",
 	]

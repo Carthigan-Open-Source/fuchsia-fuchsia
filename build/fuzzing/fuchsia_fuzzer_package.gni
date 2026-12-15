@@ -27,6 +27,9 @@ _fuzzer_packages = {
 #       list is asscoiated with the corresponding list of sanitizers, e.g. each label in
 #       `cpp_fuzzers` is built as a fuzzer when the toolchain variant selected for that label
 #       matches an element of `_cpp_sanitizers`.
+#   package_target_name (optional; default="${package_name}_package")
+#     [string] Overrides the GN `fuchsia_package()` target name (used by
+#       //build/fuzzing/fuzzer_packages.gni) without changing `package_name`.
 #   exclude_from_clusterfuzz (optional; default=false)
 #     [bool] If true, exempts this package from the check requiring in-tree
 #       fuzzer packages to be listed in //build/fuzzing/fuzzer_packages.gni.
@@ -35,6 +38,7 @@ template("fuchsia_fuzzer_package") {
   if (current_toolchain == default_toolchain) {
     no_forward = [
       "package_name",
+      "package_target_name",
       "cpp_fuzzer_components",
       "rust_fuzzer_components",
       "exclude_from_clusterfuzz",
@@ -98,6 +102,11 @@ template("fuchsia_fuzzer_package") {
 
     # Step 2: Assemble a package and add both fuzzers and fuzzer tests to it.
     package_target = "${package_name}_package"
+    if (defined(invoker.package_target_name)) {
+      assert(invoker.package_target_name != "",
+             "package_target_name must not be empty")
+      package_target = invoker.package_target_name
+    }
 
     # TODO(https://fxbug.dev/590211961): Remove this check once ClusterFuzz no
     # longer relies on the static `fuzzer_packages.gni` base-package list.
