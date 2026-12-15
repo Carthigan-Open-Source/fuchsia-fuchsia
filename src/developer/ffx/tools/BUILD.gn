@@ -84,6 +84,7 @@ group("tests") {
     "efi",
     "gce",
     "monitor",
+    "speedtest",
     "starnix",
     "storage",
     "triage",

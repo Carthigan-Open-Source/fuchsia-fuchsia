@@ -49,7 +49,6 @@ fx_cc_library(
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],
-    gn_output_name = "thrasher",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":lib",

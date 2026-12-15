@@ -38,7 +38,6 @@ group("tests") {
   deps = [
     ":display-fuzzers",
     "bin/display-tool:tests",
-    "bin/display-tweak:tests",
     "drivers:tests",
     "lib:tests",
     "testing/fake-display-stack-host:tests",

@@ -59,7 +59,6 @@ fx_cc_binary(
     srcs = ["main.cc"],
     # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
     copts = ["-Wno-vla-cxx-extension"],
-    gn_output_name = "console-launcher",
     deps = [
         ":console_launcher_config",
         ":lib",
@@ -145,7 +144,6 @@ fx_package(
 fx_cc_test_binary(
     name = "unittests",
     srcs = ["console_launcher_unittest.cc"],
-    gn_output_name = "console-launcher_test",
     deps = [
         ":lib",
         "//zircon/system/ulib/zxtest",
@@ -158,9 +156,6 @@ fx_unittest_package(
     unit_tests = [":unittests"],
 )
 
-# //src/bringup/bin/console-launcher/qemu-tests:test_product_bundle still
-# pulls :shell-permissions-test into its BootFS via GN bootfs_files_labels.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/shell-permissions-test", root_build_dir) destination = "test/shell-permissions-test" label = get_label_info(":shell-permissions-test", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "shell-permissions-test",
     srcs = ["shell-permissions-test.cc"],
