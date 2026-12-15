@@ -35,6 +35,7 @@ fidl("fuchsia.hardware.power.stats") {
     "//src/devices/power/bin/power-stats-util:*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/kernel/cpu_class:*",
+    "//src/starnix/kernel/power_stats:*",
     "//src/starnix/modules/power_residency:*",
     "//src/starnix/tests/syscalls/rust:*",
     "//vendor/google/*",

@@ -37,14 +37,16 @@
 //!   active `Device` channel or removal of the driver's service directory entry tears down all
 //!   subscribers and releases the retained `ServiceProxy` permanently for that provider instance.
 
-use crate::device::service_watcher::{ScopedSubscriber, ServiceBindingScope, ServiceWatcher};
-use crate::task::{CurrentTask, Kernel};
 use fidl::endpoints::{Proxy as _, SynchronousProxy as _};
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use futures::future::{Either, select};
+use starnix_core::device::service_watcher::{
+    ScopedSubscriber, ServiceBindingScope, ServiceWatcher,
+};
+use starnix_core::task::{CurrentTask, Kernel};
 use starnix_logging::log_warn;
 use starnix_sync::{
     LockDepMutex, LockGuarded, PowerStatsRegistryLock, PowerStatsSnapshotCacheLock,
@@ -154,7 +156,7 @@ impl CacheClock for SystemClock {
     }
 
     fn suspended_time(&self) -> zx::BootDuration {
-        crate::power::suspended_time()
+        starnix_core::power::suspended_time()
     }
 }
 
@@ -775,11 +777,11 @@ impl PowerStatsRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
     use fidl::endpoints::{ServiceProxy as _, create_sync_proxy, create_sync_proxy_and_stream};
     use futures::FutureExt as _;
     use futures::channel::oneshot;
     use futures::future::join;
+    use starnix_core::testing::spawn_kernel_and_run;
     use starnix_sync::Mutex;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

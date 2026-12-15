@@ -61,7 +61,6 @@ rustc_library(
         "device/kobject_store.rs",
         "device/mem.rs",
         "device/mod.rs",
-        "device/power_stats.rs",
         "device/registry.rs",
         "device/service_watcher.rs",
         "device/terminal.rs",
@@ -315,7 +314,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
-        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
         "//sdk/fidl/fuchsia.hardware.qualcomm.router:fuchsia.hardware.qualcomm.router_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
@@ -469,6 +467,7 @@ rustc_test(
     exec_properties = RBE_USE_LARGE_WORKER,
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
+        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
         "//src/lib/test_util",

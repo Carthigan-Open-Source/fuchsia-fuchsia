@@ -45,6 +45,7 @@ rustc_library("power_residency") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
     "//src/starnix/kernel/core",
+    "//src/starnix/kernel/power_stats",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_uapi",
   ]
@@ -57,6 +58,7 @@ rustc_test("power_residency_test") {
   deps = [
            "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
            "//src/starnix/kernel/core",
+           "//src/starnix/kernel/power_stats",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_uapi",
          ] +
