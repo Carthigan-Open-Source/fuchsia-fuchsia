@@ -522,9 +522,6 @@ fn suspend_process(
 /// Waits until every thread of `process`, which must have been suspended, is suspended or
 /// terminated.
 ///
-/// Threads that are blocked on an exception are skipped, as they will not be suspended until the
-/// exception is handled.
-///
 /// Gives up waiting without returning an error if `cancelled` becomes true.
 fn wait_for_process_suspended(
     process: &zx::Process,
@@ -561,21 +558,6 @@ fn wait_for_process_suspended(
 
         let mut watchdog_count = 0;
         loop {
-            if let Ok(info) = thread_obj.info() {
-                if let zx::ThreadState::Blocked(zx::ThreadBlockType::Exception(_)) = info.state {
-                    let thread_name = thread_obj
-                        .get_name()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|_| "unknown".to_string());
-                    log::warn!(
-                        "Thread {} (Koid: {:?}) is blocked on exception, skipping suspend wait.",
-                        thread_name,
-                        thread_koid
-                    );
-                    break;
-                }
-            }
-
             match thread_obj
                 .wait_one(
                     THREAD_STOPPED_SIGNALS,
@@ -983,9 +965,9 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn suspend_job_skips_threads_blocked_in_exception() {
+    fn suspend_job_suspends_threads_blocked_in_exception() {
         // The test job leaves exceptions unhandled, so the faulting thread stays blocked on the
-        // exception.
+        // exception while asserting `ZX_THREAD_SUSPENDED` once suspended.
         let job = TestJob::new();
 
         // A process with a thread that faults immediately, since nothing is mapped in the process.
@@ -1009,10 +991,11 @@ mod tests {
 
         let suspend_handles = suspend_job(&job).unwrap();
         assert_eq!(suspend_handles.len(), 2);
-        faulting_thread
-            .wait_one(zx::Signals::THREAD_SUSPENDED, zx::MonotonicInstant::INFINITE)
-            .to_result()
-            .unwrap();
+        assert!(is_suspended(&faulting_thread));
+        assert!(matches!(
+            faulting_thread.info().unwrap().state,
+            zx::ThreadState::Blocked(zx::ThreadBlockType::Exception(_))
+        ));
         drop(thread_suspend_handles);
         for thread in &threads {
             assert!(is_suspended(thread));
