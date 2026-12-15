@@ -18,10 +18,7 @@ rustc_library(
     ],
     version = "0.1.0",
     visibility = [
-        "//src/developer/ffx:__subpackages__",
-        "//src/devices/bin/driver_tools:__pkg__",
-        "//src/diagnostics/iquery:__pkg__",
-        "//src/sys/lib/component_debug:__pkg__",
+        "//src:__subpackages__",
     ],
     with_host_unit_tests = True,
     deps = ["//third_party/rust_crates/vendor:serde"],

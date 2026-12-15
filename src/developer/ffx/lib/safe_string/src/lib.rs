@@ -2,48 +2,116 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Safe string types and zero-allocation escaping helpers for terminal, log, JSON, and DOT output.
+//!
+//! Untrusted strings originating from target devices, network packets, or external metadata can
+//! contain terminal control characters (C0 `U+0000..=U+001F`, DEL `U+007F`, C1 `U+0080..=U+009F`)
+//! or Unicode `Bidi_Control` characters (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
+//! `U+2066..=U+2069`) that manipulate terminal state, forge output lines, or visually reorder text.
+//!
+//! Key utilities:
+//! - [`TermSafe`]: validated or sanitized owned string guaranteed free of terminal-unsafe chars.
+//! - [`EscapedStr`], [`EscapedBytes`], [`EscapedDisplay`], [`DebugEscaped`]: lazy [`Display`]
+//!   adapters that stream unpadded output without heap allocation for strings, lossy UTF-8 byte
+//!   slices, and arbitrary `Display` values in human output and hot log paths.
+//! - [`escape_multiline`], [`escape_multiline_with_separator`], [`EscapedMultiline`]: multi-line
+//!   terminal escaping that preserves (or indents) intentional `'\n'` line breaks.
+//! - [`escape_json_control_chars`], [`EscapedJson`]: RFC 8259-preserving terminal escaping for
+//!   already-serialized JSON printed to a terminal.
+//! - [`DotSafe`]: Graphviz DOT string literal escaping and validation.
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::{Borrow, Cow};
 use std::convert::AsRef;
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fmt::{self, Debug, Display, Formatter};
+use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// Returns `true` if `c` is a control character that could affect terminal state.
+/// Extra capacity reserved when escaping strings so common escape expansions (e.g., `\u{1b}`)
+/// avoid immediate reallocation.
+const EXTRA_ESCAPE_CAPACITY: usize = 32;
+
+/// Returns `true` if `c` is an ASCII/Unicode control character.
 ///
 /// This checks for both C0 (U+0000..=U+001F) and C1 (U+0080..=U+009F) control codes
 /// as well as DEL (U+007F).
+///
+/// For terminal-output safety checks that also catch Unicode `Bidi_Control` characters
+/// (matching [`TermSafe`]), use [`is_term_unsafe_character`] instead.
 #[inline]
 pub const fn is_control_character(c: char) -> bool {
     c.is_control()
 }
 
-/// Returns `true` if `s` contains any control characters.
+/// Returns `true` if `s` contains any control characters ([`is_control_character`]).
+///
+/// For terminal-output safety checks that also catch Unicode `Bidi_Control` characters
+/// (matching [`TermSafe`]), use [`contains_term_unsafe_characters`] instead.
 #[inline]
 pub fn contains_control_characters(s: &str) -> bool {
     s.chars().any(is_control_character)
 }
 
-/// An error indicating that a control character was found in a string when constructing
-/// a [`SafeString`].
+/// Returns `true` if `c` is a Unicode `Bidi_Control` character.
+///
+/// Matches all 12 code points with the Unicode `Bidi_Control` property:
+/// - Directional marks: ALM (`U+061C`), LRM (`U+200E`), RLM (`U+200F`)
+/// - Explicit embeddings and overrides: LRE (`U+202A`), RLE (`U+202B`), PDF (`U+202C`),
+///   LRO (`U+202D`), RLO (`U+202E`)
+/// - Explicit isolates: LRI (`U+2066`), RLI (`U+2067`), FSI (`U+2068`), PDI (`U+2069`)
+#[inline]
+pub const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Returns `true` if `c` is unsafe to emit verbatim to a terminal.
+///
+/// Matches ASCII/Unicode control characters ([`is_control_character`]: C0 `U+0000..=U+001F`,
+/// DEL `U+007F`, C1 `U+0080..=U+009F`) and Unicode `Bidi_Control` characters
+/// ([`is_bidi_control`]: directional overrides, embeddings, isolates, and marks) that can
+/// manipulate terminal state or visually reorder output.
+#[inline]
+pub const fn is_term_unsafe_character(c: char) -> bool {
+    is_control_character(c) || is_bidi_control(c)
+}
+
+/// Returns `true` if `s` contains any characters unsafe to emit verbatim to a terminal.
+#[inline]
+pub fn contains_term_unsafe_characters(s: &str) -> bool {
+    find_term_unsafe_character(s).is_some()
+}
+
+/// Finds the first terminal-unsafe character in `s`, returning its byte index and character.
+#[inline]
+fn find_term_unsafe_character(s: &str) -> Option<ControlCharError> {
+    s.char_indices()
+        .find(|(_, c)| is_term_unsafe_character(*c))
+        .map(|(byte_index, character)| ControlCharError { byte_index, character })
+}
+
+/// An error indicating that an unsafe terminal character (a control character or Unicode
+/// `Bidi_Control` character) was found in a string when constructing a [`TermSafe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControlCharError {
-    /// The byte index in the string where the first control character was encountered.
+    /// The byte index in the string where the first unsafe character was encountered.
     pub byte_index: usize,
-    /// The control character that was encountered.
+    /// The unsafe character that was encountered.
     pub character: char,
 }
 
 impl ControlCharError {
-    /// Returns the byte index where the control character occurred.
+    /// Returns the byte index where the unsafe terminal character occurred.
     pub fn byte_index(&self) -> usize {
         self.byte_index
     }
 
-    /// Returns the control character that caused the failure.
+    /// Returns the unsafe terminal character that caused the failure.
     pub fn character(&self) -> char {
         self.character
     }
@@ -51,56 +119,131 @@ impl ControlCharError {
 
 impl Display for ControlCharError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let kind = if is_bidi_control(self.character) {
+            "bidirectional control character"
+        } else {
+            "control character"
+        };
         write!(
             f,
-            "string contains control character {:?} (U+{:04X}) at byte index {}",
-            self.character, self.character as u32, self.byte_index
+            "string contains {} {:?} (U+{:04X}) at byte index {}",
+            kind, self.character, self.character as u32, self.byte_index
         )
     }
 }
 
 impl Error for ControlCharError {}
 
-/// A safe string type that prevents terminal control injection attacks.
+/// A safe string type that prevents terminal control and bidirectional reordering injection attacks.
 ///
 /// Terminal emulators interpret certain ASCII and Unicode control characters
 /// (such as `ESC`, `CR`, `LF`, `BEL`, `BS`, and C1 controls) as commands to modify
-/// terminal state. These control characters can change text formatting and colors,
-/// move the cursor, overwrite earlier lines, clear the screen, or trigger terminal
-/// operating system commands (OSC).
+/// terminal state, and interpret Unicode `Bidi_Control` characters (such as `RLO`
+/// `U+202E` and directional isolates `U+2066..=U+2069`) to visually reorder text.
+/// These characters can change text formatting and colors, move the cursor, overwrite
+/// earlier lines, clear the screen, trigger terminal operating system commands (OSC),
+/// or disguise output.
 ///
 /// When untrusted strings (such as target names, device serial numbers, log messages,
 /// or network metadata) are printed to the terminal, malicious or malformed inputs
-/// containing control characters could alter terminal display or disguise output.
+/// containing these characters could alter terminal display or disguise output.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermSafe(String);
 
 impl TermSafe {
-    /// Constructs a `TermSafe` by replacing all control characters with ([`char::REPLACEMENT_CHARACTER`] / `\u{FFFD}`)
-    pub fn from_str_lossy(s: impl AsRef<str>) -> Self {
-        let redacted: String = s
-            .as_ref()
-            .chars()
-            .map(|c| if is_control_character(c) { char::REPLACEMENT_CHARACTER } else { c })
-            .collect();
-        Self(redacted)
+    /// Constructs a `TermSafe` by replacing all terminal-unsafe characters with
+    /// ([`char::REPLACEMENT_CHARACTER`] / `\u{FFFD}`).
+    ///
+    /// Reuses the existing allocation when `s` is [`Cow::Owned`] and contains no unsafe characters.
+    pub fn from_cow_lossy(s: Cow<'_, str>) -> Self {
+        let mut remaining = &*s;
+        if let Some(mut error) = find_term_unsafe_character(remaining) {
+            let mut out = String::with_capacity(s.len().saturating_add(EXTRA_ESCAPE_CAPACITY));
+            loop {
+                out.push_str(&remaining[..error.byte_index]);
+                out.push(char::REPLACEMENT_CHARACTER);
+                remaining = &remaining[error.byte_index + error.character.len_utf8()..];
+                match find_term_unsafe_character(remaining) {
+                    Some(next_error) => error = next_error,
+                    None => {
+                        out.push_str(remaining);
+                        break;
+                    }
+                }
+            }
+            Self(out)
+        } else {
+            Self(s.into_owned())
+        }
     }
 
-    /// Constructs a `TermSafe` by escaping all control characters with [`char::escape_default`].
+    /// Constructs a `TermSafe` by replacing all terminal-unsafe characters with
+    /// ([`char::REPLACEMENT_CHARACTER`] / `\u{FFFD}`).
+    pub fn from_str_lossy(s: impl AsRef<str>) -> Self {
+        Self::from_cow_lossy(Cow::Borrowed(s.as_ref()))
+    }
+
+    /// Constructs a `TermSafe` by escaping all terminal-unsafe characters with
+    /// [`char::escape_default`].
+    ///
+    /// Reuses the existing allocation when `s` is [`Cow::Owned`] and contains no unsafe characters.
+    pub fn from_cow_escaped(s: Cow<'_, str>) -> Self {
+        let remaining = &*s;
+        if let Some(error) = find_term_unsafe_character(remaining) {
+            Self(escape_str_from_first_error(remaining, error))
+        } else {
+            Self(s.into_owned())
+        }
+    }
+
+    /// Constructs a `TermSafe` by escaping all terminal-unsafe characters with
+    /// [`char::escape_default`].
     pub fn from_str_escaped(s: impl AsRef<str>) -> Self {
-        let s = s.as_ref();
-        if !contains_control_characters(s) {
-            return Self(s.to_owned());
+        Self::from_cow_escaped(Cow::Borrowed(s.as_ref()))
+    }
+
+    /// Escapes terminal-unsafe characters with [`char::escape_default`], borrowing `s` directly
+    /// without allocating when it contains no unsafe characters.
+    pub fn escape_cow(s: &str) -> Cow<'_, str> {
+        if let Some(error) = find_term_unsafe_character(s) {
+            Cow::Owned(escape_str_from_first_error(s, error))
+        } else {
+            Cow::Borrowed(s)
         }
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            if is_control_character(c) {
-                out.extend(c.escape_default());
-            } else {
-                out.push(c);
-            }
-        }
-        Self(out)
+    }
+
+    /// Returns a lazy [`Display`] adapter that escapes terminal-unsafe characters in `s` with
+    /// [`char::escape_default`] as it writes to the formatter.
+    ///
+    /// Unpadded formatting streams directly without allocating. Specifying a format width or
+    /// precision allocates a temporary `String` only when escaping is required.
+    #[inline]
+    pub const fn display_escaped(s: &str) -> EscapedStr<'_> {
+        EscapedStr::new(s)
+    }
+
+    /// Returns a lazy [`Display`] adapter for potentially non-UTF-8 byte slices.
+    ///
+    /// Invalid UTF-8 sequences are replaced with [`char::REPLACEMENT_CHARACTER`] (`\u{FFFD}`)
+    /// following standard lossy UTF-8 decoding, and terminal-unsafe characters in valid UTF-8
+    /// chunks are escaped via [`char::escape_default`].
+    ///
+    /// Unpadded formatting streams directly without allocating. Specifying a format width or
+    /// precision allocates a temporary `String` only when the slice contains invalid UTF-8 or
+    /// terminal-unsafe characters.
+    #[inline]
+    pub const fn display_escaped_bytes(bytes: &[u8]) -> EscapedBytes<'_> {
+        EscapedBytes::new(bytes)
+    }
+
+    /// Returns a lazy [`Display`] adapter that streams any `T: Display` while escaping
+    /// terminal-unsafe characters via [`char::escape_default`].
+    ///
+    /// Unpadded formatting streams directly without allocating. Specifying a format width or
+    /// precision buffers into a temporary `String` before padding.
+    #[inline]
+    pub const fn display_escaped_value<T: Display>(value: T) -> EscapedDisplay<T> {
+        EscapedDisplay::new(value)
     }
 
     /// Returns a slice referencing the contained string.
@@ -111,6 +254,559 @@ impl TermSafe {
     /// Returns the contained string.
     pub fn into_inner(self) -> String {
         self.0
+    }
+}
+
+/// Escapes `s` starting from a known first unsafe character, copying clean spans in bulk.
+fn escape_str_from_first_error(mut remaining: &str, mut error: ControlCharError) -> String {
+    let mut out = String::with_capacity(remaining.len().saturating_add(EXTRA_ESCAPE_CAPACITY));
+    loop {
+        out.push_str(&remaining[..error.byte_index]);
+        out.extend(error.character.escape_default());
+        remaining = &remaining[error.byte_index + error.character.len_utf8()..];
+        match find_term_unsafe_character(remaining) {
+            Some(next_error) => error = next_error,
+            None => {
+                out.push_str(remaining);
+                return out;
+            }
+        }
+    }
+}
+
+fn write_escaped_str_unpadded(f: &mut impl fmt::Write, mut remaining: &str) -> fmt::Result {
+    while let Some(error) = find_term_unsafe_character(remaining) {
+        if error.byte_index > 0 {
+            f.write_str(&remaining[..error.byte_index])?;
+        }
+        for esc in error.character.escape_default() {
+            f.write_char(esc)?;
+        }
+        remaining = &remaining[error.byte_index + error.character.len_utf8()..];
+    }
+    if !remaining.is_empty() {
+        f.write_str(remaining)?;
+    }
+    Ok(())
+}
+
+fn write_escaped_bytes_unpadded(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
+    for chunk in bytes.utf8_chunks() {
+        write_escaped_str_unpadded(f, chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            f.write_char(char::REPLACEMENT_CHARACTER)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn needs_multiline_escape(c: char, replace_newlines: bool) -> bool {
+    if c == '\n' { replace_newlines } else { is_term_unsafe_character(c) }
+}
+
+fn escape_multiline_from_first(
+    mut remaining: &str,
+    mut byte_index: usize,
+    mut character: char,
+    newline_separator: &str,
+    replace_newlines: bool,
+) -> String {
+    let mut out = String::with_capacity(remaining.len().saturating_add(EXTRA_ESCAPE_CAPACITY));
+    loop {
+        out.push_str(&remaining[..byte_index]);
+        if character == '\n' {
+            out.push_str(newline_separator);
+        } else {
+            out.extend(character.escape_default());
+        }
+        remaining = &remaining[byte_index + character.len_utf8()..];
+        match remaining.char_indices().find(|(_, c)| needs_multiline_escape(*c, replace_newlines)) {
+            Some((next_idx, next_char)) => {
+                byte_index = next_idx;
+                character = next_char;
+            }
+            None => {
+                out.push_str(remaining);
+                return out;
+            }
+        }
+    }
+}
+
+fn write_escaped_multiline_unpadded(
+    f: &mut impl fmt::Write,
+    mut remaining: &str,
+    newline_separator: &str,
+) -> fmt::Result {
+    let replace_newlines = newline_separator != "\n";
+    while let Some((byte_index, character)) =
+        remaining.char_indices().find(|(_, c)| needs_multiline_escape(*c, replace_newlines))
+    {
+        if byte_index > 0 {
+            f.write_str(&remaining[..byte_index])?;
+        }
+        if character == '\n' {
+            f.write_str(newline_separator)?;
+        } else {
+            for esc in character.escape_default() {
+                f.write_char(esc)?;
+            }
+        }
+        remaining = &remaining[byte_index + character.len_utf8()..];
+    }
+    if !remaining.is_empty() {
+        f.write_str(remaining)?;
+    }
+    Ok(())
+}
+
+/// Minimal RFC 8259 JSON string-literal state machine used when sanitizing already-serialized JSON
+/// for terminal output.
+#[derive(Clone, Copy, Default)]
+struct JsonStringState {
+    in_string: bool,
+    backslash_escaped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum JsonRewrite {
+    /// Emit RFC 8259 `\uXXXX` UTF-16 escape sequence(s) for `c`.
+    UnicodeEscape(char),
+    /// Drop `'\r'` when immediately followed by `'\n'` outside a JSON string (CRLF -> LF).
+    DropCr,
+    /// Replace bare `'\r'` outside a JSON string with `' '` to prevent CR line overwrites.
+    Space,
+}
+
+impl JsonStringState {
+    #[inline]
+    fn step(&mut self, json: &str, byte_index: usize, c: char) -> Option<JsonRewrite> {
+        if self.in_string {
+            if self.backslash_escaped {
+                self.backslash_escaped = false;
+            } else if c == '\\' {
+                self.backslash_escaped = true;
+            } else if c == '"' {
+                self.in_string = false;
+            }
+            // Inside a JSON string, escape every terminal-unsafe char (including raw `\r`, `\n`,
+            // `\t`, other C0, DEL, C1, and Unicode `Bidi_Control`).
+            if is_term_unsafe_character(c) { Some(JsonRewrite::UnicodeEscape(c)) } else { None }
+        } else if c == '"' {
+            self.in_string = true;
+            None
+        } else if c == '\r' {
+            if json.as_bytes().get(byte_index + 1) == Some(&b'\n') {
+                Some(JsonRewrite::DropCr)
+            } else {
+                Some(JsonRewrite::Space)
+            }
+        } else if !matches!(c, '\t' | '\n') && is_term_unsafe_character(c) {
+            Some(JsonRewrite::UnicodeEscape(c))
+        } else {
+            None
+        }
+    }
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn write_json_utf16_escape(w: &mut impl fmt::Write, c: char) -> fmt::Result {
+    let mut utf16 = [0u16; 2];
+    for &unit in c.encode_utf16(&mut utf16).iter() {
+        w.write_str("\\u")?;
+        w.write_char(HEX_LOWER[((unit >> 12) & 0xf) as usize] as char)?;
+        w.write_char(HEX_LOWER[((unit >> 8) & 0xf) as usize] as char)?;
+        w.write_char(HEX_LOWER[((unit >> 4) & 0xf) as usize] as char)?;
+        w.write_char(HEX_LOWER[(unit & 0xf) as usize] as char)?;
+    }
+    Ok(())
+}
+
+fn write_escaped_json_unpadded(f: &mut impl fmt::Write, json: &str) -> fmt::Result {
+    let mut state = JsonStringState::default();
+    let mut clean_start = 0usize;
+    for (byte_index, ch) in json.char_indices() {
+        if let Some(rewrite) = state.step(json, byte_index, ch) {
+            if byte_index > clean_start {
+                f.write_str(&json[clean_start..byte_index])?;
+            }
+            match rewrite {
+                JsonRewrite::UnicodeEscape(c) => write_json_utf16_escape(f, c)?,
+                JsonRewrite::DropCr => {}
+                JsonRewrite::Space => f.write_char(' ')?,
+            }
+            clean_start = byte_index + ch.len_utf8();
+        }
+    }
+    if clean_start < json.len() {
+        f.write_str(&json[clean_start..])?;
+    }
+    Ok(())
+}
+
+/// Returns `true` if `c` is a printable ASCII byte that `<str as Debug>` leaves verbatim.
+#[inline]
+const fn is_clean_debug_ascii(c: char) -> bool {
+    c.is_ascii() && (c as u8) >= 0x20 && (c as u8) <= 0x7e && c != '"' && c != '\\'
+}
+
+fn write_escaped_display_unpadded<T: Display>(
+    w: &mut impl fmt::Write,
+    value: &T,
+    alternate: bool,
+) -> fmt::Result {
+    struct EscapeTermWriter<'a, W: fmt::Write>(&'a mut W);
+
+    impl<W: fmt::Write> fmt::Write for EscapeTermWriter<'_, W> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            write_escaped_str_unpadded(self.0, s)
+        }
+    }
+
+    if alternate {
+        write!(EscapeTermWriter(w), "{:#}", value)
+    } else {
+        write!(EscapeTermWriter(w), "{}", value)
+    }
+}
+
+fn write_debug_escaped_unpadded<T: Display>(
+    w: &mut impl fmt::Write,
+    value: &T,
+    alternate: bool,
+) -> fmt::Result {
+    struct EscapeDebugWriter<'a, W: fmt::Write>(&'a mut W);
+
+    impl<W: fmt::Write> fmt::Write for EscapeDebugWriter<'_, W> {
+        fn write_str(&mut self, mut remaining: &str) -> fmt::Result {
+            while let Some((byte_index, ch)) =
+                remaining.char_indices().find(|(_, c)| !is_clean_debug_ascii(*c))
+            {
+                if byte_index > 0 {
+                    self.0.write_str(&remaining[..byte_index])?;
+                }
+                if is_bidi_control(ch) {
+                    for esc in ch.escape_default() {
+                        self.0.write_char(esc)?;
+                    }
+                } else {
+                    // Single quote (`0x27`) is handled by `is_clean_debug_ascii` above, matching
+                    // `<str as Debug>` without needing a special case here.
+                    for esc in ch.escape_debug() {
+                        self.0.write_char(esc)?;
+                    }
+                }
+                remaining = &remaining[byte_index + ch.len_utf8()..];
+            }
+            if !remaining.is_empty() {
+                self.0.write_str(remaining)?;
+            }
+            Ok(())
+        }
+    }
+
+    w.write_char('"')?;
+    if alternate {
+        write!(EscapeDebugWriter(w), "{:#}", value)?;
+    } else {
+        write!(EscapeDebugWriter(w), "{}", value)?;
+    }
+    w.write_char('"')
+}
+
+/// A lazy [`Display`] adapter for `&str` that escapes terminal-unsafe characters
+/// ([`is_term_unsafe_character`]) with [`char::escape_default`].
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision allocates a temporary `String` only when escaping is required.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EscapedStr<'a>(&'a str);
+
+impl<'a> EscapedStr<'a> {
+    /// Creates an [`EscapedStr`] wrapping `s`.
+    #[inline]
+    pub const fn new(s: &'a str) -> Self {
+        Self(s)
+    }
+}
+
+impl Display for EscapedStr<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_escaped_str_unpadded(f, self.0)
+        } else {
+            match TermSafe::escape_cow(self.0) {
+                Cow::Borrowed(s) => f.pad(s),
+                Cow::Owned(s) => f.pad(&s),
+            }
+        }
+    }
+}
+
+/// A lazy [`Display`] adapter for potentially non-UTF-8 byte slices.
+///
+/// Invalid UTF-8 sequences are formatted as [`char::REPLACEMENT_CHARACTER`] (`\u{FFFD}`) and
+/// terminal-unsafe characters in valid UTF-8 chunks are escaped via [`char::escape_default`].
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision allocates a temporary `String` only when the slice contains invalid UTF-8 or
+/// terminal-unsafe characters.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EscapedBytes<'a>(&'a [u8]);
+
+impl<'a> EscapedBytes<'a> {
+    /// Creates an [`EscapedBytes`] wrapping `bytes`.
+    #[inline]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Display for EscapedBytes<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_escaped_bytes_unpadded(f, self.0)
+        } else if let Ok(s) = std::str::from_utf8(self.0) {
+            Display::fmt(&EscapedStr::new(s), f)
+        } else {
+            let mut escaped =
+                String::with_capacity(self.0.len().saturating_add(EXTRA_ESCAPE_CAPACITY));
+            write_escaped_bytes_unpadded(&mut escaped, self.0)?;
+            f.pad(&escaped)
+        }
+    }
+}
+
+/// A lazy [`Display`] wrapper that streams any `T: Display` while escaping terminal-unsafe
+/// characters ([`is_term_unsafe_character`]) via [`char::escape_default`].
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision buffers the escaped output into a temporary `String` before padding. The alternate
+/// flag (`{:#}`) is forwarded to `T::fmt`.
+#[derive(Clone, Copy)]
+pub struct EscapedDisplay<T>(T);
+
+impl<T> EscapedDisplay<T> {
+    /// Wraps `value` so formatting it lazily escapes terminal-unsafe characters.
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: Display> Display for EscapedDisplay<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_escaped_display_unpadded(f, &self.0, f.alternate())
+        } else {
+            let mut escaped = String::new();
+            write_escaped_display_unpadded(&mut escaped, &self.0, f.alternate())?;
+            f.pad(&escaped)
+        }
+    }
+}
+
+impl<T: Display> Debug for EscapedDisplay<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("EscapedDisplay(")?;
+        write_debug_escaped_unpadded(f, &self.0, false)?;
+        f.write_char(')')
+    }
+}
+
+/// A lazy [`Display`] wrapper that formats any `T: Display` using Rust `str::Debug`-style
+/// escaping surrounded by double quotes (`"..."`).
+///
+/// Formatting always invokes `T`'s [`Display`] implementation rather than [`Debug`], so it can
+/// safely quote types whose `Display` emits raw wire bytes or whose manual `Debug` does not escape
+/// control characters. Escaping runs only when [`Display::fmt`] is invoked, avoiding eager heap
+/// allocations in lazily filtered log paths (such as `log::debug!` / `log::trace!` in `ffx`).
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision buffers the quoted output into a temporary `String` before padding. The alternate
+/// flag (`{:#}`) is forwarded to `T::fmt`.
+///
+/// Control characters, Unicode `Bidi_Control` characters, double quotes (`"`), and backslashes
+/// (`\`) are escaped, while single quotes (`'`) remain unescaped to match [`str`]'s [`Debug`]
+/// formatting.
+#[derive(Clone, Copy)]
+pub struct DebugEscaped<T>(T);
+
+impl<T> DebugEscaped<T> {
+    /// Wraps a `T: Display` value for lazy `str::Debug`-style quoted escaping.
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: Display> Display for DebugEscaped<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_debug_escaped_unpadded(f, &self.0, f.alternate())
+        } else {
+            let mut escaped = String::new();
+            write_debug_escaped_unpadded(&mut escaped, &self.0, f.alternate())?;
+            f.pad(&escaped)
+        }
+    }
+}
+
+impl<T: Display> Debug for DebugEscaped<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("DebugEscaped(")?;
+        write_debug_escaped_unpadded(f, &self.0, false)?;
+        f.write_char(')')
+    }
+}
+
+/// A lazy [`Display`] adapter for multi-line terminal output.
+///
+/// Preserves intentional `'\n'` line breaks (optionally replacing each `'\n'` with a trusted
+/// host-authored separator such as `"\n\t"` for indented continuation lines) while escaping all
+/// other terminal-unsafe characters via [`char::escape_default`].
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision allocates a temporary `String` only when escaping or newline replacement is required.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EscapedMultiline<'a> {
+    input: &'a str,
+    newline_separator: &'a str,
+}
+
+impl<'a> EscapedMultiline<'a> {
+    /// Creates an [`EscapedMultiline`] that preserves `'\n'` verbatim and escapes all other
+    /// terminal-unsafe characters.
+    #[inline]
+    pub const fn new(input: &'a str) -> Self {
+        Self { input, newline_separator: "\n" }
+    }
+
+    /// Creates an [`EscapedMultiline`] that replaces each `'\n'` with `newline_separator` (e.g.,
+    /// `"\n\t"`) and escapes all other terminal-unsafe characters.
+    ///
+    /// `newline_separator` is written verbatim and must be a trusted host-authored string.
+    #[inline]
+    pub const fn with_separator(input: &'a str, newline_separator: &'a str) -> Self {
+        Self { input, newline_separator }
+    }
+}
+
+impl Display for EscapedMultiline<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_escaped_multiline_unpadded(f, self.input, self.newline_separator)
+        } else {
+            match escape_multiline_with_separator(self.input, self.newline_separator) {
+                Cow::Borrowed(s) => f.pad(s),
+                Cow::Owned(s) => f.pad(&s),
+            }
+        }
+    }
+}
+
+/// Escapes all terminal-unsafe characters other than `'\n'` with [`char::escape_default`].
+///
+/// Returns [`Cow::Borrowed`] without allocating when `s` contains no disallowed characters.
+pub fn escape_multiline(s: &str) -> Cow<'_, str> {
+    escape_multiline_with_separator(s, "\n")
+}
+
+/// Escapes all terminal-unsafe characters other than `'\n'` with [`char::escape_default`],
+/// replacing each `'\n'` with `newline_separator` (for example `"\n\t"` so continuation lines
+/// remain indented and cannot forge column-0 status markers).
+///
+/// `newline_separator` is written verbatim and must be a trusted host-authored string. Returns
+/// [`Cow::Borrowed`] without allocating when no characters require escaping or replacement.
+pub fn escape_multiline_with_separator<'a>(s: &'a str, newline_separator: &str) -> Cow<'a, str> {
+    let replace_newlines = newline_separator != "\n";
+    let Some((byte_index, character)) =
+        s.char_indices().find(|(_, c)| needs_multiline_escape(*c, replace_newlines))
+    else {
+        return Cow::Borrowed(s);
+    };
+    Cow::Owned(escape_multiline_from_first(
+        s,
+        byte_index,
+        character,
+        newline_separator,
+        replace_newlines,
+    ))
+}
+
+/// A lazy [`Display`] adapter that sanitizes terminal-unsafe characters in already-serialized JSON
+/// text while preserving valid RFC 8259 JSON syntax.
+///
+/// See [`escape_json_control_chars`] for escaping and whitespace normalization details.
+///
+/// Unpadded formatting streams directly without allocating. Specifying a format width or
+/// precision allocates a temporary `String` only when escaping or `'\r'` normalization is required.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EscapedJson<'a>(&'a str);
+
+impl<'a> EscapedJson<'a> {
+    /// Creates an [`EscapedJson`] wrapping already-serialized JSON text.
+    #[inline]
+    pub const fn new(json: &'a str) -> Self {
+        Self(json)
+    }
+}
+
+impl Display for EscapedJson<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.width().is_none() && f.precision().is_none() {
+            write_escaped_json_unpadded(f, self.0)
+        } else {
+            match escape_json_control_chars(self.0) {
+                Cow::Borrowed(s) => f.pad(s),
+                Cow::Owned(s) => f.pad(&s),
+            }
+        }
+    }
+}
+
+/// Sanitizes terminal-unsafe characters in already-serialized JSON text while preserving valid
+/// RFC 8259 JSON syntax.
+///
+/// - Inside JSON string literals, every terminal-unsafe character (all C0 `U+0000..=U+001F`
+///   including raw `'\r'`, `'\n'`, and `'\t'`, DEL `U+007F`, C1 `U+0080..=U+009F`, and Unicode
+///   `Bidi_Control` characters) is encoded as RFC 8259 `\uXXXX` UTF-16 escape sequences.
+/// - Outside JSON string literals, `' '`, `'\t'`, and `'\n'` are preserved verbatim; `"\r\n"` is
+///   normalized to `"\n"` and bare `'\r'` is replaced with `' '` so untrusted JSON cannot
+///   overwrite earlier terminal text on the same line; any other terminal-unsafe characters are
+///   encoded as `\uXXXX`.
+///
+/// Printable UTF-8 is preserved verbatim. Returns [`Cow::Borrowed`] without allocating when `json`
+/// requires no escaping or `'\r'` normalization.
+pub fn escape_json_control_chars(json: &str) -> Cow<'_, str> {
+    let mut state = JsonStringState::default();
+    let mut out: Option<String> = None;
+    let mut clean_start = 0usize;
+    for (byte_index, ch) in json.char_indices() {
+        if let Some(rewrite) = state.step(json, byte_index, ch) {
+            let buf = out.get_or_insert_with(|| {
+                String::with_capacity(json.len().saturating_add(EXTRA_ESCAPE_CAPACITY))
+            });
+            buf.push_str(&json[clean_start..byte_index]);
+            match rewrite {
+                JsonRewrite::UnicodeEscape(c) => {
+                    write_json_utf16_escape(buf, c).expect("writing to String is infallible");
+                }
+                JsonRewrite::DropCr => {}
+                JsonRewrite::Space => buf.push(' '),
+            }
+            clean_start = byte_index + ch.len_utf8();
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&json[clean_start..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(json),
     }
 }
 
@@ -170,6 +866,18 @@ impl From<TermSafe> for String {
     }
 }
 
+impl From<TermSafe> for Box<str> {
+    fn from(safe_string: TermSafe) -> Self {
+        safe_string.0.into_boxed_str()
+    }
+}
+
+impl From<TermSafe> for Vec<u8> {
+    fn from(safe_string: TermSafe) -> Self {
+        safe_string.0.into_bytes()
+    }
+}
+
 impl From<TermSafe> for PathBuf {
     fn from(safe_string: TermSafe) -> Self {
         PathBuf::from(safe_string.0)
@@ -192,10 +900,8 @@ impl TryFrom<&str> for TermSafe {
     type Error = ControlCharError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        if let Some((byte_index, character)) =
-            s.char_indices().find(|(_, c)| is_control_character(*c))
-        {
-            Err(ControlCharError { byte_index, character })
+        if let Some(error) = find_term_unsafe_character(s) {
+            Err(error)
         } else {
             Ok(Self(s.to_owned()))
         }
@@ -206,7 +912,31 @@ impl TryFrom<String> for TermSafe {
     type Error = ControlCharError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::try_from(s.as_str())
+        if let Some(error) = find_term_unsafe_character(&s) { Err(error) } else { Ok(Self(s)) }
+    }
+}
+
+impl TryFrom<Cow<'_, str>> for TermSafe {
+    type Error = ControlCharError;
+
+    fn try_from(s: Cow<'_, str>) -> Result<Self, Self::Error> {
+        if let Some(error) = find_term_unsafe_character(&s) {
+            Err(error)
+        } else {
+            Ok(Self(s.into_owned()))
+        }
+    }
+}
+
+impl TryFrom<Box<str>> for TermSafe {
+    type Error = ControlCharError;
+
+    fn try_from(s: Box<str>) -> Result<Self, Self::Error> {
+        if let Some(error) = find_term_unsafe_character(&s) {
+            Err(error)
+        } else {
+            Ok(Self(s.into_string()))
+        }
     }
 }
 
@@ -280,8 +1010,31 @@ impl<'de> Deserialize<'de> for TermSafe {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        TermSafe::try_from(s).map_err(serde::de::Error::custom)
+        struct TermSafeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TermSafeVisitor {
+            type Value = TermSafe;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string without terminal control or BiDi control characters")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                TermSafe::try_from(v).map_err(E::custom)
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                TermSafe::try_from(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_string(TermSafeVisitor)
     }
 }
 
@@ -527,6 +1280,7 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use std::borrow::Borrow;
+    use std::cell::Cell;
     use std::collections::{BTreeSet, HashSet};
 
     #[test]
@@ -767,6 +1521,336 @@ mod tests {
 
         assert!(contains_control_characters("hello\nworld"));
         assert!(!contains_control_characters("hello world 🦀"));
+    }
+
+    #[test]
+    fn test_bidi_control_classification_and_term_safe() {
+        const ALL_BIDI_CONTROLS: [char; 12] = [
+            '\u{061C}', // ALM
+            '\u{200E}', // LRM
+            '\u{200F}', // RLM
+            '\u{202A}', // LRE
+            '\u{202B}', // RLE
+            '\u{202C}', // PDF
+            '\u{202D}', // LRO
+            '\u{202E}', // RLO
+            '\u{2066}', // LRI
+            '\u{2067}', // RLI
+            '\u{2068}', // FSI
+            '\u{2069}', // PDI
+        ];
+
+        for ch in ALL_BIDI_CONTROLS {
+            assert!(is_bidi_control(ch), "expected {ch:?} to be BiDi control");
+            assert!(is_term_unsafe_character(ch), "expected {ch:?} to be term-unsafe");
+            assert!(!is_control_character(ch), "is_control_character should remain c.is_control()");
+
+            let input = format!("pre{ch}post");
+            assert!(contains_term_unsafe_characters(&input));
+            let err = TermSafe::try_from(input.as_str()).unwrap_err();
+            assert_eq!(err, ControlCharError { byte_index: 3, character: ch });
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "string contains bidirectional control character {:?} (U+{:04X}) at byte index 3",
+                    ch, ch as u32
+                )
+            );
+            assert_eq!(
+                TermSafe::from_str_escaped(&input).as_str(),
+                format!("pre{}post", ch.escape_default())
+            );
+            assert_eq!(
+                TermSafe::from_str_lossy(&input).as_str(),
+                format!("pre{}post", char::REPLACEMENT_CHARACTER)
+            );
+            assert_eq!(
+                DebugEscaped::new(&input).to_string(),
+                format!("\"pre{}post\"", ch.escape_default())
+            );
+        }
+
+        // ControlCharError::Display distinguishes control characters from BiDi controls.
+        let ctrl_err = TermSafe::try_from("a\x1bb").unwrap_err();
+        assert_eq!(
+            ctrl_err.to_string(),
+            "string contains control character '\\u{1b}' (U+001B) at byte index 1"
+        );
+
+        // Leading, trailing, and consecutive multi-byte BiDi characters in from_cow_lossy.
+        assert_eq!(
+            TermSafe::from_cow_lossy(Cow::Borrowed("\u{202e}\u{2066}mid\u{2069}")).as_str(),
+            "\u{FFFD}\u{FFFD}mid\u{FFFD}"
+        );
+
+        // Preserve ZWJ emoji sequences and printable RTL/Unicode text.
+        for clean in ["👨‍👩‍👧‍👦", "🏴‍☠️", "שלום", "مرحبا", "hello 🦀 日本語"]
+        {
+            assert!(!contains_term_unsafe_characters(clean), "unexpected unsafe char in {clean:?}");
+            assert_eq!(TermSafe::try_from(clean).unwrap(), clean);
+            assert_eq!(TermSafe::from_str_escaped(clean), clean);
+        }
+
+        // Deserializing BiDi controls (both escaped JSON and raw UTF-8) into TermSafe must fail,
+        // and clean strings deserialize via both visit_str and visit_string.
+        assert!(serde_json::from_str::<TermSafe>("\"spoof\\u202etxt\"").is_err());
+        assert!(serde_json::from_str::<TermSafe>("\"spoof\u{202e}txt\"").is_err());
+        assert_eq!(serde_json::from_str::<TermSafe>("\"clean\\u0020ok\"").unwrap(), "clean ok");
+        assert_eq!(serde_json::from_str::<TermSafe>("\"clean\"").unwrap(), "clean");
+    }
+
+    #[test]
+    fn test_term_safe_allocation_reuse_and_conversions() {
+        let original = String::from("clean_string_without_controls");
+        let ptr_before = original.as_ptr();
+        let safe = TermSafe::try_from(original).unwrap();
+        assert_eq!(safe.as_ptr(), ptr_before);
+
+        let borrowed_cow = Cow::Borrowed("clean_borrowed");
+        assert_eq!(TermSafe::try_from(borrowed_cow).unwrap(), "clean_borrowed");
+
+        let owned_cow_str = String::from("clean_owned_cow");
+        let ptr_cow = owned_cow_str.as_ptr();
+        let safe_cow = TermSafe::try_from(Cow::Owned(owned_cow_str)).unwrap();
+        assert_eq!(safe_cow.as_ptr(), ptr_cow);
+
+        assert!(TermSafe::try_from(Cow::Borrowed("bad\x1bstring")).is_err());
+        assert!(TermSafe::try_from(Cow::Borrowed("bad\u{202e}string")).is_err());
+
+        let original_lossy = String::from("clean_lossy");
+        let ptr_lossy = original_lossy.as_ptr();
+        let safe_lossy = TermSafe::from_cow_lossy(Cow::Owned(original_lossy));
+        assert_eq!(safe_lossy.as_ptr(), ptr_lossy);
+
+        let dirty_lossy = TermSafe::from_cow_lossy(Cow::Owned(String::from("a\x1b\u{202e}b")));
+        assert_eq!(dirty_lossy.as_str(), "a\u{FFFD}\u{FFFD}b");
+
+        let original_escaped = String::from("clean_escaped");
+        let ptr_escaped = original_escaped.as_ptr();
+        let safe_escaped = TermSafe::from_cow_escaped(Cow::Owned(original_escaped));
+        assert_eq!(safe_escaped.as_ptr(), ptr_escaped);
+
+        let dirty_escaped = TermSafe::from_cow_escaped(Cow::Owned(String::from("a\x1b\u{202e}b")));
+        assert_eq!(dirty_escaped.as_str(), "a\\u{1b}\\u{202e}b");
+
+        let boxed: Box<str> = "boxed_str".into();
+        let safe_box = TermSafe::try_from(boxed).unwrap();
+        assert_eq!(safe_box, "boxed_str");
+        let boxed_out: Box<str> = safe_box.clone().into();
+        assert_eq!(&*boxed_out, "boxed_str");
+        let vec_bytes: Vec<u8> = safe_box.into();
+        assert_eq!(vec_bytes, b"boxed_str");
+
+        let bad_box: Box<str> = "bad\x1bbox".into();
+        assert_matches!(
+            TermSafe::try_from(bad_box),
+            Err(ControlCharError { byte_index: 3, character: '\x1b' })
+        );
+        let bad_bidi_box: Box<str> = "bad\u{202e}box".into();
+        assert_matches!(
+            TermSafe::try_from(bad_bidi_box),
+            Err(ControlCharError { byte_index: 3, character: '\u{202e}' })
+        );
+    }
+
+    #[test]
+    fn test_escape_cow() {
+        assert_matches!(TermSafe::escape_cow("clean 日本語"), Cow::Borrowed("clean 日本語"));
+        let dirty = TermSafe::escape_cow("a\x1b[31mb\u{009b}c\u{202e}d");
+        assert_matches!(dirty, Cow::Owned(_));
+        assert_eq!(dirty.as_ref(), "a\\u{1b}[31mb\\u{9b}c\\u{202e}d");
+    }
+
+    #[test]
+    fn test_display_escaped_str() {
+        assert_eq!(format!("{}", TermSafe::display_escaped("clean 日本語")), "clean 日本語");
+        assert_eq!(
+            format!("{}", TermSafe::display_escaped("a\x1b[31m\r\n\x7f\u{009b}\u{202e}b")),
+            "a\\u{1b}[31m\\r\\n\\u{7f}\\u{9b}\\u{202e}b"
+        );
+        // Width, alignment, and precision work identically for clean and escaped inputs.
+        assert_eq!(format!("{:>6}", TermSafe::display_escaped("hi")), "    hi");
+        assert_eq!(format!("{:>10}", TermSafe::display_escaped("a\nb")), "      a\\nb");
+        assert_eq!(format!("{:.4}", TermSafe::display_escaped("a\x1bb")), "a\\u{");
+    }
+
+    #[test]
+    fn test_display_escaped_bytes() {
+        assert_eq!(format!("{}", TermSafe::display_escaped_bytes(b"")), "");
+        assert_eq!(format!("{}", TermSafe::display_escaped_bytes(b"hello")), "hello");
+        assert_eq!(
+            format!("{}", TermSafe::display_escaped_bytes(&[0xff, 0xff])),
+            "\u{FFFD}\u{FFFD}"
+        );
+        // Truncated 4-byte UTF-8 sequence emits a single replacement character.
+        assert_eq!(format!("{}", TermSafe::display_escaped_bytes(&[0xf0, 0x9f, 0x98])), "\u{FFFD}");
+        assert_eq!(
+            format!("{}", TermSafe::display_escaped_bytes(b"a\xff\x1b[31mb\xe2\x80\xaec")),
+            "a\u{FFFD}\\u{1b}[31mb\\u{202e}c"
+        );
+        // Padded formatting for clean UTF-8, dirty UTF-8, and invalid UTF-8 slices.
+        assert_eq!(format!("{:>6}", TermSafe::display_escaped_bytes(b"hi")), "    hi");
+        assert_eq!(format!("{:>8}", TermSafe::display_escaped_bytes(b"a\nb")), "    a\\nb");
+        assert_eq!(format!("{:>6}", TermSafe::display_escaped_bytes(b"a\xffb")), "   a\u{FFFD}b");
+    }
+
+    #[test]
+    fn test_escaped_display_and_debug_escaped_lazy_wrappers() {
+        struct RawDisplay<'a> {
+            chunks: &'a [&'a str],
+            formatted: &'a Cell<bool>,
+        }
+
+        impl Display for RawDisplay<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                self.formatted.set(true);
+                if f.alternate() {
+                    f.write_str("alt:")?;
+                }
+                for chunk in self.chunks {
+                    f.write_str(chunk)?;
+                }
+                Ok(())
+            }
+        }
+
+        struct FailingDisplay;
+        impl Display for FailingDisplay {
+            fn fmt(&self, _f: &mut Formatter<'_>) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+
+        let formatted = Cell::new(false);
+        let raw = RawDisplay {
+            chunks: &["node\x1b[31m", "\n'q'\"\\", "\x7f\u{009b}\u{202e}日本語"],
+            formatted: &formatted,
+        };
+        let term_wrapper = TermSafe::display_escaped_value(&raw);
+        let debug_wrapper = DebugEscaped::new(&raw);
+        // Constructing wrappers must not format eagerly.
+        assert!(!formatted.get());
+
+        assert_eq!(
+            term_wrapper.to_string(),
+            "node\\u{1b}[31m\\n'q'\"\\\\u{7f}\\u{9b}\\u{202e}日本語"
+        );
+        assert!(formatted.get());
+
+        assert_eq!(
+            debug_wrapper.to_string(),
+            "\"node\\u{1b}[31m\\n'q'\\\"\\\\\\u{7f}\\u{9b}\\u{202e}日本語\""
+        );
+        // Width, alignment, precision, and alternate flag forwarding.
+        let small_flag = Cell::new(false);
+        let small = RawDisplay { chunks: &["a", "\nb"], formatted: &small_flag };
+        assert_eq!(format!("{:>8}", TermSafe::display_escaped_value(&small)), "    a\\nb");
+        assert_eq!(format!("{:.3}", TermSafe::display_escaped_value(&small)), "a\\n");
+        assert_eq!(format!("{:#}", TermSafe::display_escaped_value(&small)), "alt:a\\nb");
+        assert_eq!(format!("{:>10}", DebugEscaped::new(&small)), "    \"a\\nb\"");
+        assert_eq!(format!("{:.4}", DebugEscaped::new(&small)), "\"a\\n");
+        assert_eq!(format!("{:#}", DebugEscaped::new(&small)), "\"alt:a\\nb\"");
+
+        // Error propagation through both wrappers (unpadded and padded).
+        let mut sink = String::new();
+        assert!(write!(sink, "{}", TermSafe::display_escaped_value(FailingDisplay)).is_err());
+        assert!(write!(sink, "{:>4}", TermSafe::display_escaped_value(FailingDisplay)).is_err());
+        assert!(write!(sink, "{}", DebugEscaped::new(FailingDisplay)).is_err());
+        assert!(write!(sink, "{:>4}", DebugEscaped::new(FailingDisplay)).is_err());
+
+        // Debug impls on both wrappers must also stay terminal-safe.
+        let term_dbg = format!("{term_wrapper:?}");
+        let debug_dbg = format!("{debug_wrapper:?}");
+        assert!(!contains_term_unsafe_characters(&term_dbg));
+        assert!(!contains_term_unsafe_characters(&debug_dbg));
+        assert_eq!(
+            debug_dbg,
+            "DebugEscaped(\"node\\u{1b}[31m\\n'q'\\\"\\\\\\u{7f}\\u{9b}\\u{202e}日本語\")"
+        );
+    }
+
+    #[test]
+    fn test_escape_multiline_and_separator() {
+        assert_matches!(escape_multiline("line1\n\nline2 日本語"), Cow::Borrowed(_));
+        assert_eq!(
+            escape_multiline("\x1b[31mred\x1b[0m\r\nline2\t\x07\x7f\u{009b}\u{202e}").as_ref(),
+            "\\u{1b}[31mred\\u{1b}[0m\\r\nline2\\t\\u{7}\\u{7f}\\u{9b}\\u{202e}"
+        );
+
+        assert_matches!(escape_multiline_with_separator("single line", "\n\t"), Cow::Borrowed(_));
+        assert_eq!(
+            escape_multiline_with_separator("line1\x1b[31m\nline2\r\x07\n\u{2066}l3", "\n\t")
+                .as_ref(),
+            "line1\\u{1b}[31m\n\tline2\\r\\u{7}\n\t\\u{2066}l3"
+        );
+
+        assert_eq!(format!("{}", EscapedMultiline::new("a\x1bb\nc")), "a\\u{1b}b\nc");
+        assert_eq!(
+            format!("{}", EscapedMultiline::with_separator("a\nb\x07", "\n  ")),
+            "a\n  b\\u{7}"
+        );
+        assert_eq!(format!("{:>6}", EscapedMultiline::new("a\nb")), "   a\nb");
+        assert_eq!(format!("{:>10}", EscapedMultiline::new("a\rb\nc")), "    a\\rb\nc");
+        assert_eq!(format!("{:.4}", EscapedMultiline::new("a\x1bb\nc")), "a\\u{");
+    }
+
+    #[test]
+    fn test_escape_json_control_chars_and_display() {
+        let clean = "{\n  \"key\": \"日本語 🦀\"\n}";
+        assert_matches!(escape_json_control_chars(clean), Cow::Borrowed(_));
+        assert_eq!(format!("{}", EscapedJson::new(clean)), clean);
+
+        let value = serde_json::json!({
+            "val": "a\x1bb\x7fc\u{009b}d\u{202e}e\u{2066}f",
+            "key\x7f\u{0080}\u{009f}\u{061c}": "\\\x7f",
+        });
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        let escaped = escape_json_control_chars(&pretty);
+        assert_matches!(escaped, Cow::Owned(_));
+        assert!(
+            !escaped.chars().any(|c| !matches!(c, '\t' | '\n') && is_term_unsafe_character(c)),
+            "unexpected terminal-unsafe char in escaped JSON: {escaped:?}"
+        );
+        assert!(escaped.contains(r"\u007f"));
+        assert!(escaped.contains(r"\u009b"));
+        assert!(escaped.contains(r"\u202e"));
+        assert!(escaped.contains(r"\u2066"));
+        assert!(escaped.contains(r"\u061c"));
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&escaped).expect("escaped JSON must remain valid RFC 8259 JSON");
+        assert_eq!(reparsed, value);
+        assert_eq!(format!("{}", EscapedJson::new(&pretty)), escaped.as_ref());
+
+        // Bare `\r` and `\r\n` outside JSON strings must not survive raw into terminal output,
+        // while keeping RFC 8259 JSON valid.
+        let bare_cr = "[\"hidden\",\r\"visible\"]\r\n";
+        let escaped_cr = escape_json_control_chars(bare_cr);
+        assert_eq!(escaped_cr.as_ref(), "[\"hidden\", \"visible\"]\n");
+        assert!(!escaped_cr.contains('\r'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&escaped_cr).unwrap(),
+            serde_json::json!(["hidden", "visible"])
+        );
+        assert_eq!(format!("{}", EscapedJson::new(bare_cr)), escaped_cr.as_ref());
+
+        // Hand-crafted JSON containing raw C0 (ESC, CR, LF, TAB) inside strings, including after
+        // escaped backslashes/quotes, is escaped to valid RFC 8259 `\uXXXX` sequences.
+        let raw_c0 = "{\"x\":\"a\\\"\\\\\x1b\r\n\tb\"}";
+        let escaped_c0 = escape_json_control_chars(raw_c0);
+        assert_eq!(escaped_c0.as_ref(), "{\"x\":\"a\\\"\\\\\\u001b\\u000d\\u000a\\u0009b\"}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&escaped_c0).unwrap()["x"],
+            "a\"\\\x1b\r\n\tb"
+        );
+
+        // Width and precision formatting on clean and dirty JSON.
+        assert_eq!(format!("{:>6}", EscapedJson::new("{}")), "    {}");
+        assert_eq!(format!("{:>12}", EscapedJson::new("{\"a\":\"\x7f\"}")), "{\"a\":\"\\u007f\"}");
+        assert_eq!(
+            format!("{:>16}", EscapedJson::new("{\"a\":\"\x7f\"}")),
+            "  {\"a\":\"\\u007f\"}"
+        );
+        assert_eq!(format!("{:.8}", EscapedJson::new("{\"a\":\"\x7f\"}")), "{\"a\":\"\\u");
     }
 
     // =========================================================================
