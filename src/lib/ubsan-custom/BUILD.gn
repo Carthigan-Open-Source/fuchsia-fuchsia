@@ -95,7 +95,6 @@ source_set("handlers") {
     ":*",
     "//sdk/lib/ld/*",
     "//src/firmware/gigaboot/cpp:*",
-    "//zircon/kernel/phys:*",
   ]
   public_deps = [ ":types" ]
 }

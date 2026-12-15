@@ -43,10 +43,7 @@ build_flags(
 build_flags(
     name = "no-ubsan",
     cflags = ["-fno-sanitize={}".format(sanitizer) for sanitizer in _UBSAN_SANITIZERS],
-    visibility = [
-        "//sdk/lib/ld:__subpackages__",
-        "//zircon/kernel/phys:__pkg__",
-    ],
+    visibility = ["//sdk/lib/ld:__subpackages__"],
 )
 # LINT.ThenChange(BUILD.gn:no-ubsan)
 
@@ -85,7 +82,6 @@ fx_cc_library(
     visibility = [
         "//sdk/lib/ld:__subpackages__",
         "//src/firmware/gigaboot/cpp:__pkg__",
-        "//zircon/kernel/phys:__pkg__",
     ],
     deps = [":types"],
     alwayslink = True,
