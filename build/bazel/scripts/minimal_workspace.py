@@ -22,7 +22,6 @@ The workspace/ sub-directory will be populated with:
 """
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -173,31 +172,6 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     # Generate args.json expected by fuchsia_platform_build.bzl
     write_file(workspace_dir / "fuchsia_build_generated" / "args.json", "{}")
 
-    # Generate synthetic rbe_settings.json for remote execution testing
-    rbe_settings_data = {
-        "final": {
-            "bazel_enable": True,
-            "bazel_exec_strategy": "remote",
-            "bazel_download_outputs": "all",
-            "cxx_download_objects": True,
-            "cxx_enable": True,
-            "cxx_exec_strategy": "remote",
-            "cxx_minimalist_wrapper": True,
-            "link_download_unstripped_outputs": True,
-            "link_enable": True,
-            "link_exec_strategy": "remote",
-            "rust_download_rlibs": True,
-            "rust_download_unstripped_binaries": True,
-            "rust_enable": True,
-            "rust_exec_strategy": "remote",
-            "needs_reproxy": True,
-            "needs_auth": True,
-        }
-    }
-    write_file(
-        topdir / "rbe_settings.json", json.dumps(rbe_settings_data, indent=2)
-    )
-
     fake_settings = rbe_settings.fake(
         bazel_enable=True, needs_reproxy=True, needs_auth=True
     )
@@ -205,7 +179,6 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     # Generate remote_services.bazelrc
     remote_services_utils.generate_remote_services_bazelrc(
         fuchsia_dir=fuchsia_dir,
-        build_dir=topdir,
         output_path=workspace_dir / "remote_services.bazelrc",
         download_outputs="all",  # does not matter here.
         environ=env,
