@@ -41,9 +41,9 @@ class WifiEventCallbackServer(fidl_wlanix.WifiEventCallbackServer):
         self.server_task: asyncio.Task[None] | None = None
 
     def on_subsystem_restart(
-        self, payload: fidl_wlanix.WifiEventCallbackOnSubsystemRestartRequest
+        self, request: fidl_wlanix.WifiEventCallbackOnSubsystemRestartRequest
     ) -> None:
-        logger.info("Received OnSubsystemRestart: payload=%s", payload)
+        logger.info("Received OnSubsystemRestart: request=%s", request)
         self.subsystem_restart_received.set()
 
     def on_start(self) -> None:
