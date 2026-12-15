@@ -39,6 +39,13 @@ if (is_host) {
     crate_name = "netext"
     edition = "2024"
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+      "//src/lib/fuchsia-hyper:*",
+      "//src/lib/testing/fuchsia-hyper-test-support:*",
+      "//src/sys/pkg/lib/fuchsia-repo:*",
+    ]
     with_unit_tests = true
     deps = [
       "//third_party/rust_crates:futures",

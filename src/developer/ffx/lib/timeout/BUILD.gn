@@ -50,6 +50,11 @@ if (is_host) {
     assert_no_deps = [ "//third_party/rust_crates:anyhow" ]
     test_deps = [ "//src/lib/fuchsia" ]
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+      "//src/developer/fuchsia-controller:*",
+    ]
     with_unit_tests = true
     deps = [
       "//src/lib/fuchsia-async",

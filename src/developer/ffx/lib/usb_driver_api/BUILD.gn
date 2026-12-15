@@ -51,6 +51,10 @@ if (is_host) {
       "//src/lib/fuchsia",
       "//third_party/rust_crates:tempfile",
     ]
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+    ]
     with_unit_tests = true
     deps = [
       "//src/developer/ffx/fidl/usb:fuchsia.ffx.usb_rust_common",

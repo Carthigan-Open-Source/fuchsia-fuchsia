@@ -44,6 +44,13 @@ rustc_library("lib") {
   ]
   test_deps = [ "//third_party/rust_crates:assert_matches" ]
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/developer/debug/ffx_zxdb:*",
+    "//src/developer/ffx/*",
+    "//src/developer/fuchsia-controller:*",
+    "//src/diagnostics/lib/log-command:*",
+  ]
   with_unit_tests = true
   deps = [
     "//src/developer/ffx/lib/traceable_error:lib",

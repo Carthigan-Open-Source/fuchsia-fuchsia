@@ -41,5 +41,13 @@ if (is_host) {
     edition = "2024"
     proc_macro_deps = [ "//src/developer/ffx/core/macro:lib" ]
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/connectivity/network/net-cli/ffx:*",
+      "//src/connectivity/network/testing/network-test-realm/ffx:*",
+      "//src/developer/ffx/*",
+      "//src/virtualization/ffx/*",
+      "//src/virtualization/lib/cli/args:*",
+    ]
   }
 }

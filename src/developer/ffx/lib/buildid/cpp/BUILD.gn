@@ -31,5 +31,9 @@ if (is_host) {
   source_set("buildid") {
     sources = [ "linux.cc" ]
     public = [ "buildid.h" ]
+    visibility = [
+      ":*",
+      "//src/developer/ffx/lib/buildid:*",
+    ]
   }
 }

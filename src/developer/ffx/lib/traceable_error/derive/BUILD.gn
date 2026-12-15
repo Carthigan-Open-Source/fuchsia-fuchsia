@@ -37,6 +37,10 @@ rustc_macro("lib") {
   crate_name = "traceable_error_derive"
   edition = "2024"
   version = "0.1.0"
+  visibility = [
+    ":*",
+    "//src/developer/ffx/*",
+  ]
   deps = [
     "//third_party/rust_crates:proc-macro2",
     "//third_party/rust_crates:quote",

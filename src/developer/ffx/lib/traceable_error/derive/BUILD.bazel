@@ -4,10 +4,7 @@
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_proc_macro")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 rustc_proc_macro(
     name = "lib",
@@ -15,6 +12,7 @@ rustc_proc_macro(
     crate_name = "traceable_error_derive",
     edition = "2024",
     version = "0.1.0",
+    visibility = ["//src/developer/ffx:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor:proc-macro2",
         "//third_party/rust_crates/vendor:quote",

@@ -45,6 +45,13 @@ if (is_host) {
     crate_name = "logging"
     edition = "2024"
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/config:*",
+      "//src/developer/ffx/tools/uart_driver:*",
+      "//src/developer/ffx/tools/usb_driver:*",
+      "//src/developer/fuchsia-controller:*",
+    ]
     with_unit_tests = true
     deps = [
       "//third_party/rust_crates:chrono",

@@ -4,10 +4,7 @@
 
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 ffx_plugin(
     name = "ffx_completion",
@@ -20,6 +17,7 @@ ffx_plugin(
     edition = "2024",
     sdk_category = "not-yet-specified",
     version = "0.1.0",
+    visibility = ["//src/developer/ffx/frontends/ffx:__pkg__"],
     deps = [
         "//src/developer/ffx/command:lib",
         "//src/developer/ffx/lib/fho:lib",

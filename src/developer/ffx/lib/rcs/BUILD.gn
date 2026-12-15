@@ -47,6 +47,11 @@ if (is_host) {
     ]
     crate_name = "rcs"
     edition = "2024"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+      "//src/developer/fuchsia-controller:*",
+    ]
     with_unit_tests = true
     deps = [
       "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",

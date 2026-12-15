@@ -45,6 +45,10 @@ if (is_host) {
     edition = "2024"
     proc_macro_deps = [ "//src/lib/include_str_from_working_dir" ]
     rustenv = [ "FFX_DEFAULT_CONFIG_JSON=${rebased_config_path}" ]
+    visibility = [
+      ":*",
+      "//src/developer/ffx/config/macro:*",
+    ]
     deps = [ "//third_party/rust_crates:serde_json" ]
   }
 }

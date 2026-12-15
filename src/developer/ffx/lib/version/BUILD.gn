@@ -39,6 +39,10 @@ if (is_host) {
     crate_name = "ffx_build_version"
     edition = "2024"
     version = "0.1.0"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/*",
+    ]
     with_unit_tests = true
     deps = [
       "//src/lib/versioning/version-history/rust/data",

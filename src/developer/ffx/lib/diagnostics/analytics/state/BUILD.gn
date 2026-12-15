@@ -32,6 +32,11 @@ if (is_host) {
     sources = [ "src/lib.rs" ]
     crate_name = "ffx_diagnostics_analytics_state"
     edition = "2024"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/lib/diagnostics/analytics:*",
+      "//src/developer/ffx/lib/fho:*",
+    ]
     deps = [
       "//src/developer/ffx/command:lib",
       "//third_party/rust_crates:argh",
