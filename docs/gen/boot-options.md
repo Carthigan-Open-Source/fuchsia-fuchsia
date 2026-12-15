@@ -978,6 +978,16 @@ When enabled, platforms with energy models register initial boot performance lim
 (e.g. locking to maximum rate or setting boot performance OPPs) to ensure responsive
 performance during system boot until userspace updates limits.
 
+### kernel.power.cpu-idle=\<bool>
+
+**Default:** `false`
+
+When enabled, the kernel idle/power thread selects deep processor and domain
+idle states from the registered energy model (for example, one registered by a
+platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
+PSCI CPU_SUSPEND idle states are supported; states that stop the local
+architectural timer are skipped.
+
 ### kernel.power.opp-down-hysteresis-us=\<u64>
 
 **Default:** `0x1f4`
