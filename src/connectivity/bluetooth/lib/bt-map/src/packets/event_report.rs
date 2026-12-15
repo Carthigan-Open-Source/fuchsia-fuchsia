@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use chrono::naive::NaiveDateTime;
 use fidl_fuchsia_bluetooth_map::{Audience, Notification, NotificationType};
 use objects::{Builder, ObexObjectError as Error, Parser};
 use std::collections::HashSet;
@@ -14,7 +13,7 @@ use xml::reader::{ParserConfig, XmlEvent};
 use xml::writer::{EmitterConfig, XmlEvent as XmlWriteEvent};
 
 use crate::MessageType;
-use crate::packets::{ISO_8601_TIME_FORMAT, bool_to_string, str_to_bool, truncate_string};
+use crate::packets::{MapTimestamp, bool_to_string, str_to_bool, truncate_string};
 
 // From MAP v1.4.2 section 3.1.7 Event-Report Object:
 //
@@ -153,7 +152,7 @@ pub enum EventAttribute {
     OldFolder(String),
     MessageType(MessageType),
     // Attributes that exist in EventReport v1.1 and above.
-    Datetime(NaiveDateTime),
+    Datetime(MapTimestamp),
     Subject(String),
     SenderName(String),
     Priority(bool),
@@ -181,7 +180,7 @@ impl EventAttribute {
             EventAttribute::Folder(v) => v.into(),
             EventAttribute::OldFolder(v) => v.into(),
             EventAttribute::MessageType(v) => v.to_string(),
-            EventAttribute::Datetime(v) => v.format(ISO_8601_TIME_FORMAT).to_string(),
+            EventAttribute::Datetime(v) => v.to_string(),
             EventAttribute::Subject(v) => v.to_string(),
             EventAttribute::SenderName(v) => v.to_string(),
             EventAttribute::Priority(v) => bool_to_string(*v),
@@ -199,10 +198,12 @@ impl EventAttribute {
                 notification.message_type = Some((*type_).into());
             }
             EventAttribute::Datetime(datetime) => {
-                let timestamp_nanos = datetime
-                    .and_utc()
-                    .timestamp_nanos_opt()
-                    .ok_or_else(|| Error::invalid_data(datetime))?;
+                let timestamp_nanos = match datetime {
+                    // Treat timezone-less timestamps as UTC.
+                    MapTimestamp::Local(dt) => dt.and_utc().timestamp_nanos_opt(),
+                    MapTimestamp::Offset(dt) => dt.timestamp_nanos_opt(),
+                }
+                .ok_or_else(|| Error::invalid_data(datetime))?;
                 notification.timestamp = Some(timestamp_nanos);
             }
             EventAttribute::Subject(value) => notification.subject = Some(value.to_string()),
@@ -270,11 +271,7 @@ impl TryFrom<&OwnedAttribute> for EventAttribute {
             FOLDER_ATTR => Self::Folder(truncate_string(&src.value, 512)),
             OLD_FOLDER_ATTR => Self::OldFolder(truncate_string(&src.value, 512)),
             MSG_TYPE_ATTR => Self::MessageType(str::parse(src.value.as_str())?),
-            // TODO(b/348051261): Support UTC Offset Timestamp Format feature.
-            DATETIME_ATTR => Self::Datetime(
-                NaiveDateTime::parse_from_str(src.value.as_str(), ISO_8601_TIME_FORMAT)
-                    .map_err(|e| Error::invalid_data(e))?,
-            ),
+            DATETIME_ATTR => Self::Datetime(src.value.parse()?),
             SUBJECT_ATTR => Self::Subject(truncate_string(&src.value, 256)),
             SENDER_NAME_ATTR => Self::SenderName(truncate_string(&src.value, 256)),
             PRIORITY_ATTR => Self::Priority(str_to_bool(&src.value)?),
@@ -528,7 +525,7 @@ impl Builder for EventReport {
 mod tests {
     use super::*;
 
-    use chrono::{NaiveDate, NaiveTime};
+    use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
     use fidl_fuchsia_bluetooth_map as fidl_bt_map;
 
     use std::fs;
@@ -608,10 +605,10 @@ mod tests {
                 EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
                 EventAttribute::MessageType(MessageType::SmsCdma),
                 EventAttribute::Subject("Hello".to_string()),
-                EventAttribute::Datetime(NaiveDateTime::new(
+                EventAttribute::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2011, 02, 21).unwrap(),
                     NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                )),
+                ))),
                 EventAttribute::SenderName("Jamie".to_string()),
                 EventAttribute::Priority(true),
             ]
@@ -686,10 +683,10 @@ mod tests {
                 EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
                 EventAttribute::MessageType(MessageType::SmsCdma),
                 EventAttribute::Subject("Hello".to_string()),
-                EventAttribute::Datetime(NaiveDateTime::new(
+                EventAttribute::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                     NaiveDate::from_ymd_opt(2011, 02, 21).unwrap(),
                     NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-                )),
+                ))),
                 EventAttribute::SenderName("Jamie".to_string()),
                 EventAttribute::Priority(true),
             ],
@@ -739,10 +736,10 @@ mod tests {
             EventAttribute::Handle(12345678),
             EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
             EventAttribute::MessageType(MessageType::SmsCdma),
-            EventAttribute::Datetime(NaiveDateTime::new(
+            EventAttribute::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                 NaiveDate::from_ymd_opt(2000, 01, 09).unwrap(),
                 NaiveTime::from_hms_opt(01, 09, 19).unwrap(),
-            )),
+            ))),
         ])
         .unwrap();
 
@@ -768,16 +765,59 @@ mod tests {
             EventAttribute::Handle(12345678),
             EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
             EventAttribute::MessageType(MessageType::SmsCdma),
-            EventAttribute::Datetime(NaiveDateTime::new(
+            EventAttribute::Datetime(MapTimestamp::Local(NaiveDateTime::new(
                 // Out of range date time.
                 NaiveDate::from_ymd_opt(1500, 02, 21).unwrap(),
                 NaiveTime::from_hms_opt(13, 05, 10).unwrap(),
-            )),
+            ))),
         ])
         .unwrap();
 
         // Conversion should fail.
         let res: Result<Notification, _> = (&event_report).try_into();
         let _ = res.expect_err("should have failed");
+
+        // Offset pushes an otherwise in-range local timestamp past i64::MAX nanoseconds.
+        let offset_overflow = EventReport::v1_1(vec![
+            EventAttribute::Type(Type::NewMessage),
+            EventAttribute::Handle(12345678),
+            EventAttribute::Folder("TELECOM/MSG/INBOX".to_string()),
+            EventAttribute::MessageType(MessageType::SmsCdma),
+            EventAttribute::Datetime(
+                MapTimestamp::from_str("22620411T200000-0500").expect("valid offset timestamp"),
+            ),
+        ])
+        .unwrap();
+        let res: Result<Notification, _> = (&offset_overflow).try_into();
+        let _ = res.expect_err("offset overflow should have failed");
+    }
+
+    #[fuchsia::test]
+    fn parse_build_and_convert_event_report_with_utc_offset_datetime() {
+        let xml = br#"<?xml version="1.0"?>
+<MAP-event-report version="1.1">
+    <event type="NewMessage" handle="12345678" folder="TELECOM/MSG/INBOX"
+           msg_type="SMS_CDMA" datetime="20110221T130510-0800"/>
+</MAP-event-report>"#;
+        let report = EventReport::parse(Cursor::new(xml)).expect("valid offset datetime");
+        let offset = FixedOffset::west_opt(8 * 3600).unwrap();
+        let expected_dt = NaiveDate::from_ymd_opt(2011, 2, 21)
+            .unwrap()
+            .and_hms_opt(13, 5, 10)
+            .unwrap()
+            .and_local_timezone(offset)
+            .unwrap();
+        assert!(
+            report.attrs.contains(&EventAttribute::Datetime(MapTimestamp::Offset(expected_dt)))
+        );
+
+        let notification: Notification = (&report).try_into().expect("valid notification");
+        assert_eq!(notification.timestamp, expected_dt.timestamp_nanos_opt());
+
+        let mut buf = Vec::new();
+        report.build(&mut buf).expect("builds offset datetime report");
+        let built = std::str::from_utf8(&buf).expect("valid utf8");
+        assert!(built.contains(r#"datetime="20110221T130510-0800""#), "unexpected XML: {built}");
+        assert_eq!(EventReport::parse(Cursor::new(buf)).expect("round-trips"), report);
     }
 }
