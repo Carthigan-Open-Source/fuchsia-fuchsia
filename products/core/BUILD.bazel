@@ -16,10 +16,7 @@ load(
 )
 load("//build/info:info.bzl", "DEFAULT_PRODUCT_BUILD_INFO")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 PLATFORM_BASE = {
     "build_type": BUILD_TYPES.ENG,
@@ -98,6 +95,7 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 # x64
@@ -409,6 +407,7 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 # x64-minfs

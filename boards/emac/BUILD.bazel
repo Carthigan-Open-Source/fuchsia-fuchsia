@@ -9,10 +9,7 @@ load(
     "fuchsia_board_input_bundle",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_board_input_bundle(
     name = "board_driver",
@@ -104,4 +101,5 @@ fuchsia_board_configuration(
     # budget; balanced and release builds enforce it.
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//products/minimal:__pkg__"],
 )

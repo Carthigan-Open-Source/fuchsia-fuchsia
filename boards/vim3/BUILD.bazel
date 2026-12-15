@@ -18,10 +18,7 @@ load(
     "MEDIA_PROVIDED_FEATURES",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 # TODO(https://fxbug.dev/532275818): Rename once downstream consumers are updated.
 fuchsia_prebuilt_board_input_bundle(
@@ -68,6 +65,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_buttons",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle(
@@ -86,6 +84,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_base",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(
@@ -94,6 +93,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_media",
     ],
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_board_input_bundle_set(
@@ -132,6 +132,7 @@ fuchsia_board_configuration(
     # (such as fuchsia.arm64-debug); balanced and release builds enforce it.
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_board_configuration(
@@ -159,6 +160,7 @@ fuchsia_board_configuration(
     # build-only debug builders; balanced and release builds enforce it.
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_board_configuration(
@@ -178,4 +180,5 @@ fuchsia_board_configuration(
     provided_features = BASE_PROVIDED_FEATURES,
     skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )

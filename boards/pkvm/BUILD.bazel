@@ -9,10 +9,7 @@ load(
     "fuchsia_board_input_bundle",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_board_input_bundle(
     name = "x64_bib",
@@ -43,6 +40,7 @@ fuchsia_board_configuration(
         "fuchsia::pmm_checker_auto",
     ],
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )
 
 fuchsia_board_input_bundle(
@@ -80,4 +78,5 @@ fuchsia_board_configuration(
         "fuchsia::pmm_checker_auto",
     ],
     version = build_info_version,
+    visibility = ["//boards:__pkg__"],
 )

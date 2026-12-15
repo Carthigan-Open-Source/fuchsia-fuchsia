@@ -51,14 +51,12 @@ load(
 # later the assembled image.  This makes it harder to reason about how and when
 # the artifacts are included within the assembled product.
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 platform_artifacts(
     name = "bringup",
     assembly_input_bundles = [":" + name for name in bringup_platform_aib_names],
+    visibility = ["//build/bazel/assembly/assembly_input_bundles:__pkg__"],
 )
 
 platform_artifacts(
@@ -71,6 +69,7 @@ platform_artifacts(
             for flavor in icu_flavors
         ]
     ],
+    visibility = ["//build/bazel/assembly/assembly_input_bundles:__pkg__"],
 )
 
 ########

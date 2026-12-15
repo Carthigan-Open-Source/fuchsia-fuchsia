@@ -1,50 +1,6 @@
 {
     "entries": [
         {
-            "path": "boards/arm64/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/emac/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/emulation/virtio/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/partitions/vim3/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/pkvm/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/qemu-arm64/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/riscv64/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/vim3/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "boards/x64/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/assembly/partitions_configurations/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/assembly/virtual_devices/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -65,10 +21,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "bundles/assembly/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path_prefix": "bundles/assembly/bazel_inputs/",
             "bug": "https://fxbug.dev/570203009",
             "comment": "Transitional BUILD.bazel files that wrap GN-built packages (@gn_targets//...) in prebuilt_package() targets so //bundles/assembly can depend on them before those packages are migrated to Bazel. These files contain no private helper targets and set default_visibility to [\"//bundles/assembly:__subpackages__\"]."
@@ -80,34 +32,6 @@
         {
             "path": "examples/drivers/template/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "products/bringup/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "products/core/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "products/microfuchsia/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "products/minimal/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "products/terminal/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "bug": "https://fxbug.dev/570203009",
-            "path": "products/workbench/BUILD.bazel"
-        },
-        {
-            "bug": "https://fxbug.dev/570203009",
-            "path": "products/zedboot/BUILD.bazel"
         },
         {
             "path": "sdk/lib/driver/devicetree/testing/BUILD.bazel",

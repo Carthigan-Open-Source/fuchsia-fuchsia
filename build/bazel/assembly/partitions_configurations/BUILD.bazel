@@ -11,10 +11,7 @@ load(
     "fuchsia_partitions_configuration",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 _KIB = 1
 
@@ -159,6 +156,10 @@ fuchsia_partitions_configuration(
         ":x64_fvm",
         ":x64_fxfs",
     ],
+    visibility = [
+        "//boards/x64:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 fuchsia_partitions_configuration(
@@ -177,6 +178,7 @@ fuchsia_partitions_configuration(
         ":fvm",
         ":fxfs",
     ],
+    visibility = ["//boards/arm64:__pkg__"],
 )
 
 alias(
@@ -190,18 +192,21 @@ fuchsia_partitions_configuration(
     partitions = [
         ":zircon_r",
     ],
+    visibility = ["//boards/riscv64:__pkg__"],
 )
 
 fuchsia_partitions_configuration(
     name = "pkvm-x64",
     hardware_revision = "pkvm-x64",
     partitions = [],
+    visibility = ["//boards/pkvm:__pkg__"],
 )
 
 fuchsia_partitions_configuration(
     name = "pkvm-arm64",
     hardware_revision = "pkvm-arm64",
     partitions = [],
+    visibility = ["//boards/pkvm:__pkg__"],
 )
 
 fuchsia_partitions_configuration(
@@ -216,6 +221,10 @@ fuchsia_partitions_configuration(
         ":vbmeta_r",
         ":fvm",
     ],
+    visibility = [
+        "//build/images/guest:__pkg__",
+        "//src/security:__subpackages__",
+    ],
 )
 
 fuchsia_partitions_configuration(
@@ -224,4 +233,5 @@ fuchsia_partitions_configuration(
     partitions = [
         ":zircon_r",
     ],
+    visibility = ["//boards/qemu-arm64:__pkg__"],
 )

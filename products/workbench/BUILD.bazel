@@ -16,13 +16,7 @@ load(
 )
 load("//build/info:info.bzl", "DEFAULT_PRODUCT_BUILD_INFO")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = [
-        "//build/bazel/assembly:__pkg__",
-        "//vendor/google:__subpackages__",
-    ],
-)
+package(default_applicable_licenses = ["//:license"])
 
 fuchsia_product_bundle(
     name = "product_bundle_eng.x64",
@@ -218,9 +212,11 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fuchsia_prebuilt_package(
     name = "workbench_session",
     archive = "@gn_targets//products/workbench/workbench_session:workbench_session_archive",
+    visibility = ["//vendor/google:__subpackages__"],
 )
