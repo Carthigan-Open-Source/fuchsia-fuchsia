@@ -1684,6 +1684,13 @@ impl HandleTable {
         }
     }
 
+    /// Retrieves the binder object at index `idx` without taking a temporary reference guard,
+    /// returning `None` if the handle does not exist or does not hold a strong reference.
+    pub fn get_strong_object(&self, idx: usize) -> Option<&BinderObject> {
+        let object_ref = self.table.get(idx)?;
+        object_ref.has_strong_ref().then_some(object_ref.binder_object.as_ref())
+    }
+
     /// Retrieves the owner of the binder object at index `idx`, whether the object has strong
     /// references or not.
     pub fn get_owner(&self, idx: usize) -> Option<WeakRef<BinderProcess>> {

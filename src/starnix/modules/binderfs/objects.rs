@@ -72,6 +72,11 @@ impl BinderObjectRef {
         self.weak_count > 0 || self.strong_count > 0
     }
 
+    /// Returns whether this handle currently holds at least one strong reference.
+    pub fn has_strong_ref(&self) -> bool {
+        self.strong_count > 0
+    }
+
     /// Free any reference held on `binder_object` by this reference.
     /// Takes a `RefCountActions` that must be `release`d without holding a lock on
     /// `BinderProcess`.
@@ -378,6 +383,13 @@ pub struct BinderObjectMutableState {
 
     /// The strong reference count of this object.
     strong_count: ObjectReferenceCount,
+}
+
+impl BinderObjectMutableState {
+    /// Returns the current strong reference count of this object.
+    pub fn strong_count(&self) -> usize {
+        self.strong_count.count()
+    }
 }
 
 bitflags! {
