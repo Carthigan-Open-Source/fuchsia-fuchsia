@@ -104,7 +104,6 @@ rustc_library("fuchsia-bluetooth") {
       "//src/lib/fuchsia-async",
       "//src/lib/fuchsia-sync",
       "//third_party/rust_crates:futures",
-      "//third_party/rust_crates:slab",
     ]
   } else {
     deps += [
@@ -180,7 +179,6 @@ if (is_fuchsia) {
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates:futures",
-        "//third_party/rust_crates:slab",
       ]
     } else {
       deps += [
@@ -195,6 +193,7 @@ if (is_fuchsia) {
       "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
       "//src/lib/fuchsia",
       "//third_party/rust_crates:assert_matches",
+      "//third_party/rust_crates:futures-test",
     ]
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
   }

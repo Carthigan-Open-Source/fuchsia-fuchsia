@@ -80,7 +80,6 @@ rustc_library(
             "//src/lib/fuchsia-async",
             "//src/lib/fuchsia-sync",
             "//third_party/rust_crates/vendor:futures",
-            "//third_party/rust_crates/vendor:slab",
         ],
         "//conditions:default": [
             "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust_common",
@@ -101,6 +100,7 @@ rustc_test(
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures-test",
     ],
 )
 
