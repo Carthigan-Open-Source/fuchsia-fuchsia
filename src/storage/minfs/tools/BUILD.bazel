@@ -19,6 +19,7 @@ idk_cc_binary_host_tool(
     category = "partner",
     idk_name = "minfs",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
     deps = [
         "//src/storage/lib/host",
         "//src/storage/lib/vfs/cpp",
