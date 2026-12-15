@@ -840,6 +840,13 @@
             ]
         },
         {
+            "name": "FsTest.RenameChecksAccessBeforeMountpointBusy",
+            "audit_expectations": [
+                "avc:  denied  { add_name } for name=\"plain\" dev=\"tmpfs\" ino=30 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { add_name } for name=\"mounted_dst\" dev=\"tmpfs\" ino=32 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=0"
+            ]
+        },
+        {
             "name": "FsTest.RenameChecksReparentBeforeAddName",
             "audit_expectations": [
                 "avc:  denied  { reparent } for name=\"sub\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=0"

@@ -5,6 +5,7 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <sys/mount.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -574,6 +575,34 @@ TEST(FsTest, RenameChecksReparentBeforeAddName) {
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
     EXPECT_THAT(rename(moving_dir.c_str(), target_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that SELinux rename permission checks run before rejecting a bind-mounted source or
+// destination with EBUSY.
+TEST(FsTest, RenameChecksAccessBeforeMountpointBusy) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping test.";
+  }
+
+  test_helper::ScopedTempDir dir;
+  test_helper::ScopedTempDir mount_src;
+  std::string plain_dir = dir.path() + "/plain";
+  std::string mounted_src = dir.path() + "/mounted_src";
+  std::string mounted_dst = dir.path() + "/mounted_dst";
+  ASSERT_THAT(mkdir(plain_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(mounted_src.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(mounted_dst.c_str(), 0700), SyscallSucceeds());
+
+  auto src_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(mount_src.path(), mounted_src, "", MS_BIND));
+  auto dst_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(mount_src.path(), mounted_dst, "", MS_BIND));
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
+    EXPECT_THAT(rename(mounted_src.c_str(), plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rename(plain_dir.c_str(), mounted_dst.c_str()), SyscallFailsWithErrno(EACCES));
   }));
 }
 

@@ -758,7 +758,6 @@ impl DirEntry {
             let mut self_children = self.lock_children();
             child_to_unlink =
                 self_children.component_lookup(current_task, mount, name, &mut negative_purge)?;
-            child_to_unlink.require_no_mounts(mount)?;
 
             // Check that this filesystem entry must be a directory. This can
             // happen if the path terminates with a trailing slash.
@@ -788,6 +787,8 @@ impl DirEntry {
             {
                 return error!(ENOENT);
             }
+
+            child_to_unlink.require_no_mounts(mount)?;
 
             // Serialize removing a directory with concurrent creations or renames on this
             // `DirEntry` by holding its `children` write lock across the underlying unlink and
@@ -1168,21 +1169,6 @@ impl DirEntry {
                 )?;
             }
 
-            // Check whether the renamed entry (or a cached peer entry under another DirEntry
-            // handle for the same parent FsNode) is a mountpoint.
-            // TODO: We should hold a read lock on the mount points for this
-            //       namespace to prevent the child from becoming a mount point
-            //       while this function is executing.
-            renamed.require_no_mounts(mount)?;
-            if !same_parent_entry && same_parent_node {
-                if let Some(peer_renamed) =
-                    state.new_parent_children().children.get(old_basename).and_then(Weak::upgrade)
-                {
-                    peer_handles.push(peer_renamed);
-                    peer_handles.last().unwrap().require_no_mounts(mount)?;
-                }
-            }
-
             // We lookup the replaced entry before locking info to avoid deadlock, but we match
             // on the result here under the parent info locks. This ensures that checks on the
             // replaced entry (e.g., existence, directory status, identity) are consistent and
@@ -1220,26 +1206,6 @@ impl DirEntry {
                     //
                     // "oldpath can specify a directory.  In this case, newpath must"
                     // either not exist, or it must specify an empty directory."
-                    if state.replaced_is_dir() {
-                        // Check whether the replaced entry (or a cached peer entry under another
-                        // DirEntry handle for the same parent FsNode) is a mountpoint.
-                        // TODO: We should hold a read lock on the mount points for this
-                        //       namespace to prevent the child from becoming a mount point
-                        //       while this function is executing.
-                        replaced.require_no_mounts(mount)?;
-                        if !same_parent_entry && same_parent_node {
-                            if let Some(peer_replaced) = state
-                                .old_parent_children()
-                                .children
-                                .get(new_basename)
-                                .and_then(Weak::upgrade)
-                            {
-                                peer_handles.push(peer_replaced);
-                                peer_handles.last().unwrap().require_no_mounts(mount)?;
-                            }
-                        }
-                    }
-
                     if !flags.intersects(RenameFlags::EXCHANGE | RenameFlags::REPLACE_ANY) {
                         let renamed_is_dir = state.renamed_is_dir();
                         let replaced_is_dir = state.replaced_is_dir();
@@ -1287,6 +1253,32 @@ impl DirEntry {
                     &replaced.node,
                     state.new_parent_info().unwrap_or_else(|| state.old_parent_info()),
                 )?;
+            }
+
+            // Check whether the renamed or replaced entry (or a cached peer entry under another
+            // DirEntry handle for the same parent FsNode) is a mountpoint, after NOREPLACE,
+            // same-inode, type, security, and sticky-bit checks so those errors take precedence
+            // over `EBUSY`.
+            // TODO: We should hold a read lock on the mount points for this
+            //       namespace to prevent the child from becoming a mount point
+            //       while this function is executing.
+            let mut check_no_mounts = |entry: &DirEntryHandle,
+                                       peer_children: &DirEntryChildren,
+                                       peer_name: &FsStr|
+             -> Result<(), Errno> {
+                entry.require_no_mounts(mount)?;
+                if !same_parent_entry && same_parent_node {
+                    if let Some(peer) = peer_children.get(peer_name).and_then(Weak::upgrade) {
+                        let result = peer.require_no_mounts(mount);
+                        peer_handles.push(peer);
+                        result?;
+                    }
+                }
+                Ok(())
+            };
+            check_no_mounts(&renamed, &state.new_parent_children().children, old_basename)?;
+            if let Some(replaced) = state.replaced {
+                check_no_mounts(replaced, &state.old_parent_children().children, new_basename)?;
             }
 
             let renamed_is_dir = state.renamed_is_dir();

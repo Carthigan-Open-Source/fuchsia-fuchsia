@@ -2859,4 +2859,88 @@ TEST_F(MountTest, ClonedDownstreamPreservesUpstreamPropagation) {
   EXPECT_TRUE(FileExists("shared/sub/v2"));
 }
 
+TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
+  constexpr char kBindContent[] = "bind-content";
+  ASSERT_TRUE(files::WriteFile(TestPath("src"), kBindContent));
+
+  ASSERT_TRUE(MakeFile("mounted").is_valid()) << strerror(errno);
+  ASSERT_TRUE(MakeFile("other").is_valid()) << strerror(errno);
+  ASSERT_SUCCESS(MakeDir("dir"));
+  ASSERT_SUCCESS(MakeDir("mounted_dir"));
+
+  std::string mounted = TestPath("mounted");
+  std::string mounted_link = TestPath("mounted_link");
+  std::string other = TestPath("other");
+  std::string dir = TestPath("dir");
+  std::string mounted_dir = TestPath("mounted_dir");
+  std::string missing = TestPath("missing");
+
+  // Create a hard link to the underlying file before bind-mounting over `mounted`.
+  ASSERT_THAT(link(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Mount("src", "mounted", MS_BIND));
+  ASSERT_SUCCESS(Mount("dir", "mounted_dir", MS_BIND));
+
+  // Unlinking or rmdir-ing a bind-mounted entry checks entry type before returning EBUSY.
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(unlink((mounted + "/").c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rmdir(mounted.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(unlink(mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+
+  // Renaming or exchanging a bind-mounted regular file fails with EBUSY.
+  EXPECT_THAT(rename(other.c_str(), mounted.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(rename(mounted.c_str(), other.c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(renameat2(AT_FDCWD, other.c_str(), AT_FDCWD, mounted.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, other.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EBUSY));
+
+  // Type mismatches, RENAME_NOREPLACE, missing RENAME_EXCHANGE target, and same-inode hard links
+  // all take precedence over EBUSY on both source and destination mountpoints.
+  EXPECT_THAT(rename(dir.c_str(), mounted.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rename(mounted_dir.c_str(), other.c_str()), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(rename(other.c_str(), mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(rename(mounted.c_str(), dir.c_str()), SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, other.c_str(), RENAME_NOREPLACE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(renameat2(AT_FDCWD, other.c_str(), AT_FDCWD, mounted.c_str(), RENAME_NOREPLACE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(renameat2(AT_FDCWD, mounted.c_str(), AT_FDCWD, missing.c_str(), RENAME_EXCHANGE),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rename(mounted_link.c_str(), mounted.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
+
+  // In a sticky directory, an unprivileged overwrite of a root-owned bind-mounted file fails with
+  // EPERM rather than EBUSY.
+  ASSERT_SUCCESS(MakeDir("sticky"));
+  ASSERT_THAT(chmod(TestPath("sticky").c_str(), S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky/mounted").get(), SyscallSucceeds());
+  ASSERT_SUCCESS(Mount("src", "sticky/mounted", MS_BIND));
+  auto unmount_sticky = fit::defer([&] { Unmount("sticky/mounted", 0); });
+  fbl::unique_fd sticky_fd(open(TestPath("sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(sticky_fd.get(), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    constexpr uid_t kNonOwnerUid = 1000;
+    ASSERT_THAT(setresgid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
+    fbl::unique_fd owned_fd(openat(sticky_fd.get(), "owned", O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(owned_fd.get(), SyscallSucceeds());
+    EXPECT_THAT(renameat(sticky_fd.get(), "owned", sticky_fd.get(), "mounted"),
+                SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Verify the file bind mount is still intact.
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
+  EXPECT_EQ(content, kBindContent);
+
+  ASSERT_SUCCESS(Unmount("mounted", 0));
+  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+}
+
 }  // namespace
