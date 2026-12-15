@@ -104,14 +104,7 @@ _PROFILES_DIR = Path("build/resultstore/profiles")
 # Path relative to fuchsia directory for the active sticky ResultStore profile JSON config.
 _CONFIG_PATH = Path(".fx/config/rs_profile.json")
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
-
-
-def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
-    value = environ.get(key)
-    return value if value else None
+type JSONObject = service_profile.JSONObject
 
 
 @dataclasses.dataclass(frozen=True)
@@ -236,11 +229,7 @@ class RsProfile:
     @property
     def rs_project(self) -> str:
         """Extracts the project ID from rs_instance, or empty string if not found."""
-        if self.rs_instance.startswith("projects/"):
-            parts = self.rs_instance.split("/")
-            if len(parts) >= 2:
-                return parts[1]
-        return ""
+        return service_profile.extract_gcp_project_id(self.rs_instance)
 
     @property
     def quota_project(self) -> str:
@@ -283,7 +272,9 @@ class RsProfile:
         try:
             return serialization.instance_from_dict(cls, data)
         except (KeyError, TypeError) as e:
-            raise ValueError(f"Validation failed when parsing RsProfile: {e}.")
+            raise ValueError(
+                f"Validation failed when parsing RsProfile: {e}."
+            ) from e
 
     @classmethod
     def from_env_dict(cls, environ: Mapping[str, str]) -> "RsProfile":
@@ -308,13 +299,15 @@ class RsProfile:
         rs_service = environ.get(_ENV_RS_SERVICE_URI, DEFAULT_RS_SERVICE)
         cas_service = environ.get(_ENV_CAS_SERVICE_URI, DEFAULT_CAS_SERVICE)
         bes_backend = environ.get(_ENV_BES_BACKEND_URI, DEFAULT_BES_BACKEND)
-        rs_tls_server_name = _optional_nonempty(
+        rs_tls_server_name = service_profile.optional_nonempty(
             environ, _ENV_RS_TLS_SERVER_NAME
         )
-        cas_tls_server_name = _optional_nonempty(
+        cas_tls_server_name = service_profile.optional_nonempty(
             environ, _ENV_CAS_TLS_SERVER_NAME
         )
-        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
+        tls_ca_cert = service_profile.optional_nonempty(
+            environ, _ENV_TLS_CA_CERT
+        )
         google_auth_scopes = environ.get(
             _ENV_GOOGLE_AUTH_SCOPES, DEFAULT_GOOGLE_AUTH_SCOPES
         )
@@ -360,7 +353,7 @@ def load(
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
-        raise ValueError(f"Unknown ResultStore profile '{name}': {e}")
+        raise ValueError(f"Unknown ResultStore profile '{name}': {e}") from e
 
 
 def load_if_present(
@@ -436,4 +429,4 @@ main = _MANAGER.main
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:], dict(os.environ)))
+    sys.exit(main(sys.argv[1:], os.environ))

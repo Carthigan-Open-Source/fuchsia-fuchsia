@@ -2532,22 +2532,6 @@ class GcpInstanceNameTest(unittest.TestCase):
                 main_build.gcp_instance_name(invalid)
 
 
-class ExtractProjectIdTest(unittest.TestCase):
-    def test_extract_project_id_from_instance(self) -> None:
-        self.assertIsNone(main_build._extract_project_id_from_instance(""))
-        self.assertIsNone(
-            main_build._extract_project_id_from_instance("default")
-        )
-
-        # Valid format
-        self.assertEqual(
-            main_build._extract_project_id_from_instance(
-                "projects/custom-proj/instances/default"
-            ),
-            "custom-proj",
-        )
-
-
 class CheckRbeEnvVarsTest(unittest.TestCase):
     def test_no_rbe_vars(self) -> None:
         f = io.StringIO()

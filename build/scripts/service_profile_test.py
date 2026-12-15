@@ -519,6 +519,34 @@ class TestGrpcEndpointAndTlsHelpers(unittest.TestCase):
                 "rbe.example.com", allow_tls=False
             )
 
+    def test_extract_gcp_project_id_and_optional_nonempty(self) -> None:
+        self.assertEqual(service_profile.extract_gcp_project_id(""), "")
+        self.assertEqual(service_profile.extract_gcp_project_id("default"), "")
+        self.assertEqual(
+            service_profile.extract_gcp_project_id("projects/"), ""
+        )
+        self.assertEqual(
+            service_profile.extract_gcp_project_id("projects//instances/foo"),
+            "",
+        )
+        self.assertEqual(
+            service_profile.extract_gcp_project_id(
+                "projects/custom-proj/instances/default"
+            ),
+            "custom-proj",
+        )
+        self.assertEqual(
+            service_profile.extract_gcp_project_id("projects/only-proj"),
+            "only-proj",
+        )
+
+        self.assertIsNone(service_profile.optional_nonempty({}, "KEY"))
+        self.assertIsNone(service_profile.optional_nonempty({"KEY": ""}, "KEY"))
+        self.assertEqual(
+            service_profile.optional_nonempty({"KEY": "val"}, "KEY"),
+            "val",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

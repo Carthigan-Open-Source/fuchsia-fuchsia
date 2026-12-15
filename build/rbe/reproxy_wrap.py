@@ -62,8 +62,6 @@ _ENV_RECLIENT_USE_GCE_CREDENTIALS = "RBE_use_gce_credentials"
 _ENV_RECLIENT_CREDENTIALS_HELPER = "RBE_credentials_helper"
 _ENV_RECLIENT_XATTR_DIGEST = "RBE_xattr_digest"
 
-_DEFAULT_TLS_SERVER_NAME = "remotebuildexecution.googleapis.com"
-
 _DEFAULT_CFG = _SCRIPT_DIR / "fuchsia-reproxy.cfg"
 _GCERTAUTH_CFG = _SCRIPT_DIR / "fuchsia-reproxy-gcertauth.cfg"
 _CASFS_SCRIPT = _SCRIPT_DIR / "casfs.py"
@@ -325,7 +323,7 @@ def _apply_endpoint_env(
             set_default(
                 _ENV_RECLIENT_TLS_SERVER_NAME,
                 cli_flags.tls_server_name,
-                _DEFAULT_TLS_SERVER_NAME,
+                rbe_profile.DEFAULT_RBE_ENDPOINT.host,
             )
         return
 

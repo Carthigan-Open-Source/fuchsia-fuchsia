@@ -24,7 +24,6 @@ BT_FILE_DEPS=(
     # TODO(b/567721959): Migrate devshell build tests to Python to avoid manual file dependency tracking.
     "build/scripts/python_forkserver/client.py"
     "build/scripts/python_forkserver/forkserver_wrap.py"
-    "build/scripts/service_profile.py"
     "build/tui/build_tui_wrap.py"
     "build/resultstore/related_invocations.py"
     "build/resultstore/rsclient.py"
@@ -52,6 +51,7 @@ BT_FILE_DEPS=(
     "build/scripts/pstree.py"
     "build/scripts/python_forkserver/setting.py"
     "build/scripts/python_subprocess.py"
+    "build/scripts/service_profile.py"
     "build/scripts/signal_utils.py"
     "build/scripts/top_build_wrap.py"
     # LINT.ThenChange(//build/scripts/main_build.py:main_build_python_imports)

@@ -53,6 +53,7 @@ from build.scripts import (
     properties,
     pstree,
     python_subprocess,
+    service_profile,
     signal_utils,
     top_build_wrap,
 )
@@ -60,10 +61,7 @@ from build.scripts.python_forkserver import setting as forkserver_setting
 
 # LINT.ThenChange(//tools/devshell/tests/subcommands/fx_build_test:main_build_python_imports)
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
-JSONArray = list[JSONValue]
+type JSONObject = service_profile.JSONObject
 
 
 class PreflightStatus(enum.Enum):
@@ -112,19 +110,6 @@ def ts_msg(
         file = sys.stderr
     if verbose:
         print(f"[{time.time():.9f}] [{_SCRIPT.name}]: {text}", file=file)
-
-
-def _extract_project_id_from_instance(instance_val: str) -> str | None:
-    """Extracts the GCP project ID from an RBE/ResultStore instance string.
-
-    Format expected: 'projects/<project-id>/instances/...'
-    """
-    if instance_val.startswith("projects/"):
-        _, _, projects_tail = instance_val.partition("projects/")
-        project_id, _, _ = projects_tail.partition("/")
-        if project_id:
-            return project_id
-    return None
 
 
 GLOBAL_RESULTSTORE_CONFIG = pathlib.Path(".fx/config/resultstore")
@@ -814,9 +799,7 @@ class FuchsiaBuildContext(object):
         Infers from the active RBE instance name.
         """
         if self.rbe_instance:
-            project_id = _extract_project_id_from_instance(self.rbe_instance)
-            if project_id:
-                return project_id
+            return service_profile.extract_gcp_project_id(self.rbe_instance)
         return ""
 
     @functools.cached_property
@@ -826,11 +809,9 @@ class FuchsiaBuildContext(object):
         Infers from the active ResultStore instance name.
         """
         if self.resultstore_instance:
-            project_id = _extract_project_id_from_instance(
+            return service_profile.extract_gcp_project_id(
                 self.resultstore_instance
             )
-            if project_id:
-                return project_id
         return ""
 
     @functools.cached_property

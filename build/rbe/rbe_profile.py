@@ -20,6 +20,9 @@ from build.python.modules.serialization import serialization
 from build.scripts import service_profile
 
 DEFAULT_RBE_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
+DEFAULT_RBE_ENDPOINT = service_profile.parse_grpc_uri(
+    DEFAULT_RBE_SERVICE, field_name="rbe_service"
+)
 
 # Environment variables used for serialization and child process communication.
 # RBE_instance, RBE_service, RBE_cas_service, RBE_service_no_security,
@@ -96,9 +99,7 @@ _PROFILES_DIR = pathlib.Path("build/rbe/profiles")
 # Path relative to fuchsia directory for the active sticky RBE profile JSON config.
 _CONFIG_PATH = pathlib.Path(".fx/config/rbe_profile.json")
 
-_JSONPrimitive = str | int | float | bool | None
-JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
-JSONObject = dict[str, JSONValue]
+type JSONObject = service_profile.JSONObject
 
 
 def _has_glob_magic(part: str) -> bool:
@@ -144,12 +145,6 @@ def _validate_remote_exec_root(
             f"(only fixed-depth single-segment globs are allowed), got '{root}'"
         )
     return _normalize_posix_abspath(root)
-
-
-def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
-    """Returns a non-empty environment value or None if absent/empty."""
-    value = environ.get(key)
-    return value if value is not None and value != "" else None
 
 
 def _parse_optional_int(raw: str | None, env_var: str) -> int | None:
@@ -416,11 +411,7 @@ class RbeProfile:
     @property
     def quota_project(self) -> str:
         """Extracts the GCP project ID from rbe_instance, or empty string if not found."""
-        if self.rbe_instance.startswith("projects/"):
-            parts = self.rbe_instance.split("/")
-            if len(parts) >= 2:
-                return parts[1]
-        return ""
+        return service_profile.extract_gcp_project_id(self.rbe_instance)
 
     def to_env_dict(
         self, *, fuchsia_dir: pathlib.Path | None = None
@@ -472,7 +463,9 @@ class RbeProfile:
         try:
             return serialization.instance_from_dict(cls, data)
         except (KeyError, TypeError) as e:
-            raise ValueError(f"Validation failed when parsing RbeProfile: {e}.")
+            raise ValueError(
+                f"Validation failed when parsing RbeProfile: {e}."
+            ) from e
 
     @classmethod
     def from_env_dict(cls, environ: Mapping[str, str]) -> "RbeProfile":
@@ -505,7 +498,7 @@ class RbeProfile:
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"Failed to decode worker pools JSON from environment: {e}"
-            )
+            ) from e
         missing_pools = _REQUIRED_WORKER_POOLS - set(worker_pools.keys())
         if missing_pools:
             raise ValueError(
@@ -515,9 +508,15 @@ class RbeProfile:
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
-        cas_service = _optional_nonempty(environ, _ENV_CAS_SERVICE_URI)
-        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
-        tls_server_name = _optional_nonempty(environ, _ENV_TLS_SERVER_NAME)
+        cas_service = service_profile.optional_nonempty(
+            environ, _ENV_CAS_SERVICE_URI
+        )
+        tls_ca_cert = service_profile.optional_nonempty(
+            environ, _ENV_TLS_CA_CERT
+        )
+        tls_server_name = service_profile.optional_nonempty(
+            environ, _ENV_TLS_SERVER_NAME
+        )
         compression_threshold = _parse_optional_int(
             environ.get(_ENV_RECLIENT_COMPRESSION_THRESHOLD),
             _ENV_RECLIENT_COMPRESSION_THRESHOLD,
@@ -556,7 +555,7 @@ def load(
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
-        raise ValueError(f"Unknown RBE profile '{name}': {e}")
+        raise ValueError(f"Unknown RBE profile '{name}': {e}") from e
 
 
 def load_if_present(
@@ -629,4 +628,4 @@ main = _MANAGER.main
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:], dict(os.environ)))
+    sys.exit(main(sys.argv[1:], os.environ))
