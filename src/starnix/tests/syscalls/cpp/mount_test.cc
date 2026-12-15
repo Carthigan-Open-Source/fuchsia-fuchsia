@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -2977,6 +2978,144 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
   ASSERT_SUCCESS(Unmount("mounted", 0));
   ASSERT_SUCCESS(Unmount("mounted_dir", 0));
   EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+}
+
+TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT))) {
+    GTEST_SKIP() << "Requires CAP_SYS_ADMIN and CAP_SYS_CHROOT";
+  }
+
+  ASSERT_SUCCESS(MakeDir("proc_chroot"));
+  std::string chroot_dir = TestPath("proc_chroot");
+  ASSERT_THAT(mount("tmpfs", chroot_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_chroot = fit::defer([&] { umount2(chroot_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_THAT(mkdir((chroot_dir + "/sub").c_str(), 0755), SyscallSucceeds());
+  std::string sub_dir = chroot_dir + "/sub";
+  ASSERT_THAT(mount("tmpfs", sub_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_sub = fit::defer([&] { umount2(sub_dir.c_str(), MNT_DETACH); });
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  test_helper::Rendezvous child_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous allow_mutate = test_helper::MakeRendezvous();
+  test_helper::Rendezvous child_mutated = test_helper::MakeRendezvous();
+  test_helper::Rendezvous allow_exit = test_helper::MakeRendezvous();
+
+  pid_t child_pid = helper.RunInForkedProcess(
+      [ready = std::move(child_ready.poker), allow_mutate = std::move(allow_mutate.holder),
+       mutated = std::move(child_mutated.poker), allow_exit = std::move(allow_exit.holder),
+       chroot_dir] mutable {
+        ASSERT_THAT(chroot(chroot_dir.c_str()), SyscallSucceeds());
+        ASSERT_THAT(chdir("/"), SyscallSucceeds());
+        ready.poke();
+        allow_mutate.hold();
+
+        // Mutate both mount namespace and chroot root while parent holds open `/proc` descriptors.
+        ASSERT_THAT(unshare(CLONE_NEWNS), SyscallSucceeds());
+        ASSERT_THAT(mkdir("/sub/extra", 0755), SyscallSucceeds());
+        ASSERT_THAT(mount("tmpfs", "/sub/extra", "tmpfs", 0, nullptr), SyscallSucceeds());
+        ASSERT_THAT(chroot("/sub"), SyscallSucceeds());
+        ASSERT_THAT(chdir("/"), SyscallSucceeds());
+        mutated.poke();
+        allow_exit.hold();
+      });
+
+  child_ready.holder.hold();
+
+  // Opening `/proc/<child>/mounts` and `/proc/<child>/mountinfo` snapshots and pins the target's
+  // root mount and mount namespace for the lifetime of the open file description. Also hold
+  // `O_PATH` descriptors so we can verify reopening them after the child is reaped.
+  std::string child_mounts_path = "/proc/" + std::to_string(child_pid) + "/mounts";
+  std::string child_mountinfo_path = "/proc/" + std::to_string(child_pid) + "/mountinfo";
+  fbl::unique_fd mounts_fd(open(child_mounts_path.c_str(), O_RDONLY));
+  ASSERT_THAT(mounts_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mountinfo_fd(open(child_mountinfo_path.c_str(), O_RDONLY));
+  ASSERT_THAT(mountinfo_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mounts_path_fd(open(child_mounts_path.c_str(), O_PATH));
+  ASSERT_THAT(mounts_path_fd.get(), SyscallSucceeds());
+  fbl::unique_fd mountinfo_path_fd(open(child_mountinfo_path.c_str(), O_PATH));
+  ASSERT_THAT(mountinfo_path_fd.get(), SyscallSucceeds());
+
+  // Have the live child switch to a new mount namespace, mount `/sub/extra`, and chroot into
+  // `/sub`. Fresh opens reflect the mutated view, while the already-open descriptors retain their
+  // open-time snapshot.
+  allow_mutate.poker.poke();
+  child_mutated.holder.hold();
+  {
+    std::string live_mounts;
+    ASSERT_TRUE(files::ReadFileToString(child_mounts_path, &live_mounts)) << strerror(errno);
+    EXPECT_THAT(live_mounts, testing::HasSubstr(" /extra "));
+    EXPECT_THAT(live_mounts, testing::Not(testing::HasSubstr(" /sub ")));
+
+    std::string snap_mounts;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(mounts_fd.get(), &snap_mounts))
+        << strerror(errno);
+    EXPECT_THAT(snap_mounts, testing::HasSubstr(" /sub "));
+    EXPECT_THAT(snap_mounts, testing::Not(testing::HasSubstr(" /extra ")));
+    ASSERT_THAT(lseek(mounts_fd.get(), 0, SEEK_SET), SyscallSucceeds());
+
+    std::string snap_mountinfo;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(mountinfo_fd.get(), &snap_mountinfo))
+        << strerror(errno);
+    EXPECT_THAT(snap_mountinfo, testing::HasSubstr(" /sub "));
+    EXPECT_THAT(snap_mountinfo, testing::Not(testing::HasSubstr(" /extra ")));
+    ASSERT_THAT(lseek(mountinfo_fd.get(), 0, SEEK_SET), SyscallSucceeds());
+  }
+
+  // Let the child exit into zombie state before reaping.
+  allow_exit.poker.poke();
+  siginfo_t info = {};
+  ASSERT_THAT(HANDLE_EINTR(waitid(P_PID, child_pid, &info, WEXITED | WNOWAIT)), SyscallSucceeds());
+
+  // Opening `/proc/<zombie>/mounts` or `/proc/<zombie>/mountinfo` fails with `EINVAL`.
+  {
+    fbl::unique_fd zombie_mounts(open(child_mounts_path.c_str(), O_RDONLY));
+    EXPECT_THAT(zombie_mounts.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd zombie_mountinfo(open(child_mountinfo_path.c_str(), O_RDONLY));
+    EXPECT_THAT(zombie_mountinfo.get(), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // Reap the zombie child before verifying post-reap `O_PATH` reopens below.
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Reopening previously resolved `/proc/<reaped>/mounts` or `/proc/<reaped>/mountinfo` nodes via
+  // `/proc/self/fd/<fd>` fails with `EINVAL` rather than `ESRCH`.
+  {
+    std::string reopen_mounts = "/proc/self/fd/" + std::to_string(mounts_path_fd.get());
+    fbl::unique_fd reaped_mounts(open(reopen_mounts.c_str(), O_RDONLY));
+    EXPECT_THAT(reaped_mounts.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    std::string reopen_mountinfo = "/proc/self/fd/" + std::to_string(mountinfo_path_fd.get());
+    fbl::unique_fd reaped_mountinfo(open(reopen_mountinfo.c_str(), O_RDONLY));
+    EXPECT_THAT(reaped_mountinfo.get(), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // Already-open `/proc` descriptors remain readable with the snapshotted chroot view.
+  std::string mounts_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(mounts_fd.get(), &mounts_contents))
+      << strerror(errno);
+  EXPECT_THAT(mounts_contents, testing::HasSubstr(" /sub "));
+  std::string mountinfo_contents;
+  ASSERT_TRUE(files::ReadFileDescriptorToString(mountinfo_fd.get(), &mountinfo_contents))
+      << strerror(errno);
+  EXPECT_THAT(mountinfo_contents, testing::HasSubstr(" /sub "));
+
+  // Visited submounts are not pinned by the open `/proc` descriptors.
+  ASSERT_THAT(umount2(sub_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_sub.cancel();
+
+  // Both `mounts_fd` and `mountinfo_fd` independently pin `chroot_dir` until closed.
+  EXPECT_THAT(umount2(chroot_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  mounts_fd.reset();
+  EXPECT_THAT(umount2(chroot_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  mountinfo_fd.reset();
+  ASSERT_THAT(umount2(chroot_dir.c_str(), 0), SyscallSucceeds());
+  cleanup_chroot.cancel();
 }
 
 }  // namespace

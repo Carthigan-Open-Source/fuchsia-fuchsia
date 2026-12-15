@@ -170,6 +170,13 @@ impl FsContext {
         state.root.to_passive()
     }
 
+    /// Returns the active root and mount namespace from a single lock acquisition so they remain
+    /// consistent across concurrent `unshare(CLONE_NEWNS)` or `setns(2)` updates.
+    pub(super) fn active_root_and_namespace(&self) -> (ActiveNamespaceNode, Arc<Namespace>) {
+        let state = self.state.read();
+        (state.root.clone(), state.namespace.clone())
+    }
+
     /// Change the current working directory.
     pub fn chdir(&self, current_task: &CurrentTask, name: NamespaceNode) -> Result<(), Errno> {
         name.check_access(current_task, AccessCheck::for_chdir())?;

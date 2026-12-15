@@ -1272,39 +1272,39 @@ impl CurrentTask {
     }
 }
 
+fn snapshot_root_and_namespace(
+    target: &TaskContainer,
+) -> Result<(ActiveNamespaceNode, Arc<Namespace>), Errno> {
+    let task_fs = target.get_task().and_then(|task| task.fs()).map_err(|_| errno!(EINVAL))?;
+    Ok(task_fs.active_root_and_namespace())
+}
+
 struct ProcMountsFileSource {
-    target: TaskContainer,
+    root: ActiveNamespaceNode,
+    namespace: Arc<Namespace>,
 }
 
 impl DynamicFileSource for ProcMountsFileSource {
-    fn generate(
-        &self,
-        _current_task: &CurrentTask,
-        sink: &mut DynamicFileBuf,
-    ) -> Result<(), Errno> {
+    fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         // TODO(tbodt): We should figure out a way to have a real iterator instead of grabbing the
         // entire list in one go. Should we have a BTreeMap<u64, Weak<Mount>> in the Namespace?
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
-        let task = self.target.get_task()?;
-        let task_fs = task.fs()?;
-        let root = task_fs.root();
-        let ns = task_fs.namespace();
-        for_each_mount(&ns.root_mount, &mut |mount| {
+        for_each_mount(&self.namespace.root_mount, &mut |mount| {
             let mountpoint = mount.mountpoint().unwrap_or_else(|| mount.root());
-            if !mountpoint.is_descendant_of(&root) {
+            if !mountpoint.is_descendant_of(&self.root) {
                 return Ok(());
             }
             write!(
                 sink,
                 "{} {} {} {}{}",
                 mount.fs.options.source_for_display(),
-                mountpoint.path(&task_fs),
+                mountpoint.path_from_root(Some(&self.root)).into_path(),
                 mount.fs.name(),
                 // Report the union of the FileSystem and Mount flags, as well as any FileSystem-
                 // or LSM-specific options.
                 mount.flags(),
-                mount.fs.format_options(&task.kernel())?,
+                mount.fs.format_options(current_task.kernel())?,
             )?;
             writeln!(sink, " 0 0")?;
             Ok(())
@@ -1320,9 +1320,8 @@ pub struct ProcMountsFile {
 impl ProcMountsFile {
     pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
         SimpleFileNode::new(move |_| {
-            Ok(Self {
-                dynamic_file: DynamicFile::new(ProcMountsFileSource { target: target.clone() }),
-            })
+            let (root, namespace) = snapshot_root_and_namespace(&target)?;
+            Ok(Self { dynamic_file: DynamicFile::new(ProcMountsFileSource { root, namespace }) })
         })
     }
 }
@@ -1353,21 +1352,20 @@ impl FileOps for ProcMountsFile {
     }
 }
 
-#[derive(Clone)]
 pub struct ProcMountinfoFile {
-    target: TaskContainer,
+    root: ActiveNamespaceNode,
+    namespace: Arc<Namespace>,
 }
 impl ProcMountinfoFile {
     pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        DynamicFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| {
+            let (root, namespace) = snapshot_root_and_namespace(&target)?;
+            Ok(DynamicFile::new(Self { root, namespace }))
+        })
     }
 }
 impl DynamicFileSource for ProcMountinfoFile {
-    fn generate(
-        &self,
-        _current_task: &CurrentTask,
-        sink: &mut DynamicFileBuf,
-    ) -> Result<(), Errno> {
+    fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         // Returns path to the `dir` from the root of the file system.
         fn path_from_fs_root(dir: &DirEntry) -> FsString {
             let mut path = PathBuilder::new();
@@ -1383,13 +1381,9 @@ impl DynamicFileSource for ProcMountinfoFile {
         // entire list in one go. Should we have a BTreeMap<u64, Weak<Mount>> in the Namespace?
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
-        let task = self.target.get_task()?;
-        let task_fs = task.fs()?;
-        let root = task_fs.root();
-        let ns = task_fs.namespace();
-        for_each_mount(&ns.root_mount, &mut |mount| {
+        for_each_mount(&self.namespace.root_mount, &mut |mount| {
             let mountpoint = mount.mountpoint().unwrap_or_else(|| mount.root());
-            if !mountpoint.is_descendant_of(&root) {
+            if !mountpoint.is_descendant_of(&self.root) {
                 return Ok(());
             }
             // Can't fail, mountpoint() and root() can't return a NamespaceNode with no mount
@@ -1401,7 +1395,7 @@ impl DynamicFileSource for ProcMountinfoFile {
                 parent.id,
                 mount.root.node.fs().dev_id,
                 path_from_fs_root(&mount.root),
-                mountpoint.path(&task_fs),
+                mountpoint.path_from_root(Some(&self.root)).into_path(),
                 mount.mount_flags(),
             )?;
             if let Some(peer_group) = mount.peer_group() {
@@ -1418,7 +1412,7 @@ impl DynamicFileSource for ProcMountinfoFile {
                 mount.fs_flags(),
                 // Options (including LSM options) are associated with the FileSystem rather than
                 // the Mount.
-                mount.fs.format_options(&task.kernel())?,
+                mount.fs.format_options(current_task.kernel())?,
             )?;
             Ok(())
         })?;
