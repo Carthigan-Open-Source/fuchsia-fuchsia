@@ -25,5 +25,7 @@ pub use discover::find_devices;
 pub mod audio;
 pub use audio::DaiAudioDevice;
 
+mod inspect;
+
 /// Helpers and mocks for writing tests
 pub mod test;
