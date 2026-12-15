@@ -29,6 +29,8 @@ import tools.fidl.fidlgen_curry.codegen.rust.IrAnalysis
 import tools.fidl.fidlgen_curry.codegen.rust.facets.types.Types
 import tools.fidl.fidlgen_curry.codegen.rust.facets.persist.Persist
 import tools.fidl.fidlgen_curry.codegen.rust.facets.server.Server
+import tools.fidl.fidlgen_curry.codegen.rust.facets.sync_client.SyncClient
+import tools.fidl.fidlgen_curry.codegen.rust.facets.async_client.AsyncClient
 
 namespace FidlgenCurry.Tests
 
