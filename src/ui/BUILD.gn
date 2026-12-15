@@ -24,8 +24,10 @@ bazel_test_suite("bazel_tests") {
   # //third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation OOMs
   # during remote CppCompile under HWASan.
   if (is_hwasan) {
-    exclude_tests =
-        [ "//src/ui/lib/diagnostic_overlay:diagnostic_overlay_vulkan_tests" ]
+    exclude_tests = [
+      "//src/ui/examples/flatland-rainbow/...",
+      "//src/ui/lib/diagnostic_overlay:diagnostic_overlay_vulkan_tests",
+    ]
   }
 }
 
