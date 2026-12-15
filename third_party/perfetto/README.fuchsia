@@ -1,7 +1,7 @@
 Name: Perfetto
 URL: https://fuchsia.googlesource.com/third_party/github.com/google/perfetto
 Upstream Git: https://github.com/google/perfetto
-Revision: 0e576caf58e3e305a83064c53e88bb02df169911
+Revision: da7bcee7771095dfd6c74ccbbee26fac96c7d6a2
 Security Critical: yes
 
 License: Apache-2.0, BSD-2-Clause, BSD-3-Clause
