@@ -67,7 +67,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/focaltech-sherlock.cm",
     "#meta/focaltech.cm",
     "#meta/ftdi-fake-usb.cm",
-    "#meta/ftdi.cm",
     "#meta/ftl.cm",
     "#meta/fusb302.cm",
     "#meta/fvm.cm",

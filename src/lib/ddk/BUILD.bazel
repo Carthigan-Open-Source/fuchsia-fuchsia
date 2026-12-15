@@ -190,8 +190,6 @@ fx_cc_library_headers(
         "//src/devices/gpio/drivers/gpio:__pkg__",
         "//src/devices/i2c/drivers/intel-i2c:__pkg__",
         "//src/devices/power/drivers/power:__pkg__",
-        "//src/devices/serial/drivers/ftdi:__pkg__",
-        "//src/devices/serial/drivers/ftdi/test:__pkg__",
         "//src/devices/testing/driver-integration-test-shim:__pkg__",
         "//src/devices/usb/drivers/usb-peripheral:__pkg__",
         "//src/devices/usb/lib/usb:__pkg__",

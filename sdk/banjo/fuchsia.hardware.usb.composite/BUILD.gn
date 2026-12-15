@@ -36,7 +36,6 @@ fidl("fuchsia.hardware.usb.composite") {
     ":*",
     "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/*",
-    "//src/devices/serial/drivers/ftdi:*",
     "//src/devices/serial/drivers/usb-cdc-acm:*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",

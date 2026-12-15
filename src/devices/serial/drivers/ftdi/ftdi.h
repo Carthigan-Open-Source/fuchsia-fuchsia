@@ -9,22 +9,27 @@
 #include <fidl/fuchsia.hardware.serialimpl/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
-#include <lib/ddk/device.h>
+#include <lib/driver/compat/cpp/banjo_client.h>
+#include <lib/driver/component/cpp/driver_base2.h>
+#include <lib/driver/devfs/cpp/connector.h>
+#include <lib/fit/function.h>
 #include <lib/stdcompat/span.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/time.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
-#include <thread>
 #include <vector>
 
-#include <ddktl/device.h>
 #include <fbl/mutex.h>
 #include <usb/request-cpp.h>
 #include <usb/usb-request.h>
 #include <usb/usb.h>
 
-#include "sdk/lib/driver/outgoing/cpp/outgoing_directory.h"
+namespace ftdi_mpsse {
+class FtdiI2c;
+}  // namespace ftdi_mpsse
 
 namespace ftdi_serial {
 
@@ -48,7 +53,9 @@ constexpr uint32_t kFtdiUsb2232Pid = 0x6010;
 constexpr uint32_t kFtdiUsb232hPid = 0x6014;
 
 // Buffer and queue sizing.
+constexpr size_t kFtdiStatusSize = 2;
 constexpr size_t kUsbBufSize = 2048;
+constexpr size_t kReadReqCount = 8;
 constexpr size_t kWriteReqCount = 4;
 
 // Reset the port.
@@ -88,6 +95,8 @@ constexpr uint8_t kFtdiSioEraseEepromRequest = 0x92;
 
 class FtdiSerial {
  public:
+  virtual ~FtdiSerial() = default;
+
   // Synchronously read len bytes into buf.
   virtual zx_status_t Read(uint8_t* buf, size_t len) = 0;
 
@@ -95,28 +104,32 @@ class FtdiSerial {
   virtual zx_status_t Write(uint8_t* buf, size_t len) = 0;
 };
 
-class FtdiDevice;
-using DeviceType = ddk::Device<FtdiDevice, ddk::Unbindable,
-                               ddk::Messageable<fuchsia_hardware_ftdi::Device>::Mixin>;
-class FtdiDevice : public DeviceType,
+class FtdiDevice : public fdf::DriverBase2,
                    public fdf::WireServer<fuchsia_hardware_serialimpl::Device>,
+                   public fidl::WireServer<fuchsia_hardware_ftdi::Device>,
                    public FtdiSerial {
  public:
-  explicit FtdiDevice(zx_device_t* parent)
-      : DeviceType(parent), usb_client_(parent), outgoing_(fdf::Dispatcher::GetCurrent()->get()) {}
-  ~FtdiDevice();
+  static constexpr char kDriverName[] = "ftdi";
+  static constexpr char kSerialChildName[] = "ftdi-uart";
+  static constexpr char kI2cChildName[] = "ftdi-i2c";
 
-  zx_status_t Bind();
+  FtdiDevice();
+  ~FtdiDevice() override;
 
-  void DdkUnbind(ddk::UnbindTxn txn);
-
-  void DdkRelease();
+  // |fdf::DriverBase2|
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
 
   // |FtdiSerial::Read|
   zx_status_t Read(uint8_t* buf, size_t len) override;
 
   // |FtdiSerial::Write|
   zx_status_t Write(uint8_t* buf, size_t len) override;
+
+  // |fidl::WireServer<fuchsia_hardware_ftdi::Device>|
+  void CreateI2C(CreateI2CRequestView request, CreateI2CCompleter::Sync& completer) override;
+
+  void SetSerialReadHooksForTesting(fit::closure on_wait, fit::function<void(zx_status_t)> on_exit);
 
  private:
   static constexpr zx::duration kSerialReadWriteTimeout = zx::sec(1);
@@ -127,8 +140,8 @@ class FtdiDevice : public DeviceType,
         : completer(std::move(completer)), data(data), pending_requests(pending_requests) {}
 
     void Complete(fdf::Arena& arena) {
-      if (cancel_all_completer) {
-        cancel_all_completer->buffer(arena).Reply();
+      for (auto& cancel_completer : cancel_all_completers) {
+        cancel_completer.buffer(arena).Reply();
       }
       completer.buffer(arena).Reply(zx::make_result(status));
     }
@@ -137,40 +150,25 @@ class FtdiDevice : public DeviceType,
     cpp20::span<const uint8_t> data;
     size_t pending_requests;
     zx_status_t status = ZX_OK;
-    std::optional<CancelAllCompleter::Async> cancel_all_completer;
+    std::vector<CancelAllCompleter::Async> cancel_all_completers;
   };
 
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::GetInfo|
+  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>|
   void GetInfo(fdf::Arena& arena, GetInfoCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::Config|
   void Config(fuchsia_hardware_serialimpl::wire::DeviceConfigRequest* request, fdf::Arena& arena,
               ConfigCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::Enable|
   void Enable(fuchsia_hardware_serialimpl::wire::DeviceEnableRequest* request, fdf::Arena& arena,
               EnableCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::Read|
   void Read(fdf::Arena& arena, ReadCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::Write|
   void Write(fuchsia_hardware_serialimpl::wire::DeviceWriteRequest* request, fdf::Arena& arena,
              WriteCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::CancelAll|
   void CancelAll(fdf::Arena& arena, CancelAllCompleter::Sync& completer) override;
-
-  // |fdf::WireServer<fuchsia_hardware_serialimpl::Device>::handle_unknown_method|
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_serialimpl::Device> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
-  void CreateI2C(CreateI2CRequestView request, CreateI2CCompleter::Sync& _completer) override;
+  void ServeFtdiDevfs(fidl::ServerEnd<fuchsia_hardware_ftdi::Device> server_end);
 
-  static zx_status_t FidlCreateI2c(void* ctx,
-                                   const fuchsia_hardware_ftdi::wire::I2cBusLayout* layout,
-                                   const fuchsia_hardware_ftdi::wire::I2cDevice* device);
   zx_status_t Reset();
   zx_status_t SetBaudrate(uint32_t baudrate);
   zx_status_t CalcDividers(uint32_t* baudrate, uint32_t clock, uint32_t divisor,
@@ -180,13 +178,20 @@ class FtdiDevice : public DeviceType,
   // Copies starting at request_offset bytes into request, and returns the number of bytes copied.
   static size_t CopyFromRequest(usb::Request<>& request, size_t request_offset,
                                 cpp20::span<uint8_t> buffer);
-  // The FIDL Read method reads as many bytes as possible. This helper reads at most len bytes.
-  size_t ReadAtMost(uint8_t* buffer, size_t len) __TA_REQUIRES(mutex_);
-  // Writes as much data as possible with a single USB request, and returns a subspan pointing to
-  // the remaining data that did not fit into the request.
-  cpp20::span<const uint8_t> QueueWriteRequest(cpp20::span<const uint8_t> data, usb::Request<> req)
+  // The FIDL Read method reads as many bytes as possible. This helper reads at most len bytes,
+  // returning any consumed USB read requests in |requeue_reqs| to be re-queued outside |mutex_|.
+  size_t ReadAtMost(uint8_t* buffer, size_t len, std::vector<usb::Request<>>& requeue_reqs)
       __TA_REQUIRES(mutex_);
-  void CancelAll(std::optional<CancelAllCompleter::Async> completer = std::nullopt);
+  // Copies as much data as possible into |req| and returns a subspan pointing to the remaining
+  // data.
+  static cpp20::span<const uint8_t> PrepareWriteRequest(cpp20::span<const uint8_t> data,
+                                                        usb::Request<>& req);
+  // Queues prepared USB requests outside |mutex_| while keeping Stop() gated on
+  // |pending_usb_ops_| and re-canceling if Stop() or a write error raced with queuing.
+  void QueueRequestsUnlocked(std::vector<usb::Request<>> requests, uint8_t ep_addr,
+                             const usb_request_complete_callback_t& complete_cb);
+  void ReleasePendingUsbOp(std::optional<fdf::StopCompleter>& out);
+  void MaybeTakeStopCompleterLocked(std::optional<fdf::StopCompleter>& out) __TA_REQUIRES(mutex_);
 
   zx_status_t SetBitMode(uint8_t line_mask, uint8_t mode);
 
@@ -196,7 +201,7 @@ class FtdiDevice : public DeviceType,
   uint32_t baudrate_ = 0;
   uint16_t port_index_ = 1;
 
-  size_t read_offset_ = 0;
+  size_t read_offset_ __TA_GUARDED(mutex_) = 0;
 
   size_t parent_req_size_ = 0;
   uint8_t bulk_in_addr_ = 0;
@@ -204,10 +209,10 @@ class FtdiDevice : public DeviceType,
 
   fbl::Mutex mutex_ = {};
 
-  // pool of free USB requests
+  // Pool of free USB requests.
   usb::RequestQueue<> free_read_queue_ __TA_GUARDED(mutex_);
   usb::RequestQueue<> free_write_queue_ __TA_GUARDED(mutex_);
-  // list of received packets not yet read by upper layer
+  // List of received packets not yet read by upper layer.
   usb::RequestQueue<> completed_reads_queue_ __TA_GUARDED(mutex_);
 
   std::optional<ReadCompleter::Async> read_completer_ __TA_GUARDED(mutex_);
@@ -216,15 +221,43 @@ class FtdiDevice : public DeviceType,
   std::optional<WriteContext> write_context_ __TA_GUARDED(mutex_);
 
   fuchsia_hardware_serial::wire::SerialPortInfo serial_port_info_ __TA_GUARDED(mutex_);
-  bool need_to_notify_cb_ = false;
-  std::thread cancel_thread_;
+
+  bool stopping_ __TA_GUARDED(mutex_) = false;
+  size_t in_flight_requests_ __TA_GUARDED(mutex_) = 0;
+  size_t pending_usb_ops_ __TA_GUARDED(mutex_) = 0;
+  bool i2c_stopping_ __TA_GUARDED(mutex_) = false;
+  std::optional<fdf::StopCompleter> stop_completer_ __TA_GUARDED(mutex_);
 
   sync_completion_t serial_readable_;
+
+  usb_request_complete_callback_t read_complete_cb_ = {
+      .callback = [](void* ctx, usb_request_t* request) {
+        static_cast<FtdiDevice*>(ctx)->ReadComplete(request);
+      },
+      .ctx = this,
+  };
+  usb_request_complete_callback_t write_complete_cb_ = {
+      .callback = [](void* ctx, usb_request_t* request) {
+        static_cast<FtdiDevice*>(ctx)->WriteComplete(request);
+      },
+      .ctx = this,
+  };
 
   fdf::ServerBindingGroup<fuchsia_hardware_serialimpl::Device> bindings_;
   // Keep a client so that we can make synchronous Write() calls on ourself when requested by MPSSE.
   fdf::WireSyncClient<fuchsia_hardware_serialimpl::Device> device_client_;
-  fdf::OutgoingDirectory outgoing_;
+
+  driver_devfs::Connector<fuchsia_hardware_ftdi::Device> ftdi_devfs_connector_{
+      fit::bind_member<&FtdiDevice::ServeFtdiDevfs>(this)};
+  fidl::ServerBindingGroup<fuchsia_hardware_ftdi::Device> ftdi_bindings_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> serial_child_controller_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> i2c_child_controller_;
+
+  fit::closure on_serial_read_wait_ __TA_GUARDED(mutex_);
+  fit::function<void(zx_status_t)> on_serial_read_exit_ __TA_GUARDED(mutex_);
+
+  std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+  std::unique_ptr<ftdi_mpsse::FtdiI2c> ftdi_i2c_;
 };
 
 }  // namespace ftdi_serial

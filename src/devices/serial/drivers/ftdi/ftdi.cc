@@ -6,21 +6,13 @@
 
 #include <fidl/fuchsia.hardware.serial/cpp/wire.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
-#include <inttypes.h>
-#include <lib/ddk/binding_driver.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/driver.h>
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/time.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <threads.h>
-#include <unistd.h>
-#include <zircon/listnode.h>
 
-#include <ddktl/device.h>
-#include <ddktl/fidl.h>
-#include <fbl/alloc_checker.h>
+#include <algorithm>
+#include <array>
+
 #include <fbl/auto_lock.h>
 #include <usb/usb-request.h>
 #include <usb/usb.h>
@@ -29,131 +21,197 @@
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
-#define FTDI_STATUS_SIZE 2
-#define FTDI_RX_HEADER_SIZE 4
+namespace ftdi_serial {
 
-#define READ_REQ_COUNT 8
-#define INTR_REQ_COUNT 4
-#define INTR_REQ_SIZE 4
+FtdiDevice::FtdiDevice() : fdf::DriverBase2(kDriverName) {}
 
-#define FIFOSIZE 256
-#define FIFOMASK (FIFOSIZE - 1)
+FtdiDevice::~FtdiDevice() = default;
 
-namespace {
-
-static zx_status_t FtdiBindFail(zx_status_t status) {
-  zxlogf(ERROR, "ftdi_bind failed: %d", status);
-  return status;
+void FtdiDevice::MaybeTakeStopCompleterLocked(std::optional<fdf::StopCompleter>& out) {
+  if (stopping_ && in_flight_requests_ == 0 && pending_usb_ops_ == 0 && !i2c_stopping_ &&
+      stop_completer_.has_value()) {
+    out.emplace(std::move(*stop_completer_));
+    stop_completer_.reset();
+  }
 }
 
-}  // namespace
+void FtdiDevice::ReleasePendingUsbOp(std::optional<fdf::StopCompleter>& out) {
+  fbl::AutoLock lock(&mutex_);
+  ZX_ASSERT(pending_usb_ops_ > 0);
+  pending_usb_ops_--;
+  MaybeTakeStopCompleterLocked(out);
+}
 
-namespace ftdi_serial {
+void FtdiDevice::QueueRequestsUnlocked(std::vector<usb::Request<>> requests, uint8_t ep_addr,
+                                       const usb_request_complete_callback_t& complete_cb) {
+  for (auto& req : requests) {
+    usb_client_.RequestQueue(req.take(), &complete_cb);
+  }
+
+  bool need_recancel = false;
+  {
+    fbl::AutoLock lock(&mutex_);
+    if ((stopping_ && in_flight_requests_ > 0) ||
+        (ep_addr == bulk_out_addr_ && write_context_ && write_context_->status != ZX_OK &&
+         write_context_->pending_requests > 0)) {
+      need_recancel = true;
+    }
+  }
+  if (need_recancel) {
+    usb_client_.CancelAll(ep_addr);
+  }
+
+  std::optional<fdf::StopCompleter> stop_completer;
+  ReleasePendingUsbOp(stop_completer);
+  if (stop_completer) {
+    (*stop_completer)(zx::ok());
+  }
+}
 
 void FtdiDevice::ReadComplete(usb_request_t* request) {
   usb::Request<> req(request, parent_req_size_);
-  if (req.request()->response.status == ZX_ERR_IO_NOT_PRESENT) {
-    zxlogf(INFO, "FTDI: remote closed");
-    return;
-  }
-
   uint8_t buffer[kUsbBufSize];
   fuchsia_hardware_serialimpl::wire::DeviceReadResponse response;
   std::optional<ReadCompleter::Async> read_completer;
-  bool signal_readable = false;
+  std::vector<usb::Request<>> requeue_reqs;
+  std::optional<fdf::StopCompleter> stop_completer;
 
   zx_status_t status = req.request()->response.status;
   // Check that we read at least the FTDI status bytes.
-  if (status == ZX_OK && req.request()->response.actual < FTDI_STATUS_SIZE) {
+  if (status == ZX_OK && req.request()->response.actual < kFtdiStatusSize) {
     status = ZX_ERR_IO_INVALID;
   }
 
   {
     fbl::AutoLock lock(&mutex_);
+    ZX_ASSERT(in_flight_requests_ > 0);
 
-    if (read_completer_ && status == ZX_OK) {
-      // The USB request succeeded and there is a pending read. Copy the serial data out and use it
-      // to populate the response.
-      ZX_ASSERT(request->response.actual <= std::size(buffer));
-      size_t actual = CopyFromRequest(req, 0, {buffer, std::size(buffer)});
-      response.data = fidl::VectorView<uint8_t>::FromExternal(buffer, actual);
-    }
-
-    if (!read_completer_ && status == ZX_OK) {
-      // The USB request succeeded and there is no pending read. Add the request to the queue to be
-      // read by the client.
-      completed_reads_queue_.push(std::move(req));
-      signal_readable = true;
+    if (stopping_ || status == ZX_ERR_IO_NOT_PRESENT) {
+      if (status == ZX_ERR_IO_NOT_PRESENT) {
+        fdf::info("FTDI: remote closed");
+      }
+      in_flight_requests_--;
+      free_read_queue_.push(std::move(req));
+      if (status == ZX_ERR_IO_NOT_PRESENT) {
+        read_completer_.swap(read_completer);
+        if (read_completer) {
+          pending_usb_ops_++;
+        }
+      }
+      MaybeTakeStopCompleterLocked(stop_completer);
     } else {
-      // The USB request did not succeed, or there is a pending read that will consume the entire
-      // buffer. Re-queue the request to receive the next batch of serial data.
-      usb_request_complete_callback_t complete = {
-          .callback =
-              [](void* ctx, usb_request_t* request) {
-                static_cast<FtdiDevice*>(ctx)->ReadComplete(request);
-              },
-          .ctx = this,
-      };
-      usb_client_.RequestQueue(req.take(), &complete);
-    }
+      if (read_completer_ && status == ZX_OK) {
+        // The USB request succeeded and there is a pending read. Copy the serial data out and use
+        // it to populate the response.
+        ZX_ASSERT(req.request()->response.actual <= std::size(buffer));
+        size_t actual = CopyFromRequest(req, 0, {buffer, std::size(buffer)});
+        response.data = fidl::VectorView<uint8_t>::FromExternal(buffer, actual);
+      }
 
-    // Swap out the completer so that we can reply after releasing the lock.
-    read_completer_.swap(read_completer);
+      if (!read_completer_ && status == ZX_OK) {
+        // The USB request succeeded and there is no pending read. Add the request to the queue to
+        // be read by the client, and wake any blocked FtdiSerial::Read() under mutex_ before
+        // Stop() can observe in_flight_requests_ == 0 and destroy |this|.
+        completed_reads_queue_.push(std::move(req));
+        in_flight_requests_--;
+        sync_completion_signal(&serial_readable_);
+      } else {
+        // The USB request did not succeed, or there is a pending read that will consume the entire
+        // buffer. Re-queue the request outside mutex_ to receive the next batch of serial data.
+        // Keep in_flight_requests_ unchanged (1 completed, 1 immediately re-queued).
+        requeue_reqs.push_back(std::move(req));
+        pending_usb_ops_++;
+      }
+
+      // Swap out the completer so that we can reply after releasing the lock.
+      read_completer_.swap(read_completer);
+      if (read_completer) {
+        pending_usb_ops_++;
+      }
+    }
   }
 
   if (read_completer) {
     fdf::Arena arena('FTDI');
     read_completer->buffer(arena).Reply(zx::make_result(status, &response));
+    ReleasePendingUsbOp(stop_completer);
   }
 
-  if (signal_readable) {
-    sync_completion_signal(&serial_readable_);
+  if (!requeue_reqs.empty()) {
+    QueueRequestsUnlocked(std::move(requeue_reqs), bulk_in_addr_, read_complete_cb_);
+  }
+
+  if (stop_completer) {
+    (*stop_completer)(zx::ok());
   }
 }
 
 void FtdiDevice::WriteComplete(usb_request_t* request) {
   usb::Request<> req(request, parent_req_size_);
-  if (req.request()->response.status == ZX_ERR_IO_NOT_PRESENT) {
-    return;
-  }
-
   std::optional<WriteContext> completed_write;
+  std::vector<usb::Request<>> requeue_reqs;
+  std::optional<fdf::StopCompleter> stop_completer;
+  bool need_cancel_writes = false;
 
   {
     fbl::AutoLock lock(&mutex_);
+    ZX_ASSERT(in_flight_requests_ > 0);
 
-    if (!write_context_) {
-      // This should only happen while we're unbinding.
+    const zx_status_t req_status = req.request()->response.status;
+    if (stopping_ || !write_context_) {
+      // Unbinding/stopping or write already aborted.
       free_write_queue_.push(std::move(req));
-      return;
-    }
+      in_flight_requests_--;
+      MaybeTakeStopCompleterLocked(stop_completer);
+    } else {
+      ZX_ASSERT(write_context_->pending_requests > 0);
 
-    ZX_ASSERT(write_context_->pending_requests > 0);
+      if (req_status != ZX_OK && write_context_->status == ZX_OK) {
+        write_context_->data = {};
+        write_context_->status = req_status;
+        if (write_context_->pending_requests > 1) {
+          need_cancel_writes = true;
+          pending_usb_ops_++;
+        }
+      }
 
-    if (req.request()->response.status != ZX_OK && write_context_->status == ZX_OK) {
-      write_context_->data = {};
-      write_context_->status = req.request()->response.status;
-      usb_client_.CancelAll(bulk_out_addr_);
+      if (!write_context_->data.empty()) {
+        // There is more data to write; refill the request and queue it outside mutex_.
+        // Keep in_flight_requests_ unchanged (1 completed, 1 immediately re-queued).
+        write_context_->data = PrepareWriteRequest(write_context_->data, req);
+        requeue_reqs.push_back(std::move(req));
+        pending_usb_ops_++;
+      } else {
+        free_write_queue_.push(std::move(req));
+        in_flight_requests_--;
+        write_context_->pending_requests--;
+        if (write_context_->pending_requests == 0) {
+          // All requests have been completed, possibly with errors. Swap out the completer so that
+          // we can reply after releasing the lock while keeping Stop() gated on |pending_usb_ops_|.
+          write_context_.swap(completed_write);
+          pending_usb_ops_++;
+        }
+      }
     }
+  }
 
-    if (!write_context_->data.empty()) {
-      // There is more data to write, refill the request and queue it up to be sent.
-      write_context_->data = QueueWriteRequest(write_context_->data, std::move(req));
-      return;
-    }
+  if (need_cancel_writes) {
+    usb_client_.CancelAll(bulk_out_addr_);
+    ReleasePendingUsbOp(stop_completer);
+  }
 
-    free_write_queue_.push(std::move(req));
-    write_context_->pending_requests--;
-    if (write_context_->pending_requests == 0) {
-      // All requests have been completed, possibly with errors. Swap out the completer so that we
-      // can reply after releasing the lock.
-      write_context_.swap(completed_write);
-    }
+  if (!requeue_reqs.empty()) {
+    QueueRequestsUnlocked(std::move(requeue_reqs), bulk_out_addr_, write_complete_cb_);
   }
 
   if (completed_write) {
     fdf::Arena arena('FTDI');
     completed_write->Complete(arena);
+    ReleasePendingUsbOp(stop_completer);
+  }
+
+  if (stop_completer) {
+    (*stop_completer)(zx::ok());
   }
 }
 
@@ -189,52 +247,55 @@ zx_status_t FtdiDevice::CalcDividers(uint32_t* baudrate, uint32_t clock, uint32_
   return ZX_OK;
 }
 
-cpp20::span<const uint8_t> FtdiDevice::QueueWriteRequest(cpp20::span<const uint8_t> data,
-                                                         usb::Request<> req) {
+cpp20::span<const uint8_t> FtdiDevice::PrepareWriteRequest(cpp20::span<const uint8_t> data,
+                                                           usb::Request<>& req) {
   const ssize_t actual = req.CopyTo(data.data(), data.size(), 0);
-  req.request()->header.length = actual;
-
-  usb_request_complete_callback_t complete = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<FtdiDevice*>(ctx)->WriteComplete(request);
-          },
-      .ctx = this,
-  };
-  usb_client_.RequestQueue(req.take(), &complete);
-
-  return data.subspan(actual);
+  ZX_ASSERT(actual >= 0);
+  req.request()->header.length = static_cast<size_t>(actual);
+  return data.subspan(static_cast<size_t>(actual));
 }
 
 void FtdiDevice::Write(fuchsia_hardware_serialimpl::wire::DeviceWriteRequest* request,
                        fdf::Arena& arena, WriteCompleter::Sync& completer) {
   zx_status_t status = ZX_OK;
+  std::vector<usb::Request<>> to_queue;
 
   {
     fbl::AutoLock lock(&mutex_);
 
-    if (write_context_) {
+    if (stopping_) {
+      status = ZX_ERR_CANCELED;
+    } else if (write_context_) {
       // Per the serialimpl protocol, ZX_ERR_ALREADY_BOUND should be returned if the client makes a
       // write request when one was already in progress.
       status = ZX_ERR_ALREADY_BOUND;
     } else if (request->data.size() > 0) {
       cpp20::span<const uint8_t> data = request->data.get();
-      size_t pending_write_requests = 0;
       while (!data.empty()) {
         if (std::optional<usb::Request<>> req = free_write_queue_.pop(); req) {
-          data = QueueWriteRequest(data, *std::move(req));
-          pending_write_requests++;
+          data = PrepareWriteRequest(data, *req);
+          to_queue.push_back(*std::move(req));
         } else {
           break;
         }
       }
 
-      // Copy the remaining write data to the vector, resizing if necessary.
-      write_buffer_.clear();
-      write_buffer_.insert(write_buffer_.begin(), data.begin(), data.end());
-      write_context_.emplace(completer.ToAsync(), write_buffer_, pending_write_requests);
-      return;
+      if (to_queue.empty()) {
+        status = ZX_ERR_SHOULD_WAIT;
+      } else {
+        // Copy the remaining write data to the vector, resizing if necessary.
+        write_buffer_.clear();
+        write_buffer_.insert(write_buffer_.begin(), data.begin(), data.end());
+        write_context_.emplace(completer.ToAsync(), write_buffer_, to_queue.size());
+        in_flight_requests_ += to_queue.size();
+        pending_usb_ops_++;
+      }
     }
+  }
+
+  if (!to_queue.empty()) {
+    QueueRequestsUnlocked(std::move(to_queue), bulk_out_addr_, write_complete_cb_);
+    return;
   }
 
   completer.buffer(arena).Reply(zx::make_result(status));
@@ -242,26 +303,19 @@ void FtdiDevice::Write(fuchsia_hardware_serialimpl::wire::DeviceWriteRequest* re
 
 size_t FtdiDevice::CopyFromRequest(usb::Request<>& request, size_t request_offset,
                                    cpp20::span<uint8_t> buffer) {
-  ZX_ASSERT(request.request()->response.actual >= request_offset + FTDI_STATUS_SIZE);
+  ZX_ASSERT(request.request()->response.actual >= request_offset + kFtdiStatusSize);
   const size_t to_copy = std::min(
-      request.request()->response.actual - request_offset - FTDI_STATUS_SIZE, buffer.size());
+      request.request()->response.actual - request_offset - kFtdiStatusSize, buffer.size());
 
-  const size_t result = request.CopyFrom(buffer.data(), to_copy, request_offset + FTDI_STATUS_SIZE);
+  const size_t result = request.CopyFrom(buffer.data(), to_copy, request_offset + kFtdiStatusSize);
   ZX_ASSERT(result == to_copy);
   return to_copy;
 }
 
-size_t FtdiDevice::ReadAtMost(uint8_t* buffer, size_t len) {
+size_t FtdiDevice::ReadAtMost(uint8_t* buffer, size_t len,
+                              std::vector<usb::Request<>>& requeue_reqs) {
   size_t bytes_copied = 0;
   size_t offset = read_offset_;
-
-  usb_request_complete_callback_t complete = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<FtdiDevice*>(ctx)->ReadComplete(request);
-          },
-      .ctx = this,
-  };
 
   while (bytes_copied < len) {
     std::optional<usb::Request<>> req = completed_reads_queue_.pop();
@@ -272,22 +326,28 @@ size_t FtdiDevice::ReadAtMost(uint8_t* buffer, size_t len) {
     }
 
     size_t to_copy = CopyFromRequest(*req, offset, {&buffer[bytes_copied], len - bytes_copied});
-    bytes_copied = bytes_copied + to_copy;
+    bytes_copied += to_copy;
 
-    // If we aren't reading the whole request then put it in the front of the queue
-    // and return.
-    if ((to_copy + offset + FTDI_STATUS_SIZE) < req->request()->response.actual) {
-      offset = offset + to_copy;
+    // If we aren't reading the whole request then put it in the front of the queue and return.
+    if ((to_copy + offset + kFtdiStatusSize) < req->request()->response.actual) {
+      offset += to_copy;
       completed_reads_queue_.push_next(*std::move(req));
       break;
     }
 
-    // Requeue the read request.
-    usb_client_.RequestQueue(req->take(), &complete);
+    if (stopping_) {
+      free_read_queue_.push(*std::move(req));
+    } else {
+      requeue_reqs.push_back(*std::move(req));
+    }
     offset = 0;
   }
 
   read_offset_ = offset;
+  if (!requeue_reqs.empty()) {
+    in_flight_requests_ += requeue_reqs.size();
+    pending_usb_ops_++;
+  }
   return bytes_copied;
 }
 
@@ -297,26 +357,37 @@ void FtdiDevice::Read(fdf::Arena& arena, ReadCompleter::Sync& completer) {
   uint8_t buffer[fuchsia_io::wire::kMaxBuf];
   fuchsia_hardware_serialimpl::wire::DeviceReadResponse response;
   zx_status_t status = ZX_OK;
+  std::vector<usb::Request<>> requeue_reqs;
+  bool deferred = false;
 
   {
     fbl::AutoLock lock(&mutex_);
 
-    // Per the serialimpl protocol, ZX_ERR_ALREADY_BOUNDD should be returned if the client makes a
-    // read request when one was already in progress.
-    if (read_completer_) {
+    if (stopping_) {
+      status = ZX_ERR_CANCELED;
+    } else if (read_completer_) {
+      // Per the serialimpl protocol, ZX_ERR_ALREADY_BOUND should be returned if the client makes a
+      // read request when one was already in progress.
       status = ZX_ERR_ALREADY_BOUND;
     } else {
-      size_t actual = ReadAtMost(buffer, std::size(buffer));
+      size_t actual = ReadAtMost(buffer, std::size(buffer), requeue_reqs);
       if (actual == 0) {
         // No data is available to read, respond to this request asynchronously.
         read_completer_.emplace(completer.ToAsync());
-        return;
+        deferred = true;
+      } else {
+        response.data = fidl::VectorView<uint8_t>::FromExternal(buffer, actual);
       }
-      response.data = fidl::VectorView<uint8_t>::FromExternal(buffer, actual);
     }
   }
 
-  completer.buffer(arena).Reply(zx::make_result(status, &response));
+  if (!requeue_reqs.empty()) {
+    QueueRequestsUnlocked(std::move(requeue_reqs), bulk_in_addr_, read_complete_cb_);
+  }
+
+  if (!deferred) {
+    completer.buffer(arena).Reply(zx::make_result(status, &response));
+  }
 }
 
 zx_status_t FtdiDevice::SetBaudrate(uint32_t baudrate) {
@@ -336,7 +407,7 @@ zx_status_t FtdiDevice::SetBaudrate(uint32_t baudrate) {
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   index = static_cast<uint16_t>((fraction >> 2) | ((port_index_ & 0xFF) << 8));
   status = usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioSetBaudrate, value, index,
-                                  ZX_TIME_INFINITE, NULL, 0);
+                                  ZX_TIME_INFINITE, nullptr, 0);
   if (status == ZX_OK) {
     baudrate_ = baudrate;
   }
@@ -350,7 +421,7 @@ zx_status_t FtdiDevice::Reset() {
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   uint16_t index = static_cast<uint16_t>((port_index_ & 0xFF) << 8);
   return usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioResetRequest, kFtdiSioReset, index,
-                                ZX_TIME_INFINITE, NULL, 0);
+                                ZX_TIME_INFINITE, nullptr, 0);
 }
 
 zx_status_t FtdiDevice::SetBitMode(uint8_t line_mask, uint8_t mode) {
@@ -358,9 +429,9 @@ zx_status_t FtdiDevice::SetBitMode(uint8_t line_mask, uint8_t mode) {
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   uint16_t index = static_cast<uint16_t>((port_index_ & 0xFF) << 8);
   zx_status_t status = usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioSetBitmode, val, index,
-                                              ZX_TIME_INFINITE, NULL, 0);
+                                              ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "FTDI set bitmode failed with %d", status);
+    fdf::error("FTDI set bitmode failed: {}", zx_status_get_string(status));
     return status;
   }
 
@@ -369,11 +440,23 @@ zx_status_t FtdiDevice::SetBitMode(uint8_t line_mask, uint8_t mode) {
 
 void FtdiDevice::Config(fuchsia_hardware_serialimpl::wire::DeviceConfigRequest* request,
                         fdf::Arena& arena, ConfigCompleter::Sync& completer) {
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (stopping_) {
+      completer.buffer(arena).ReplyError(ZX_ERR_CANCELED);
+      return;
+    }
+  }
+  if (request->baud_rate == 0) {
+    completer.buffer(arena).ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
   if (request->baud_rate != baudrate_) {
-    return completer.buffer(arena).Reply(zx::make_result(SetBaudrate(request->baud_rate)));
+    completer.buffer(arena).Reply(zx::make_result(SetBaudrate(request->baud_rate)));
+    return;
   }
 
-  return completer.buffer(arena).ReplySuccess();
+  completer.buffer(arena).ReplySuccess();
 }
 
 void FtdiDevice::GetInfo(fdf::Arena& arena, GetInfoCompleter::Sync& completer) {
@@ -386,82 +469,106 @@ void FtdiDevice::Enable(fuchsia_hardware_serialimpl::wire::DeviceEnableRequest* 
   completer.buffer(arena).ReplySuccess();
 }
 
-void FtdiDevice::CancelAll(std::optional<CancelAllCompleter::Async> completer) {
+void FtdiDevice::CancelAll(fdf::Arena& arena, CancelAllCompleter::Sync& completer) {
   std::optional<ReadCompleter::Async> read_completer;
-  std::optional<WriteContext> write_context;
+  bool deferred_to_write = false;
 
   {
     fbl::AutoLock lock(&mutex_);
-
-    // Clients should not call CancelAll() when a previous request is still pending.
-    if (completer && write_context_ && write_context_->cancel_all_completer) {
-      completer->Close(ZX_ERR_BAD_STATE);
+    if (stopping_) {
+      completer.buffer(arena).Reply();
       return;
     }
 
     read_completer_.swap(read_completer);
 
-    if (!completer) {
-      // If completer is not set, we are unbinding and need to abort the write immediately.
-      write_context_.swap(write_context);
-    } else if (write_context_) {
-      // Otherwise complete the CancelAll request after all outstanding writes have completed.
-      write_context_->cancel_all_completer.swap(completer);
+    if (write_context_) {
+      write_context_->data = {};
+      if (write_context_->status == ZX_OK) {
+        write_context_->status = ZX_ERR_CANCELED;
+      }
+      // Register the completer before calling usb_client_.CancelAll so synchronous completions
+      // inside CancelAll reply cleanly through WriteContext::Complete().
+      write_context_->cancel_all_completers.push_back(completer.ToAsync());
+      deferred_to_write = true;
     }
   }
-
-  fdf::Arena arena('FTDI');
 
   if (read_completer) {
     read_completer->buffer(arena).ReplyError(ZX_ERR_CANCELED);
   }
 
-  if (write_context) {
-    write_context->status = ZX_ERR_CANCELED;
-    write_context->Complete(arena);
-  }
-
-  if (completer) {
-    completer->buffer(arena).Reply();
-  }
-}
-
-void FtdiDevice::CancelAll(fdf::Arena& arena, CancelAllCompleter::Sync& completer) {
   usb_client_.CancelAll(bulk_in_addr_);
   usb_client_.CancelAll(bulk_out_addr_);
-  CancelAll(completer.ToAsync());
+
+  if (!deferred_to_write) {
+    completer.buffer(arena).Reply();
+  }
 }
 
 void FtdiDevice::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_serialimpl::Device> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {
-  zxlogf(ERROR, "Unknown method ordinal %lu", metadata.method_ordinal);
+  fdf::error("Unknown method ordinal {}", metadata.method_ordinal);
+}
+
+void FtdiDevice::SetSerialReadHooksForTesting(fit::closure on_wait,
+                                              fit::function<void(zx_status_t)> on_exit) {
+  fbl::AutoLock lock(&mutex_);
+  on_serial_read_wait_ = std::move(on_wait);
+  on_serial_read_exit_ = std::move(on_exit);
 }
 
 zx_status_t FtdiDevice::Read(uint8_t* buf, size_t len) {
   size_t read_len = 0;
   uint8_t* buf_index = buf;
+  zx_status_t status = ZX_OK;
 
   while (read_len < len) {
-    size_t actual;
+    size_t actual = 0;
+    std::vector<usb::Request<>> requeue_reqs;
+    fit::closure on_wait;
 
     {
       fbl::AutoLock lock(&mutex_);
-      actual = ReadAtMost(buf_index, len - read_len);
+      if (stopping_) {
+        status = ZX_ERR_CANCELED;
+        break;
+      }
+      actual = ReadAtMost(buf_index, len - read_len, requeue_reqs);
+      if (actual == 0 && on_serial_read_wait_) {
+        on_wait = std::exchange(on_serial_read_wait_, nullptr);
+      }
+    }
+
+    if (!requeue_reqs.empty()) {
+      QueueRequestsUnlocked(std::move(requeue_reqs), bulk_in_addr_, read_complete_cb_);
     }
 
     if (actual == 0) {
-      zx_status_t status = sync_completion_wait_deadline(
-          &serial_readable_, zx::deadline_after(kSerialReadWriteTimeout).get());
+      if (on_wait) {
+        on_wait();
+      }
+      status = sync_completion_wait_deadline(&serial_readable_,
+                                             zx::deadline_after(kSerialReadWriteTimeout).get());
       if (status != ZX_OK) {
-        return status;
+        break;
       }
     }
 
     read_len += actual;
     buf_index += actual;
   }
-  return ZX_OK;
+
+  fit::function<void(zx_status_t)> on_exit;
+  {
+    fbl::AutoLock lock(&mutex_);
+    on_exit = std::exchange(on_serial_read_exit_, nullptr);
+  }
+  if (on_exit) {
+    on_exit(status);
+  }
+  return status;
 }
 
 zx_status_t FtdiDevice::Write(uint8_t* buf, size_t len) {
@@ -477,73 +584,118 @@ zx_status_t FtdiDevice::Write(uint8_t* buf, size_t len) {
   return ZX_OK;
 }
 
-FtdiDevice::~FtdiDevice() {}
-
-void FtdiDevice::DdkUnbind(ddk::UnbindTxn txn) {
-  CancelAll();
-
-  cancel_thread_ = std::thread([this, unbind_txn = std::move(txn)]() mutable {
-    usb_client_.CancelAll(bulk_in_addr_);
-    usb_client_.CancelAll(bulk_out_addr_);
-    unbind_txn.Reply();
-  });
-}
-
-void FtdiDevice::DdkRelease() {
-  cancel_thread_.join();
-  delete this;
+void FtdiDevice::ServeFtdiDevfs(fidl::ServerEnd<fuchsia_hardware_ftdi::Device> server_end) {
+  ftdi_bindings_.AddBinding(dispatcher(), std::move(server_end), this, fidl::kIgnoreBindingClosure);
 }
 
 void FtdiDevice::CreateI2C(CreateI2CRequestView request, CreateI2CCompleter::Sync& completer) {
-  // Set the chip to run in MPSSE mode.
-  zx_status_t status = this->SetBitMode(0, 0);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "FTDI: setting bitmode 0 failed");
-    return;
-  }
-  status = this->SetBitMode(0, 2);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "FTDI: setting bitmode 2 failed");
-    return;
-  }
-
-  ftdi_mpsse::FtdiI2c::Create(this->zxdev(), this, &request->layout, &request->device);
-}
-
-zx_status_t ftdi_bind_fail(zx_status_t status) {
-  zxlogf(ERROR, "ftdi_bind failed: %d", status);
-  return status;
-}
-
-zx_status_t FtdiDevice::Bind() {
-  zx_status_t status = ZX_OK;
-
   {
-    auto [client, server] = fdf::Endpoints<fuchsia_hardware_serialimpl::Device>::Create();
-    device_client_.Bind(std::move(client));
-    bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->get(), std::move(server), this,
-                         fidl::kIgnoreBindingClosure);
+    fbl::AutoLock lock(&mutex_);
+    if (stopping_) {
+      return;
+    }
   }
+  // CreateI2C is one-shot; if Enable() or AddChild() fails asynchronously, ftdi_i2c_ stays parked
+  // until Stop() shuts down i2c_dispatcher_.
+  if (ftdi_i2c_) {
+    fdf::error("FTDI: I2C child already created");
+    return;
+  }
+
+  // Note: This driver has only been tested on one set of pins.
+  if (request->layout.scl != 0 || request->layout.sda_out != 1 || request->layout.sda_in != 2) {
+    fdf::error("FTDI: invalid I2C pin layout ({}, {}, {})", request->layout.scl,
+               request->layout.sda_out, request->layout.sda_in);
+    return;
+  }
+
+  // Set the chip to run in MPSSE mode.
+  zx_status_t status = SetBitMode(0, 0);
+  if (status != ZX_OK) {
+    fdf::error("FTDI: setting bitmode 0 failed");
+    return;
+  }
+  status = SetBitMode(0, 2);
+  if (status != ZX_OK) {
+    fdf::error("FTDI: setting bitmode 2 failed");
+    return;
+  }
+
+  ftdi_mpsse::FtdiI2c::I2cLayout i2c_layout = {
+      .scl = request->layout.scl,
+      .sda_out = request->layout.sda_out,
+      .sda_in = request->layout.sda_in,
+  };
+  std::vector<ftdi_mpsse::FtdiI2c::I2cDevice> i2c_devices = {
+      {.address = request->device.address},
+  };
+
+  auto i2c = std::make_unique<ftdi_mpsse::FtdiI2c>(this, i2c_layout, std::move(i2c_devices));
+  auto alive = alive_;
+  zx::result<> start_result = i2c->Start(
+      *outgoing(), dispatcher(),
+      [this, alive](zx_status_t enable_status,
+                    std::vector<fuchsia_driver_framework::Offer> offers) {
+        if (!alive->load()) {
+          return;
+        }
+        if (enable_status != ZX_OK) {
+          fdf::error("FTDI: failed to enable I2C child: {}", zx_status_get_string(enable_status));
+          return;
+        }
+        zx::result child = AddChild(kI2cChildName, {}, offers);
+        if (child.is_error()) {
+          fdf::error("FTDI: failed to add I2C child node: {}", child);
+          return;
+        }
+        i2c_child_controller_ = std::move(*child);
+      },
+      [this] {
+        std::optional<fdf::StopCompleter> stop_completer;
+        {
+          fbl::AutoLock lock(&mutex_);
+          i2c_stopping_ = false;
+          MaybeTakeStopCompleterLocked(stop_completer);
+        }
+        if (stop_completer) {
+          (*stop_completer)(zx::ok());
+        }
+      });
+  if (start_result.is_error()) {
+    fdf::error("FTDI: failed to start I2C child: {}", start_result);
+    return;
+  }
+
+  ftdi_i2c_ = std::move(i2c);
+}
+
+zx::result<> FtdiDevice::Start(fdf::DriverContext context) {
+  auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
+  zx::result usb_result = compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
+  if (usb_result.is_error()) {
+    fdf::error("Failed to connect to Banjo USB protocol: {}", usb_result);
+    return usb_result.take_error();
+  }
+  usb_client_ = *usb_result;
 
   if (!usb_client_.is_valid()) {
-    return ZX_ERR_NOT_SUPPORTED;
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   // Find our endpoints.
   std::optional<usb::InterfaceList> usb_interface_list;
-  status = usb::InterfaceList::Create(usb_client_, true, &usb_interface_list);
+  zx_status_t status = usb::InterfaceList::Create(usb_client_, true, &usb_interface_list);
   if (status != ZX_OK) {
-    return status;
+    fdf::error("Failed to create USB interface list: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
-
-  fbl::AutoLock lock(&mutex_);
 
   uint8_t bulk_in_addr = 0;
   uint8_t bulk_out_addr = 0;
 
   for (auto& interface : *usb_interface_list) {
     if (interface.descriptor()->b_interface_number >= 4) {
-      return ZX_ERR_NOT_SUPPORTED;
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
     uint8_t in_addr = 0;
     uint8_t out_addr = 0;
@@ -567,123 +719,164 @@ zx_status_t FtdiDevice::Bind() {
   }
 
   if (!bulk_in_addr || !bulk_out_addr) {
-    zxlogf(ERROR, "FTDI: could not find all endpoints");
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  ftditype_ = kFtdiTypeR;
-
-  parent_req_size_ = usb_client_.GetRequestSize();
-  for (int i = 0; i < READ_REQ_COUNT; i++) {
-    std::optional<usb::Request<>> req;
-    status = usb::Request<>::Alloc(&req, kUsbBufSize, bulk_in_addr, parent_req_size_);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "FTDI allocating reads failed %d", status);
-      return FtdiBindFail(status);
-    }
-    free_read_queue_.push(*std::move(req));
-  }
-  for (size_t i = 0; i < kWriteReqCount; i++) {
-    std::optional<usb::Request<>> req;
-    status = usb::Request<>::Alloc(&req, kUsbBufSize, bulk_out_addr, parent_req_size_);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "FTDI allocating writes failed %d", status);
-      return FtdiBindFail(status);
-    }
-    free_write_queue_.push(*std::move(req));
-  }
-
-  status = Reset();
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "FTDI reset failed %d", status);
-    return FtdiBindFail(status);
-  }
-
-  status = SetBaudrate(115200);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "FTDI: set baudrate failed");
-    return FtdiBindFail(status);
-  }
-
-  serial_port_info_.serial_class = fuchsia_hardware_serial::Class::kGeneric;
-
-  {
-    fuchsia_hardware_serialimpl::Service::InstanceHandler handler({
-        .device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
-                                          fidl::kIgnoreBindingClosure),
-    });
-    auto result = outgoing_.AddService<fuchsia_hardware_serialimpl::Service>(std::move(handler));
-    if (result.is_error()) {
-      zxlogf(ERROR, "AddService failed: %s", result.status_string());
-      return result.error_value();
-    }
-  }
-
-  auto [directory_client, directory_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-  {
-    auto result = outgoing_.Serve(std::move(directory_server));
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to serve the outgoing directory: %s", result.status_string());
-      return result.error_value();
-    }
-  }
-
-  std::array<const char*, 1> fidl_service_offers{fuchsia_hardware_serialimpl::Service::Name};
-  status = DdkAdd(ddk::DeviceAddArgs("ftdi-uart")
-                      .set_outgoing_dir(directory_client.TakeChannel())
-                      .set_runtime_service_offers(fidl_service_offers));
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "ftdi_uart: device_add failed");
-    return FtdiBindFail(status);
-  }
-
-  usb_request_complete_callback_t complete = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<FtdiDevice*>(ctx)->ReadComplete(request);
-          },
-      .ctx = this,
-  };
-
-  // Queue the read requests.
-  std::optional<usb::Request<>> req;
-  while ((req = free_read_queue_.pop())) {
-    usb_client_.RequestQueue(req->take(), &complete);
+    fdf::error("FTDI: could not find all endpoints");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   bulk_in_addr_ = bulk_in_addr;
   bulk_out_addr_ = bulk_out_addr;
+  ftditype_ = kFtdiTypeR;
+  parent_req_size_ = usb_client_.GetRequestSize();
 
-  zxlogf(INFO, "ftdi bind successful");
-  return status;
+  std::vector<usb::Request<>> initial_reads;
+  initial_reads.reserve(kReadReqCount);
+  {
+    fbl::AutoLock lock(&mutex_);
+    for (size_t i = 0; i < kReadReqCount; i++) {
+      std::optional<usb::Request<>> req;
+      status = usb::Request<>::Alloc(&req, kUsbBufSize, bulk_in_addr_, parent_req_size_);
+      if (status != ZX_OK || !req.has_value()) {
+        fdf::error("FTDI allocating reads failed: {}", zx_status_get_string(status));
+        return zx::error(status != ZX_OK ? status : ZX_ERR_NO_MEMORY);
+      }
+      initial_reads.push_back(*std::move(req));
+    }
+    for (size_t i = 0; i < kWriteReqCount; i++) {
+      std::optional<usb::Request<>> req;
+      status = usb::Request<>::Alloc(&req, kUsbBufSize, bulk_out_addr_, parent_req_size_);
+      if (status != ZX_OK || !req.has_value()) {
+        fdf::error("FTDI allocating writes failed: {}", zx_status_get_string(status));
+        return zx::error(status != ZX_OK ? status : ZX_ERR_NO_MEMORY);
+      }
+      free_write_queue_.push(*std::move(req));
+    }
+    serial_port_info_.serial_class = fuchsia_hardware_serial::Class::kGeneric;
+  }
+
+  status = Reset();
+  if (status != ZX_OK) {
+    fdf::error("FTDI reset failed: {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  status = SetBaudrate(115200);
+  if (status != ZX_OK) {
+    fdf::error("FTDI: set baudrate failed: {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  {
+    auto [client, server] = fdf::Endpoints<fuchsia_hardware_serialimpl::Device>::Create();
+    device_client_.Bind(std::move(client));
+    bindings_.AddBinding(driver_dispatcher()->get(), std::move(server), this,
+                         fidl::kIgnoreBindingClosure);
+  }
+
+  {
+    fuchsia_hardware_serialimpl::Service::InstanceHandler handler({
+        .device =
+            bindings_.CreateHandler(this, driver_dispatcher()->get(), fidl::kIgnoreBindingClosure),
+    });
+    zx::result<> result = outgoing()->AddService<fuchsia_hardware_serialimpl::Service>(
+        std::move(handler), kSerialChildName);
+    if (result.is_error()) {
+      fdf::error("AddService failed: {}", result);
+      return result.take_error();
+    }
+  }
+
+  zx::result connector = ftdi_devfs_connector_.Bind(dispatcher());
+  if (connector.is_error()) {
+    fdf::error("Failed to bind devfs connector: {}", connector);
+    return connector.take_error();
+  }
+  fuchsia_driver_framework::DevfsAddArgs devfs_args{{
+      .connector = std::move(*connector),
+  }};
+
+  std::array<fuchsia_driver_framework::Offer, 1> offers{
+      fdf::MakeOffer2<fuchsia_hardware_serialimpl::Service>(kSerialChildName),
+  };
+  zx::result child = AddChild(kSerialChildName, devfs_args, {}, offers);
+  if (child.is_error()) {
+    fdf::error("ftdi_uart: AddChild failed: {}", child);
+    return child.take_error();
+  }
+  serial_child_controller_ = std::move(*child);
+
+  // Queue initial bulk-IN read requests after all Start() steps have succeeded.
+  {
+    fbl::AutoLock lock(&mutex_);
+    in_flight_requests_ += initial_reads.size();
+    pending_usb_ops_++;
+  }
+  QueueRequestsUnlocked(std::move(initial_reads), bulk_in_addr_, read_complete_cb_);
+
+  fdf::info("ftdi start successful");
+  return zx::ok();
+}
+
+void FtdiDevice::Stop(fdf::StopCompleter completer) {
+  std::optional<ReadCompleter::Async> read_completer;
+  std::optional<WriteContext> write_context;
+  bool has_i2c = false;
+  uint8_t bulk_in_addr = 0;
+  uint8_t bulk_out_addr = 0;
+  bool has_usb = false;
+
+  alive_->store(false);
+
+  {
+    fbl::AutoLock lock(&mutex_);
+    stopping_ = true;
+    read_completer_.swap(read_completer);
+    write_context_.swap(write_context);
+    bulk_in_addr = bulk_in_addr_;
+    bulk_out_addr = bulk_out_addr_;
+    has_usb = usb_client_.is_valid() && bulk_in_addr_ != 0 && bulk_out_addr_ != 0;
+    if (ftdi_i2c_) {
+      i2c_stopping_ = true;
+      has_i2c = true;
+    }
+  }
+
+  // Wake any synchronous FtdiSerial::Read() call blocked on serial_readable_.
+  sync_completion_signal(&serial_readable_);
+
+  {
+    fdf::Arena arena('FTDI');
+    if (read_completer) {
+      read_completer->buffer(arena).ReplyError(ZX_ERR_CANCELED);
+    }
+    if (write_context) {
+      write_context->status = ZX_ERR_CANCELED;
+      write_context->Complete(arena);
+    }
+  }
+
+  ftdi_bindings_.CloseAll(ZX_ERR_CANCELED);
+  bindings_.RemoveAll();
+
+  if (has_i2c) {
+    ftdi_i2c_->ShutdownAsync();
+  }
+
+  if (has_usb) {
+    usb_client_.CancelAll(bulk_in_addr);
+    usb_client_.CancelAll(bulk_out_addr);
+  }
+
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (in_flight_requests_ != 0 || pending_usb_ops_ != 0 || i2c_stopping_) {
+      stop_completer_.emplace(std::move(completer));
+      return;
+    }
+  }
+
+  completer(zx::ok());
 }
 
 }  // namespace ftdi_serial
 
-namespace {
-
-zx_status_t ftdi_bind(void* ctx, zx_device_t* device) {
-  fbl::AllocChecker ac;
-  auto dev = fbl::make_unique_checked<ftdi_serial::FtdiDevice>(&ac, device);
-  if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  auto status = dev->Bind();
-  if (status == ZX_OK) {
-    // Devmgr is now in charge of the memory for dev.
-    [[maybe_unused]] auto ptr = dev.release();
-  }
-  return status;
-}
-
-static constexpr zx_driver_ops_t ftdi_driver_ops = []() {
-  zx_driver_ops_t ops = {};
-  ops.version = DRIVER_OPS_VERSION;
-  ops.bind = ftdi_bind;
-  return ops;
-}();
-
-}  // namespace
-
-ZIRCON_DRIVER(ftdi, ftdi_driver_ops, "zircon", "0.1");
+FUCHSIA_DRIVER_EXPORT2(ftdi_serial::FtdiDevice);

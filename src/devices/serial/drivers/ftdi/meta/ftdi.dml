@@ -3,14 +3,16 @@
 // found in the LICENSE file.
 {
     name: "ftdi",
-    include: [ "driver/dml/usb.constants.dml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     constants: {
         FTDI232H_PID: 0x6014,
         FTDI232R_PID: 0x6001,
     },
     program: {
         colocate: "true",
-        compat: "driver/ftdi.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",

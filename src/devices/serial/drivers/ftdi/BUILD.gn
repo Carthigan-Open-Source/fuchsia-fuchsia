@@ -52,16 +52,11 @@ source_set("common") {
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
-    "//build/cpp:fidl-wire-deprecated-mutable-tables",
   ]
   deps = [
-    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
-    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
-    "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
     "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
-    "//sdk/lib/stdcompat",
-    "//src/devices/lib/driver",
-    "//src/devices/lib/driver:driver_runtime",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/logging/cpp",
   ]
   visibility = [
     ":*",
@@ -75,11 +70,15 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
     "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/devfs/cpp",
+    "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/stdcompat",
-    "//src/devices/usb/lib/usb",
-    "//src/lib/ddk",
-    "//src/lib/ddktl",
+    "//src/devices/lib/driver:driver_runtime",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
@@ -89,7 +88,6 @@ source_set("common") {
 fuchsia_cc_driver("ftdi-driver") {
   output_name = "ftdi"
   deps = [ ":common" ]
-  legacy = true
 }
 
 fuchsia_driver_component("ftdi") {

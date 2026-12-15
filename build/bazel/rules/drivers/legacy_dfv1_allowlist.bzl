@@ -112,7 +112,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/devices/rtc/lib/rtc",
     "//src/devices/securemem/drivers/aml-securemem",
     "//src/devices/serial/drivers/aml-uart",
-    "//src/devices/serial/drivers/ftdi",
     "//src/devices/serial/drivers/uart16550",
     "//src/devices/serial/drivers/usb-cdc-acm",
     "//src/devices/serial/drivers/virtio-console",

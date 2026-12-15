@@ -27,12 +27,19 @@ fx_cc_test_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
         "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
         "//src/devices/serial/drivers/ftdi:common",
-        "//src/devices/testing/mock-ddk",
-        "//src/lib/ddk",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
     ],
 )
 
@@ -51,14 +58,21 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
         "//src/devices/serial/drivers/ftdi:common",
-        "//src/devices/testing/mock-ddk",
-        "//src/devices/usb/lib/usb",
-        "//src/lib/ddk",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zx",
     ],
 )
@@ -66,6 +80,7 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "ftdi-unittest-package",
     package_name = "ftdi-unittest",
+    max_log_severity = "ERROR",
     unit_tests = [":ftdi-unittest"],
 )
 
@@ -82,7 +97,6 @@ fx_cc_test_binary(
         "//sdk/lib/fdio-caller",
         "//src/devices/usb/lib/usb",
         "//src/devices/usb/testing/usb-virtual-bus-launcher",
-        "//src/lib/ddk",
         "//src/ui/input/lib/hid",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
