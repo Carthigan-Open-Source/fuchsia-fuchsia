@@ -1,0 +1,96 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "metadata_server_test_bind_library",
+    testonly = True,
+    src = "metadata.server.test.bind",
+    visibility = [
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-forwarder-test-driver:__pkg__",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-retriever-test-driver:__pkg__",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-sender-test-driver:__pkg__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ddk_metadata_server_test_bin",
+    srcs = ["metadata_server_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//src/lib/ddktl/tests/metadata-server-test/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_unittest_component(
+    name = "ddk_metadata_server_test_component",
+    binary = ":ddk_metadata_server_test_bin",
+    component_name = "ddk_metadata_server_test",
+)
+
+fx_package(
+    name = "ddk_metadata_server_test_package",
+    package_name = "ddk_metadata_server_test",
+    testonly = True,
+    components = [
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-forwarder-test-driver:component",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-retriever-test-driver:component",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-sender-test-driver:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":ddk_metadata_server_test_component"],
+)
+
+fx_test(
+    name = "ddk_metadata_server_test",
+    # Allow error logging for when `MetadataServer::GetMetadata()` fails.
+    max_log_severity = "ERROR",
+    package = ":ddk_metadata_server_test_package",
+)
+
+fx_cc_test_binary(
+    name = "metadata_server_mock_ddk_test_bin",
+    srcs = ["mock_ddk_test.cc"],
+    deps = [
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/lib/ddktl/tests/metadata-server-test/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//src/lib/ddktl/tests/metadata-server-test/metadata-retriever-test-driver:driver_source",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "metadata_server_mock_ddk_test",
+    unit_tests = [":metadata_server_mock_ddk_test_bin"],
+)
