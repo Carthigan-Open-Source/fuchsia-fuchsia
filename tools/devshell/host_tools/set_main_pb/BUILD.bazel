@@ -8,6 +8,8 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Migrated from tools/devshell/set-main-pb (621dbaad05ff).
+# Prior history: git log 621dbaad05ff^ -- tools/devshell/set-main-pb
 fx_script_host_tool(
     name = "set-main-pb",
     runtime_tools = ["//build/prebuilt/third_party/jq"],

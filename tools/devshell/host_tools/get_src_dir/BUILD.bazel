@@ -8,6 +8,8 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Migrated from tools/devshell/get-src-dir (b7f8e5c25363).
+# Prior history: git log b7f8e5c25363^ -- tools/devshell/get-src-dir
 fx_script_host_tool(
     name = "get-src-dir",
     script = "get_src_dir.sh",
