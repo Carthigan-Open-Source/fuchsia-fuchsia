@@ -45,6 +45,7 @@ py_library(
         "//build/drivers:__pkg__",
         "//build/sdk/generate_prebuild_idk:__pkg__",
         "//build/sdk/sdk_common:__pkg__",
+        "//scripts/shac/tests:__pkg__",
         "//scripts/skill_linter:__pkg__",
         "//sdk/lib/c/include:__pkg__",
         "//third_party/mesa-migrating/build/src/util/format:__pkg__",

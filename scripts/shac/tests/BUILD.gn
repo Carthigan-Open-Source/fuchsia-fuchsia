@@ -48,6 +48,7 @@ python_host_test("check_header_guards_test") {
 python_host_test("clang_tidy_test") {
   main_source = "clang_tidy_test.py"
   sources = [ "//scripts/shac/clang_tidy.py" ]
+  libraries = [ "//third_party/pyyaml:yaml" ]
 }
 
 python_host_test("commit_msg_checker_test") {

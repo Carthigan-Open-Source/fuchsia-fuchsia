@@ -234,6 +234,9 @@ def _clang_tidy(ctx):
             "--root",
             ctx.scm.root,
         ] + cpp_files + header_files,
+        env = {
+            "PYTHONPATH": fuchsia_dir + "/third_party/pyyaml/src/lib",
+        },
     ).wait()
 
     if res.stderr:
@@ -260,7 +263,14 @@ def _clang_tidy(ctx):
                         num
                         for num, _ in meta.affected_lines()
                     ])
-                if line not in affected_lines_by_file[filepath]:
+                end_line = finding.get("end_line") or line
+                end_col = finding.get("end_col")
+
+                # A half-open span ending at column 1 of a later line only covers
+                # up through the preceding line's newline.
+                last_line = end_line - 1 if end_col == 1 and end_line > line else end_line
+                affected = affected_lines_by_file[filepath]
+                if not any([n in affected for n in range(line, last_line + 1)]):
                     continue
             ctx.emit.finding(
                 level = "warning",
@@ -268,6 +278,9 @@ def _clang_tidy(ctx):
                 filepath = filepath,
                 line = line,
                 col = finding.get("col"),
+                end_line = finding.get("end_line"),
+                end_col = finding.get("end_col"),
+                replacements = finding.get("replacements"),
             )
         else:
             ctx.emit.finding(

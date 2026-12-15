@@ -59,18 +59,25 @@ def test_clang_tidy_filters_to_changed_lines():
                 "filepath": "src/foo/modified.cc",
                 "line": 2,
                 "col": 10,
+                "end_line": 2,
+                "end_col": 11,
+                "replacements": ["nullptr"],
                 "message": "use nullptr [modernize-use-nullptr]",
             },
             {
                 "filepath": "src/foo/modified.cc",
                 "line": 3,
                 "col": 10,
+                "end_line": 3,
+                "end_col": 11,
                 "message": "use nullptr [modernize-use-nullptr]",
             },
             {
                 "filepath": "src/foo/added.cc",
                 "line": 1,
                 "col": 10,
+                "end_line": 1,
+                "end_col": 11,
                 "message": "use nullptr [modernize-use-nullptr]",
             },
         ],
@@ -84,6 +91,9 @@ def test_clang_tidy_filters_to_changed_lines():
                 filepath = "src/foo/modified.cc",
                 line = 2,
                 col = 10,
+                end_line = 2,
+                end_col = 11,
+                replacements = ("nullptr",),
             ),
             testing.finding(
                 level = "warning",
@@ -91,6 +101,8 @@ def test_clang_tidy_filters_to_changed_lines():
                 filepath = "src/foo/added.cc",
                 line = 1,
                 col = 10,
+                end_line = 1,
+                end_col = 11,
             ),
         ),
     )
@@ -315,3 +327,50 @@ def test_clang_tidy_skips_when_irrelevant_or_missing_build_dir():
         files = {"src/foo/bar.cc": testing.file("int* a = 0;\n", action = "M")},
     )
     asserts.eq(res_no_build_dir.findings, ())
+
+def test_clang_tidy_multiline_span_filtering():
+    """Multi-line spans emit iff any covered line is affected, excluding end_col == 1."""
+    res = _run_clang_tidy(
+        files = {
+            "src/foo/bar.cc": testing.file(
+                content = "line1\nline2\nline3\n",
+                action = "M",
+                affected_lines = [(2, "line2")],
+            ),
+        },
+        expected_files = ["src/foo/bar.cc"],
+        diagnostics = [
+            # Half-open span ending at col 1 of line 2 only covers line 1.
+            {
+                "filepath": "src/foo/bar.cc",
+                "line": 1,
+                "col": 1,
+                "end_line": 2,
+                "end_col": 1,
+                "message": "only covers line 1 [misc-line1]",
+            },
+            # Span ending at col 4 of line 2 overlaps affected line 2.
+            {
+                "filepath": "src/foo/bar.cc",
+                "line": 1,
+                "col": 1,
+                "end_line": 2,
+                "end_col": 4,
+                "message": "covers line 1 and 2 [misc-line12]",
+            },
+        ],
+    )
+    asserts.eq(
+        res.findings,
+        (
+            testing.finding(
+                level = "warning",
+                message = "covers line 1 and 2 [misc-line12]",
+                filepath = "src/foo/bar.cc",
+                line = 1,
+                col = 1,
+                end_line = 2,
+                end_col = 4,
+            ),
+        ),
+    )
