@@ -88,21 +88,12 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
                             android_recovery_config.touch_screen_enabled.into(),
                         ),
                     )?;
-                    let vertical_margin = match (
-                        android_recovery_config.vertical_margin,
-                        android_recovery_config.top_margin,
-                    ) {
-                        (Some(_), Some(_)) => {
-                            anyhow::bail!(
-                                "Cannot set both vertical_margin and deprecated top_margin"
-                            )
-                        }
-                        (Some(margin), None) | (None, Some(margin)) => margin.get(),
-                        (None, None) => 0,
-                    };
                     builder.set_config_capability(
                         "fuchsia.recovery.android.VerticalMargin",
-                        Config::new(ConfigValueType::Uint16, vertical_margin.into()),
+                        Config::new(
+                            ConfigValueType::Uint16,
+                            android_recovery_config.vertical_margin.map_or(0, |m| m.get()).into(),
+                        ),
                     )?;
                 }
                 SystemRecovery::Bootfs(_) => {
@@ -180,7 +171,6 @@ mod tests {
     use assembly_config_schema::board_config::BoardConfig;
     use assembly_config_schema::platform_settings::recovery_config::AndroidRecoveryConfig;
     use camino::Utf8Path;
-    use std::num::NonZeroU16;
     use tempfile::tempdir;
 
     #[test]
@@ -218,60 +208,5 @@ mod tests {
             completed.configuration_capabilities.get("fuchsia.fastboot.UseAndroidBcb"),
             Some(&Config::new(ConfigValueType::Bool, true.into())),
         );
-    }
-
-    fn configure_android_recovery(
-        android_config: AndroidRecoveryConfig,
-    ) -> anyhow::Result<crate::common::CompletedConfiguration> {
-        let context = ConfigurationContext {
-            feature_set_level: &FeatureSetLevel::Utility,
-            build_type: &BuildType::UserDebug,
-            ..ConfigurationContext::default_for_tests()
-        };
-        let config = RecoveryConfig {
-            system_recovery: Some(SystemRecovery::Android(android_config)),
-            ..Default::default()
-        };
-        let mut builder = ConfigurationBuilderImpl::default();
-        RecoverySubsystem::define_configuration(&context, &config, &mut builder)?;
-        Ok(builder.build())
-    }
-
-    #[test]
-    fn test_android_recovery_vertical_margin() {
-        let completed = configure_android_recovery(AndroidRecoveryConfig {
-            vertical_margin: NonZeroU16::new(120),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(
-            completed.configuration_capabilities.get("fuchsia.recovery.android.VerticalMargin"),
-            Some(&Config::new(ConfigValueType::Uint16, 120u16.into())),
-        );
-    }
-
-    #[test]
-    fn test_android_recovery_deprecated_top_margin_fallback() {
-        let completed = configure_android_recovery(AndroidRecoveryConfig {
-            top_margin: NonZeroU16::new(165),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(
-            completed.configuration_capabilities.get("fuchsia.recovery.android.VerticalMargin"),
-            Some(&Config::new(ConfigValueType::Uint16, 165u16.into())),
-        );
-    }
-
-    #[test]
-    fn test_android_recovery_rejects_both_vertical_and_top_margin() {
-        let err = configure_android_recovery(AndroidRecoveryConfig {
-            vertical_margin: NonZeroU16::new(120),
-            top_margin: NonZeroU16::new(165),
-            ..Default::default()
-        })
-        .err()
-        .expect("expected error when both vertical_margin and top_margin are set");
-        assert!(err.to_string().contains("vertical_margin"), "unexpected error: {err:#}");
     }
 }
