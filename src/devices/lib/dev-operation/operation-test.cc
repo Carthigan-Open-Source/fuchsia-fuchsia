@@ -5,6 +5,7 @@
 #include <lib/operation/helpers/alloc_checker.h>
 #include <lib/operation/operation.h>
 
+#include <limits>
 #include <memory>
 
 #include <zxtest/zxtest.h>
@@ -64,6 +65,39 @@ TEST(OperationTest, Alloc) {
   std::optional<Operation> op = Operation::Alloc(kParentOpSize);
   EXPECT_TRUE(op.has_value());
 }
+
+TEST(OperationTest, AllocParentOpSizeTooLarge) {
+  // These sizes would overflow when computing the private node offset or the total operation size.
+  EXPECT_FALSE(Operation::Alloc(std::numeric_limits<size_t>::max()).has_value());
+  EXPECT_FALSE(Operation::Alloc(std::numeric_limits<size_t>::max() - sizeof(TestOp)).has_value());
+  // This size can be rounded up, but adding the size of the private node overflows.
+  EXPECT_FALSE(
+      Operation::Alloc(std::numeric_limits<size_t>::max() - sizeof(Operation::NodeType) + 1)
+          .has_value());
+}
+
+#if defined(__Fuchsia__)
+TEST(OperationTest, OperationSizeParentOpSizeTooLarge) {
+  ASSERT_DEATH([] { (void)Operation::OperationSize(std::numeric_limits<size_t>::max()); });
+}
+
+TEST(OperationTest, BorrowParentOpSizeTooLarge) {
+  std::optional<Operation> operation = Operation::Alloc(kParentOpSize);
+  ASSERT_TRUE(operation.has_value());
+  TestOp* op = operation->take();
+  ASSERT_DEATH([op] {
+    BorrowedOperation borrowed(op, nullptr, nullptr, std::numeric_limits<size_t>::max(),
+                               /*allow_destruct=*/false);
+  });
+  ASSERT_DEATH([op] {
+    BorrowedOperation borrowed(
+        op, nullptr, nullptr,
+        std::numeric_limits<size_t>::max() - sizeof(BorrowedOperation::NodeType) + 1,
+        /*allow_destruct=*/false);
+  });
+  operation = Operation(op, kParentOpSize);
+}
+#endif
 
 TEST(OperationTest, PrivateStorage) {
   struct Private : public operation::Operation<Private, TestOpTraits, uint32_t> {
