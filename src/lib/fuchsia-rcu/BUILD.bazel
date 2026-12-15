@@ -67,6 +67,7 @@ rustc_library(
     ],
     deps = [
         "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:flyweights",
         "//third_party/rust_crates/vendor:lock_api",
         "//third_party/rust_crates/vendor:rapidhash",
     ] + select({

@@ -132,6 +132,7 @@ rustc_library("fuchsia-rcu-traits") {
   deps = []
   deps += [
     "//third_party/rust_crates:bstr",
+    "//third_party/rust_crates:flyweights",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:rapidhash",
   ]
@@ -148,6 +149,7 @@ if (is_host) {
     deps = []
     deps += [
       "//third_party/rust_crates:bstr",
+      "//third_party/rust_crates:flyweights",
       "//third_party/rust_crates:lock_api",
       "//third_party/rust_crates:rapidhash",
     ]

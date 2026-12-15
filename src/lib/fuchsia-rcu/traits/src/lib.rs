@@ -157,6 +157,11 @@ unsafe impl<K: RcuDroppable, V: RcuDroppable, S: RcuDroppable> RcuDroppable
     for std::collections::HashMap<K, V, S>
 {
 }
+// SAFETY: Dropping the last reference to a heap-allocated `FlyByteStr` (> 7 bytes) acquires a
+// short, leaf global interner mutex to remove the entry from the string cache without running user
+// callbacks, I/O, or acquiring locks that can cycle with RCU readers.
+#[cfg(feature = "std")]
+unsafe impl RcuDroppable for flyweights::FlyByteStr {}
 
 // Range types
 // SAFETY: Range only drops its start and end fields of type T, which are RcuDroppable.
@@ -332,5 +337,7 @@ mod tests {
         assert_rcu_droppable::<std::sync::mpsc::Sender<u32>>();
         #[cfg(feature = "std")]
         assert_rcu_droppable::<std::sync::mpsc::SyncSender<u32>>();
+        #[cfg(feature = "std")]
+        assert_rcu_droppable::<flyweights::FlyByteStr>();
     }
 }
