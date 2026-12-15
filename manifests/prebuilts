@@ -562,7 +562,7 @@
          available at the repo level. -->
     <package name="fuchsia/tools/jiri/${platform}"
              path="prebuilt/tools/jiri"
-             version="git_revision:9247be34e95ee91c3b509bdfc6230fdf75f51462"
+             version="git_revision:791411a2fdef35e16ddc29a1f26ed3243f4d1d58"
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- rsclient tools -->
