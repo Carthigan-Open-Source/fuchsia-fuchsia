@@ -539,6 +539,19 @@ See also [lockup detector](/zircon/kernel/lib/lockup_detector/README.md).
 
 When 0, heartbeat detection is disabled.
 
+### kernel.lockup-detector.scheduler-dump-timeout-ms=\<u64>
+
+**Default:** `0xa`
+
+The maximum amount of time to wait to acquire a suspect CPU's scheduler queue
+lock when dumping lockup diagnostics before skipping the scheduler dump.
+
+Kept separate from `kernel.lockup-detector.diagnostic-query-timeout-ms`, which
+governs fatal cross-CPU context queries (and may be raised far higher to avoid
+query timeouts).
+
+When 0, only a single non-blocking acquisition attempt is made.
+
 ### kernel.memory-limit-dbg=\<bool>
 
 **Default:** `true`
