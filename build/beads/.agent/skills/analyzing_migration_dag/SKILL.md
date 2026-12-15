@@ -4,9 +4,10 @@ description: >
   Analyzes the recursive GN-to-Bazel dependency and unit-test DAG for a
   Fuchsia target or BUILD.gn package, detects hard blockers, and computes
   deterministic topological migration waves using Kahn's in-degree algorithm.
-  Use before migrating any target with migrating-host-tool-to-bazel or
-  migrating-fidl-to-bazel to determine the exact upstream migration order and
-  stacked CL plan.
+  Use when planning a GN-to-Bazel migration before invoking migrating-host-
+  tool-to-bazel or migrating-fidl-to-bazel to determine the exact upstream
+  migration order and stacked CL plan. Don't use for editing BUILD.bazel files
+  directly or syncing bazel2gn.
 ---
 
 # Analyzing GN-to-Bazel Migration Dependency DAG
@@ -119,7 +120,7 @@ python3 build/beads/.agent/skills/analyzing_migration_dag/scripts/analyze_migrat
 #### Understanding the Script Output
 
 1.  **Node Classification Summary:**
-    - `MIGRATED_READY`: Target already exists in `BUILD.bazel` (or
+    - `MIGRATED_READY`: Platform target already exists in `BUILD.bazel` (or
       `third_party_target_map.json`, `//third_party/rust_crates`, or
       `//third_party/golibs`). Pruned from further recursion (any platform
       constraint adjustments are handled during migration).
@@ -127,22 +128,28 @@ python3 build/beads/.agent/skills/analyzing_migration_dag/scripts/analyze_migrat
       `//sdk/...`, `//zircon/...`, `//build/...`, `//scripts/...`) that needs to
       be migrated to Bazel. Subdivided into:
       - **Unblocked (`[MIGRATABLE]`):** Can be migrated now without hitting any
-        hard blockers.
+        blockers.
       - **Transitively Blocked (`[BLOCKED]`):** Waits directly or transitively
-        on one or more `HARD_BLOCKER` targets.
-    - `HARD_BLOCKER`: Out-of-scope `//third_party/*` target or unsupported
-      custom GN template.
-2.  **Hard Blockers Detected:** Lists every `HARD_BLOCKER`, its cross-package
-    hop depth, and the reason it is blocked.
+        on one or more blocker targets.
+    - `SDK_BRIDGE_BLOCKER`: Target wrapped by a `@gn_targets//` bridge (such as
+      `fuchsia_prebuilt_package` or `export_fuchsia_package_to_bazel`), defined
+      only with `@rules_fuchsia//` / `@fuchsia_sdk//` SDK rules, or residing in
+      an SDK/bridge-only `BUILD.bazel` file requiring bridge unwinding before
+      platform migration.
+    - `HARD_BLOCKER`: Out-of-scope `//third_party/*` target or custom GN
+      template with no built-in Bazel equivalent or `.bazel2gn.json` mapping.
+2.  **Blockers Detected:** Lists every `SDK_BRIDGE_BLOCKER` and `HARD_BLOCKER`,
+    its cross-package hop depth, and the reason it is blocked.
 3.  **Explicit CL-by-CL Migration Order (Targets in Same Step Packed into Same
     CL):** Groups unmigrated `BUILD.gn` packages into reviewable stacked CLs
     ($\le 5$ cohesive packages per CL, same subsystem area and target type per
     [`scoping_changelists.md`](../../../references/migration/scoping_changelists.md))
     in strict topological order so every `CL k` only depends on `CL < k`:
     - **Phase A (`CL 1` - `CL M`):** Unblocked in-tree targets that can be
-      migrated and landed immediately without waiting on any hard blockers.
-    - **Phase B (`CL M+1` - `CL N`):** Hard blockers followed by transitively
-      blocked downstream targets up to the root target.
+      migrated and landed immediately without waiting on any blockers.
+    - **Phase B (`CL M+1` - `CL N`):** Blockers (`[3P BLOCKER]`, `[BLOCKER]`,
+      and `[SDK/BRIDGE BLOCKER]`) followed by transitively blocked downstream
+      targets up to the root target.
     - **Upstream Unit-Test (`test_deps`) Notes:** Lists any extra `test_deps`
       targets or unit-test dependency cycles across CLs.
 4.  **Topological Migration Waves (Kahn's In-Degree Reference):** Lists `Wave

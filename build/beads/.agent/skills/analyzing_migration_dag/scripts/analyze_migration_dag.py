@@ -12,6 +12,8 @@ Usage:
 """
 
 import argparse
+import ast
+import dataclasses
 import functools
 import json
 import os
@@ -108,7 +110,15 @@ GN_RESERVED_LIST_ATTRS = frozenset(
 
 # Non-target GN syntax blocks that use `keyword("...") { ... }` syntax.
 GN_NON_TARGET_BLOCKS = frozenset(
-    ("if", "foreach", "template", "config", "set_defaults", "toolchain")
+    (
+        "if",
+        "foreach",
+        "template",
+        "config",
+        "compiler_config",
+        "set_defaults",
+        "toolchain",
+    )
 )
 
 # GN rule types and canonical target names that represent unit/host test targets.
@@ -150,6 +160,7 @@ GN_TEST_AGGREGATOR_NAMES = frozenset(
 GN_BAZEL_WRAPPER_TEMPLATES = frozenset(
     (
         "bazel_host_tool",
+        "bazel_py_host_tool",
         "bazel_ffx_tool",
         "bazel_fuchsia_package",
         "bazel_fuchsia_test_package",
@@ -161,7 +172,260 @@ GN_BAZEL_WRAPPER_TEMPLATES = frozenset(
         "bazel_board_configuration",
         "bazel_board_input_bundle",
         "bazel_board_input_bundle_set",
+        "bazel_shared_library",
         "bazel_test_suite",
+    )
+)
+
+# GN templates that export GN-built artifacts into Bazel's `@gn_targets//`
+# repository rather than wrapping already-migrated Bazel targets.
+GN_BRIDGE_EXPORT_TEMPLATES = frozenset(
+    (
+        "export_fuchsia_package_to_bazel",
+        "bazel_input_file",
+        "bazel_input_directory",
+    )
+)
+
+# Statuses that block migration of a target and its transitive dependents.
+BLOCKER_STATUSES = frozenset(("HARD_BLOCKER", "SDK_BRIDGE_BLOCKER"))
+
+# Bazel repository and load prefixes that identify GN-to-Bazel bridges or
+# Fuchsia Bazel SDK targets rather than in-tree platform targets.
+GN_TARGETS_REPO_PREFIX = "@gn_targets//"
+SDK_LOAD_PREFIXES = (
+    "@rules_fuchsia//",
+    "@fuchsia_sdk//",
+    "@internal_sdk//",
+    "//build/bazel/bazel_sdk:",
+    "//build/bazel/bazel_sdk/",
+    "//sdk/lib/driver/dml:dml_parser_sdk_cc_library.bzl",
+)
+SDK_DEP_PREFIXES = (
+    "@fuchsia_sdk//",
+    "@internal_sdk//",
+    "@rules_fuchsia//",
+)
+BAZEL_DEP_ATTRS = frozenset(
+    (
+        "actual",
+        "archive",
+        "binary",
+        "bind_bytecode",
+        "cm_label",
+        "components",
+        "crate",
+        "data",
+        "deps",
+        "dml",
+        "driver_lib",
+        "dynamic_deps",
+        "files",
+        "gn_target",
+        "implementation_deps",
+        "inputs",
+        "link_deps",
+        "manifest",
+        "package",
+        "packages",
+        "proc_macro_deps",
+        "src",
+        "srcs",
+        "subpackages",
+        "target",
+        "targets",
+        "tests",
+        "tools",
+        "unit_tests",
+    )
+)
+_IS_FUCHSIA_PLATFORM_CONDITION = "//build/bazel/platforms:is_fuchsia_platform"
+_IS_FUCHSIA_WITH_SDK_RULES_CONDITION = (
+    "//build/bazel/platforms:is_fuchsia_with_sdk_rules"
+)
+_FUCHSIA_OS_CONDITION = "@platforms//os:fuchsia"
+_CONDITIONS_DEFAULT = "//conditions:default"
+
+# Non-target metadata/configuration calls in BUILD.bazel that do not represent
+# migrated platform build targets.
+BAZEL_METADATA_RULES = frozenset(
+    (
+        "load",
+        "package",
+        "exports_files",
+        "licenses",
+        "license",
+        "config_setting",
+        "package_group",
+        "platform",
+        "constraint_setting",
+        "constraint_value",
+    )
+)
+
+# Rules shared between SDK and platform BUILD.bazel files that do not by
+# themselves mark an SDK/bridge file as hosting migrated platform rules.
+BAZEL_SDK_NEUTRAL_RULES = frozenset(
+    (
+        "dml_outputs",
+        "filegroup",
+    )
+)
+
+# Bazel rules that synthesize FIDL backend subtargets (`<name>_cpp`, etc.).
+BAZEL_FIDL_RULES = frozenset(
+    (
+        "fidl_library",
+        "zither_fidl_library",
+        "fuchsia_fidl_library",
+    )
+)
+
+BAZEL2GN_CONFIG_FILENAME = ".bazel2gn.json"
+BAZEL2GN_NO_GN_EQUIVALENT = "__NO_GN_EQUIVALENT__"
+
+# Built-in GN target types and standard Fuchsia GN templates with known Bazel
+# platform equivalents (via bazel2gn or //build/bazel/rules/). Unknown/custom GN
+# templates without a `.bazel2gn.json` mapping are reported as HARD_BLOCKER.
+KNOWN_MIGRATABLE_GN_TEMPLATES = frozenset(
+    (
+        # Built-in GN target types
+        "action",
+        "copy",
+        "executable",
+        "generated_file",
+        "group",
+        "loadable_module",
+        "shared_library",
+        "source_set",
+        "static_library",
+        # C++ / Zircon / Vulkan / Fuzzing
+        "cc_test_executable",
+        "cpp_fuzzer",
+        "fuchsia_cc_dso",
+        "ifs_shared_library",
+        "library_headers",
+        "test",
+        "vulkan_executable",
+        "vulkan_test",
+        "zx_library",
+        # Rust
+        "fuchsia_rust_dso",
+        "rust_proto_library",
+        "rustc_binary",
+        "rustc_bindgen_golden",
+        "rustc_cdylib",
+        "rustc_dylib",
+        "rustc_fuzzer",
+        "rustc_library",
+        "rustc_library_with_features",
+        "rustc_macro",
+        "rustc_staticlib",
+        "rustc_test",
+        # Go
+        "fidlgentest_go_test",
+        "go_binary",
+        "go_library",
+        "go_test",
+        # Python
+        "install_python_tool",
+        "python_binary",
+        "python_c_extension",
+        "python_host_test",
+        "python_library",
+        "python_mobly_test",
+        # FIDL / AIDL / Bind
+        "aidl",
+        "aidl_cpp",
+        "aidl_ndk",
+        "aidl_rust",
+        "bind_library",
+        "driver_bind_rules",
+        "fidl",
+        "fostr_fidl",
+        "measure_tape",
+        # Drivers & Devicetree
+        "devicetree",
+        "devicetree_fragment",
+        "devicetree_visitor",
+        "dml_constants_library",
+        "dml_parsed",
+        "dtb",
+        "fuchsia_board_dml",
+        "fuchsia_cc_driver",
+        "fuchsia_driver_component",
+        "fuchsia_driver_dml",
+        "fuchsia_driver_dml_cpp_parser",
+        "fuchsia_driver_dml_rust_parser",
+        "fuchsia_driver_package",
+        "fuchsia_rust_driver",
+        # Components, Packages, Structured Config & Tests
+        "bootfs_files_for_assembly",
+        "bootfs_test",
+        "cm",
+        "cmc_merge",
+        "ctf_fuchsia_package",
+        "expect_includes",
+        "fuchsia_component",
+        "fuchsia_component_manifest",
+        "fuchsia_component_manifest_with_expectations",
+        "fuchsia_expectations",
+        "fuchsia_fuzzer_component",
+        "fuchsia_fuzzer_package",
+        "fuchsia_package",
+        "fuchsia_package_with_single_component",
+        "fuchsia_structured_config_cpp_elf_lib",
+        "fuchsia_structured_config_rust_lib",
+        "fuchsia_structured_config_values",
+        "fuchsia_test",
+        "fuchsia_test_component",
+        "fuchsia_test_component_with_expectations",
+        "fuchsia_test_package",
+        "fuchsia_test_with_expectations_package",
+        "fuchsia_unittest_component",
+        "fuchsia_unittest_package",
+        "generated_expectations_file",
+        "golden_files",
+        "host_test",
+        "host_test_data",
+        "renamed_binary",
+        # Host Tools / FFX / IDK
+        "compiled_action",
+        "ffx_plugin",
+        "ffx_tool",
+        "install_host_tools",
+        "sdk_atom",
+        "sdk_data",
+        "sdk_executable_host_tool",
+        "sdk_go_binary_host_tool",
+        "sdk_host_tool",
+        "sdk_molecule",
+        "sdk_rustc_binary_host_tool",
+        "sdk_shared_library",
+        "sdk_source_set",
+        "sdk_static_library",
+        # Resources / Misc Platform Rules
+        "cipd_prebuilt",
+        "gzip",
+        "linux_resource",
+        "metrics_registry",
+        "power_config",
+        "prebuilt_package",
+        "resource",
+        "resource_group",
+        "resource_tree",
+        # ICU & Internationalization
+        "icu_executable",
+        "icu_fuchsia_component",
+        "icu_fuchsia_package",
+        "icu_group",
+        "icu_renamed_binary",
+        "icu_resource",
+        "icu_rustc_binary",
+        "icu_rustc_library",
+        "icu_rustc_staticlib",
+        "icu_source_set",
+        "intl_strings",
     )
 )
 
@@ -434,6 +698,24 @@ def parse_build_gn_targets_and_tests(
         if "${icu_root}" in body and rule_type == "host_test_data":
             deps.add("//third_party/icu/default:icudata")
 
+        # GN-to-Bazel bridge export templates reference their underlying GN
+        # target via single-string `package = "..."` or `generator = "..."`
+        # attributes rather than `deps = [...]`.
+        if rule_type == "export_fuchsia_package_to_bazel":
+            for pm in re.finditer(r'\bpackage\s*=\s*"([^"]+)"', body):
+                raw_label = pm.group(1)
+                if "$" not in raw_label.split("(", 1)[0]:
+                    norm = normalize_label(raw_label, pkg)
+                    if norm and not is_ignored_gn_target(norm, from_pkg=pkg):
+                        deps.add(norm)
+        elif rule_type in ("bazel_input_file", "bazel_input_directory"):
+            for gm in re.finditer(r'\bgenerator\s*=\s*"([^"]+)"', body):
+                raw_label = gm.group(1)
+                if "$" not in raw_label.split("(", 1)[0]:
+                    norm = normalize_label(raw_label, pkg)
+                    if norm and not is_ignored_gn_target(norm, from_pkg=pkg):
+                        deps.add(norm)
+
         # Extract alternate names (output_name, crate name, or bazel_target for bazel_host_tool)
         alt_names: set[str] = set()
         for name_match in re.finditer(
@@ -594,6 +876,404 @@ def resolve_generated_subtarget(
     return best_label
 
 
+@dataclasses.dataclass(frozen=True)
+class BazelTargetInfo:
+    """Parsed classification of a single named target in BUILD.bazel."""
+
+    name: str
+    rule_name: str
+    exported_rule: str
+    load_module: str | None
+    kind: str  # "platform", "gn_targets_bridge", or "sdk"
+    has_unit_tests: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class BazelFileInfo:
+    """Parsed target and SDK/bridge metadata for a BUILD.bazel file."""
+
+    targets: dict[str, BazelTargetInfo]
+    loads_sdk: bool
+    has_gn_targets_bridge: bool
+    has_sdk_targets: bool
+    has_platform_targets: bool
+    has_unit_tests_attr: bool
+
+    @property
+    def is_bridge_or_sdk_only(self) -> bool:
+        """True if this BUILD.bazel only wraps @gn_targets// or uses SDK rules."""
+        return (
+            self.has_gn_targets_bridge or self.loads_sdk or self.has_sdk_targets
+        ) and not self.has_platform_targets
+
+
+def _normalize_repo_prefix(label: str) -> str:
+    """Normalizes Bzlmod canonical `@@repo//` and main-repo `@@//` prefixes."""
+    if label.startswith("@@//"):
+        return label[2:]
+    if label.startswith("@//"):
+        return label[1:]
+    if label.startswith("@@"):
+        return label[1:]
+    return label
+
+
+def _is_sdk_load_module(module_label: str | None) -> bool:
+    """Returns True if `module_label` loads Fuchsia Bazel SDK rules."""
+    if not module_label:
+        return False
+    norm = _normalize_repo_prefix(module_label)
+    return norm.startswith(SDK_LOAD_PREFIXES)
+
+
+def _expr_has_gn_targets_ref(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str] = frozenset(),
+) -> bool:
+    """Returns True if `expr` references `@gn_targets//` directly or via a variable."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return _normalize_repo_prefix(expr.value).startswith(
+            GN_TARGETS_REPO_PREFIX
+        )
+    if isinstance(expr, ast.Name):
+        if expr.id in var_exprs and expr.id not in seen_vars:
+            return _expr_has_gn_targets_ref(
+                var_exprs[expr.id], var_exprs, seen_vars | {expr.id}
+            )
+        return False
+    for child in ast.iter_child_nodes(expr):
+        if isinstance(child, ast.expr) and _expr_has_gn_targets_ref(
+            child, var_exprs, seen_vars
+        ):
+            return True
+    return False
+
+
+def _resolve_var_expr(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str],
+) -> tuple[ast.expr, frozenset[str]]:
+    """Follows top-level `ast.Name` references in `var_exprs` with cycle protection."""
+    while (
+        isinstance(expr, ast.Name)
+        and expr.id in var_exprs
+        and expr.id not in seen_vars
+    ):
+        seen_vars = seen_vars | {expr.id}
+        expr = var_exprs[expr.id]
+    return expr, seen_vars
+
+
+def _resolve_select_dict(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str],
+) -> tuple[ast.Dict | None, frozenset[str]]:
+    """Resolves a `select(...)` argument (literal dict, variable, or `|` union) to `ast.Dict`."""
+    resolved, next_seen = _resolve_var_expr(expr, var_exprs, seen_vars)
+    if isinstance(resolved, ast.Dict):
+        return resolved, next_seen
+    if isinstance(resolved, ast.BinOp) and isinstance(resolved.op, ast.BitOr):
+        left_dict, left_seen = _resolve_select_dict(
+            resolved.left, var_exprs, next_seen
+        )
+        right_dict, right_seen = _resolve_select_dict(
+            resolved.right, var_exprs, left_seen
+        )
+        if left_dict is not None and right_dict is not None:
+            return (
+                ast.Dict(
+                    keys=list(left_dict.keys) + list(right_dict.keys),
+                    values=list(left_dict.values) + list(right_dict.values),
+                ),
+                right_seen,
+            )
+    return None, next_seen
+
+
+def _select_dict_branch_info(
+    dict_node: ast.Dict,
+) -> tuple[tuple[str | None, ...], frozenset[str], bool]:
+    """Returns `(normalized_keys, skip_keys, is_dual_mode_platform)` for a `select()` dict."""
+    normalized_keys = tuple(
+        _normalize_repo_prefix(key_node.value)
+        if isinstance(key_node, ast.Constant)
+        and isinstance(key_node.value, str)
+        else None
+        for key_node in dict_node.keys
+    )
+    has_platform_branch = _IS_FUCHSIA_PLATFORM_CONDITION in normalized_keys
+    has_sdk_rules_branch = (
+        _IS_FUCHSIA_WITH_SDK_RULES_CONDITION in normalized_keys
+    )
+    has_fuchsia_os_branch = _FUCHSIA_OS_CONDITION in normalized_keys
+    has_default_branch = _CONDITIONS_DEFAULT in normalized_keys
+
+    if has_platform_branch:
+        return (
+            normalized_keys,
+            frozenset(
+                (
+                    _IS_FUCHSIA_WITH_SDK_RULES_CONDITION,
+                    _FUCHSIA_OS_CONDITION,
+                    _CONDITIONS_DEFAULT,
+                )
+            ),
+            True,
+        )
+    if has_sdk_rules_branch and (has_default_branch or has_fuchsia_os_branch):
+        return (
+            normalized_keys,
+            frozenset((_IS_FUCHSIA_WITH_SDK_RULES_CONDITION,)),
+            True,
+        )
+    return normalized_keys, frozenset(), False
+
+
+def _select_dict_has_sdk_dep(
+    dict_node: ast.Dict,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str],
+) -> bool:
+    """Returns True if `dict_node` in `select(...)` pulls an SDK dep on platform builds."""
+    normalized_keys, skip_keys, _ = _select_dict_branch_info(dict_node)
+    for norm_key, value_node in zip(normalized_keys, dict_node.values):
+        if norm_key in skip_keys:
+            continue
+        if _expr_has_sdk_dep(value_node, var_exprs, seen_vars):
+            return True
+    return False
+
+
+def _expr_has_sdk_dep(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str] = frozenset(),
+) -> bool:
+    """Returns True if `expr` references an SDK dep outside dual-mode select() branches."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return _normalize_repo_prefix(expr.value).startswith(SDK_DEP_PREFIXES)
+    if isinstance(expr, ast.Name):
+        if expr.id in var_exprs and expr.id not in seen_vars:
+            return _expr_has_sdk_dep(
+                var_exprs[expr.id], var_exprs, seen_vars | {expr.id}
+            )
+        return False
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "select"
+    ):
+        if expr.args:
+            sel_dict, next_seen = _resolve_select_dict(
+                expr.args[0], var_exprs, seen_vars
+            )
+            if sel_dict is not None:
+                return _select_dict_has_sdk_dep(sel_dict, var_exprs, next_seen)
+        return any(
+            _expr_has_sdk_dep(arg, var_exprs, seen_vars) for arg in expr.args
+        )
+    if isinstance(expr, ast.Dict):
+        return any(
+            _expr_has_sdk_dep(val, var_exprs, seen_vars) for val in expr.values
+        )
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _expr_has_sdk_dep(elt, var_exprs, seen_vars) for elt in expr.elts
+        )
+    if isinstance(expr, ast.BinOp) and isinstance(
+        expr.op, (ast.Add, ast.BitOr)
+    ):
+        return _expr_has_sdk_dep(
+            expr.left, var_exprs, seen_vars
+        ) or _expr_has_sdk_dep(expr.right, var_exprs, seen_vars)
+    if isinstance(expr, ast.BoolOp):
+        return any(
+            _expr_has_sdk_dep(val, var_exprs, seen_vars) for val in expr.values
+        )
+    if isinstance(expr, ast.IfExp):
+        return _expr_has_sdk_dep(
+            expr.body, var_exprs, seen_vars
+        ) or _expr_has_sdk_dep(expr.orelse, var_exprs, seen_vars)
+    if isinstance(expr, ast.ListComp):
+        return _expr_has_sdk_dep(expr.elt, var_exprs, seen_vars) or any(
+            _expr_has_sdk_dep(gen.iter, var_exprs, seen_vars)
+            for gen in expr.generators
+        )
+    return False
+
+
+def _expr_has_dual_mode_platform_select(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    seen_vars: frozenset[str] = frozenset(),
+) -> bool:
+    """Returns True if `expr` contains a dual-mode select() with an in-tree platform branch."""
+    if isinstance(expr, ast.Name):
+        if expr.id in var_exprs and expr.id not in seen_vars:
+            return _expr_has_dual_mode_platform_select(
+                var_exprs[expr.id], var_exprs, seen_vars | {expr.id}
+            )
+        return False
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "select"
+        and expr.args
+    ):
+        sel_dict, _ = _resolve_select_dict(expr.args[0], var_exprs, seen_vars)
+        if sel_dict is not None:
+            _, _, is_dual_mode = _select_dict_branch_info(sel_dict)
+            if is_dual_mode:
+                return True
+    for child in ast.iter_child_nodes(expr):
+        if isinstance(child, ast.expr) and _expr_has_dual_mode_platform_select(
+            child, var_exprs, seen_vars
+        ):
+            return True
+    return False
+
+
+def _extract_local_target_name(raw_label: str, pkg: str) -> str | None:
+    """Extracts a same-package Bazel target name from `raw_label`, if local to `pkg`."""
+    norm = _normalize_repo_prefix(raw_label).strip()
+    if not norm:
+        return None
+    if norm.startswith(":"):
+        return norm[1:] or None
+    if pkg:
+        if norm.startswith(f"{pkg}:"):
+            return norm[len(pkg) + 1 :] or None
+        if norm == pkg:
+            return pkg.rstrip("/").rsplit("/", 1)[-1] or None
+    if not norm.startswith(("/", "@")) and ":" not in norm:
+        return norm
+    return None
+
+
+def _extract_expr_local_deps(
+    expr: ast.expr,
+    var_exprs: dict[str, ast.expr],
+    pkg: str,
+    seen_vars: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Extracts same-package Bazel target references outside skipped SDK select() branches."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        local_name = _extract_local_target_name(expr.value, pkg)
+        return {local_name} if local_name else set()
+    if isinstance(expr, ast.Name):
+        if expr.id in var_exprs and expr.id not in seen_vars:
+            return _extract_expr_local_deps(
+                var_exprs[expr.id], var_exprs, pkg, seen_vars | {expr.id}
+            )
+        return set()
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "select"
+    ):
+        deps: set[str] = set()
+        if expr.args:
+            sel_dict, next_seen = _resolve_select_dict(
+                expr.args[0], var_exprs, seen_vars
+            )
+            if sel_dict is not None:
+                normalized_keys, skip_keys, _ = _select_dict_branch_info(
+                    sel_dict
+                )
+                for norm_key, value_node in zip(
+                    normalized_keys, sel_dict.values
+                ):
+                    if norm_key in skip_keys:
+                        continue
+                    deps |= _extract_expr_local_deps(
+                        value_node, var_exprs, pkg, next_seen
+                    )
+                return deps
+        for arg in expr.args:
+            deps |= _extract_expr_local_deps(arg, var_exprs, pkg, seen_vars)
+        return deps
+    if isinstance(expr, ast.Dict):
+        deps = set()
+        for val in expr.values:
+            deps |= _extract_expr_local_deps(val, var_exprs, pkg, seen_vars)
+        return deps
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        deps = set()
+        for elt in expr.elts:
+            deps |= _extract_expr_local_deps(elt, var_exprs, pkg, seen_vars)
+        return deps
+    if isinstance(expr, ast.BinOp) and isinstance(
+        expr.op, (ast.Add, ast.BitOr)
+    ):
+        return _extract_expr_local_deps(
+            expr.left, var_exprs, pkg, seen_vars
+        ) | _extract_expr_local_deps(expr.right, var_exprs, pkg, seen_vars)
+    if isinstance(expr, ast.BoolOp):
+        deps = set()
+        for val in expr.values:
+            deps |= _extract_expr_local_deps(val, var_exprs, pkg, seen_vars)
+        return deps
+    if isinstance(expr, ast.IfExp):
+        return _extract_expr_local_deps(
+            expr.body, var_exprs, pkg, seen_vars
+        ) | _extract_expr_local_deps(expr.orelse, var_exprs, pkg, seen_vars)
+    if isinstance(expr, ast.ListComp):
+        deps = _extract_expr_local_deps(expr.elt, var_exprs, pkg, seen_vars)
+        for gen in expr.generators:
+            deps |= _extract_expr_local_deps(
+                gen.iter, var_exprs, pkg, seen_vars
+            )
+        return deps
+    return set()
+
+
+def _call_local_deps(
+    call: ast.Call, var_exprs: dict[str, ast.expr], pkg: str
+) -> set[str]:
+    """Returns same-package target references from `call`'s dependency attributes."""
+    deps: set[str] = set()
+    for kw in call.keywords:
+        if kw.arg in BAZEL_DEP_ATTRS:
+            deps |= _extract_expr_local_deps(kw.value, var_exprs, pkg)
+    return deps
+
+
+def _call_has_gn_targets_ref(
+    call: ast.Call, var_exprs: dict[str, ast.expr]
+) -> bool:
+    """Returns True if any argument of `call` references `@gn_targets//`."""
+    for arg in call.args:
+        if _expr_has_gn_targets_ref(arg, var_exprs):
+            return True
+    for kw in call.keywords:
+        if _expr_has_gn_targets_ref(kw.value, var_exprs):
+            return True
+    return False
+
+
+def _call_has_sdk_dep(call: ast.Call, var_exprs: dict[str, ast.expr]) -> bool:
+    """Returns True if `call` has an SDK dep outside dual-mode select() branches."""
+    for kw in call.keywords:
+        if kw.arg in BAZEL_DEP_ATTRS and _expr_has_sdk_dep(kw.value, var_exprs):
+            return True
+    return False
+
+
+def _call_has_dual_mode_platform_branch(
+    call: ast.Call, var_exprs: dict[str, ast.expr]
+) -> bool:
+    """Returns True if `call` selects an in-tree platform branch in its deps."""
+    for kw in call.keywords:
+        if kw.arg in BAZEL_DEP_ATTRS and _expr_has_dual_mode_platform_select(
+            kw.value, var_exprs
+        ):
+            return True
+    return False
+
+
 @functools.lru_cache(maxsize=512)
 def _read_clean_bazel_file(bazel_path: pathlib.Path) -> str | None:
     """Reads `<pkg>/BUILD.bazel` and strips `#` comments, caching the result."""
@@ -605,6 +1285,344 @@ def _read_clean_bazel_file(bazel_path: pathlib.Path) -> str | None:
         )
 
 
+def _parse_bazel_file_fallback(
+    bazel_path: pathlib.Path,
+) -> BazelFileInfo | None:
+    """Regex fallback if a BUILD.bazel file fails Python AST parsing."""
+    bcontent = _read_clean_bazel_file(bazel_path)
+    if bcontent is None:
+        return None
+    has_gn_targets = GN_TARGETS_REPO_PREFIX in bcontent or (
+        "@@gn_targets//" in bcontent
+    )
+    loads_sdk = any(
+        prefix in bcontent or f"@{prefix}" in bcontent
+        for prefix in SDK_LOAD_PREFIXES
+    )
+    has_unit_tests_attr = (
+        "with_host_unit_tests" in bcontent or "with_unit_tests" in bcontent
+    )
+    default_kind = (
+        "gn_targets_bridge"
+        if has_gn_targets
+        else ("sdk" if loads_sdk else "platform")
+    )
+    targets: dict[str, BazelTargetInfo] = {}
+    for m in re.finditer(r'\bname\s*=\s*"([^"]+)"', bcontent):
+        tname = m.group(1)
+        if tname not in targets:
+            targets[tname] = BazelTargetInfo(
+                name=tname,
+                rule_name="unknown",
+                exported_rule="unknown",
+                load_module=None,
+                kind=default_kind,
+                has_unit_tests=has_unit_tests_attr,
+            )
+    return BazelFileInfo(
+        targets=targets,
+        loads_sdk=loads_sdk,
+        has_gn_targets_bridge=has_gn_targets,
+        has_sdk_targets=loads_sdk and not has_gn_targets,
+        has_platform_targets=default_kind == "platform" and bool(targets),
+        has_unit_tests_attr=has_unit_tests_attr,
+    )
+
+
+def _resolve_local_bazel_target(
+    dep_name: str, targets: dict[str, BazelTargetInfo]
+) -> BazelTargetInfo | None:
+    """Resolves a same-package target name (or FIDL backend subtarget) in `targets`."""
+    direct = targets.get(dep_name)
+    if direct is not None:
+        return direct
+    for fidl_suffix in FIDL_BACKEND_SUFFIXES:
+        if dep_name.endswith(fidl_suffix):
+            base_info = targets.get(dep_name[: -len(fidl_suffix)])
+            if (
+                base_info is not None
+                and base_info.exported_rule in BAZEL_FIDL_RULES
+            ):
+                return base_info
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_bazel_file(
+    bazel_path: pathlib.Path, pkg: str = ""
+) -> BazelFileInfo | None:
+    """Parses `<pkg>/BUILD.bazel` to classify each target and file-level SDK/bridge usage."""
+    if not bazel_path.exists():
+        return None
+    try:
+        raw_content = bazel_path.read_text(encoding="utf-8")
+        tree = ast.parse(raw_content, filename=str(bazel_path))
+    except OSError:
+        return None
+    except SyntaxError:
+        return _parse_bazel_file_fallback(bazel_path)
+
+    loaded_symbols: dict[str, tuple[str, str]] = {}
+    var_exprs: dict[str, ast.expr] = {}
+    loads_sdk = False
+    targets: dict[str, BazelTargetInfo] = {}
+    local_dep_targets: dict[str, set[str]] = defaultdict(set)
+    has_gn_targets_bridge = False
+    has_unit_tests_attr = False
+
+    def _process_stmts(stmts: list[ast.stmt]) -> None:
+        nonlocal loads_sdk, has_gn_targets_bridge, has_unit_tests_attr
+        for node in stmts:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                var_exprs[node.targets[0].id] = node.value
+            elif isinstance(node, ast.AugAssign) and isinstance(
+                node.target, ast.Name
+            ):
+                vname = node.target.id
+                prev = var_exprs.get(vname)
+                if prev is not None and isinstance(
+                    node.op, (ast.Add, ast.BitOr)
+                ):
+                    var_exprs[vname] = ast.BinOp(
+                        left=prev, op=node.op, right=node.value
+                    )
+                else:
+                    var_exprs[vname] = node.value
+            elif isinstance(node, ast.If):
+                _process_stmts(node.body)
+                _process_stmts(node.orelse)
+            elif isinstance(node, ast.For):
+                _process_stmts(node.body)
+                _process_stmts(node.orelse)
+            elif isinstance(node, ast.Expr) and isinstance(
+                node.value, ast.Call
+            ):
+                call = node.value
+                if not isinstance(call.func, ast.Name):
+                    continue
+                func_name = call.func.id
+                if (
+                    func_name == "load"
+                    and call.args
+                    and isinstance(call.args[0], ast.Constant)
+                    and isinstance(call.args[0].value, str)
+                ):
+                    mod = _normalize_repo_prefix(call.args[0].value)
+                    if _is_sdk_load_module(mod):
+                        loads_sdk = True
+                    for arg in call.args[1:]:
+                        if isinstance(arg, ast.Constant) and isinstance(
+                            arg.value, str
+                        ):
+                            loaded_symbols[arg.value] = (mod, arg.value)
+                    for kw in call.keywords:
+                        if (
+                            kw.arg
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                        ):
+                            loaded_symbols[kw.arg] = (mod, kw.value.value)
+                    continue
+
+                if func_name in BAZEL_METADATA_RULES:
+                    continue
+
+                call_has_gn_targets = _call_has_gn_targets_ref(call, var_exprs)
+                if call_has_gn_targets:
+                    has_gn_targets_bridge = True
+
+                kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+                name_node = kw_map.get("name")
+                if not (
+                    isinstance(name_node, ast.Constant)
+                    and isinstance(name_node.value, str)
+                ):
+                    continue
+                tname = name_node.value
+
+                load_module, exported_rule = loaded_symbols.get(
+                    func_name, (None, func_name)
+                )
+                target_has_unit_tests = any(
+                    isinstance(val, ast.Constant) and val.value is True
+                    for val in (
+                        kw_map.get("with_unit_tests"),
+                        kw_map.get("with_host_unit_tests"),
+                    )
+                )
+                if target_has_unit_tests:
+                    has_unit_tests_attr = True
+
+                if call_has_gn_targets:
+                    kind = "gn_targets_bridge"
+                elif _is_sdk_load_module(load_module):
+                    # Dual-mode `fuchsia_cc_library` wrappers with an in-tree
+                    # platform select() branch (e.g. FIDL C++ forwarding
+                    # wrappers) are usable by platform builds; all other SDK
+                    # rules are SDK-only.
+                    if (
+                        exported_rule == "fuchsia_cc_library"
+                        and _call_has_dual_mode_platform_branch(call, var_exprs)
+                        and not _call_has_sdk_dep(call, var_exprs)
+                    ):
+                        kind = "platform"
+                    else:
+                        kind = "sdk"
+                elif _call_has_sdk_dep(call, var_exprs):
+                    kind = "sdk"
+                else:
+                    kind = "platform"
+
+                local_dep_targets[tname].update(
+                    _call_local_deps(call, var_exprs, pkg)
+                )
+
+                if tname not in targets:
+                    targets[tname] = BazelTargetInfo(
+                        name=tname,
+                        rule_name=func_name,
+                        exported_rule=exported_rule,
+                        load_module=load_module,
+                        kind=kind,
+                        has_unit_tests=target_has_unit_tests,
+                    )
+
+    _process_stmts(tree.body)
+
+    # Propagate bridge/SDK classification across same-package dependencies
+    # (including `alias`, `filegroup`, and intra-package `deps` chains).
+    changed = True
+    while changed:
+        changed = False
+        for tname, dep_names in local_dep_targets.items():
+            tinfo = targets.get(tname)
+            if tinfo is None or tinfo.kind == "gn_targets_bridge":
+                continue
+            propagated_kind = tinfo.kind
+            for dep_name in dep_names:
+                if dep_name == tname:
+                    continue
+                dest = _resolve_local_bazel_target(dep_name, targets)
+                if dest is None:
+                    continue
+                if dest.kind == "gn_targets_bridge":
+                    propagated_kind = "gn_targets_bridge"
+                    break
+                if dest.kind == "sdk" and propagated_kind == "platform":
+                    propagated_kind = "sdk"
+            if propagated_kind != tinfo.kind:
+                targets[tname] = dataclasses.replace(
+                    tinfo, kind=propagated_kind
+                )
+                changed = True
+
+    has_sdk_targets = any(t.kind == "sdk" for t in targets.values())
+    has_gn_targets_bridge = has_gn_targets_bridge or any(
+        t.kind == "gn_targets_bridge" for t in targets.values()
+    )
+    has_platform_targets = any(
+        t.kind == "platform" and t.exported_rule not in BAZEL_SDK_NEUTRAL_RULES
+        for t in targets.values()
+    )
+
+    return BazelFileInfo(
+        targets=targets,
+        loads_sdk=loads_sdk,
+        has_gn_targets_bridge=has_gn_targets_bridge,
+        has_sdk_targets=has_sdk_targets,
+        has_platform_targets=has_platform_targets,
+        has_unit_tests_attr=has_unit_tests_attr,
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def load_known_bazel2gn_gn_templates(
+    fuchsia_root: pathlib.Path,
+) -> frozenset[str]:
+    """Returns built-in migratable GN templates, augmented from bazel2gn constants.go."""
+    constants_path = fuchsia_root / "build/tools/bazel2gn/constants.go"
+    if not constants_path.is_file():
+        return KNOWN_MIGRATABLE_GN_TEMPLATES
+    try:
+        content = constants_path.read_text(encoding="utf-8")
+    except OSError:
+        return KNOWN_MIGRATABLE_GN_TEMPLATES
+    match = re.search(
+        r"var\s+bazelRuleToGNTemplate\s*=\s*map\[string\]string\s*\{(.*?)\n\}",
+        content,
+        re.S,
+    )
+    if not match:
+        return KNOWN_MIGRATABLE_GN_TEMPLATES
+    map_body = re.sub(r"//[^\n]*", "", match.group(1))
+    extra_templates = {
+        tmpl
+        for tmpl in re.findall(r':\s*"([A-Za-z0-9_]+)"', map_body)
+        if tmpl not in ("package", BAZEL2GN_NO_GN_EQUIVALENT)
+        and tmpl not in CUSTOM_BLOCKER_GNI
+    }
+    return KNOWN_MIGRATABLE_GN_TEMPLATES | frozenset(extra_templates)
+
+
+@functools.lru_cache(maxsize=512)
+def load_bazel2gn_config_gn_templates(
+    fuchsia_root: pathlib.Path, pkg: str
+) -> frozenset[str]:
+    """Loads mapped GN template names from `.bazel2gn.json` along the hierarchy
+    from `fuchsia_root` down to `fuchsia_root / pkg`.
+
+    Mirrors `//build/tools/bazel2gn/config.go` (`LoadConfigForDir`): child
+    configs override parent configs for the same Bazel rule key, and entries
+    mapped to `__NO_GN_EQUIVALENT__` (Bazel-only skip rules) do not map a GN
+    template.
+    """
+    rel_dir = pkg.lstrip("/")
+    dirs_to_check: list[pathlib.Path] = [fuchsia_root]
+    if rel_dir and rel_dir != ".":
+        curr = fuchsia_root
+        for part in pathlib.PurePosixPath(rel_dir).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                return frozenset()
+            curr = curr / part
+            dirs_to_check.append(curr)
+
+    merged_rules: dict[str, str] = {}
+    for directory in dirs_to_check:
+        cfg_path = directory / BAZEL2GN_CONFIG_FILENAME
+        if not cfg_path.is_file():
+            continue
+        try:
+            with open(cfg_path, "r") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        rules = data.get("rules")
+        if not isinstance(rules, dict):
+            continue
+        for bazel_rule, rule_cfg in rules.items():
+            if not isinstance(bazel_rule, str) or not isinstance(
+                rule_cfg, dict
+            ):
+                continue
+            gn_tmpl = rule_cfg.get("gn_template")
+            if isinstance(gn_tmpl, str):
+                merged_rules[bazel_rule] = gn_tmpl.strip()
+
+    return frozenset(
+        gn_tmpl
+        for gn_tmpl in merged_rules.values()
+        if gn_tmpl and gn_tmpl != BAZEL2GN_NO_GN_EQUIVALENT
+    )
+
+
 def check_bazel_status(
     fuchsia_root: pathlib.Path,
     label: str,
@@ -614,23 +1632,34 @@ def check_bazel_status(
     """Classifies a target into:
     - MIGRATED_READY
     - UNMIGRATED_IN_SCOPE
+    - SDK_BRIDGE_BLOCKER
     - HARD_BLOCKER
     """
     pkg, target = split_label(label)
     rel_dir = pkg.lstrip("/")
+    rule_type: str | None = gn_info.get("rule_type") if gn_info else None
 
-    # Check custom blocker templates in GN
-    if gn_info and gn_info.get("rule_type") in CUSTOM_BLOCKER_GNI:
+    # Check custom blocker templates in GN.
+    if rule_type in CUSTOM_BLOCKER_GNI:
         return (
             "HARD_BLOCKER",
-            f"Uses custom GN template `{gn_info['rule_type']}` ({CUSTOM_BLOCKER_GNI[gn_info['rule_type']]})",
+            f"Uses custom GN template `{rule_type}` ({CUSTOM_BLOCKER_GNI[rule_type]})",
         )
 
     # Targets wrapped with bazel_* shim templates in BUILD.gn are already migrated to Bazel.
-    if gn_info and gn_info.get("rule_type") in GN_BAZEL_WRAPPER_TEMPLATES:
+    if rule_type in GN_BAZEL_WRAPPER_TEMPLATES:
         return (
             "MIGRATED_READY",
-            f"Wrapped by {gn_info['rule_type']} in {pkg}/BUILD.gn",
+            f"Wrapped by {rule_type} in {pkg}/BUILD.gn",
+        )
+
+    # GN templates that export GN-built artifacts into Bazel's @gn_targets//
+    # repository require unwinding rather than direct platform migration.
+    if rule_type in GN_BRIDGE_EXPORT_TEMPLATES:
+        return (
+            "SDK_BRIDGE_BLOCKER",
+            f"Uses GN-to-Bazel bridge template `{rule_type}` in {pkg}/BUILD.gn "
+            f"(exports GN outputs to {GN_TARGETS_REPO_PREFIX}; unwind bridge during migration)",
         )
 
     # Vendored third-party Rust crates (//third_party/rust_crates:*) and Go
@@ -650,49 +1679,132 @@ def check_bazel_status(
         return ("MIGRATED_READY", "Mapped in third_party_target_map.json")
 
     bazel_path = fuchsia_root / rel_dir / "BUILD.bazel"
-    bcontent = _read_clean_bazel_file(bazel_path)
-    if bcontent is not None:
-        candidate_names = [target]
-        if gn_info and gn_info.get("alt_names"):
-            for alt in sorted(gn_info["alt_names"]):
-                if alt not in candidate_names:
-                    candidate_names.append(alt)
-        if "fidl_library(" in bcontent:
-            for fidl_suffix in FIDL_BACKEND_SUFFIXES:
-                if target.endswith(fidl_suffix):
-                    candidate_names.append(target[: -len(fidl_suffix)])
+    binfo = _parse_bazel_file(bazel_path, pkg)
+    if binfo is not None:
+        direct_candidates: list[str] = [target]
+        for fidl_suffix in FIDL_BACKEND_SUFFIXES:
+            if target.endswith(fidl_suffix):
+                base = target[: -len(fidl_suffix)]
+                base_info = binfo.targets.get(base)
+                if (
+                    base_info is not None
+                    and base_info.exported_rule in BAZEL_FIDL_RULES
+                    and base not in direct_candidates
+                ):
+                    direct_candidates.append(base)
         for ffx_suffix in FFX_PLUGIN_SUFFIXES:
             if target.endswith(ffx_suffix):
-                candidate_names.append(target[: -len(ffx_suffix)])
+                base = target[: -len(ffx_suffix)]
+                if base not in direct_candidates:
+                    direct_candidates.append(base)
         # If target is an implicit `:<name>_test` generated by `with_unit_tests = true` in GN
-        # and BUILD.bazel uses `with_host_unit_tests = True` or `with_unit_tests = True`:
-        if target.endswith("_test") and (
-            "with_host_unit_tests" in bcontent or "with_unit_tests" in bcontent
-        ):
-            candidate_names.append(target[: -len("_test")])
+        # and the corresponding BUILD.bazel target enables `with_unit_tests` / `with_host_unit_tests`:
+        if target.endswith("_test") and binfo.has_unit_tests_attr:
+            base = target[: -len("_test")]
+            base_info = binfo.targets.get(base)
+            if (
+                base_info is not None
+                and base_info.has_unit_tests
+                and base not in direct_candidates
+            ):
+                direct_candidates.append(base)
+
+        secondary_candidates: list[str] = []
+        if gn_info and gn_info.get("alt_names"):
+            for alt in sorted(gn_info["alt_names"]):
+                if (
+                    alt not in direct_candidates
+                    and alt not in secondary_candidates
+                ):
+                    secondary_candidates.append(alt)
         # Also if target is a GN forwarding group (e.g. group("rust") { public_deps = [ ":fuchsia-inspect" ] })
         # in a package that already has BUILD.bazel containing the target's same-package dep:
-        if gn_info and gn_info.get("rule_type") == "group":
+        if rule_type == "group" and gn_info:
             for dep_label in sorted(gn_info.get("deps", set())):
                 dep_pkg, dep_target = split_label(dep_label)
-                if dep_pkg == pkg and dep_target not in candidate_names:
-                    candidate_names.append(dep_target)
-        found_name = None
-        for cand in candidate_names:
-            if re.search(rf'\bname\s*=\s*"{re.escape(cand)}"', bcontent):
-                found_name = cand
-                break
-        if found_name:
-            return (
-                "MIGRATED_READY",
-                f"Defined in {pkg}/BUILD.bazel (:{found_name})",
-            )
+                if (
+                    dep_pkg == pkg
+                    and dep_target not in direct_candidates
+                    and dep_target not in secondary_candidates
+                ):
+                    secondary_candidates.append(dep_target)
 
-    # If not in BUILD.bazel and under //third_party/, check if it's an external git repo / blocker
+        # Only treat a BUILD.bazel target as MIGRATED_READY when it is a
+        # platform target (not a @gn_targets// bridge or SDK-only target).
+        for cand in direct_candidates + secondary_candidates:
+            tinfo = binfo.targets.get(cand)
+            if tinfo is not None and tinfo.kind == "platform":
+                return (
+                    "MIGRATED_READY",
+                    f"Defined in {pkg}/BUILD.bazel (:{cand})",
+                )
+
+        # Flag direct matches to @gn_targets// bridge wrappers or SDK-only
+        # targets as SDK_BRIDGE_BLOCKER instead of skipping them.
+        for cand in direct_candidates:
+            tinfo = binfo.targets.get(cand)
+            if tinfo is None:
+                continue
+            if tinfo.kind == "gn_targets_bridge":
+                return (
+                    "SDK_BRIDGE_BLOCKER",
+                    f"Wrapped by `{GN_TARGETS_REPO_PREFIX}` bridge target `:{cand}` "
+                    f"(`{tinfo.rule_name}`) in {pkg}/BUILD.bazel; requires "
+                    "SDK/assembly bridge unwinding before platform migration",
+                )
+            if tinfo.kind == "sdk":
+                src_desc = (
+                    f"from `{tinfo.load_module}`"
+                    if _is_sdk_load_module(tinfo.load_module)
+                    else "with SDK dependencies"
+                )
+                return (
+                    "SDK_BRIDGE_BLOCKER",
+                    f"Defined only as an SDK target `:{cand}` (`{tinfo.rule_name}` "
+                    f"{src_desc}) in {pkg}/BUILD.bazel; requires SDK/platform "
+                    "reconciliation before platform migration",
+                )
+
+    # Flag unknown/custom GN templates that have neither a built-in Bazel
+    # equivalent nor a `.bazel2gn.json` mapping.
+    if rule_type:
+        known_templates = load_known_bazel2gn_gn_templates(fuchsia_root)
+        if rule_type not in known_templates:
+            mapped_templates = load_bazel2gn_config_gn_templates(
+                fuchsia_root, pkg
+            )
+            if rule_type not in mapped_templates:
+                return (
+                    "HARD_BLOCKER",
+                    f"Uses custom GN template `{rule_type}` with no built-in "
+                    "Bazel equivalent or `.bazel2gn.json` mapping",
+                )
+
+    # If not in BUILD.bazel and under //third_party/, check if it's an external git repo / blocker.
     if pkg.startswith("//third_party/"):
         return (
             "HARD_BLOCKER",
             f"Third-party target `{label}` has no BUILD.bazel and is not in third_party_target_map.json",
+        )
+
+    # If the package's BUILD.bazel only defines @gn_targets// bridge wrappers or
+    # @rules_fuchsia// / @fuchsia_sdk// SDK targets (with no platform targets),
+    # block unmatched GN targets so wave planners do not mix platform rules into
+    # SDK/bridge files.
+    if binfo is not None and binfo.is_bridge_or_sdk_only:
+        reasons: list[str] = []
+        if binfo.has_gn_targets_bridge:
+            reasons.append(f"wraps `{GN_TARGETS_REPO_PREFIX}`")
+        if binfo.loads_sdk or binfo.has_sdk_targets:
+            reasons.append(
+                "uses `@rules_fuchsia//` / `@fuchsia_sdk//` SDK rules"
+            )
+        detail = " and ".join(reasons)
+        return (
+            "SDK_BRIDGE_BLOCKER",
+            f"{pkg}/BUILD.bazel is an SDK/bridge-only file ({detail}) with no "
+            "platform targets; unwind SDK/assembly bridge instead of mixing "
+            "platform rules into it",
         )
 
     return ("UNMIGRATED_IN_SCOPE", f"No Bazel target yet in {pkg}/BUILD.bazel")
@@ -864,24 +1976,33 @@ def build_full_dag_with_tests(
             pkg, root_pkg
         )
 
-        # Fast-path prune before parsing BUILD.gn if package is third_party/rust_crates or golibs
-        fast_status = check_bazel_status(
-            fuchsia_root, curr, third_party_map, None
+        # Fast-path prune before parsing BUILD.gn only for vendored or mapped
+        # third-party repos and third-party HARD_BLOCKER targets without
+        # BUILD.bazel. All other packages parse BUILD.gn first so same-named
+        # Bazel targets cannot shadow GN bridge exports or custom blockers, and
+        # third-party SDK/bridge targets still inspect GN wrappers and expand
+        # upstream GN dependencies.
+        is_vendored_or_mapped_3p = (
+            pkg == "//third_party/rust_crates"
+            or pkg.startswith("//third_party/golibs")
+            or curr in third_party_map
         )
-        if fast_status[0] == "MIGRATED_READY":
-            statuses[curr] = fast_status
-            # If the root package's production target is already migrated, still
-            # discover unmigrated tests that exercise it.
-            if curr_depth == 0 and include_tests_here:
-                expand_unit_tests_for(curr, curr_depth)
-            continue
-
-        # Also avoid parsing third_party BUILD.gn if it's a known third_party blocker without BUILD.bazel
-        if fast_status[0] == "HARD_BLOCKER" and pkg.startswith(
-            "//third_party/"
-        ):
-            statuses[curr] = fast_status
-            continue
+        if is_vendored_or_mapped_3p or pkg.startswith("//third_party/"):
+            fast_status = check_bazel_status(
+                fuchsia_root, curr, third_party_map, None
+            )
+            if is_vendored_or_mapped_3p and fast_status[0] == "MIGRATED_READY":
+                statuses[curr] = fast_status
+                # If the root package's production target is already migrated,
+                # still discover unmigrated tests that exercise it.
+                if curr_depth == 0 and include_tests_here:
+                    expand_unit_tests_for(curr, curr_depth)
+                continue
+            if fast_status[0] == "HARD_BLOCKER" and pkg.startswith(
+                "//third_party/"
+            ):
+                statuses[curr] = fast_status
+                continue
 
         pkg_targets = get_pkg_gn(pkg)
         status = check_bazel_status(
@@ -1114,13 +2235,13 @@ def plan_stacked_cls(
     pkg_edges: dict[str, set[str]] = defaultdict(set)
 
     for u, (st, _) in sorted(statuses.items()):
-        if st in ("UNMIGRATED_IN_SCOPE", "HARD_BLOCKER"):
+        if st != "MIGRATED_READY":
             u_pkg, _ = split_label(u)
             pkg_targets[u_pkg].append(u)
             for v in edges.get(u, set()):
-                if statuses.get(v, ("", ""))[0] in (
-                    "UNMIGRATED_IN_SCOPE",
-                    "HARD_BLOCKER",
+                if (
+                    statuses.get(v, ("MIGRATED_READY", ""))[0]
+                    != "MIGRATED_READY"
                 ):
                     v_pkg, _ = split_label(v)
                     if v_pkg != u_pkg:
@@ -1131,7 +2252,7 @@ def plan_stacked_cls(
         tlist.sort(key=lambda x: (wave_of.get(x, 0), x))
 
     pkg_is_blocker = {
-        p: any(statuses[t][0] == "HARD_BLOCKER" for t in tlist)
+        p: any(statuses[t][0] in BLOCKER_STATUSES for t in tlist)
         for p, tlist in pkg_targets.items()
     }
     # A package is blocked if it contains a HARD_BLOCKER or can reach one via
@@ -1313,8 +2434,20 @@ def plan_stacked_cls(
         )
         if has_3p_blocker:
             return "3P_BLOCKER"
-        if any(pkg_is_blocker.get(p, False) for p in batch):
+        has_hard_blocker = any(
+            statuses[t][0] == "HARD_BLOCKER"
+            for p in batch
+            for t in pkg_targets[p]
+        )
+        if has_hard_blocker:
             return "HARD_BLOCKER"
+        has_bridge_blocker = any(
+            statuses[t][0] == "SDK_BRIDGE_BLOCKER"
+            for p in batch
+            for t in pkg_targets[p]
+        )
+        if has_bridge_blocker:
+            return "SDK_BRIDGE_BLOCKER"
         return "BLOCKED"
 
     def pack_phase(
@@ -1541,7 +2674,7 @@ def main() -> int:
             dependents_of[p].add(n)
     transitive_blockers: dict[str, set[str]] = defaultdict(set)
     for blocker in sorted(
-        n for n in prereqs if statuses[n][0] == "HARD_BLOCKER"
+        n for n in prereqs if statuses[n][0] in BLOCKER_STATUSES
     ):
         reached = {blocker}
         frontier = deque([blocker])
@@ -1585,13 +2718,16 @@ def main() -> int:
         f"- **`UNMIGRATED_IN_SCOPE` (In-Tree Targets + Unit Tests to Migrate):** {len(by_status['UNMIGRATED_IN_SCOPE'])}"
     )
     print(
-        f"  - ✅ **Unblocked / Migratable without Hard Blockers:** {len(unblocked_in_scope)}"
+        f"  - ✅ **Unblocked / Migratable without Blockers:** {len(unblocked_in_scope)}"
     )
     print(
-        f"  - ⛔ **Transitively Blocked by Hard Blockers:** {len(blocked_in_scope)}"
+        f"  - ⛔ **Transitively Blocked by Blockers:** {len(blocked_in_scope)}"
     )
     print(
-        f"- **`HARD_BLOCKER` (Out-of-Scope / Missing 3p or Custom Codegen):** {len(by_status['HARD_BLOCKER'])}"
+        f"- **`SDK_BRIDGE_BLOCKER` (`@gn_targets//` Bridge or `@rules_fuchsia//` SDK Target):** {len(by_status['SDK_BRIDGE_BLOCKER'])}"
+    )
+    print(
+        f"- **`HARD_BLOCKER` (Out-of-Scope / Missing 3p or Custom GN Template):** {len(by_status['HARD_BLOCKER'])}"
     )
     if truncated_at_depth:
         print(
@@ -1600,11 +2736,18 @@ def main() -> int:
     else:
         print("")
 
-    if by_status["HARD_BLOCKER"]:
-        print("## 2. 🚨 HARD BLOCKERS DETECTED (Within Analyzed Depth)")
+    if by_status["HARD_BLOCKER"] or by_status["SDK_BRIDGE_BLOCKER"]:
+        print("## 2. 🚨 BLOCKERS DETECTED (Within Analyzed Depth)")
+        for b in by_status["SDK_BRIDGE_BLOCKER"]:
+            _, reason = statuses[b]
+            print(
+                f"- **`{b}`** `[SDK_BRIDGE_BLOCKER]` (depth={depths.get(b, 0)}) -- {reason}"
+            )
         for b in by_status["HARD_BLOCKER"]:
             _, reason = statuses[b]
-            print(f"- **`{b}`** (depth={depths.get(b, 0)}) -- {reason}")
+            print(
+                f"- **`{b}`** `[HARD_BLOCKER]` (depth={depths.get(b, 0)}) -- {reason}"
+            )
         print("")
 
     # Section 3: Explicit CL-by-CL Migration Order (Targets in Same Step Packed into Same CL)
@@ -1677,6 +2820,8 @@ def main() -> int:
                     prefix_tag = "[3P BLOCKER] "
                 elif kind == "HARD_BLOCKER":
                     prefix_tag = "[BLOCKER] "
+                elif kind == "SDK_BRIDGE_BLOCKER":
+                    prefix_tag = "[SDK/BRIDGE BLOCKER] "
                 else:
                     prefix_tag = ""
                 print(
@@ -1712,7 +2857,7 @@ def main() -> int:
             start_b = len(phase_a_cls) + 1
             end_b = len(all_cls)
             print(
-                f"### Phase B: Hard Blockers & Blocked Downstream Stack (`CL {start_b}` - `CL {end_b}`)\n"
+                f"### Phase B: Blockers & Blocked Downstream Stack (`CL {start_b}` - `CL {end_b}`)\n"
             )
             indexed_b = [
                 (i, kind, b) for i, (kind, b) in enumerate(phase_b_cls, start_b)
@@ -1794,6 +2939,8 @@ def main() -> int:
             t_blockers = sorted(transitive_blockers.get(n, set()) - {n})
             if st == "HARD_BLOCKER":
                 badge = "🚨 [HARD_BLOCKER]"
+            elif st == "SDK_BRIDGE_BLOCKER":
+                badge = "🌉 [SDK_BRIDGE_BLOCKER]"
             elif t_blockers:
                 badge = (
                     f"⛔ [BLOCKED by {', '.join(f'`{b}`' for b in t_blockers)}]"
