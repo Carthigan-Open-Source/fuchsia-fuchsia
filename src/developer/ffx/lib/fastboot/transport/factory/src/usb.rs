@@ -13,7 +13,8 @@ use ffx_fastboot_interface::interface_factory::{
 };
 use fuchsia_async::{TimeoutExt, Timer};
 use futures::channel::oneshot::{Sender, channel};
-use std::time::Duration;
+use futures::future::Either;
+use std::time::{Duration, Instant};
 use usb_fastboot_discovery::{
     FastbootEvent, FastbootEventHandler, FastbootUsbLiveTester, FastbootUsbTester,
     FastbootUsbWatcher, Interface as AsyncInterface, SerialNumberFinder, TargetSerialFinder,
@@ -42,12 +43,17 @@ const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_millis(100);
 /// Sleep duration between consecutive getvar liveness checks on the rediscovered target.
 const DEFAULT_LIVE_SLEEP_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Maximum combined time after waiting for disconnect to rediscover the target on USB
+/// and confirm it responds to a Fastboot liveness probe.
+const DEFAULT_REDISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RediscoveryConfig {
     pub disconnect_poll_interval: Duration,
     pub disconnect_timeout: Duration,
     pub discovery_interval: Duration,
     pub live_sleep_interval: Duration,
+    pub rediscovery_timeout: Duration,
 }
 
 impl Default for RediscoveryConfig {
@@ -57,6 +63,7 @@ impl Default for RediscoveryConfig {
             disconnect_timeout: DEFAULT_DISCONNECT_TIMEOUT,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
             live_sleep_interval: DEFAULT_LIVE_SLEEP_INTERVAL,
+            rediscovery_timeout: DEFAULT_REDISCOVERY_TIMEOUT,
         }
     }
 }
@@ -73,15 +80,33 @@ impl UsbFactory {
 
     pub(crate) async fn rediscover_impl<W, O, T>(
         &mut self,
-        mut finder: W,
+        finder: W,
         usb_tester: O,
-        mut live_tester: T,
+        live_tester: T,
         config: RediscoveryConfig,
     ) -> Result<(), InterfaceFactoryError>
     where
         W: SerialNumberFinder,
         O: FastbootUsbTester,
         T: FastbootUsbLiveTester,
+    {
+        self.rediscover_with_timer(finder, usb_tester, live_tester, config, Timer::new).await
+    }
+
+    async fn rediscover_with_timer<W, O, T, S, SF>(
+        &mut self,
+        mut finder: W,
+        usb_tester: O,
+        mut live_tester: T,
+        config: RediscoveryConfig,
+        mut make_timer: S,
+    ) -> Result<(), InterfaceFactoryError>
+    where
+        W: SerialNumberFinder,
+        O: FastbootUsbTester,
+        T: FastbootUsbLiveTester,
+        S: FnMut(Duration) -> SF,
+        SF: Future<Output = ()>,
     {
         log::debug!("Rediscovering devices for serial: {}", self.serial);
 
@@ -92,6 +117,9 @@ impl UsbFactory {
             config.disconnect_timeout,
         )
         .await;
+
+        let rediscovery_timeout = config.rediscovery_timeout;
+        let deadline = Instant::now() + rediscovery_timeout;
 
         let (tx, rx) = channel::<()>();
         // Handler will handle the found usb devices.
@@ -104,15 +132,30 @@ impl UsbFactory {
         let watcher =
             FastbootUsbWatcher::new(handler, finder, usb_tester, config.discovery_interval);
 
-        rx.await
-            .map_err(|e| {
-                InterfaceFactoryError::from(anyhow::anyhow!(
-                    "error awaiting oneshot channel rediscovering target: {}",
-                    e
-                ))
-            })
-            .or_else_analytics(|e| PointOfFailure::FactoryRediscoveryError("usb".into(), e).into())
-            .await?;
+        run_with_timer(
+            async {
+                rx.await.map_err(|e| {
+                    InterfaceFactoryError::from(anyhow::anyhow!(
+                        "error awaiting oneshot channel rediscovering target: {}",
+                        e
+                    ))
+                })
+            },
+            make_timer(rediscovery_timeout),
+            || {
+                log::warn!(
+                    "Timed out after {rediscovery_timeout:?} waiting to rediscover USB fastboot target {:?}",
+                    self.serial,
+                );
+                // Omit the serial from RediscoverTargetError because analytics clones it verbatim.
+                Err(InterfaceFactoryError::RediscoverTargetError(format!(
+                    "Timed out after {rediscovery_timeout:?} waiting to rediscover USB fastboot target",
+                )))
+            },
+        )
+        .await
+        .or_else_analytics(|e| PointOfFailure::FactoryRediscoveryError("usb".into(), e).into())
+        .await?;
 
         // Explicitly drop the watcher now that discovery has succeeded to terminate its
         // background discovery loop and release any USB resources/claims before testing
@@ -120,9 +163,46 @@ impl UsbFactory {
         drop(watcher);
 
         log::debug!("Rediscovered device with serial {}. Waiting for it to be live", self.serial);
-        wait_for_live(self.serial.as_str(), &mut live_tester, config.live_sleep_interval).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        run_with_timer(
+            async {
+                wait_for_live(self.serial.as_str(), &mut live_tester, config.live_sleep_interval)
+                    .await;
+                Ok(())
+            },
+            make_timer(remaining),
+            || {
+                log::warn!(
+                    "Timed out after {rediscovery_timeout:?} waiting for USB fastboot target {:?} to become live",
+                    self.serial,
+                );
+                // Omit the serial from RediscoverTargetError because analytics clones it verbatim.
+                Err(InterfaceFactoryError::RediscoverTargetError(format!(
+                    "Timed out after {rediscovery_timeout:?} waiting for USB fastboot target to become live",
+                )))
+            },
+        )
+        .await
+        .or_else_analytics(|e| PointOfFailure::FactoryRediscoveryError("usb".into(), e).into())
+        .await?;
 
         Ok(())
+    }
+}
+
+async fn run_with_timer<T, E, Fut, TimerFut>(
+    fut: Fut,
+    timer: TimerFut,
+    on_timeout: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E>
+where
+    Fut: Future<Output = Result<T, E>>,
+    TimerFut: Future<Output = ()>,
+{
+    futures::pin_mut!(fut, timer);
+    match futures::future::select(fut, timer).await {
+        Either::Left((res, _)) => res,
+        Either::Right(((), _)) => on_timeout(),
     }
 }
 
@@ -449,11 +529,103 @@ mod test {
                     disconnect_timeout: Duration::from_secs(1),
                     discovery_interval: Duration::ZERO,
                     live_sleep_interval: Duration::ZERO,
+                    rediscovery_timeout: Duration::from_secs(5),
                 },
             )
             .await?;
 
         Ok(())
+    }
+
+    struct TriggerTimeoutLiveTester {
+        on_probe: Option<Sender<()>>,
+    }
+
+    impl FastbootUsbLiveTester for TriggerTimeoutLiveTester {
+        async fn is_fastboot_usb_live(&mut self, _serial: &str) -> bool {
+            if let Some(tx) = self.on_probe.take() {
+                let _ = tx.send(());
+            }
+            false
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_rediscover_times_out_waiting_for_discovery() {
+        let target_serial = "secret_serial_123".to_string();
+        let mut factory = UsbFactory::new(target_serial.clone());
+        let finder = MockFinder::new_repeating(vec![vec![]]);
+        let observed_disconnect = finder.observed_disconnect.clone();
+        let tester = MockLiveTester { expected_serial: target_serial.clone(), observed_disconnect };
+
+        let err = factory
+            .rediscover_impl(
+                finder,
+                MockUsbTester,
+                tester,
+                RediscoveryConfig {
+                    disconnect_poll_interval: Duration::ZERO,
+                    disconnect_timeout: Duration::from_secs(1),
+                    discovery_interval: Duration::from_secs(1),
+                    live_sleep_interval: Duration::ZERO,
+                    // Duration::ZERO expires immediately without waiting on wall-clock time.
+                    rediscovery_timeout: Duration::ZERO,
+                },
+            )
+            .await
+            .expect_err("expected discovery timeout");
+
+        match err {
+            InterfaceFactoryError::RediscoverTargetError(msg) => {
+                assert!(msg.contains("waiting to rediscover USB fastboot target"), "got: {msg}");
+                assert!(!msg.contains(&target_serial), "error leaked serial: {msg}");
+            }
+            other => panic!("expected RediscoverTargetError, got: {other:?}"),
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_rediscover_times_out_waiting_for_live() {
+        let target_serial = "secret_serial_456".to_string();
+        let mut factory = UsbFactory::new(target_serial.clone());
+        let finder = MockFinder::new_repeating(vec![vec![], vec![target_serial.clone()]]);
+        let (_discovery_timeout_tx, discovery_timeout_rx) = channel::<()>();
+        let (live_timeout_tx, live_timeout_rx) = channel::<()>();
+        let mut timers = std::collections::VecDeque::from([discovery_timeout_rx, live_timeout_rx]);
+
+        let err = factory
+            .rediscover_with_timer(
+                finder,
+                MockUsbTester,
+                TriggerTimeoutLiveTester { on_probe: Some(live_timeout_tx) },
+                RediscoveryConfig {
+                    disconnect_poll_interval: Duration::ZERO,
+                    disconnect_timeout: Duration::from_secs(1),
+                    discovery_interval: Duration::ZERO,
+                    live_sleep_interval: Duration::from_secs(10),
+                    rediscovery_timeout: DEFAULT_REDISCOVERY_TIMEOUT,
+                },
+                |_| {
+                    let rx = timers.pop_front().expect("unexpected extra timer");
+                    async move {
+                        let _ = rx.await;
+                    }
+                },
+            )
+            .await
+            .expect_err("expected liveness timeout");
+
+        assert!(timers.is_empty(), "expected both discovery and liveness timers to be requested");
+        match err {
+            InterfaceFactoryError::RediscoverTargetError(msg) => {
+                assert!(
+                    msg.contains("waiting for USB fastboot target to become live"),
+                    "got: {msg}"
+                );
+                assert!(!msg.contains(&target_serial), "error leaked serial: {msg}");
+            }
+            other => panic!("expected RediscoverTargetError, got: {other:?}"),
+        }
     }
 
     #[fuchsia::test]
