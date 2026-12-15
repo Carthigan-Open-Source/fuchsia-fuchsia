@@ -25,6 +25,10 @@ _BROAD_WARNING_MSG = (
     "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/bzl_files#load-visibility."
 )
 
+_PUBLIC_VISIBILITY = 'visibility("public")\n'
+_BROAD_VISIBILITY = 'visibility("//...")\n'
+_BROAD_VISIBILITY_LIST = 'visibility(["//..."])\n'
+
 def _run_load_visibility_test(files):
     return run_lint_test(_bazel_load_visibility, "bazel_load_visibility", files)
 
@@ -33,7 +37,7 @@ def test_disallowed_public_visibility():
         "src/public_kw.bzl": 'visibility(value = "public")\n',
         "src/public_kw_list.bzl": 'visibility(value = ["public"])\n',
         "src/public_list.bzl": 'visibility(["public"])\n',
-        "src/public_str.bzl": 'visibility("public")\n',
+        "src/public_str.bzl": _PUBLIC_VISIBILITY,
     })
     asserts.eq(res.findings, (
         testing.finding(
@@ -74,7 +78,8 @@ def test_broad_load_visibility_warnings():
     res = _run_load_visibility_test({
         "src/broad_kw.bzl": 'visibility(value = "//...")\n',
         "src/broad_list.bzl": 'visibility(["//...", "//vendor/..."])\n',
-        "src/broad_str.bzl": 'visibility("//...")\n',
+        "src/broad_list_only.bzl": _BROAD_VISIBILITY_LIST,
+        "src/broad_str.bzl": _BROAD_VISIBILITY,
     })
     asserts.eq(res.findings, (
         testing.finding(
@@ -89,6 +94,14 @@ def test_broad_load_visibility_warnings():
             level = "warning",
             message = _BROAD_WARNING_MSG,
             filepath = "src/broad_list.bzl",
+            line = 1,
+            col = 14,
+            end_col = 19,
+        ),
+        testing.finding(
+            level = "warning",
+            message = _BROAD_WARNING_MSG,
+            filepath = "src/broad_list_only.bzl",
             line = 1,
             col = 14,
             end_col = 19,
@@ -114,10 +127,37 @@ def test_allowed_load_visibility():
 
 def test_build_bazel_rules_exemption():
     res = _run_load_visibility_test({
-        "build/bazel/rules/allowed_broad.bzl": 'visibility(["//..."])\n',
-        "build/bazel/rules/disallowed_public.bzl": 'visibility("public")\n',
+        "build/bazel/platforms/other.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/allowed_broad.bzl": _BROAD_VISIBILITY_LIST,
+        "build/bazel/rules/cc/fx_cc_test_binary.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/cc/private/fx_cc_library.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/disallowed_public.bzl": _PUBLIC_VISIBILITY,
     })
     asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _PUBLIC_ERROR_MSG,
+            filepath = "build/bazel/platforms/other.bzl",
+            line = 1,
+            col = 13,
+            end_col = 19,
+        ),
+        testing.finding(
+            level = "error",
+            message = _PUBLIC_ERROR_MSG,
+            filepath = "build/bazel/rules/cc/fx_cc_test_binary.bzl",
+            line = 1,
+            col = 13,
+            end_col = 19,
+        ),
+        testing.finding(
+            level = "error",
+            message = _PUBLIC_ERROR_MSG,
+            filepath = "build/bazel/rules/cc/private/fx_cc_library.bzl",
+            line = 1,
+            col = 13,
+            end_col = 19,
+        ),
         testing.finding(
             level = "error",
             message = _PUBLIC_ERROR_MSG,
@@ -128,10 +168,14 @@ def test_build_bazel_rules_exemption():
         ),
     ))
 
-def test_policy_exempt_sdk_directories():
+def test_policy_exempt_paths():
     res = _run_load_visibility_test({
-        "build/bazel_sdk/bazel_rules_fuchsia/foo/defs.bzl": 'visibility("public")\n',
-        "build/bazel_sdk/fuchsia_rules_common/foo/defs.bzl": 'visibility("//...")\n',
+        "build/bazel/platforms/constraints.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/cc/fx_cc_binary.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/cc/fx_cc_library.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel/rules/cc/fx_cc_shared_library.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel_sdk/bazel_rules_fuchsia/foo/defs.bzl": _PUBLIC_VISIBILITY,
+        "build/bazel_sdk/fuchsia_rules_common/foo/defs.bzl": _BROAD_VISIBILITY,
     })
     asserts.eq(res.findings, ())
 
@@ -140,6 +184,6 @@ def test_ignored_calls():
         # Target visibility is checked by bazel_target_visibility, not bazel_load_visibility.
         "src/target.bzl": 'filegroup(name = "foo", visibility = ["//visibility:public"])\n',
         # Nested visibility() calls inside functions are not top-level load visibility declarations.
-        "src/nested_call.bzl": 'def foo():\n    visibility("public")\n',
+        "src/nested_call.bzl": "def foo():\n    " + _PUBLIC_VISIBILITY,
     })
     asserts.eq(res.findings, ())

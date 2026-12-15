@@ -89,10 +89,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/platforms/constraints.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/rbe/rbe.bzl",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -102,14 +98,6 @@
         },
         {
             "path": "build/bazel/rules/assembly/product_configuration.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/cc/fx_cc_binary.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/cc/fx_cc_library.bzl",
             "bug": "https://fxbug.dev/570203009"
         },
         {
