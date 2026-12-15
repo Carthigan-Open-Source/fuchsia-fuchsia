@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Run the driver tests using DFv2
+fx_cc_test_binary(
+    name = "transport_test_v2",
+    srcs = ["test_v2.cc"],
+    visibility = ["//examples/drivers/transport:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# Run the driver tests using DFv1
+fx_cc_test_binary(
+    name = "transport_test_v1",
+    srcs = ["test_v1.cc"],
+    visibility = ["//examples/drivers/transport:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
