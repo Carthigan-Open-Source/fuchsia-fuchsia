@@ -28,13 +28,13 @@ rustc_library(
 rust_proto_library(
     name = "perfetto_protos",
     srcs = [
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/consumer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/consumer_port.proto
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/producer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/producer_port.proto
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/wire_protocol.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/wire_protocol.proto
+        "//third_party/perfetto:src/protos/perfetto/ipc/consumer_port.proto",
+        "//third_party/perfetto:src/protos/perfetto/ipc/producer_port.proto",
+        "//third_party/perfetto:src/protos/perfetto/ipc/wire_protocol.proto",
     ],
-    include_dirs = ["@fuchsia_perfetto_protos//"],  # @bazel2gn:raw_overwrite:[ "//third_party/perfetto/src" ]
+    include_dirs = ["//third_party/perfetto/src"],
     packages = ["perfetto.protos"],
-    proto_deps = ["@fuchsia_perfetto_protos//:all_protos"],
+    proto_deps = ["//third_party/perfetto:ipc_proto_deps"],
     visibility = [
         "//src/starnix/modules/perfetto_consumer:__pkg__",
         "//src/starnix/modules/perfetto_consumer/lib/perfetto/trace_decoder:__pkg__",
@@ -55,8 +55,8 @@ rust_proto_library(
 genrule(
     name = "merge_perfetto_trace_extensions",
     srcs = [
-        "@fuchsia_perfetto_protos//:protos/perfetto/trace/perfetto_trace.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto
-        "@fuchsia_perfetto_protos//:protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto
+        "//third_party/perfetto:src/protos/perfetto/trace/perfetto_trace.proto",
+        "//third_party/perfetto:src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
     ],
     outs = [
         "perfetto_trace_modified.proto",  # @bazel2gn:path_overwrite:$target_gen_dir/perfetto_trace_modified.proto
@@ -64,7 +64,7 @@ genrule(
     # Bazel runs the script with the hermetic prebuilt Python; GN uses
     # `script` and `args` (set via raw_attribute above) instead of `cmd`.
     # @bazel2gn:skip
-    cmd = "$(location @prebuilt_python//:python3) $(location :merge_extension.py) --input-proto $(location @fuchsia_perfetto_protos//:protos/perfetto/trace/perfetto_trace.proto) --input-extensions $(location @fuchsia_perfetto_protos//:protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto) --output-proto $@ --merge-field-id 76 --merge-message-type FrameTimelineEvent --merge-field-name frame_timeline_event",
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath :merge_extension.py) --input-proto $(execpath //third_party/perfetto:src/protos/perfetto/trace/perfetto_trace.proto) --input-extensions $(execpath //third_party/perfetto:src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto) --output-proto $@ --merge-field-id 76 --merge-message-type FrameTimelineEvent --merge-field-name frame_timeline_event",
     tools = [
         ":merge_extension.py",
         "@prebuilt_python//:python3",

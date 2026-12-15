@@ -1,0 +1,164 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Fuchsia build rules for Perfetto. The upstream BUILD files under src/ need
+# repositories that don't exist in this workspace, so they are masked with
+# --deleted_packages and toplevel.REPO.bazel, and this package exposes the
+# sources Fuchsia uses directly.
+
+load("@rules_license//rules:license.bzl", "license")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+    license_text = "src/LICENSE",
+    package_name = "Perfetto",
+)
+
+exports_files(
+    ["src/protos/third_party/pprof/profile.proto"],
+    visibility = [
+        "//src/developer/ffx/lib/profiler:__pkg__",
+        "//src/memory/lib/pprof:__pkg__",
+        "//src/memory/sampler:__pkg__",
+    ],
+)
+
+exports_files(
+    ["src/protos/perfetto/trace/perfetto_trace.proto"],
+    visibility = [
+        "//src/developer/ffx/lib/profiler:__pkg__",
+        "//src/starnix/modules/perfetto_consumer/lib/perfetto:__pkg__",
+    ],
+)
+
+exports_files(
+    [
+        "src/protos/perfetto/ipc/consumer_port.proto",
+        "src/protos/perfetto/ipc/producer_port.proto",
+        "src/protos/perfetto/ipc/wire_protocol.proto",
+        "src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
+    ],
+    visibility = ["//src/starnix/modules/perfetto_consumer/lib/perfetto:__pkg__"],
+)
+
+# .proto files imported by the IPC protos above. Imports are relative to src/,
+# so consumers also pass "//third_party/perfetto/src" as an include directory.
+filegroup(
+    name = "ipc_proto_deps",
+    srcs = [
+        "src/protos/perfetto/common/android_log_constants.proto",
+        "src/protos/perfetto/common/builtin_clock.proto",
+        "src/protos/perfetto/common/commit_data_request.proto",
+        "src/protos/perfetto/common/data_source_descriptor.proto",
+        "src/protos/perfetto/common/ftrace_descriptor.proto",
+        "src/protos/perfetto/common/gpu_counter_descriptor.proto",
+        "src/protos/perfetto/common/observable_events.proto",
+        "src/protos/perfetto/common/perf_events.proto",
+        "src/protos/perfetto/common/semantic_type.proto",
+        "src/protos/perfetto/common/sys_stats_counters.proto",
+        "src/protos/perfetto/common/trace_attributes.proto",
+        "src/protos/perfetto/common/trace_stats.proto",
+        "src/protos/perfetto/common/tracing_service_capabilities.proto",
+        "src/protos/perfetto/common/tracing_service_state.proto",
+        "src/protos/perfetto/common/track_event_descriptor.proto",
+        "src/protos/perfetto/config/android/android_aflags_config.proto",
+        "src/protos/perfetto/config/android/android_game_intervention_list_config.proto",
+        "src/protos/perfetto/config/android/android_input_event_config.proto",
+        "src/protos/perfetto/config/android/android_log_config.proto",
+        "src/protos/perfetto/config/android/android_polled_state_config.proto",
+        "src/protos/perfetto/config/android/android_process_state_config.proto",
+        "src/protos/perfetto/config/android/android_sdk_sysprop_guard_config.proto",
+        "src/protos/perfetto/config/android/android_system_property_config.proto",
+        "src/protos/perfetto/config/android/app_wakelock_config.proto",
+        "src/protos/perfetto/config/android/cpu_per_uid_config.proto",
+        "src/protos/perfetto/config/android/display_video_config.proto",
+        "src/protos/perfetto/config/android/inputmethod_config.proto",
+        "src/protos/perfetto/config/android/kernel_wakelocks_config.proto",
+        "src/protos/perfetto/config/android/network_trace_config.proto",
+        "src/protos/perfetto/config/android/packages_list_config.proto",
+        "src/protos/perfetto/config/android/pixel_modem_config.proto",
+        "src/protos/perfetto/config/android/protolog_config.proto",
+        "src/protos/perfetto/config/android/surfaceflinger_layers_config.proto",
+        "src/protos/perfetto/config/android/surfaceflinger_transactions_config.proto",
+        "src/protos/perfetto/config/android/user_list_config.proto",
+        "src/protos/perfetto/config/android/windowmanager_config.proto",
+        "src/protos/perfetto/config/chrome/chrome_config.proto",
+        "src/protos/perfetto/config/chrome/histogram_samples.proto",
+        "src/protos/perfetto/config/chrome/sampling_heap_profiler.proto",
+        "src/protos/perfetto/config/chrome/stack_sampling_profiler.proto",
+        "src/protos/perfetto/config/chrome/system_metrics.proto",
+        "src/protos/perfetto/config/chrome/v8_config.proto",
+        "src/protos/perfetto/config/data_source_config.proto",
+        "src/protos/perfetto/config/etw/etw_config.proto",
+        "src/protos/perfetto/config/ftrace/frozen_ftrace_config.proto",
+        "src/protos/perfetto/config/ftrace/ftrace_config.proto",
+        "src/protos/perfetto/config/gpu/gpu_counter_config.proto",
+        "src/protos/perfetto/config/gpu/gpu_renderstages_config.proto",
+        "src/protos/perfetto/config/gpu/vulkan_memory_config.proto",
+        "src/protos/perfetto/config/inode_file/inode_file_config.proto",
+        "src/protos/perfetto/config/interceptor_config.proto",
+        "src/protos/perfetto/config/interceptors/console_config.proto",
+        "src/protos/perfetto/config/linux/cgroup_config.proto",
+        "src/protos/perfetto/config/linux/journald_config.proto",
+        "src/protos/perfetto/config/power/android_power_config.proto",
+        "src/protos/perfetto/config/priority_boost/priority_boost_config.proto",
+        "src/protos/perfetto/config/process_stats/process_stats_config.proto",
+        "src/protos/perfetto/config/profiling/heapprofd_config.proto",
+        "src/protos/perfetto/config/profiling/java_hprof_config.proto",
+        "src/protos/perfetto/config/profiling/perf_event_config.proto",
+        "src/protos/perfetto/config/profiling/smaps_config.proto",
+        "src/protos/perfetto/config/protovm/protovm_config.proto",
+        "src/protos/perfetto/config/qnx/qnx_config.proto",
+        "src/protos/perfetto/config/statsd/atom_ids.proto",
+        "src/protos/perfetto/config/statsd/statsd_tracing_config.proto",
+        "src/protos/perfetto/config/sys_stats/sys_stats_config.proto",
+        "src/protos/perfetto/config/system_info/system_info_config.proto",
+        "src/protos/perfetto/config/test_config.proto",
+        "src/protos/perfetto/config/trace_config.proto",
+        "src/protos/perfetto/config/track_event/track_event_config.proto",
+        "src/protos/perfetto/protovm/vm_program.proto",
+    ],
+    visibility = ["//src/starnix/modules/perfetto_consumer/lib/perfetto:__pkg__"],
+)
+
+# Perfetto's Python trace processor API, for
+# //src/performance/lib/tp_shell:perfetto_py. Keep in sync with that GN target.
+filegroup(
+    name = "python_perfetto_srcs",
+    srcs = [
+        "src/python/perfetto/__init__.py",
+        "src/python/perfetto/common/exceptions.py",
+        "src/python/perfetto/common/query_result_iterator.py",
+        "src/python/perfetto/prebuilts/manifests/heapprofd_glibc_preload.py",
+        "src/python/perfetto/prebuilts/manifests/perfetto-c-sdk-src.py",
+        "src/python/perfetto/prebuilts/manifests/perfetto-cpp-sdk-src.py",
+        "src/python/perfetto/prebuilts/manifests/trace_processor_shell.py",
+        "src/python/perfetto/prebuilts/manifests/tracebox.py",
+        "src/python/perfetto/prebuilts/manifests/traceconv.py",
+        "src/python/perfetto/prebuilts/perfetto_prebuilts.py",
+        "src/python/perfetto/tools/download_trace.py",
+        "src/python/perfetto/trace_processor/__init__.py",
+        "src/python/perfetto/trace_processor/api.py",
+        "src/python/perfetto/trace_processor/backend.py",
+        "src/python/perfetto/trace_processor/backend_factory.py",
+        "src/python/perfetto/trace_processor/http.py",
+        "src/python/perfetto/trace_processor/metrics.descriptor",
+        "src/python/perfetto/trace_processor/platform.py",
+        "src/python/perfetto/trace_processor/process_tree.py",
+        "src/python/perfetto/trace_processor/protos.py",
+        "src/python/perfetto/trace_processor/rpc.py",
+        "src/python/perfetto/trace_processor/shell.py",
+        "src/python/perfetto/trace_processor/trace_processor.descriptor",
+        "src/python/perfetto/trace_processor/unix.py",
+        "src/python/perfetto/trace_uri_resolver/__init__.py",
+        "src/python/perfetto/trace_uri_resolver/path.py",
+        "src/python/perfetto/trace_uri_resolver/registry.py",
+        "src/python/perfetto/trace_uri_resolver/resolver.py",
+        "src/python/perfetto/trace_uri_resolver/util.py",
+    ],
+    visibility = ["//src/performance/lib/tp_shell:__pkg__"],
+)

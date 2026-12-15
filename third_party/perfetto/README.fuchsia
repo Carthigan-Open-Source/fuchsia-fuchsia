@@ -1,6 +1,7 @@
 Name: Perfetto
 URL: https://fuchsia.googlesource.com/third_party/github.com/google/perfetto
-Revision: 3c53ccda1eb2aa97c036554bd4d5a0fcbb7c2040
+Upstream Git: https://github.com/google/perfetto
+Revision: 0e576caf58e3e305a83064c53e88bb02df169911
 Security Critical: yes
 
 License: Apache-2.0, BSD-2-Clause, BSD-3-Clause
@@ -8,3 +9,8 @@ License File: src/LICENSE
 License File: src/python/LICENSE
 Non-License File: src/MODULE_LICENSE_APACHE2
 Non-License File: src/ui/src/plugins/dev.perfetto.TraceInfoPage/tabs/notices.ts
+
+Description:
+  System profiling and trace analysis tooling, including the tracing client
+  library, protos, and Python trace processor API. perfetto-roller updates
+  the pinned revision in //manifests/third_party/all.

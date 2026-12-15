@@ -149,7 +149,6 @@ cc_library(
         "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
         "//third_party/rust_crates/forks/prettytable-rs:prettytable",  # @bazel2gn:path_overwrite://third_party/rust_crates:prettytable-rs
         "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/consumer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/perfetto/ipc/consumer_port.proto
         "//bar:my_bin_packaged",  # @bazel2gn:path_overwrite://bar:my_bin
         "//third_party/golibs:github.com/google/go-cmp/cmp",  # @bazel2gn:path_overwrite://third_party/golibs:github.com/google/go-cmp
         "//:integration/MILESTONE",  # @bazel2gn:path_overwrite://integration/MILESTONE

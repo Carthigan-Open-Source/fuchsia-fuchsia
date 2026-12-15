@@ -201,13 +201,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/starnix/modules/perfetto_consumer/lib/perfetto/BUILD.bazel",
-            "targets": [
-                "perfetto_protos"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/storage/fxfs/test-fxfs/BUILD.bazel",
             "targets": [
                 "bin"
