@@ -15,20 +15,23 @@ rustc_binary(
     edition = "2024",
     visibility = ["//build/bazel/rules/fidl/tests:__pkg__"],
     deps = [
-        "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_common",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_common",
         # `fuchsia.math` only contains pure data types (no handles or protocols),
         # so its `_rust_next` bindings build on both Fuchsia (at all API levels)
         # and host.
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next",
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next_convert",
-        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
     ] + select({
-        # `fuchsia.examples` uses Zircon handles and protocols, which `_rust_next`
-        # only supports on Fuchsia (across all API levels, but not on host).
+        # `*_rust` and `_rust_next_convert` bindings are only supported on
+        # Fuchsia (across all API levels, not on host).
         "@platforms//os:fuchsia": [
+            "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
             "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_next",
             "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_next_convert",
+            "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+            "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next_convert",
+            "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
         ],
         "//conditions:default": [],
     }) + select({

@@ -207,19 +207,17 @@ filegroup(
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
-        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain_flex",
-        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_flex",
         # fuchsia.sysmem2 uses zx.Rights, which is only supported on Fuchsia in fidl_next_codec;
         # exercise host Rust next bindings on fuchsia.math instead.
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_common",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain_next",
-        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next_convert",
         "//sdk/testing/fidl/types_tests:test.types_python",
-        "//sdk/testing/fidl/types_tests:test.types_rust",
+        "//sdk/testing/fidl/types_tests:test.types_rust_common",
         "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
 
         # Banjo Rust bindings on host.
