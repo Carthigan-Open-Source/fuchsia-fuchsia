@@ -1,0 +1,15 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:stamp_group.bzl", "stamp_group")
+
+package(default_applicable_licenses = ["//:license"])
+
+stamp_group(
+    name = "aac",
+    testonly = True,
+    stamp = "aac.stamp",
+    visibility = ["//src/media/codec/codecs/sw/low_layer:__pkg__"],
+    deps = ["//third_party/android/platform/external/aac:libFraunhoferAAC"],
+)
