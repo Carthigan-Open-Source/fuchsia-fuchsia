@@ -1002,7 +1002,6 @@
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindWithReuse/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindAndReleaseDifferentDevice/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.CannotBindTo0AfterMixingReuseAddrAndNotReuseAddr/*",
-                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/0",
 
                 // TODO(https://fxbug.dev/411702408): Support SO_REUSEPORT on TCP sockets in Netstack3.
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindDoubleReuseAddrReusePortThenReuseAddr/1",
@@ -1010,7 +1009,7 @@
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReuseAddr/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReusePort/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddr/1",
-                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReusePort/1",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindReusePortThenReuseAddrReusePort/1",
 
                 // socket_bind_to_device_test
@@ -1334,6 +1333,9 @@
                 // TODO(https://fxbug.dev/591763937): Overlay mount over FUSE
                 // lower root returns ENOENT on FUSE_GETATTR EIO.
                 "FuseTest.OverlayLowerRootGetattrFails",
+
+                // TODO(https://fxbug.dev/597007140): Preserve FUSE_CREATE file handle and support negative dentry caching.
+                "FuseTest.NegativeLookup",
 
                 // partial usercopy
                 // TODO(https://fxbug.dev/297370529): Allow partial writes on partially invalid buffers.
