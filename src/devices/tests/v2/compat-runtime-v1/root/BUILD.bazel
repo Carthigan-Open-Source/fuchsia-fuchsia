@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "root-dml",
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    testonly = True,
+    bind_output = "root.bindbc",
+    dml = ":root-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["root.cc"],
+    output_name = "compat-runtime-v1-root",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/tests/v2/compat-runtime-v1:fuchsia.compat.runtime_cpp",
+        "//src/devices/tests/v2/compat-runtime-v1/bind:fuchsia.compat_cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2/compat-runtime-v1:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
