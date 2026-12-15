@@ -682,20 +682,21 @@ func AtomicallyWriteFile(path string, mode os.FileMode, writeFileFunc func(*os.F
 	return nil
 }
 
-// RunWithTimeout runs a closure to completion, or returns an error if it times
-// out.
-func RunWithTimeout(ctx context.Context, timeout time.Duration, f func() error) error {
+// RunWithTimeout runs a closure with a timeout-derived context, or returns an
+// error if the timeout expires first.
+func RunWithTimeout(ctx context.Context, timeout time.Duration, f func(context.Context) error) error {
 	return RunWithDeadline(ctx, time.Now().Add(timeout), f)
 }
 
-// RunWithDeadline runs a closure to runs the closure in a goroutine
-func RunWithDeadline(ctx context.Context, deadline time.Time, f func() error) error {
+// RunWithDeadline runs a closure in a goroutine with a deadline-derived
+// context, or returns an error if the context completes first.
+func RunWithDeadline(ctx context.Context, deadline time.Time, f func(context.Context) error) error {
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	ch := make(chan error, 1)
 	go func() {
-		ch <- f()
+		ch <- f(ctx)
 	}()
 
 	select {

@@ -8,10 +8,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -134,5 +136,136 @@ exit 0
 	}
 	if preRetryCalls != 1 {
 		t.Fatalf("preRetryCalls = %d, want 1", preRetryCalls)
+	}
+}
+
+func TestFlashStopsRetryingOnContextCancel(t *testing.T) {
+	tmpDir := t.TempDir()
+	attemptFile := filepath.Join(tmpDir, "attempts")
+	startedFile := filepath.Join(tmpDir, "started")
+	ffxPath := filepath.Join(tmpDir, "ffx.sh")
+	contents := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "flash" ]; then
+    count=0
+    if [ -f "` + attemptFile + `" ]; then
+      count=$(cat "` + attemptFile + `")
+    fi
+    count=$((count + 1))
+    echo "$count" > "` + attemptFile + `"
+    touch "` + startedFile + `"
+    exec sleep 30
+  fi
+done
+exit 0
+`
+	if err := os.WriteFile(ffxPath, []byte(contents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ffxRunDir := NewRunDir(filepath.Join(tmpDir, "ffx-run-dir"))
+	ffxTool, err := NewFFXTool(ffxPath, ffxRunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preRetryCalls := 0
+	flasher := ffxTool.Flasher()
+	flasher.SetManifest("dir/flash.json")
+	flasher.SetRetries(3)
+	flasher.SetPreRetryFunc(func(ctx context.Context) error {
+		preRetryCalls++
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := flasher.Flash(ctx)
+		done <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(startedFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for fake ffx flash to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Flash() err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Flash() to exit after cancellation")
+	}
+
+	if preRetryCalls != 0 {
+		t.Fatalf("preRetryCalls = %d, want 0", preRetryCalls)
+	}
+	attemptsBytes, err := os.ReadFile(attemptFile)
+	if err != nil {
+		t.Fatalf("failed to read attempt count: %v", err)
+	}
+	if got := strings.TrimSpace(string(attemptsBytes)); got != "1" {
+		t.Fatalf("attempt count = %q, want %q", got, "1")
+	}
+}
+
+func TestFlashExitsRetrySleepOnContextCancel(t *testing.T) {
+	tmpDir := t.TempDir()
+	attemptFile := filepath.Join(tmpDir, "attempts")
+	ffxPath := filepath.Join(tmpDir, "ffx.sh")
+	contents := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "flash" ]; then
+    touch "` + attemptFile + `"
+  fi
+done
+exit 0
+`
+	if err := os.WriteFile(ffxPath, []byte(contents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ffxRunDir := NewRunDir(filepath.Join(tmpDir, "ffx-run-dir"))
+	ffxTool, err := NewFFXTool(ffxPath, ffxRunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	flasher := ffxTool.Flasher()
+	flasher.SetManifest("dir/flash.json")
+	flasher.SetRetries(2)
+	flasher.SetRetrySleep(time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := flasher.Flash(ctx)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Flash() err = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Flash() to abort retrySleep")
+	}
+
+	if _, err := os.Stat(attemptFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected flash not to run after retrySleep cancellation, stat err = %v", err)
 	}
 }

@@ -6,6 +6,7 @@ package ffx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -137,14 +138,32 @@ func (f *Flasher) Flash(ctx context.Context) (string, error) {
 				if preErr := f.preRetry(ctx); preErr != nil {
 					logger.Warningf(ctx, "Pre-retry recovery failed: %v", preErr)
 				}
+				if ctx.Err() != nil {
+					return "", fmt.Errorf("device failed to flash after %d attempts: %w", i, ctx.Err())
+				}
 			}
 		}
 		if f.retrySleep > 0 {
-			time.Sleep(f.retrySleep)
+			timer := time.NewTimer(f.retrySleep)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if err != nil {
+					return "", fmt.Errorf("device failed to flash after %d attempts: %w", i, ctx.Err())
+				}
+				return "", ctx.Err()
+			case <-timer.C:
+			}
 		}
 		stdout, err = f.ffx.runFFXCmd(ctx, args...)
 		if err == nil {
 			return string(stdout), nil
+		}
+		if ctx.Err() != nil {
+			if errors.Is(err, ctx.Err()) {
+				return "", fmt.Errorf("device failed to flash on attempt %d/%d: %w", i+1, attempts, err)
+			}
+			return "", fmt.Errorf("device failed to flash on attempt %d/%d (%v): %w", i+1, attempts, err, ctx.Err())
 		}
 	}
 
