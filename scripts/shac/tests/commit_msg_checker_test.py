@@ -95,6 +95,7 @@ class TestCommitMessageChecker(unittest.TestCase):
             "Bug: 1\n"
             f"Test: fx bazel build --config=fuchsia_platform @{label}\n"
             f"Bazel-Migration-Target: {label}\n"
+            f"No-Test-Exoneration: true {'a' * 60}\n"
             f"Skip-Fx-Migration-Check: Urgent build fix in {label}/BUILD.gn during fx migration\n"
         )
         findings = commit_msg_checker.check_commit_message(msg)
