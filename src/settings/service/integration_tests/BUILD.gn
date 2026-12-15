@@ -4,5 +4,5 @@
 
 group("integration_tests") {
   testonly = true
-  public_deps = [ "display_tests" ]
+  public_deps = []
 }

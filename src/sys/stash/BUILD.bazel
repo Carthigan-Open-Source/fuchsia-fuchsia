@@ -143,6 +143,7 @@ fx_package(
         "//bundles/assembly:__subpackages__",
         "//src/settings/service/integration_tests/accessibility_tests:__pkg__",
         "//src/settings/service/integration_tests/audio_tests:__pkg__",
+        "//src/settings/service/integration_tests/display_tests:__pkg__",
         "//src/settings/service/integration_tests/do_not_disturb_tests:__pkg__",
         "//src/settings/service/integration_tests/earcons_tests:__pkg__",
         "//src/settings/service/integration_tests/factory_reset_tests:__pkg__",
