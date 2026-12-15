@@ -39,6 +39,10 @@ from openwrt_access_point.lib.dhcp_config import Dnsmasq as Dnsmasq
 from openwrt_access_point.lib.dhcp_config import Lan as Lan
 from openwrt_access_point.lib.dhcp_controller import DhcpController
 from openwrt_access_point.lib.extended_capabilities import ExtendedCapabilities
+from openwrt_access_point.lib.network_config import (
+    NetworkConfig as NetworkConfig,
+)
+from openwrt_access_point.lib.network_controller import NetworkController
 from openwrt_access_point.lib.uci_commands import (
     build_custom_uci_commands,
     format_uci_value,
@@ -80,6 +84,7 @@ def destroy(objects: List[OpenWrtAP]) -> None:
     for ap in objects:
         ap.stop_wifi()
         ap.reset_wifi_config()
+        ap.network.reset()
         ap.dhcp.reset_dhcp_config()
         if ap._iperf_server is not None:
             ap._iperf_server.stop()
@@ -342,8 +347,10 @@ class OpenWrtAP:
         self.ssh_settings = settings.from_config(c.get(dict, "ssh_config"))
         self.ssh = connection.SshConnection(self.ssh_settings)
         self.dhcp = DhcpController(self.ssh)
+        self.network = NetworkController(self.ssh)
         self._tcpdump: LinuxTcpdumpCommand | None = None
         self._iperf_server: IPerfServerOverSsh | None = None
+        self.network.reset()
         self.dhcp.reset_dhcp_config()
         self.reset_wifi_config()
         # TODO(https://fxbug.dev/592281162): Remove once the custom OpenWrt One

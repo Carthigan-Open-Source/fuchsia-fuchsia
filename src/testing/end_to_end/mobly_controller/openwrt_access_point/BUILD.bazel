@@ -22,6 +22,8 @@ py_library(
         "lib/dhcp_controller.py",
         "lib/extended_capabilities.py",
         "lib/hostapd_options.py",
+        "lib/network_config.py",
+        "lib/network_controller.py",
         "lib/profiles/actiontec.py",
         "lib/profiles/asus.py",
         "lib/profiles/belkin.py",
