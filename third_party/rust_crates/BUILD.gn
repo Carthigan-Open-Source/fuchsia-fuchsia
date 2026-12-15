@@ -19640,6 +19640,7 @@ rustc_library("sapphire-buffer-v0_1_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
+  deps += [ ":sapphire-async-v0_1_0" ]
   deps += [ ":sapphire-collections-v0_1_0" ]
   deps += [ ":thiserror-v2_0_21" ]
 
@@ -19670,7 +19671,9 @@ rustc_test("sapphire-buffer-v0_1_0.test") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
+  deps += [ ":sapphire-async-v0_1_0" ]
   deps += [ ":sapphire-collections-v0_1_0" ]
+  deps += [ ":sapphire-sync-v0_1_0" ]
   deps += [ ":proptest-v1_12_0" ]
   deps += [ ":thiserror-v2_0_21" ]
 

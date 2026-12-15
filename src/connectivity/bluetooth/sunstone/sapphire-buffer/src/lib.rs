@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Type-erased byte buffers and chunked multi-buffers.
+//! Type-erased byte buffers, pool allocators, and chunked multi-buffers.
 //!
 //! [`Buffer`] is a shared, cloneable, read-only byte view supporting O(1) zero-copy splitting,
 //! while [`BufferMut`] is an exclusively owned mutable byte view. Both erase the concrete backing
@@ -22,15 +22,23 @@
 //! assert_eq!(buf.as_slice(), &[3, 4, 5]);
 //! ```
 //!
-//! Wrap a mutable slice in an exclusive [`BufferMut`] and shrink its active window:
+//! Claim a mutable buffer from a fixed-size [`BufferPool`]:
 //!
 //! ```
-//! use sapphire_buffer::BufferMut;
+//! use sapphire_buffer::BufferPool;
+//! # use sapphire_async::pool::PoolCfg;
+//! # use sapphire_collections::storage::ArrayStorage;
+//! # use sapphire_sync::mutex::raw::SingleThreadMutex;
+//! # struct Cfg;
+//! # impl PoolCfg for Cfg {
+//! #     type Storage = ArrayStorage<2>;
+//! #     type Mutex = SingleThreadMutex;
+//! # }
 //!
-//! let mut storage = [0u8; 8];
-//! let mut buf = BufferMut::from(&mut storage[..]);
-//! buf[..4].copy_from_slice(b"ping");
-//! buf.truncate_back(4).unwrap();
+//! let pool = BufferPool::<16, Cfg>::default();
+//! let mut buf = pool.try_claim().unwrap();
+//! buf[0..4].copy_from_slice(b"ping");
+//! buf.truncate_back(12).unwrap();
 //! assert_eq!(&*buf, b"ping");
 //! ```
 
@@ -38,7 +46,9 @@
 
 pub mod buffer;
 pub mod multibuf;
+pub mod pool;
 pub mod type_erase;
 
 pub use crate::buffer::{Buffer, BufferMut, BufferView, OutOfBounds, Share};
 pub use crate::multibuf::{MultiBuf, SplitError};
+pub use crate::pool::{BufferPool, RcBufferPool};

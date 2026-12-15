@@ -4758,6 +4758,7 @@ dependencies = [
 name = "sapphire-buffer"
 version = "0.1.0"
 dependencies = [
+ "sapphire-async",
  "sapphire-collections",
  "thiserror 2.0.21",
 ]
