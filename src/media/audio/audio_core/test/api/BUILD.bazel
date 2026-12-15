@@ -1,0 +1,685 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:cmc_merge.bzl", "cmc_merge")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+load(":api_test_component.bzl", "audio_core_api_test_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/audio-core-api-tests.cml"],
+    visibility = ["//src/media/audio/audio_core/test/api:__pkg__"],
+)
+
+_COMMON_TEST_DEPS = [
+    "//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/media/audio/audio_core/testing/integration:hermetic_audio_test",
+    "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test_main",
+    "//src/media/audio/lib/test:comparators",
+    "@com_google_googletest//:gtest",
+]
+
+_AUDIO_CORE_HERMETIC_COMPONENTS = [
+    ":audio_core_component",
+    "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+    "//src/media/audio/drivers/virtual-audio-legacy:virtual-audio-legacy-driver-component",
+    "//src/power/testing/thermal-test-control:thermal-test-control-v2",
+] + DRIVER_TEST_REALM_COMPONENTS
+
+_ARM64_HARDWARE_ENVS = [
+    "//build/testing/environments:astro_env",
+    "//build/testing/environments:nelson_env",
+    "//build/testing/environments:sherlock_env",
+    "//build/testing/environments:vim3_env",
+]
+
+selects.config_setting_group(
+    name = "is_asan",
+    match_any = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:hwasan_true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "is_asan_or_coverage",
+    match_any = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:hwasan_true",
+        "//build/bazel/config/select/is_coverage:true",
+    ],
+)
+
+fx_cc_binary(
+    name = "audio_core_api_test_effects",
+    srcs = ["effects.cc"],
+    linkshared = True,
+    # Uses Fuchsia-only Zircon headers and Fuchsia libc strlcpy().
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/media/audio/effects",
+        "//sdk/lib/syslog/cpp",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/fzl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "audio_core_api_test_effects_packaged",
+    testonly = True,
+    binary = ":audio_core_api_test_effects",
+    binary_name = "audio_core_api_test_effects.so",
+    install_root = "lib/",
+)
+
+fx_cc_library(
+    name = "audio_api_pipeline_test_shared",
+    testonly = True,
+    hdrs = ["audio_renderer_pipeline_test_shared.h"],
+    # Headers include Fuchsia-only Zircon/FIDL headers via hermetic_pipeline_test.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":audio_api_test_shared",
+        "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test",
+    ],
+)
+
+fx_cc_library(
+    name = "audio_api_test_shared",
+    testonly = True,
+    hdrs = [
+        "audio_capturer_test_shared.h",
+        "audio_renderer_test_shared.h",
+        "gain_control_test_shared.h",
+        "ultrasound_test_shared.h",
+    ],
+    # Headers include Fuchsia-only Zircon/FIDL headers via hermetic_audio_test.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/media/audio/cpp",
+        "//src/media/audio/audio_core/testing/integration:hermetic_audio_test",
+    ],
+)
+
+fx_cc_library(
+    name = "fidelity_results",
+    testonly = True,
+    srcs = ["fidelity_results.cc"],
+    hdrs = ["fidelity_results.h"],
+    # Headers include Fuchsia-only Zircon/FIDL headers via hermetic_pipeline_test.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test",
+    ],
+    alwayslink = True,
+)
+
+cmc_merge(
+    name = "audio_core_manifest_merge",
+    srcs = [
+        "//src/media/audio/audio_core:meta/audio_core.cml",
+        "//src/media/audio/audio_core:meta/audio_core.shard.binary_with_prebuilt_coefficient_tables.cml",
+        "//src/media/audio/audio_core:meta/audio_core.shard.ultrasound.cml",
+    ],
+    # Explicit output_name avoids colliding with `audio_core_manifest_merge.cml`
+    # generated internally by `fx_component_manifest(name = "audio_core_manifest")`
+    # when coverage/profile debugdata shards are merged.
+    output_name = "audio_core_merged.cml",
+)
+
+fx_component_manifest(
+    name = "audio_core_manifest",
+    testonly = True,
+    component_name = "audio_core",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = ":audio_core_manifest_merge",
+)
+
+fx_packaged_binary(
+    name = "audio_core_packaged_bin",
+    binary = "//src/media/audio/audio_core:audio_core_bin_with_prebuilt_coefficient_tables",
+    binary_name = "audio_core_with_prebuilt_coefficient_tables",
+)
+
+fx_component(
+    name = "audio_core_component",
+    testonly = True,
+    compiled_manifest = ":audio_core_manifest",
+    deps = [":audio_core_packaged_bin"],
+)
+
+fx_cc_test_binary(
+    name = "audio-activity-reporter-test-bin",
+    srcs = ["activity_reporter_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/media/audio/audio_core:audio_core_lib",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-activity-reporter-test",
+    binary = ":audio-activity-reporter-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-capturer-test-bin",
+    srcs = ["audio_capturer_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/lib/clock/testing",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-capturer-test",
+    binary = ":audio-capturer-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-capturer-error-test-bin",
+    srcs = ["audio_capturer_error_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/clock",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-capturer-error-test",
+    binary = ":audio-capturer-error-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-capturer-pipeline-test-bin",
+    srcs = ["audio_capturer_pipeline_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//sdk/lib/media/audio/cpp",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/lib/analysis",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-capturer-pipeline-test",
+    binary = ":audio-capturer-pipeline-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-clock-pipeline-test-bin",
+    srcs = ["audio_clock_pipeline_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//sdk/lib/media/audio/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/audio_core/mixer",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/lib/processing",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-clock-pipeline-test",
+    binary = ":audio-clock-pipeline-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-core-fidelity-test-bin",
+    srcs = ["audio_core_fidelity_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":fidelity_results",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/processing:coefficient_table",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-core-fidelity-test",
+    binary = ":audio-core-fidelity-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-core-thermal-test-bin",
+    srcs = ["audio_core_thermal_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/audio_core/testing/integration:hermetic_pipeline_test",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/format",
+        "//src/media/audio/lib/processing:coefficient_table",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-core-thermal-test",
+    binary = ":audio-core-thermal-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-device-enumerator-test-bin",
+    srcs = ["audio_device_enumerator_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/media/audio/audio_core/testing:unittest_support",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-device-enumerator-test",
+    binary = ":audio-device-enumerator-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-gain-control-test-bin",
+    srcs = ["gain_control_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/test:constants",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-gain-control-test",
+    binary = ":audio-gain-control-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-gain-control-error-test-bin",
+    srcs = ["gain_control_error_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/test:constants",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-gain-control-error-test",
+    binary = ":audio-gain-control-error-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-policy-pipeline-test-bin",
+    srcs = ["audio_policy_pipeline_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/lib/fxl",
+        "//src/lib/fxl:string_printf",
+        "//src/media/audio/audio_core:audio_core_lib",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-policy-pipeline-test",
+    binary = ":audio-policy-pipeline-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-renderer-test-bin",
+    srcs = ["audio_renderer_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/lib/clock/testing",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-renderer-test",
+    binary = ":audio-renderer-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-renderer-pipeline-test-bin",
+    srcs = [
+        "audio_renderer_pipeline_error_test.cc",
+        "audio_renderer_pipeline_test.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_pipeline_test_shared",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/audio_core/mixer",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/processing",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-renderer-pipeline-test",
+    binary = ":audio-renderer-pipeline-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-renderer-error-test-bin",
+    srcs = ["audio_renderer_error_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/lib/clock",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-renderer-error-test",
+    binary = ":audio-renderer-error-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-test-bin",
+    srcs = ["audio_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS,
+)
+
+audio_core_api_test_component(
+    name = "audio-test",
+    binary = ":audio-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-tuner-test-bin",
+    srcs = ["audio_tuner_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//sdk/fidl/fuchsia.media.tuning:fuchsia.media.tuning_hlcpp",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-tuner-test",
+    binary = ":audio-tuner-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-usage-gain-reporter-test-bin",
+    srcs = ["usage_gain_reporter_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//sdk/fidl/fuchsia.media.audio:fuchsia.media.audio_hlcpp",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/lib/test:constants",
+        "//src/media/audio/lib/test:test_fixture",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-usage-gain-reporter-test",
+    binary = ":audio-usage-gain-reporter-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-usage-reporter-test-bin",
+    srcs = ["usage_reporter_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/media/audio/audio_core:audio_core_lib",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-usage-reporter-test",
+    binary = ":audio-usage-reporter-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "audio-volume-control-test-bin",
+    srcs = ["volume_control_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        "//src/media/audio/audio_core:audio_core_lib",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "audio-volume-control-test",
+    binary = ":audio-volume-control-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "ultrasound-test-bin",
+    srcs = ["ultrasound_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/lib/clock/testing",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "ultrasound-test",
+    binary = ":ultrasound-test-bin",
+)
+
+fx_cc_test_binary(
+    name = "ultrasound-error-test-bin",
+    srcs = ["ultrasound_error_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _COMMON_TEST_DEPS + [
+        ":audio_api_test_shared",
+        "//src/media/audio/audio_core:audio_core_lib",
+        "//src/media/audio/lib/clock",
+    ],
+)
+
+audio_core_api_test_component(
+    name = "ultrasound-error-test",
+    binary = ":ultrasound-error-test-bin",
+)
+
+# These tests can run anywhere, including in emulators.
+fx_package(
+    name = "audio_core_api_tests_package",
+    package_name = "audio_core_api_tests",
+    components = _AUDIO_CORE_HERMETIC_COMPONENTS,
+    resources = [":audio_core_api_test_effects_packaged"] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [
+        ":audio-activity-reporter-test",
+        ":audio-capturer-test",
+        ":audio-device-enumerator-test",
+        ":audio-gain-control-test",
+        ":audio-renderer-test",
+        ":audio-test",
+        ":audio-usage-gain-reporter-test",
+        ":audio-usage-reporter-test",
+        ":audio-volume-control-test",
+        ":ultrasound-test",
+    ],
+)
+
+fx_test(
+    name = "audio_core_api_tests",
+    environments = ["//build/testing/environments:emu_env"],
+    # Tests that intentionally cause ERROR logs in audio_core have been moved to
+    # another test suite.
+    #
+    # AudioCore emits ERRORs upon output pipeline underflows. These are not audio
+    # issues, but they are system issues. Although no longer generally expected,
+    # we are not ready to treat them as incidents that warrant FAILURE in our
+    # automated test infrastructure.
+    #
+    # If this changes at some point in the future, change the below "ERROR" to
+    # "WARN".
+    max_log_severity = "ERROR",
+    package = ":audio_core_api_tests_package",
+    parallel = 2,
+)
+
+# These tests can run anywhere, including in emulators.
+fx_package(
+    name = "audio_core_api_error_tests_package",
+    package_name = "audio_core_api_error_tests",
+    components = _AUDIO_CORE_HERMETIC_COMPONENTS,
+    resources = [":audio_core_api_test_effects_packaged"] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [
+        ":audio-capturer-error-test",
+        ":audio-gain-control-error-test",
+        ":audio-renderer-error-test",
+        ":audio-tuner-test",
+        ":ultrasound-error-test",
+    ],
+)
+
+fx_test(
+    name = "audio_core_api_error_tests",
+    build_only = False if is_debug else select({
+        ":is_asan_or_coverage": False,
+        "//conditions:default": True,
+    }),
+    environments = ["//build/testing/environments:emu_env"] if is_debug else select({
+        ":is_asan_or_coverage": ["//build/testing/environments:emu_env"],
+        "//conditions:default": ["//build/bazel/rules/testing:default_environments"],
+    }),
+    # This suite includes cases from audio_core_api_tests that intentionally
+    # cause audio_core to log at the ERROR level.
+    max_log_severity = "ERROR",
+    package = ":audio_core_api_error_tests_package",
+    parallel = 2,
+)
+
+# These tests have real-time constraints and must run on real hardware
+# (emulators are too slow).
+fx_package(
+    name = "audio_core_api_pipeline_tests_package",
+    package_name = "audio_core_api_pipeline_tests",
+    components = _AUDIO_CORE_HERMETIC_COMPONENTS,
+    resources = [":audio_core_api_test_effects_packaged"] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [
+        ":audio-capturer-pipeline-test",
+        ":audio-clock-pipeline-test",
+        ":audio-policy-pipeline-test",
+        ":audio-renderer-pipeline-test",
+    ],
+)
+
+fx_test(
+    name = "audio_core_api_pipeline_tests",
+    # These have real-time requirements and must run in release builds (debug
+    # and asan builds are too slow).
+    build_only = True if is_debug else select({
+        ":is_asan": True,
+        "//conditions:default": False,
+    }),
+    environments = ["//build/bazel/rules/testing:default_environments"] if is_debug else select({
+        ":is_asan": ["//build/bazel/rules/testing:default_environments"],
+        "//conditions:default": _ARM64_HARDWARE_ENVS,
+    }),
+    # This suite includes a case (HasUnderflow) that intentionally causes
+    # audio_core to log at the ERROR level.
+    #
+    # AudioCore emits ERRORs upon output pipeline underflows. These are not audio
+    # issues, but they are system issues. Although no longer generally expected,
+    # we are not ready to treat them as incidents that warrant FAILURE in our
+    # automated test infrastructure.
+    #
+    # If this changes at some point in the future, change the below "ERROR" to
+    # "WARN".
+    max_log_severity = "ERROR",
+    package = ":audio_core_api_pipeline_tests_package",
+    parallel = 2,
+)
+
+# These tests have real-time constraints and run on real arm64 hardware
+# (plus x64 emulators, since we do not run fidelity tests on x64 hardware).
+fx_package(
+    name = "audio_core_fidelity_tests_package",
+    package_name = "audio_core_fidelity_tests",
+    components = _AUDIO_CORE_HERMETIC_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":audio-core-fidelity-test"],
+)
+
+fx_test(
+    name = "audio_core_fidelity_tests",
+    # These have real-time requirements and must run in release builds (debug
+    # and asan builds are too slow).
+    build_only = True if is_debug else select({
+        ":is_asan": True,
+        "//conditions:default": False,
+    }),
+    environments = ["//build/bazel/rules/testing:default_environments"] if is_debug else select({
+        ":is_asan": ["//build/bazel/rules/testing:default_environments"],
+        "//conditions:default": _ARM64_HARDWARE_ENVS + (
+            ["//build/testing/environments:emu_env"] if target_cpu == "x64" else []
+        ),
+    }),
+    # AudioCore emits ERRORs upon output pipeline underflows. These are not audio
+    # issues, but they are system issues. Although no longer generally expected,
+    # we are not ready to treat them as incidents that warrant FAILURE in our
+    # automated test infrastructure.
+    #
+    # If this changes at some point in the future, change the below "ERROR" to
+    # "WARN".
+    max_log_severity = "ERROR",
+    package = ":audio_core_fidelity_tests_package",
+    parallel = 2,
+)
+
+fx_package(
+    name = "audio_core_thermal_tests_package",
+    package_name = "audio_core_thermal_tests",
+    components = _AUDIO_CORE_HERMETIC_COMPONENTS,
+    resources = [":audio_core_api_test_effects_packaged"] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":audio-core-thermal-test"],
+)
+
+fx_test(
+    name = "audio_core_thermal_tests",
+    # These have real-time requirements and must run in release builds (debug
+    # and asan builds are too slow).
+    build_only = True if is_debug else select({
+        ":is_asan": True,
+        "//conditions:default": False,
+    }),
+    environments = ["//build/bazel/rules/testing:default_environments"] if is_debug else select({
+        ":is_asan": ["//build/bazel/rules/testing:default_environments"],
+        "//conditions:default": ["//build/testing/environments:emu_env"],
+    }),
+    # AudioCore emits ERRORs upon output pipeline underflows. These are not audio
+    # issues, but they are system issues. Although no longer generally expected,
+    # we are not ready to treat them as incidents that warrant FAILURE in our
+    # automated test infrastructure.
+    max_log_severity = "ERROR",
+    package = ":audio_core_thermal_tests_package",
+    parallel = 2,
+)

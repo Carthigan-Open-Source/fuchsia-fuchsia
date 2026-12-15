@@ -21,6 +21,15 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+exports_files(
+    [
+        "meta/audio_core.cml",
+        "meta/audio_core.shard.binary_with_prebuilt_coefficient_tables.cml",
+        "meta/audio_core.shard.ultrasound.cml",
+    ],
+    visibility = ["//src/media/audio/audio_core/test/api:__pkg__"],
+)
+
 # components
 fx_component_manifest(
     name = "audio_core_pkg_config_manifest",
@@ -212,6 +221,7 @@ fx_cc_library(
     ],
     visibility = [
         "//src/media/audio/audio_core/config_validator:__pkg__",
+        "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/audio_core/testing:__subpackages__",
         "//src/media/audio/audio_core/tools/output_pipeline_benchmark:__pkg__",
         "//vendor/google:__subpackages__",

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/components.gni")
 import("//build/fuzz.gni")
 import("//build/testing/cc_test_executable.gni")
@@ -12,11 +13,18 @@ group("tests") {
   testonly = true
 
   deps = [
+    ":api_tests",
     ":audio_core_unittests",
     "mixer:tests",
-    "test",
     "testing",
   ]
+}
+
+# Ensures `--with-test //src/media/audio/audio_core:tests` and
+# `--with-test //src/media/audio:tests` continue to include the migrated
+# Bazel API integration tests.
+bazel_test_suite("api_tests") {
+  tests = [ "//src/media/audio/audio_core/test/api/..." ]
 }
 
 group("tools") {
@@ -352,6 +360,7 @@ source_set("audio_core_lib") {
   visibility = [
     ":*",
     "//src/media/audio/audio_core/config_validator:*",
+    "//src/media/audio/audio_core/test/api:*",
     "//src/media/audio/audio_core/testing/*",
     "//src/media/audio/audio_core/tools/output_pipeline_benchmark:*",
     "//vendor/google/*",

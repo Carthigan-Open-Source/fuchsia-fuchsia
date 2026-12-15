@@ -6,6 +6,11 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/shard.cml"],
+    visibility = ["//src/media/audio/audio_core/test/api:__pkg__"],
+)
+
 fx_cc_library(
     name = "hermetic_audio_test",
     testonly = True,
