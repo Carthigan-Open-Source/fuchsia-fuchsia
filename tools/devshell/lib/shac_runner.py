@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import IO
 
 import scm
 
@@ -416,6 +417,46 @@ def _snapshot_tool_binaries(
     return snapshot
 
 
+def _is_emit_enabled(extra_args: Sequence[str]) -> bool:
+    """Returns True if `extra_args` enables SHAC `--emit` mode."""
+    emit_enabled = False
+    for arg in extra_args:
+        if arg == "--emit":
+            emit_enabled = True
+        elif arg.startswith("--emit="):
+            emit_enabled = arg.split("=", 1)[1].lower() not in (
+                "false",
+                "0",
+                "f",
+            )
+    return emit_enabled
+
+
+def _stdin_is_tty() -> bool:
+    return os.isatty(0)
+
+
+def _open_shac_stdin(
+    subcommand: str,
+    group: scm.RepoGroup,
+    emit_enabled: bool,
+) -> contextlib.AbstractContextManager[int | IO[bytes] | None]:
+    """Returns a context manager yielding `stdin` for a `shac` invocation.
+
+    `shac fmt --emit` reads input from stdin rather than from disk, which
+    callers such as `jj fix` rely on via piped stdin. For single-file
+    `fmt --emit`, feed the target file from disk when stdin is a TTY instead of
+    blocking until EOF, and otherwise yield `None` so stdin is forwarded
+    unchanged. Callers must reject multi-repository `fmt --emit` runs first.
+    All other invocations use `DEVNULL` so `shac` cannot block on open stdin.
+    """
+    if subcommand != "fmt" or not emit_enabled or len(group.files) != 1:
+        return contextlib.nullcontext(subprocess.DEVNULL)
+    if _stdin_is_tty():
+        return (group.repo_root / group.files[0]).open("rb")
+    return contextlib.nullcontext(None)
+
+
 def _rebuild_targets_for_failure(
     subcommand: str,
     build_dir: pathlib.Path,
@@ -443,17 +484,7 @@ def _rebuild_targets_for_failure(
     eligible = _eligible_fmt_checks(only_checks, skip_checks)
     if not eligible:
         return None
-    emit_enabled = False
-    for arg in extra_args:
-        if arg == "--emit":
-            emit_enabled = True
-        elif arg.startswith("--emit="):
-            emit_enabled = arg.split("=", 1)[1].lower() not in (
-                "false",
-                "0",
-                "f",
-            )
-    if emit_enabled:
+    if _is_emit_enabled(extra_args):
         return None
     if not files:
         return _targets_for_checks(build_dir, eligible) if only_checks else None
@@ -576,6 +607,8 @@ def run_shac(
         FileNotFoundError: If the `shac` binary cannot be found or if a target
             path requires invoking `git` and the `git` executable cannot be
             found.
+        ValueError: If `subcommand` is `'fmt'` with `--emit` enabled and more
+            than one repository with `shac.textproto` is targeted.
     """
     valid_files = None
     if explicit_files is not None:
@@ -604,6 +637,12 @@ def run_shac(
             file=sys.stderr,
         )
         return
+
+    emit_enabled = _is_emit_enabled(extra_args)
+    if subcommand == "fmt" and emit_enabled and len(shac_groups) > 1:
+        raise ValueError(
+            "--emit requires exactly one file in a single repository."
+        )
 
     rebuilt_targets = (
         {_STATIC_CHECKS_TARGET}
@@ -660,13 +699,16 @@ def run_shac(
                 continue
 
             try:
-                subprocess.run(
-                    command,
-                    cwd=group.repo_root,
-                    env=shac_env,
-                    stdin=subprocess.DEVNULL,
-                    check=True,
-                )
+                with _open_shac_stdin(
+                    subcommand, group, emit_enabled
+                ) as shac_stdin:
+                    subprocess.run(
+                        command,
+                        cwd=group.repo_root,
+                        env=shac_env,
+                        stdin=shac_stdin,
+                        check=True,
+                    )
             except subprocess.CalledProcessError as exc:
                 if _STATIC_CHECKS_TARGET in rebuilt_targets:
                     raise
@@ -740,7 +782,8 @@ def cli_exit_status(action: Callable[[], None]) -> int:
     process's exit status instead of printing a Python traceback. If the failing
     subprocess captured stderr (such as `git rev-parse`) or carries exception
     notes (such as skipped reactive rebuild notices), those are forwarded to
-    `sys.stderr`. `SIGINT` (either `KeyboardInterrupt` or a child dying from
+    `sys.stderr`. `OSError` and `ValueError` are printed to `sys.stderr` with
+    an `ERROR: ` prefix and return exit status `1`. `SIGINT` (either `KeyboardInterrupt` or a child dying from
     `SIGINT`) re-raises `SIGINT` with `SIG_DFL` so calling shells observe
     `WIFSIGNALED` and abort loops properly.
 
@@ -770,7 +813,7 @@ def cli_exit_status(action: Callable[[], None]) -> int:
         if error.returncode < 0:
             return 128 - error.returncode
         return error.returncode if error.returncode > 0 else 1
-    except OSError as error:
+    except (OSError, ValueError) as error:
         with contextlib.suppress(OSError, ValueError):
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
