@@ -2253,15 +2253,12 @@ impl CurrentTask {
             }
 
             if clone_parent_settid {
-                self.write_object(user_parent_tid, &child.tid.id)?;
+                // Linux ignores faulting `parent_tid` writes rather than failing `clone()`.
+                let _ = self.write_object(user_parent_tid, &child.tid.id);
             }
 
             if clone_child_cleartid {
                 child.write().clear_child_tid = user_child_tid;
-            }
-
-            if clone_child_settid {
-                child.write_object(user_child_tid, &child.tid.id)?;
             }
 
             if clone_pidfd {
@@ -2292,6 +2289,11 @@ impl CurrentTask {
             child.thread_state = self.thread_state.snapshot::<HeapRegs>();
             Ok(())
         });
+
+        if clone_child_settid {
+            // Linux ignores faulting `child_tid` writes rather than failing `clone()`.
+            let _ = child.write_object(user_child_tid, &child.tid.id);
+        }
 
         // Take the lock on thread group and task in the correct order to ensure any wrong ordering
         // will trigger the tracing-mutex at the right call site.

@@ -42,10 +42,11 @@ TEST(SysinfoTest, ProcsTracksTaskLifecycle) {
   const uint16_t initial_procs = info.procs;
   ASSERT_GE(initial_procs, 1U);
 
-  // A failing clone3 for a new process (null child_tid with CLONE_CHILD_SETTID) must roll back
+  // A failing clone3 for a new process (invalid pidfd with CLONE_PIDFD) must roll back
   // and leave info.procs unchanged.
   struct clone_args ca = {};
-  ca.flags = CLONE_CHILD_SETTID;
+  ca.flags = CLONE_PIDFD;
+  ca.pidfd = 1;  // Invalid non-null user pointer.
   ASSERT_THAT(syscall(__NR_clone3, &ca, sizeof(ca)), SyscallFailsWithErrno(EFAULT));
   ASSERT_THAT(sysinfo(&info), SyscallSucceeds());
   EXPECT_EQ(info.procs, initial_procs);

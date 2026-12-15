@@ -13,11 +13,9 @@
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 TEST(ThreadGroupLifeCycleTest, ErroneousClone) {
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This is testing for a starnix bug. The behavior is different on Linux.";
-  }
   struct clone_args ca = {};
-  ca.flags = CLONE_CHILD_SETTID;
+  ca.flags = CLONE_PIDFD;
+  ca.pidfd = 1;  // Invalid non-null user pointer.
   ASSERT_THAT(syscall(__NR_clone3, &ca, sizeof(struct clone_args)), SyscallFailsWithErrno(EFAULT));
 
   // Fork to ensure starnix iterates over current children.
