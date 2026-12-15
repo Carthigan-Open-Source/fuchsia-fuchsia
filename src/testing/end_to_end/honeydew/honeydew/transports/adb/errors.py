@@ -6,7 +6,7 @@
 from honeydew import errors
 
 
-class AdbError(errors.HoneydewError):
+class AdbError(errors.TransportError):
     """Base exception for ADB transport."""
 
 

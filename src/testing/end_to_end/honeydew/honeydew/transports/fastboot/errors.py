@@ -6,9 +6,13 @@
 from honeydew import errors
 
 
-class FastbootCommandError(errors.HoneydewError):
+class FastbootError(errors.TransportError):
+    """Base exception for Fastboot transport."""
+
+
+class FastbootCommandError(FastbootError):
     """Exception for errors raised by Fastboot commands."""
 
 
-class FastbootConnectionError(errors.TransportConnectionError):
+class FastbootConnectionError(errors.TransportConnectionError, FastbootError):
     """Raised when Fastboot transport's check_connection fails."""

@@ -81,7 +81,7 @@ class HealthCheckError(HoneydewError):
     """Raised when health_check fails."""
 
 
-class TransportConnectionError(HoneydewError):
+class TransportConnectionError(TransportError):
     """Raised when transport's check_connection fails."""
 
 

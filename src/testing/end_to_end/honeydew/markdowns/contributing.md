@@ -211,7 +211,11 @@ examples):
    * `errors.py` (for example,
      [hello_world/errors.py](../honeydew/affordances/hello_world/errors.py) or
      [serial/errors.py](../honeydew/transports/serial/errors.py)) to define
-     domain-specific exceptions inheriting from `errors.HoneydewError`.
+     domain-specific exceptions inheriting from `errors.HoneydewError`. A
+     transport defines one base error, `<Name>Error(errors.TransportError)`,
+     and every other error of that transport inherits it (connection errors
+     also inherit `errors.TransportConnectionError`, and timeout errors also
+     inherit `errors.HoneydewTimeoutError`); `architecture_test.py` checks this.
    * `types.py` (for example,
      [hello_fuchsia/types.py](../honeydew/affordances/hello_fuchsia/types.py) or
      [fastboot/types.py](../honeydew/transports/fastboot/types.py)) to define

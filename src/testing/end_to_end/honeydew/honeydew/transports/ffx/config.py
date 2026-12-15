@@ -11,14 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from honeydew import errors
+from honeydew.transports.ffx import errors as ffx_errors
 
 _FFX_BINARY: str = "ffx"
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-class FfxConfigError(errors.HoneydewError):
+class FfxConfigError(ffx_errors.FfxError):
     """Raised by FfxConfig class."""
 
 

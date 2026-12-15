@@ -6,21 +6,25 @@
 from honeydew import errors
 
 
-class FfxTimeoutError(errors.TransportError, errors.HoneydewTimeoutError):
+class FfxError(errors.TransportError):
+    """Base exception for FFX transport."""
+
+
+class FfxTimeoutError(FfxError, errors.HoneydewTimeoutError):
     """Exception for timeout based errors raised by ffx commands running on host machine."""
 
 
-class FfxConnectionError(errors.TransportConnectionError):
+class FfxConnectionError(errors.TransportConnectionError, FfxError):
     """Raised when FFX transport's check_connection fails."""
 
 
-class FfxCommandError(errors.TransportError):
+class FfxCommandError(FfxError):
     """Exception for errors raised by ffx commands running on host machine."""
 
 
-class FfxMonitorNotRunningError(errors.HoneydewError):
+class FfxMonitorNotRunningError(FfxError):
     """Raised when ffx monitor is not running."""
 
 
-class FfxTargetStatusError(errors.HostCmdError):
+class FfxTargetStatusError(FfxError, errors.HostCmdError):
     """Exception to be raised for ffx target status command failures."""
