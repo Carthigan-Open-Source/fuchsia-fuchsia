@@ -376,6 +376,60 @@ impl From<SingleResponseMode> for Header {
     }
 }
 
+/// Specifies additional Single Response Mode Parameters (SRMP) used during SRM.
+///
+/// Defined in OBEX 1.5 Section 2.2.24. Per GOEP 2.1.1 Section 4.6, only `Wait` (`0x01`) is used;
+/// `Additional Request` (`0x00`), `Additional Request + Wait` (`0x02`), and reserved values
+/// (`0x03..=0xFF`) are preserved as [`Self::Unsupported`] so packet decoding succeeds and
+/// receivers can ignore invalid or unexpected values.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SingleResponseModeParameters {
+    /// Requests that the peer wait for an additional packet before continuing SRM (`0x01`).
+    Wait,
+    /// An unsupported or reserved SRMP header value (`0x00`, `0x02`, or `0x03..=0xFF`).
+    Unsupported(u8),
+}
+
+impl SingleResponseModeParameters {
+    /// Encoded wire value for [`Self::Wait`] (OBEX 1.5 Section 2.2.24).
+    const WAIT_RAW: u8 = 0x01;
+
+    /// Returns `true` if this SRMP header is [`Self::Wait`].
+    pub fn is_wait(&self) -> bool {
+        matches!(self, Self::Wait)
+    }
+}
+
+impl From<u8> for SingleResponseModeParameters {
+    fn from(src: u8) -> Self {
+        match src {
+            Self::WAIT_RAW => Self::Wait,
+            value => Self::Unsupported(value),
+        }
+    }
+}
+
+impl From<&SingleResponseModeParameters> for u8 {
+    fn from(src: &SingleResponseModeParameters) -> u8 {
+        match src {
+            SingleResponseModeParameters::Wait => SingleResponseModeParameters::WAIT_RAW,
+            SingleResponseModeParameters::Unsupported(value) => *value,
+        }
+    }
+}
+
+impl From<SingleResponseModeParameters> for u8 {
+    fn from(src: SingleResponseModeParameters) -> u8 {
+        u8::from(&src)
+    }
+}
+
+impl From<SingleResponseModeParameters> for Header {
+    fn from(src: SingleResponseModeParameters) -> Header {
+        Header::SingleResponseModeParameters(src)
+    }
+}
+
 decodable_enum! {
     /// The Header Encoding is the upper 2 bits of the Header Identifier (HI) and describes the type
     /// of payload included in the Header.
@@ -593,7 +647,7 @@ pub enum Header {
     Permissions(u32),
     SingleResponseMode(SingleResponseMode),
     /// 1-byte quantity containing the parameters for the SRM session.
-    SingleResponseModeParameters(u8),
+    SingleResponseModeParameters(SingleResponseModeParameters),
     /// User defined Header type.
     User(UserDefinedHeader),
 }
@@ -742,11 +796,14 @@ impl Encodable for Header {
             ApplicationParameters(params) => {
                 params.encode(&mut buf[start_index..])?;
             }
-            SessionSequenceNumber(v) | SingleResponseModeParameters(v) => {
-                // Encode all 1-byte value headers.
+            SessionSequenceNumber(v) => {
+                // Encode 1-byte value headers.
                 buf[start_index] = *v;
             }
             SingleResponseMode(v) => {
+                buf[start_index] = v.into();
+            }
+            SingleResponseModeParameters(v) => {
                 buf[start_index] = v.into();
             }
             Type(mime_type) => {
@@ -902,7 +959,9 @@ impl Decodable for Header {
                 Ok(Header::SingleResponseMode(SingleResponseMode::try_from(buf[start_idx])?))
             }
             HeaderIdentifier::SingleResponseModeParameters => {
-                Ok(Header::SingleResponseModeParameters(buf[start_idx]))
+                Ok(Header::SingleResponseModeParameters(SingleResponseModeParameters::from(
+                    buf[start_idx],
+                )))
             }
             HeaderIdentifier::User(identifier) => {
                 out_buf.copy_from_slice(&data[..]);
@@ -1698,5 +1757,51 @@ mod tests {
         ]);
 
         // Multiple parameters.
+    }
+
+    #[fuchsia::test]
+    fn convert_srmp_values() {
+        assert_eq!(SingleResponseModeParameters::from(0x01), SingleResponseModeParameters::Wait);
+        assert!(SingleResponseModeParameters::Wait.is_wait());
+        assert_eq!(u8::from(SingleResponseModeParameters::Wait), 0x01);
+        assert_eq!(u8::from(&SingleResponseModeParameters::Wait), 0x01);
+
+        for raw in [0x00, 0x02, 0x03, 0xff] {
+            let srmp = SingleResponseModeParameters::from(raw);
+            assert_eq!(srmp, SingleResponseModeParameters::Unsupported(raw));
+            assert!(!srmp.is_wait());
+            assert_eq!(u8::from(srmp), raw);
+            assert_eq!(u8::from(&srmp), raw);
+        }
+
+        let header: Header = SingleResponseModeParameters::Wait.into();
+        assert_eq!(
+            header,
+            Header::SingleResponseModeParameters(SingleResponseModeParameters::Wait)
+        );
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_srmp_header() {
+        let wait = Header::SingleResponseModeParameters(SingleResponseModeParameters::Wait);
+        assert_eq!(wait.encoded_len(), 2);
+        let mut buf = vec![0; wait.encoded_len()];
+        wait.encode(&mut buf).expect("can encode SRMP Wait");
+        assert_eq!(buf, [0x98, 0x01]);
+        assert_eq!(Header::decode(&buf).expect("can decode SRMP Wait"), wait);
+
+        for raw in [0x00, 0x02, 0xff] {
+            let unsupported = Header::SingleResponseModeParameters(
+                SingleResponseModeParameters::Unsupported(raw),
+            );
+            assert_eq!(unsupported.encoded_len(), 2);
+            let mut buf = vec![0; unsupported.encoded_len()];
+            unsupported.encode(&mut buf).expect("can encode unsupported SRMP");
+            assert_eq!(buf, [0x98, raw]);
+            assert_eq!(
+                Header::decode(&buf).expect("unsupported SRMP should decode without error"),
+                unsupported
+            );
+        }
     }
 }

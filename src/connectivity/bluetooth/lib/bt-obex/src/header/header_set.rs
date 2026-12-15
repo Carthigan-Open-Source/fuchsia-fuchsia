@@ -6,7 +6,10 @@ use packet_encoding::{Decodable, Encodable};
 use std::collections::BTreeMap;
 
 use crate::error::{Error, PacketError};
-use crate::header::{ConnectionIdentifier, Header, HeaderIdentifier, SingleResponseMode};
+use crate::header::{
+    ConnectionIdentifier, Header, HeaderIdentifier, SingleResponseMode,
+    SingleResponseModeParameters,
+};
 
 /// Maintains a collection of OBEX Headers that are sent & received in an OBEX packet.
 /// See OBEX 1.5 Section 3.4 for the ordering requirements and definitions of the supported Header
@@ -37,7 +40,12 @@ impl HeaderSet {
     fn is_special_encoding_id(id: &HeaderIdentifier) -> bool {
         use HeaderIdentifier::*;
         match id {
-            ConnectionId | Target | Body | EndOfBody => true,
+            ConnectionId
+            | Target
+            | SingleResponseMode
+            | SingleResponseModeParameters
+            | Body
+            | EndOfBody => true,
             _ => false,
         }
     }
@@ -133,6 +141,14 @@ impl HeaderSet {
         self.ids.remove(id)
     }
 
+    /// Returns the `SingleResponseModeParameters` header value if present in the set.
+    pub fn srmp(&self) -> Option<SingleResponseModeParameters> {
+        match self.get(&HeaderIdentifier::SingleResponseModeParameters) {
+            Some(Header::SingleResponseModeParameters(srmp)) => Some(*srmp),
+            _ => None,
+        }
+    }
+
     /// Attempts to add the `SingleResponseMode` Header to the current `HeaderSet`.
     /// `local` is the supported mode of the local transport.
     /// Returns the SingleResponseMode value that was added to the set on success, Error if it
@@ -199,8 +215,17 @@ impl Encodable for HeaderSet {
         // TODO(https://fxbug.dev/42076318): Encode Session Parameters before other headers when Reliable
         // Sessions are supported. See OBEX 1.5 Section 2.2.18.
 
-        // TODO(https://fxbug.dev/42079359): Encode SRMP after the SRM header when the SRMP feature is
-        // supported. See OBEX 1.5 Sections 2.2.23, 2.2.24.
+        // Single Response Mode and its parameters are encoded immediately after ConnectionId /
+        // Target, with SRMP following SRM. See OBEX 1.5 Sections 2.2.23, 2.2.24 and GOEP 2.1.1
+        // Tables 5.8-5.11.
+        if let Some(header) = self.get(&HeaderIdentifier::SingleResponseMode) {
+            header.encode(&mut buf[start_idx..])?;
+            start_idx += header.encoded_len();
+        }
+        if let Some(header) = self.get(&HeaderIdentifier::SingleResponseModeParameters) {
+            header.encode(&mut buf[start_idx..])?;
+            start_idx += header.encoded_len();
+        }
 
         // All other headers can be encoded in any order.
         for (id, header) in &self.ids {
@@ -475,23 +500,51 @@ mod tests {
             Header::Body(vec![1, 2, 3]),
             Header::name("2"),
             Header::ConnectionId(ConnectionIdentifier(1)),
+            SingleResponseModeParameters::Wait.into(),
             Header::SingleResponseMode(SingleResponseMode::Enable),
         ])
         .expect("can build header set");
 
-        assert_eq!(headers.encoded_len(), 20);
+        assert_eq!(headers.encoded_len(), 22);
         let mut buf = vec![0; headers.encoded_len()];
         headers.encode(&mut buf[..]).expect("can encode headers");
-        // The higher priority headers will always be encoded first. For all others, the order is
+        // The higher priority headers will always be encoded first (ConnectionId, Target,
+        // SingleResponseMode, SingleResponseModeParameters). For all others, the order is
         // arbitrary - currently based on `HeaderIdentifier` integer value to make encoding
         // deterministic. The lower priority headers will always be encoded last.
         let expected_buf = [
             0xcb, 0x00, 0x00, 0x00, 0x01, // ConnectionId
-            0x01, 0x00, 0x07, 0x00, 0x32, 0x00, 0x00, // Name
             0x97, 0x01, // SingleResponseMode
+            0x98, 0x01, // SingleResponseModeParameters (Wait)
+            0x01, 0x00, 0x07, 0x00, 0x32, 0x00, 0x00, // Name
             0x48, 0x00, 0x06, 0x01, 0x02, 0x03, // Body
         ];
         assert_eq!(buf, expected_buf);
+    }
+
+    #[fuchsia::test]
+    fn encode_header_set_srmp_without_srm_enforces_ordering() {
+        let headers = HeaderSet::from_headers(vec![
+            Header::EndOfBody(vec![4, 5]),
+            Header::name("2"),
+            SingleResponseModeParameters::Wait.into(),
+        ])
+        .expect("can build header set");
+
+        assert_eq!(headers.srmp(), Some(SingleResponseModeParameters::Wait));
+        assert_eq!(headers.encoded_len(), 14);
+        let mut buf = vec![0; headers.encoded_len()];
+        headers.encode(&mut buf[..]).expect("can encode headers");
+        let expected_buf = [
+            0x98, 0x01, // SingleResponseModeParameters (Wait)
+            0x01, 0x00, 0x07, 0x00, 0x32, 0x00, 0x00, // Name
+            0x49, 0x00, 0x05, 0x04, 0x05, // EndOfBody
+        ];
+        assert_eq!(buf, expected_buf);
+
+        let decoded = HeaderSet::decode(&buf[..]).expect("can decode headers");
+        assert_eq!(decoded, headers);
+        assert_eq!(HeaderSet::new().srmp(), None);
     }
 
     #[fuchsia::test]
@@ -526,14 +579,15 @@ mod tests {
 
     #[fuchsia::test]
     fn decode_and_roundtrip_header_set_with_local_time_iso8601() {
-        // Local TimeIso8601 (35 bytes) followed immediately by other headers.
-        // Order follows `HeaderIdentifier` discriminant order (`0x44`, `0x97`, `0xd6`).
+        // Local TimeIso8601 (35 bytes) followed immediately by another header.
+        // SRM (`0x97`) is encoded first, followed by remaining headers in `HeaderIdentifier`
+        // discriminant order (`0x44`, `0xd6`).
         let buf = [
+            0x97, 0x01, // SRM = Enable
             0x44, 0x00, 0x23, // HI = TimeIso8601, total length = 35 bytes
             0x00, 0x32, 0x00, 0x30, 0x00, 0x32, 0x00, 0x33, 0x00, 0x30, 0x00, 0x32, 0x00, 0x32,
             0x00, 0x34, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x34, 0x00, 0x31, 0x00, 0x33,
             0x00, 0x30, 0x00, 0x00, // "20230224T124130\0" (local)
-            0x97, 0x01, // SRM = Enable
             0xd6, 0x00, 0x00, 0x00, 0x05, // Permissions = 5
         ];
         let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
@@ -557,14 +611,15 @@ mod tests {
 
     #[fuchsia::test]
     fn decode_and_roundtrip_header_set_with_utc_time_iso8601() {
-        // UTC TimeIso8601 (37 bytes) followed immediately by other headers.
-        // Order follows `HeaderIdentifier` discriminant order (`0x44`, `0x97`, `0xd6`).
+        // UTC TimeIso8601 (37 bytes) followed immediately by another header.
+        // SRM (`0x97`) is encoded first, followed by remaining headers in `HeaderIdentifier`
+        // discriminant order (`0x44`, `0xd6`).
         let buf = [
+            0x97, 0x01, // SRM = Enable
             0x44, 0x00, 0x25, // HI = TimeIso8601, total length = 37 bytes
             0x00, 0x32, 0x00, 0x30, 0x00, 0x32, 0x00, 0x33, 0x00, 0x30, 0x00, 0x32, 0x00, 0x32,
             0x00, 0x34, 0x00, 0x54, 0x00, 0x31, 0x00, 0x32, 0x00, 0x34, 0x00, 0x31, 0x00, 0x33,
             0x00, 0x30, 0x00, 0x5a, 0x00, 0x00, // "20230224T124130Z\0" (UTC)
-            0x97, 0x01, // SRM = Enable
             0xd6, 0x00, 0x00, 0x00, 0x05, // Permissions = 5
         ];
         let naive = NaiveDate::from_ymd_opt(2023, 2, 24).unwrap().and_hms_opt(12, 41, 30).unwrap();
