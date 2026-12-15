@@ -19,15 +19,16 @@ use usb_function_fidl_test::inspect::{inspect_uint, snapshot_bulk_out_inspect_no
 use usb_function_fidl_test::mock::{MockEvent, MockUsbFunction};
 use usb_function_fidl_test::{
     CompletionOutcome, configure_and_activate_endpoints, fusb_descriptor, parsed_config,
-    verify_cancel_all_teardown_and_error_tolerance, verify_control_latency,
-    verify_control_unsupported, verify_endpoint_closure_resilience,
+    rndis_keepalive_request, verify_cancel_all_teardown_and_error_tolerance,
+    verify_control_latency, verify_control_unsupported, verify_endpoint_closure_resilience,
     verify_endpoint_completion_error_statuses, verify_endpoint_error_handling_and_rollback,
     verify_endpoint_inspect_telemetry, verify_endpoint_offline_and_barrier_completions,
     verify_endpoint_ok_completion, verify_endpoint_vmo_registration_and_teardown_order,
     verify_function_closure_resilience, verify_function_driver_inspect, verify_initialization,
-    verify_overlapping_set_configured, verify_set_configured_idempotency_and_reconfigure,
-    verify_set_configured_lifecycle, verify_set_interface_lifecycle,
-    verify_set_interface_unsupported, wait_for_requeue_or_buffered_inspect,
+    verify_interrupt_endpoint_completions, verify_overlapping_set_configured,
+    verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
+    verify_set_interface_configured_negative_and_idempotent, verify_set_interface_lifecycle,
+    verify_set_interface_unconfigured, wait_for_requeue_or_buffered_inspect,
 };
 
 async fn serve_usb_function(
@@ -144,24 +145,34 @@ async fn run_fidl_test() -> Result<()> {
     // instance to avoid the CI overhead of spinning up a fresh realm for each individual check.
     // Because the realm is stateful, each step must leave the driver and MockUsbFunction in a
     // well-defined state for the next step:
-    //   1. Initial state after boot: AllocResources and Configure completed, unconfigured
-    //      (SetConfigured(false)), all allocated endpoint channels open.
-    //   2. verify_initialization / verify_control_* / verify_set_interface_unsupported:
-    //      Read-only or rejected calls; driver remains unconfigured with endpoints open.
-    //   3. verify_set_configured_lifecycle:
-    //      Transitions unconfigured -> SetConfigured(true) -> SetConfigured(false); leaves
-    //      driver unconfigured with endpoints disabled.
+    //   1. Initial state after boot: AllocResources (at non-zero composite offsets) and Configure
+    //      completed, unconfigured (SetConfigured(false)), all allocated endpoint channels open.
+    //   2. verify_initialization / verify_control_latency / verify_control_unsupported(unconfigured)
+    //      / verify_set_interface_unconfigured:
+    //      Read-only or rejected calls; driver remains unconfigured with endpoints open and zero
+    //      endpoints configured.
+    //   3. verify_set_configured_lifecycle / verify_set_configured_idempotency_and_reconfigure /
+    //      verify_set_interface_configured_negative_and_idempotent /
+    //      verify_endpoint_error_handling_and_rollback:
+    //      Exercise full speed matrix + SetConfigured(false, Undefined), soft reset & alt-setting
+    //      reset semantics, configured-state Ch9 negative Control/SetInterface probes and
+    //      multi-interface idempotency, and multi-endpoint SetConfigured/SetInterface rollback;
+    //      each leaves driver unconfigured with endpoints disabled and fault injectors cleared.
     //   4. verify_set_interface_lifecycle (for any interface with alt_setting > 0):
-    //      Configures driver, toggles alternate settings (alt -> 0 -> alt -> 0), and returns
-    //      driver to SetConfigured(false).
+    //      Configures driver, toggles alternate settings (alt -> 0 -> alt -> 0) validating
+    //      EndpointConfiguration and RX depth restoration, and returns driver to
+    //      SetConfigured(false).
     //   5. verify_cancel_all_teardown_and_error_tolerance, verify_overlapping_set_configured,
     //      and verify_function_driver_inspect:
     //      Exercise CancelAll error tolerance and delayed drain, overlapping SetConfigured calls,
     //      and FunctionDriverInspect telemetry; each leaves driver unconfigured.
-    //   6. verify_endpoint_vmo_registration_and_teardown_order and verify_endpoint_ok_completion:
-    //      Exercise Endpoint.RegisterVmos, queued request buffer bounds/sizing, SetInterface(0, 0)
-    //      EndpointClearStall, CancelAll -> DisableEndpoint -> UnregisterVmos teardown ordering,
-    //      and OnCompletion(ZX_OK) re-queuing/buffering; each leaves driver unconfigured.
+    //   6. verify_endpoint_vmo_registration_and_teardown_order, verify_endpoint_ok_completion,
+    //      verify_interrupt_endpoint_completions, verify_endpoint_completion_error_statuses,
+    //      verify_endpoint_inspect_telemetry, and verify_endpoint_offline_and_barrier_completions:
+    //      Exercise Endpoint.RegisterVmos, queued request buffer bounds/sizing, SetInterface(iface,
+    //      0) EndpointClearStall, CancelAll -> DisableEndpoint -> UnregisterVmos teardown
+    //      ordering, bulk and interrupt OnCompletion handling, Inspect telemetry, and barrier
+    //      completions; each leaves driver unconfigured.
     //   7. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
     //      last before teardown):
     //      Configures driver (and any alternate settings), closes the server-side UsbFunction
@@ -173,25 +184,23 @@ async fn run_fidl_test() -> Result<()> {
 
     // Parse configuration dynamically from descriptors
     let parsed_config = parsed_config(&mock);
-    let default_endpoints = parsed_config.default_endpoints();
 
     verify_control_latency(&interface_proxy).await;
-    verify_control_unsupported(&interface_proxy).await;
-    for (unsupported_intf, unsupported_alt) in parsed_config.unsupported_interface_alts() {
-        verify_set_interface_unsupported(&interface_proxy, unsupported_intf, unsupported_alt).await;
-    }
+    verify_control_unsupported(&mock, &interface_proxy, &parsed_config, false).await;
+    verify_set_interface_unconfigured(&mock, &interface_proxy, &parsed_config).await;
 
-    verify_set_configured_lifecycle(&mock, &interface_proxy, &default_endpoints).await;
+    verify_set_configured_lifecycle(&mock, &interface_proxy, &parsed_config).await;
     verify_set_configured_idempotency_and_reconfigure(&mock, &interface_proxy, &parsed_config)
         .await;
-    verify_endpoint_error_handling_and_rollback(&mock, &interface_proxy, &default_endpoints).await;
+    verify_set_interface_configured_negative_and_idempotent(
+        &mock,
+        &interface_proxy,
+        &parsed_config,
+    )
+    .await;
+    verify_endpoint_error_handling_and_rollback(&mock, &interface_proxy, &parsed_config).await;
 
-    let alt_interfaces: Vec<_> = parsed_config
-        .interfaces
-        .iter()
-        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .cloned()
-        .collect();
+    let alt_interfaces = parsed_config.alt_interfaces();
     if !alt_interfaces.is_empty() {
         info!("Running SetInterface alternate-setting lifecycle tests...");
         let result = interface_proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
@@ -215,6 +224,7 @@ async fn run_fidl_test() -> Result<()> {
             let initial_rx_depths = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
+                &parsed_config,
                 alt_iface.interface_num,
                 alt_iface.alt_setting,
                 &alt_iface.endpoints,
@@ -224,6 +234,7 @@ async fn run_fidl_test() -> Result<()> {
             let _ = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
+                &parsed_config,
                 alt_iface.interface_num,
                 0,
                 &default_iface_endpoints,
@@ -233,6 +244,7 @@ async fn run_fidl_test() -> Result<()> {
             let requeued_rx_depths = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
+                &parsed_config,
                 alt_iface.interface_num,
                 alt_iface.alt_setting,
                 &alt_iface.endpoints,
@@ -249,6 +261,7 @@ async fn run_fidl_test() -> Result<()> {
             let _ = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
+                &parsed_config,
                 alt_iface.interface_num,
                 0,
                 &default_iface_endpoints,
@@ -267,6 +280,7 @@ async fn run_fidl_test() -> Result<()> {
     verify_endpoint_vmo_registration_and_teardown_order(&mock, &interface_proxy, &parsed_config)
         .await;
     verify_endpoint_ok_completion(&mock, &interface_proxy, &parsed_config).await;
+    verify_interrupt_endpoint_completions(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_completion_error_statuses(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_inspect_telemetry(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_offline_and_barrier_completions(&mock, &interface_proxy, &parsed_config).await;
@@ -409,40 +423,90 @@ async fn run_teardown_while_draining_test() -> Result<()> {
     let (_, endpoints_with_queued_requests) =
         configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
     inject_single_ok_rx_completion(&mock, endpoints_with_queued_requests, "Phase 2 Ok(64)").await;
+    let hold_completions_only = parsed_config.is_rndis();
     let hold_start_idx = {
         let mut state = mock.state.lock();
-        state.hold_cancel_all = true;
+        if hold_completions_only {
+            state.hold_cancel_all_completions = true;
+        } else {
+            state.hold_cancel_all = true;
+        }
         state.events.len()
     };
 
     let uncfg_fut = interface_proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
-    let teardown_fut = async {
+    if hold_completions_only {
+        mock.wait_for_cancel_all_event(hold_start_idx).await;
+    } else {
         mock.wait_for_held_cancel_all(hold_start_idx).await;
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+    }
+    fasync::Timer::new(std::time::Duration::from_millis(10)).await;
 
-        let check_no_premature_deconfig = |phase: &str| {
-            let state = mock.state.lock();
-            let events = &state.events[hold_start_idx..];
-            let premature_deconfig = events.iter().any(|e| matches!(e, MockEvent::Deconfigure));
-            assert!(
-                !premature_deconfig,
-                "Deconfigure called while CancelAll was still held pending ({})",
-                phase
+    let check_no_premature_deconfig = |phase: &str| {
+        let state = mock.state.lock();
+        let events = &state.events[hold_start_idx..];
+        let premature_deconfig = events.iter().any(|e| matches!(e, MockEvent::Deconfigure));
+        assert!(
+            !premature_deconfig,
+            "Deconfigure called while CancelAll was still held pending ({})",
+            phase
+        );
+    };
+
+    check_no_premature_deconfig("before Stop() while CancelAll is held");
+
+    let (destroy_res, uncfg_res) = if let Some(comm_iface) = parsed_config.rndis_comm_interface() {
+        let release_fut = async {
+            // RndisFunction::Stop() sets shutting_down_ and cancels the pending SetConfigured(false)
+            // immediately while remaining blocked on the held CANCELED completions drain.
+            let uncfg_res = uncfg_fut.await;
+            check_no_premature_deconfig(
+                "during driver Stop() while CancelAll completions are held",
             );
+            match interface_proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await {
+                Ok(Err(raw)) => assert_eq!(zx::Status::err_from_raw(raw), zx::Status::CANCELED),
+                Err(e) if e.is_closed() => {}
+                other => {
+                    panic!("Unexpected SetConfigured(true) result during RNDIS Stop(): {:?}", other)
+                }
+            }
+            let (req, payload) = rndis_keepalive_request(comm_iface, 102);
+            match interface_proxy.control(&req, &payload).await {
+                Ok(Err(raw)) => assert_eq!(zx::Status::err_from_raw(raw), zx::Status::CANCELED),
+                Err(e) if e.is_closed() => {}
+                other => panic!("Unexpected Control() result during RNDIS Stop(): {:?}", other),
+            }
+            mock.release_held_cancel_all_completions();
+            uncfg_res
         };
-
-        check_no_premature_deconfig("before Stop() while CancelAll is held");
-
+        futures::future::join(realm.destroy(), release_fut).await
+    } else {
         let release_fut = async {
             fasync::Timer::new(std::time::Duration::from_millis(20)).await;
             check_no_premature_deconfig("during driver Stop() while CancelAll is held");
+            let stop_cfg_fut =
+                interface_proxy.set_configured(true, fusb_descriptor::UsbSpeed::High);
             mock.release_held_cancel_all();
+            match stop_cfg_fut.await {
+                Ok(Ok(())) => {}
+                Ok(Err(raw)) => assert!(
+                    matches!(
+                        zx::Status::err_from_raw(raw),
+                        zx::Status::CANCELED | zx::Status::BAD_STATE
+                    ),
+                    "Unexpected SetConfigured(true) error during Stop(): {:?}",
+                    zx::Status::err_from_raw(raw)
+                ),
+                Err(e) if e.is_closed() => {}
+                Err(e) => {
+                    panic!("Unexpected SetConfigured(true) FIDL error during Stop(): {:?}", e)
+                }
+            }
         };
-        let (destroy_res, ()) = futures::future::join(realm.destroy(), release_fut).await;
-        destroy_res
+        let (destroy_res, uncfg_res, ()) =
+            futures::future::join3(realm.destroy(), uncfg_fut, release_fut).await;
+        (destroy_res, uncfg_res)
     };
-
-    let (uncfg_res, destroy_res) = futures::future::join(uncfg_fut, teardown_fut).await;
     destroy_res?;
     match uncfg_res {
         Ok(Ok(())) => {}
@@ -494,6 +558,78 @@ async fn run_direct_stop_with_buffered_rx_test() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Verifies behavior when server-side Endpoint channels close while UsbFunction stays open:
+/// - Closing alt > 0 endpoints lets SetInterface(iface, 0) finish without hanging and rejects a
+///   subsequent SetInterface(iface, alt) with PEER_CLOSED, rolling back any alt endpoints.
+/// - Closing all remaining endpoints lets SetConfigured(false) finish without hanging, rejects
+///   SetConfigured(true) with PEER_CLOSED or INTERNAL leaving zero endpoints configured, and lets
+///   realm.destroy() complete cleanly.
+async fn run_endpoint_closure_test() -> Result<()> {
+    let mock = Arc::new(MockUsbFunction::new());
+    let realm = build_driver_realm(mock.clone()).await?;
+    let interface_proxy = mock.wait_for_interface().await;
+    let parsed_config = parsed_config(&mock);
+    let default_set: std::collections::HashSet<u8> =
+        parsed_config.default_endpoints().into_iter().collect();
+
+    let _ = configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+
+    for alt_iface in parsed_config.alt_interfaces() {
+        for &ep in alt_iface.endpoints.iter().filter(|e| !default_set.contains(e)) {
+            let _ = mock.close_endpoint(ep);
+        }
+        interface_proxy
+            .set_interface(alt_iface.interface_num, 0)
+            .await?
+            .map_err(zx::Status::err_from_raw)?;
+        let err = zx::Status::err_from_raw(
+            interface_proxy
+                .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+                .await?
+                .expect_err("SetInterface(alt) succeeded after closing alt endpoints"),
+        );
+        assert_eq!(err, zx::Status::PEER_CLOSED);
+        let configured: std::collections::HashSet<u8> =
+            mock.state.lock().configured_endpoints.keys().copied().collect();
+        assert_eq!(
+            configured, default_set,
+            "SetInterface({}, {}) did not roll back alt endpoints after endpoint closure",
+            alt_iface.interface_num, alt_iface.alt_setting
+        );
+    }
+
+    let remaining: Vec<u8> = mock.state.lock().endpoints.keys().copied().collect();
+    for ep in remaining {
+        let _ = mock.close_endpoint(ep);
+    }
+    interface_proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await?
+        .map_err(zx::Status::err_from_raw)?;
+    assert!(
+        mock.state.lock().configured_endpoints.is_empty(),
+        "Endpoints remained configured after SetConfigured(false) with closed endpoints"
+    );
+    let cfg_err = zx::Status::err_from_raw(
+        interface_proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await?
+            .expect_err("SetConfigured(true) succeeded after closing all endpoints"),
+    );
+    assert!(
+        matches!(cfg_err, zx::Status::PEER_CLOSED | zx::Status::INTERNAL),
+        "Unexpected SetConfigured(true) error after closing endpoints: {:?}",
+        cfg_err
+    );
+    assert!(
+        mock.state.lock().configured_endpoints.is_empty(),
+        "Endpoints left configured after failed SetConfigured(true) with closed endpoints"
+    );
+
+    realm.destroy().await?;
     Ok(())
 }
 
@@ -550,6 +686,7 @@ async fn main() -> Result<()> {
     run_fidl_test().await?;
     run_teardown_while_draining_test().await?;
     run_direct_stop_with_buffered_rx_test().await?;
+    run_endpoint_closure_test().await?;
     run_configure_failure_test().await?;
 
     let final_handles = wait_for_handles_below(baseline_handles + margin).await;

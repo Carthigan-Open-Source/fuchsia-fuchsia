@@ -2,61 +2,415 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::descriptors::{
+    CDC_GET_ENCAPSULATED_RESPONSE, CDC_SEND_ENCAPSULATED_COMMAND, OID_GEN_CURRENT_PACKET_FILTER,
+    ParsedEndpointDescriptor, ParsedUsbConfig, RNDIS_KEEPALIVE_MSG, RNDIS_SET_MSG,
+    USB_CLASS_INTERFACE_IN, USB_CLASS_INTERFACE_OUT, USB_DT_INTERFACE,
+    USB_DT_INTERFACE_ASSOCIATION, USB_ENDPOINT_MPS_RESERVED_MASK,
+    USB_ENDPOINT_MPS_TXN_PER_UFRAME_MASK, USB_ENDPOINT_MPS_TXN_PER_UFRAME_SHIFT,
+    USB_ENDPOINT_XFER_BULK, USB_ENDPOINT_XFER_INT, USB_ENDPOINT_XFER_ISOC,
+    USB_ENDPOINT_XFERTYPE_MASK, USB_MAX_STRING_CHARS, parse_usb_descriptors,
+    validate_ss_companion_fields,
+};
 use crate::inspect::{
     inspect_bool, inspect_event_entries, inspect_string, inspect_uint,
     snapshot_function_inspect_node,
 };
 use crate::mock::{self, MockEvent, MockUsbFunction};
 pub use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
+use fidl_fuchsia_hardware_usb_descriptor::{
+    EndpointDirection, FeatureSelector, RequestRecipient, RequestType, StandardRequest,
+};
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use zx::Status;
 
-const USB_DT_INTERFACE: u8 = 4;
-const USB_DT_ENDPOINT: u8 = 5;
-const USB_DT_INTERFACE_ASSOCIATION: u8 = 11;
-const USB_DT_INTERFACE_MIN_LEN: usize = 9;
-const USB_DT_ENDPOINT_MIN_LEN: usize = 7;
+const RNDIS_KEEPALIVE_MSG_LEN: u32 = 12;
+const RNDIS_ENCAPSULATED_RESP_MAX_LEN: u16 = 64;
+const UNALLOCATED_PROBE_EP: u16 = 0x8F;
+const UNOWNED_PROBE_IFACE: u16 = 0xFF;
+const DEFAULT_FALLBACK_PROBE_EP: u8 = 0x81;
+const INVALID_FEATURE_SELECTOR: u16 = 0xFF;
+const INVALID_ALT_SETTING: u16 = 0xFF;
+const WINDEX_HIGH_BYTE_MASK: u16 = 0x0100;
+const OVERSIZED_CONTROL_WRITE_LEN: usize = 64;
 
-const USB_ENDPOINT_XFERTYPE_MASK: u8 = 0x03;
-const USB_ENDPOINT_XFER_BULK: u8 = 0x02;
-const USB_ENDPOINT_XFER_INT: u8 = 0x03;
+const STD_DEV_OUT: u8 = fusb_descriptor::STANDARD_DEVICE_REQUEST_OUT;
+const STD_DEV_IN: u8 = fusb_descriptor::STANDARD_DEVICE_REQUEST_IN;
+const STD_IFACE_OUT: u8 = fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT;
+const STD_IFACE_IN: u8 = fusb_descriptor::STANDARD_INTERFACE_REQUEST_IN;
+const STD_EP_OUT: u8 = fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT;
+const STD_EP_IN: u8 = fusb_descriptor::STANDARD_ENDPOINT_REQUEST_IN;
+const VENDOR_DEV_OUT: u8 = EndpointDirection::Out.into_primitive()
+    | RequestType::Vendor.into_primitive()
+    | RequestRecipient::Device.into_primitive();
+const VENDOR_DEV_IN: u8 = EndpointDirection::In.into_primitive()
+    | RequestType::Vendor.into_primitive()
+    | RequestRecipient::Device.into_primitive();
+const VENDOR_IFACE_OUT: u8 = EndpointDirection::Out.into_primitive()
+    | RequestType::Vendor.into_primitive()
+    | RequestRecipient::Interface.into_primitive();
+const VENDOR_IFACE_IN: u8 = EndpointDirection::In.into_primitive()
+    | RequestType::Vendor.into_primitive()
+    | RequestRecipient::Interface.into_primitive();
+const RESERVED_TYPE_OUT: u8 = fusb_descriptor::REQUEST_TYPE_MASK;
+const RESERVED_TYPE_IN: u8 = EndpointDirection::In.into_primitive()
+    | fusb_descriptor::REQUEST_TYPE_MASK
+    | RequestRecipient::Interface.into_primitive();
+const RECIPIENT_OTHER_OUT: u8 = RequestRecipient::Other.into_primitive();
+const RECIPIENT_RESERVED_OUT: u8 = fusb_descriptor::REQUEST_RECIPIENT_MASK;
+const REQ_GET_STATUS: u8 = StandardRequest::GetStatus.into_primitive();
+const REQ_CLEAR_FEATURE: u8 = StandardRequest::ClearFeature.into_primitive();
+const REQ_SET_FEATURE: u8 = StandardRequest::SetFeature.into_primitive();
+const REQ_SET_INTERFACE: u8 = StandardRequest::SetInterface.into_primitive();
+const FEAT_ENDPOINT_HALT: u16 = FeatureSelector::EndpointHalt.into_primitive() as u16;
+const VENDOR_REQ_WRITE_PAYLOAD: u8 = 0x56;
+const UNKNOWN_REQ: u8 = 0xFF;
 
-const USB_CLASS_WIRELESS: u8 = 0xE0;
-const USB_SUBCLASS_WIRELESS_MISC: u8 = 0x01;
-const USB_PROTOCOL_WIRELESS_RNDIS: u8 = 0x03;
-const USB_CLASS_VENDOR: u8 = 0xFF;
-const USB_SUBCLASS_ADB_FASTBOOT: u8 = 0x42;
-const USB_PROTOCOL_ADB: u8 = 0x01;
-const USB_PROTOCOL_FASTBOOT: u8 = 0x03;
-const USB_SUBCLASS_ZERO: u8 = 0x00;
-const USB_PROTOCOL_ZERO_SOURCE_SINK: u8 = 0x01;
-const USB_SUBCLASS_VIRTUAL_BUS_TESTER: u8 = 0xFF;
-const USB_PROTOCOL_VIRTUAL_BUS_TESTER: u8 = 0xFF;
+const fn setup(
+    bm_request_type: u8,
+    b_request: u8,
+    w_value: u16,
+    w_index: u16,
+    w_length: u16,
+) -> fusb_descriptor::UsbSetup {
+    fusb_descriptor::UsbSetup { bm_request_type, b_request, w_value, w_index, w_length }
+}
 
-const USB_CLASS_INTERFACE_OUT: u8 = 0x21;
-const USB_CLASS_INTERFACE_IN: u8 = 0xA1;
-const CDC_SEND_ENCAPSULATED_COMMAND: u8 = 0x00;
-const CDC_GET_ENCAPSULATED_RESPONSE: u8 = 0x01;
-const RNDIS_SET_MSG: u32 = 0x0000_0005;
-const OID_GEN_CURRENT_PACKET_FILTER: u32 = 0x0001_010E;
+async fn send_encapsulated_command(
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    comm_iface: u8,
+    payload: &[u8],
+    context: &str,
+) {
+    let req_setup = setup(
+        USB_CLASS_INTERFACE_OUT,
+        CDC_SEND_ENCAPSULATED_COMMAND,
+        0,
+        u16::from(comm_iface),
+        payload.len() as u16,
+    );
+    let resp = proxy
+        .control(&req_setup, payload)
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{} SEND_ENCAPSULATED_COMMAND FIDL call failed: {:?}", context, e)
+        })
+        .map_err(Status::err_from_raw)
+        .unwrap_or_else(|s| panic!("{} SEND_ENCAPSULATED_COMMAND failed: {:?}", context, s));
+    assert!(
+        resp.is_empty(),
+        "{} SEND_ENCAPSULATED_COMMAND unexpectedly returned {} bytes",
+        context,
+        resp.len()
+    );
+}
 
-/// Verifies that the driver returns NOT_SUPPORTED for an unknown/unsupported control request.
-pub async fn verify_control_unsupported(proxy: &fusb_function::UsbFunctionInterfaceProxy) {
-    let setup = fusb_descriptor::UsbSetup {
-        bm_request_type: 0,
-        b_request: 0,
-        w_value: 0,
-        w_index: 0,
-        w_length: 0,
+async fn get_encapsulated_response(
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    comm_iface: u8,
+    context: &str,
+) -> Vec<u8> {
+    let get_setup = setup(
+        USB_CLASS_INTERFACE_IN,
+        CDC_GET_ENCAPSULATED_RESPONSE,
+        0,
+        u16::from(comm_iface),
+        RNDIS_ENCAPSULATED_RESP_MAX_LEN,
+    );
+    proxy
+        .control(&get_setup, &[])
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{} GET_ENCAPSULATED_RESPONSE FIDL call failed: {:?}", context, e)
+        })
+        .map_err(Status::err_from_raw)
+        .unwrap_or_else(|s| panic!("{} GET_ENCAPSULATED_RESPONSE failed: {:?}", context, s))
+}
+
+/// Sends an `RNDIS_KEEPALIVE_MSG` via `CDC_SEND_ENCAPSULATED_COMMAND` without reading the
+/// response, queuing a response in the RNDIS driver and triggering an interrupt notification.
+pub(crate) async fn send_rndis_keepalive(
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    comm_iface: u8,
+    request_id: u32,
+) {
+    let payload = rndis_keepalive_payload(request_id);
+    send_encapsulated_command(proxy, comm_iface, &payload, "RNDIS OUT KEEPALIVE").await;
+}
+
+pub fn rndis_keepalive_request(
+    comm_iface: u8,
+    request_id: u32,
+) -> (fusb_descriptor::UsbSetup, Vec<u8>) {
+    let payload = rndis_keepalive_payload(request_id);
+    let req_setup = setup(
+        USB_CLASS_INTERFACE_OUT,
+        CDC_SEND_ENCAPSULATED_COMMAND,
+        0,
+        u16::from(comm_iface),
+        payload.len() as u16,
+    );
+    (req_setup, payload)
+}
+
+fn rndis_keepalive_payload(request_id: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RNDIS_KEEPALIVE_MSG_LEN as usize);
+    payload.extend_from_slice(&RNDIS_KEEPALIVE_MSG.to_le_bytes());
+    payload.extend_from_slice(&RNDIS_KEEPALIVE_MSG_LEN.to_le_bytes());
+    payload.extend_from_slice(&request_id.to_le_bytes());
+    payload
+}
+
+const CDC_NOTIFICATION_NETWORK_CONNECTION: u8 = 0x00;
+
+/// Verifies that the driver rejects unsupported and malformed USB Chapter 9 control requests
+/// (across standard, class, vendor, and reserved types/recipients, wrong directions, bad lengths,
+/// invalid feature selectors, and unowned interfaces/endpoints) without disturbing configured
+/// endpoint state.
+pub async fn verify_control_unsupported(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+    is_configured: bool,
+) {
+    let first_iface = u16::from(parsed_config.first_interface());
+    let first_ep = u16::from(
+        parsed_config.all_endpoints().into_iter().min().unwrap_or(DEFAULT_FALLBACK_PROBE_EP),
+    );
+    let unallocated_ep = UNALLOCATED_PROBE_EP;
+    assert!(
+        !parsed_config.all_endpoints().contains(&(unallocated_ep as u8)),
+        "Expected unallocated probe endpoint 0x{:02x} not to be allocated",
+        unallocated_ep
+    );
+    let unowned_iface = UNOWNED_PROBE_IFACE;
+    assert!(
+        !parsed_config.all_interfaces().contains(&(unowned_iface as u8)),
+        "Expected unowned probe interface {} not to be allocated",
+        unowned_iface
+    );
+
+    let (configured_before, events_start) = {
+        let state = mock.state.lock();
+        (state.configured_endpoints.keys().copied().collect::<HashSet<u8>>(), state.events.len())
     };
-    let result = proxy.control(&setup, &[]).await;
-    assert!(result.is_ok());
-    let response = result.unwrap();
-    assert!(response.is_err());
-    assert_eq!(Status::err_from_raw(response.err().unwrap()), Status::NOT_SUPPORTED);
+
+    let oversized_write = [0u8; OVERSIZED_CONTROL_WRITE_LEN];
+    let probes: &[(&str, fusb_descriptor::UsbSetup, &[u8])] = &[
+        // All-zero setup packet
+        ("all-zero setup", setup(0x00, 0x00, 0, 0, 0), &[]),
+        // Unknown bRequest=0xFF across Standard, Class, Vendor, and Reserved types
+        ("unknown Standard Device OUT", setup(STD_DEV_OUT, UNKNOWN_REQ, 0, 0, 0), &[]),
+        ("unknown Standard Device IN", setup(STD_DEV_IN, UNKNOWN_REQ, 0, 0, 0), &[]),
+        (
+            "unknown Standard Interface OUT",
+            setup(STD_IFACE_OUT, UNKNOWN_REQ, 0, first_iface, 0),
+            &[],
+        ),
+        ("unknown Standard Interface IN", setup(STD_IFACE_IN, UNKNOWN_REQ, 0, first_iface, 0), &[]),
+        ("unknown Standard Endpoint OUT", setup(STD_EP_OUT, UNKNOWN_REQ, 0, first_ep, 0), &[]),
+        ("unknown Standard Endpoint IN", setup(STD_EP_IN, UNKNOWN_REQ, 0, first_ep, 0), &[]),
+        (
+            "unknown Class Interface OUT",
+            setup(USB_CLASS_INTERFACE_OUT, UNKNOWN_REQ, 0, first_iface, 0),
+            &[],
+        ),
+        (
+            "unknown Class Interface IN",
+            setup(USB_CLASS_INTERFACE_IN, UNKNOWN_REQ, 0, first_iface, 0),
+            &[],
+        ),
+        ("unknown Vendor Device OUT", setup(VENDOR_DEV_OUT, UNKNOWN_REQ, 0, 0, 0), &[]),
+        ("unknown Vendor Device IN", setup(VENDOR_DEV_IN, UNKNOWN_REQ, 0, 0, 0), &[]),
+        (
+            "unknown Vendor Interface OUT",
+            setup(VENDOR_IFACE_OUT, UNKNOWN_REQ, 0, first_iface, 0),
+            &[],
+        ),
+        (
+            "unknown Vendor Interface IN",
+            setup(VENDOR_IFACE_IN, UNKNOWN_REQ, 0, first_iface, 0),
+            &[],
+        ),
+        ("Reserved type OUT", setup(RESERVED_TYPE_OUT, UNKNOWN_REQ, 0, 0, 0), &[]),
+        ("Reserved type IN", setup(RESERVED_TYPE_IN, UNKNOWN_REQ, 0, first_iface, 0), &[]),
+        // Recipient Other and Reserved
+        ("Recipient Other", setup(RECIPIENT_OTHER_OUT, UNKNOWN_REQ, 0, 0, 0), &[]),
+        ("Recipient Reserved", setup(RECIPIENT_RESERVED_OUT, UNKNOWN_REQ, 0, 0, 0), &[]),
+        // Wrong direction and IN with non-empty write payload
+        (
+            "GET_STATUS wrong direction OUT",
+            setup(STD_DEV_OUT, REQ_GET_STATUS, 0, 0, 2),
+            &[0xAA, 0xBB],
+        ),
+        (
+            "GET_STATUS IN with non-empty write",
+            setup(STD_DEV_IN, REQ_GET_STATUS, 0, 0, 2),
+            &[0xAA, 0xBB],
+        ),
+        // Standard GET_STATUS with invalid wValue, wLength, interface, or endpoint
+        ("GET_STATUS Device wValue=1", setup(STD_DEV_IN, REQ_GET_STATUS, 1, 0, 2), &[]),
+        (
+            "GET_STATUS Interface wValue=1",
+            setup(STD_IFACE_IN, REQ_GET_STATUS, 1, first_iface, 2),
+            &[],
+        ),
+        ("GET_STATUS Endpoint wValue=1", setup(STD_EP_IN, REQ_GET_STATUS, 1, first_ep, 2), &[]),
+        ("GET_STATUS Device wLength=1", setup(STD_DEV_IN, REQ_GET_STATUS, 0, 0, 1), &[]),
+        (
+            "GET_STATUS Interface wLength=1",
+            setup(STD_IFACE_IN, REQ_GET_STATUS, 0, first_iface, 1),
+            &[],
+        ),
+        ("GET_STATUS Endpoint wLength=1", setup(STD_EP_IN, REQ_GET_STATUS, 0, first_ep, 1), &[]),
+        (
+            "GET_STATUS unowned interface",
+            setup(STD_IFACE_IN, REQ_GET_STATUS, 0, unowned_iface, 2),
+            &[],
+        ),
+        (
+            "GET_STATUS unallocated endpoint",
+            setup(STD_EP_IN, REQ_GET_STATUS, 0, unallocated_ep, 2),
+            &[],
+        ),
+        // Standard SET_FEATURE / CLEAR_FEATURE with invalid feature selector
+        (
+            "SET_FEATURE invalid selector",
+            setup(STD_EP_OUT, REQ_SET_FEATURE, INVALID_FEATURE_SELECTOR, first_ep, 0),
+            &[],
+        ),
+        (
+            "CLEAR_FEATURE invalid selector",
+            setup(STD_EP_OUT, REQ_CLEAR_FEATURE, INVALID_FEATURE_SELECTOR, first_ep, 0),
+            &[],
+        ),
+        // Independently malformed CLEAR_FEATURE(ENDPOINT_HALT) and unallocated endpoint
+        (
+            "CLEAR_FEATURE(ENDPOINT_HALT) non-zero wLength",
+            setup(STD_EP_OUT, REQ_CLEAR_FEATURE, FEAT_ENDPOINT_HALT, first_ep, 2),
+            &[],
+        ),
+        (
+            "CLEAR_FEATURE(ENDPOINT_HALT) non-empty write",
+            setup(STD_EP_OUT, REQ_CLEAR_FEATURE, FEAT_ENDPOINT_HALT, first_ep, 0),
+            &[0xAA],
+        ),
+        (
+            "CLEAR_FEATURE(ENDPOINT_HALT) high byte set in wIndex",
+            setup(
+                STD_EP_OUT,
+                REQ_CLEAR_FEATURE,
+                FEAT_ENDPOINT_HALT,
+                WINDEX_HIGH_BYTE_MASK | first_ep,
+                0,
+            ),
+            &[],
+        ),
+        (
+            "CLEAR_FEATURE(ENDPOINT_HALT) unallocated endpoint",
+            setup(STD_EP_OUT, REQ_CLEAR_FEATURE, FEAT_ENDPOINT_HALT, unallocated_ep, 0),
+            &[],
+        ),
+        // Standard SET_INTERFACE via Control() with invalid alt / unowned interface
+        (
+            "Control SET_INTERFACE invalid alt",
+            setup(STD_IFACE_OUT, REQ_SET_INTERFACE, INVALID_ALT_SETTING, first_iface, 0),
+            &[],
+        ),
+        (
+            "Control SET_INTERFACE unowned interface",
+            setup(STD_IFACE_OUT, REQ_SET_INTERFACE, 0, unowned_iface, 0),
+            &[],
+        ),
+        // Truncated OUT, oversized OUT, zero-length IN, max-length IN
+        ("truncated OUT payload", setup(VENDOR_DEV_OUT, UNKNOWN_REQ, 0, 0, 16), &[1, 2, 3, 4]),
+        ("oversized OUT payload", setup(VENDOR_DEV_OUT, UNKNOWN_REQ, 0, 0, 4), &oversized_write),
+        ("zero-length IN", setup(VENDOR_DEV_IN, UNKNOWN_REQ, 0, 0, 0), &[]),
+        ("max-length IN", setup(VENDOR_DEV_IN, UNKNOWN_REQ, 0, 0, u16::MAX), &[]),
+    ];
+
+    async fn check_probe_batch(
+        proxy: &fusb_function::UsbFunctionInterfaceProxy,
+        is_configured: bool,
+        extra: &[(&str, fusb_descriptor::UsbSetup, &[u8])],
+    ) {
+        for &(label, ref req_setup, write) in extra {
+            let result = proxy.control(req_setup, write).await;
+            assert!(
+                result.is_ok(),
+                "Control({}) FIDL call failed (is_configured={}): {:?}",
+                label,
+                is_configured,
+                result
+            );
+            let response = result.unwrap();
+            assert!(
+                response.is_err(),
+                "Control({}) unexpectedly succeeded (is_configured={}): {:?}",
+                label,
+                is_configured,
+                response
+            );
+            let err = Status::err_from_raw(response.err().unwrap());
+            let allowed = err == Status::NOT_SUPPORTED
+                || err == Status::INVALID_ARGS
+                || (!is_configured && err == Status::BAD_STATE);
+            assert!(
+                allowed,
+                "Control({}) returned unexpected error {:?} (is_configured={})",
+                label, err, is_configured
+            );
+        }
+    }
+
+    check_probe_batch(proxy, is_configured, probes).await;
+
+    if parsed_config.is_usb_zero() {
+        let supported_out_length_probes: &[(&str, fusb_descriptor::UsbSetup, &[u8])] = &[
+            (
+                "WritePayload truncated OUT",
+                setup(VENDOR_DEV_OUT, VENDOR_REQ_WRITE_PAYLOAD, 0, 0, 4),
+                &[0xDE, 0xAD],
+            ),
+            (
+                "WritePayload excess write buffer",
+                setup(VENDOR_DEV_OUT, VENDOR_REQ_WRITE_PAYLOAD, 0, 0, 4),
+                &[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01],
+            ),
+            (
+                "WritePayload oversized wLength",
+                setup(VENDOR_DEV_OUT, VENDOR_REQ_WRITE_PAYLOAD, 0, 0, 8),
+                &[0xDE, 0xAD, 0xBE, 0xEF],
+            ),
+        ];
+        check_probe_batch(proxy, is_configured, supported_out_length_probes).await;
+    }
+
+    let state = mock.state.lock();
+    let configured_after: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+    assert_eq!(
+        configured_after, configured_before,
+        "Unsupported/malformed Control probes mutated configured_endpoints (is_configured={}, {:?} -> {:?})",
+        is_configured, configured_before, configured_after
+    );
+    let unexpected_event = state.events[events_start..].iter().find(|e| {
+        matches!(
+            e,
+            MockEvent::ConfigureEndpoint { .. }
+                | MockEvent::DisableEndpoint { .. }
+                | MockEvent::EndpointSetStall { .. }
+                | MockEvent::EndpointClearStall { .. }
+        )
+    });
+    assert!(
+        unexpected_event.is_none(),
+        "Unsupported/malformed Control probes emitted unexpected endpoint side effect {:?} (is_configured={})",
+        unexpected_event,
+        is_configured
+    );
 }
 
 /// Verifies UsbFunctionInterface.SetInterface on an unsupported interface/alt_setting fails.
@@ -75,6 +429,65 @@ pub async fn verify_set_interface_unsupported(
         "Expected NOT_SUPPORTED or BAD_STATE, got {:?}",
         err
     );
+}
+
+/// Verifies SetInterface behavior while the function is unconfigured (USB 2.0 §9.4.10):
+/// - Unsupported `(iface, alt)` pairs fail with `NOT_SUPPORTED | BAD_STATE`.
+/// - Valid `(iface, alt)` with `alt > 0` fail with `NOT_SUPPORTED | BAD_STATE` and leave
+///   `configured_endpoints` empty.
+/// - Owned `(iface, 0)` calls leave `configured_endpoints` empty and emit zero `ConfigureEndpoint`
+///   and zero `EndpointClearStall` events.
+pub async fn verify_set_interface_unconfigured(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    for (unsupported_intf, unsupported_alt) in parsed_config.unsupported_interface_alts() {
+        verify_set_interface_unsupported(proxy, unsupported_intf, unsupported_alt).await;
+    }
+
+    for alt_iface in parsed_config.interfaces.iter().filter(|i| i.alt_setting > 0) {
+        verify_set_interface_unsupported(proxy, alt_iface.interface_num, alt_iface.alt_setting)
+            .await;
+        assert!(
+            mock.state.lock().configured_endpoints.is_empty(),
+            "SetInterface({}, {}) while unconfigured left endpoints configured",
+            alt_iface.interface_num,
+            alt_iface.alt_setting
+        );
+    }
+
+    let mut owned_interfaces: Vec<u8> = parsed_config.all_interfaces().into_iter().collect();
+    owned_interfaces.sort_unstable();
+    for iface in owned_interfaces {
+        let start_events = mock.state.lock().events.len();
+        let result = proxy.set_interface(iface, 0).await;
+        assert!(result.is_ok(), "SetInterface({}, 0) while unconfigured FIDL call failed", iface);
+        if let Err(raw) = result.unwrap() {
+            let err = Status::err_from_raw(raw);
+            assert!(
+                err == Status::NOT_SUPPORTED || err == Status::BAD_STATE,
+                "SetInterface({}, 0) while unconfigured returned unexpected error {:?}",
+                iface,
+                err
+            );
+        }
+        let state = mock.state.lock();
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "SetInterface({}, 0) while unconfigured left endpoints configured",
+            iface
+        );
+        let side_effect = state.events[start_events..].iter().find(|e| {
+            matches!(e, MockEvent::ConfigureEndpoint { .. } | MockEvent::EndpointClearStall { .. })
+        });
+        assert!(
+            side_effect.is_none(),
+            "SetInterface({}, 0) while unconfigured emitted unexpected event {:?}",
+            iface,
+            side_effect
+        );
+    }
 }
 
 /// Verifies UsbFunctionInterface.Control replies promptly (logging a warning if wall-clock latency
@@ -103,7 +516,8 @@ pub async fn verify_control_latency(proxy: &fusb_function::UsbFunctionInterfaceP
     }
 }
 
-/// Verifies UsbFunction.AllocResources -> UsbFunction.Configure sequencing and descriptor layout.
+/// Verifies UsbFunction.AllocResources -> UsbFunction.Configure sequencing, descriptor structural
+/// validity, string/IAD/CDC cross-references, and endpoint spec alignment.
 pub fn verify_initialization(mock: &mock::MockUsbFunction) {
     let state = mock.state.lock();
     let events = &state.events;
@@ -118,10 +532,25 @@ pub fn verify_initialization(mock: &mock::MockUsbFunction) {
         "UsbFunction.Configure called before UsbFunction.AllocResources"
     );
 
-    let (alloc_interfaces, alloc_endpoints) = match &events[alloc_idx.unwrap()] {
-        MockEvent::AllocResources { interface_nums, endpoints } => (
+    let (
+        alloc_interfaces,
+        alloc_endpoints,
+        alloc_endpoint_specs,
+        alloc_string_indices,
+        alloc_strings,
+    ) = match &events[alloc_idx.unwrap()] {
+        MockEvent::AllocResources {
+            interface_nums,
+            endpoints,
+            endpoint_specs,
+            string_indices,
+            strings,
+        } => (
             interface_nums.iter().copied().collect::<HashSet<u8>>(),
             endpoints.iter().copied().collect::<HashSet<u8>>(),
+            endpoint_specs.clone(),
+            string_indices.iter().copied().collect::<HashSet<u8>>(),
+            strings.clone(),
         ),
         _ => unreachable!(),
     };
@@ -130,6 +559,19 @@ pub fn verify_initialization(mock: &mock::MockUsbFunction) {
         MockEvent::Configure { descriptors } => descriptors.clone(),
         _ => unreachable!(),
     };
+
+    // Requested AllocResources strings must be non-empty and within USB string descriptor limits
+    // (USB 2.0 §9.6.7: bLength fits in u8 -> at most 126 UTF-16 code units).
+    for s in &alloc_strings {
+        let utf16_len = s.encode_utf16().count();
+        assert!(
+            !s.is_empty() && utf16_len <= USB_MAX_STRING_CHARS,
+            "AllocResources requested invalid USB string {:?} (utf16 len={}, max={})",
+            s,
+            utf16_len,
+            USB_MAX_STRING_CHARS
+        );
+    }
 
     // UsbFunction.Configure requires the descriptor block to begin with Interface (4) or IAD (11).
     assert!(config_desc.len() >= 2, "Configuration descriptor payload too short");
@@ -158,6 +600,131 @@ pub fn verify_initialization(mock: &mock::MockUsbFunction) {
         "Descriptor endpoint addresses {:?} do not match AllocResources endpoints {:?}",
         desc_endpoints, alloc_endpoints
     );
+
+    // Verify bidirectional string descriptor index consistency across Interface iInterface,
+    // IAD iFunction, and CDC Ethernet iMACAddress.
+    fn record_string_idx(
+        idx: u8,
+        label: std::fmt::Arguments<'_>,
+        alloc_string_indices: &HashSet<u8>,
+        referenced_strings: &mut HashSet<u8>,
+    ) {
+        if idx != 0 {
+            assert!(
+                alloc_string_indices.contains(&idx),
+                "{}={} was not allocated by AllocResources ({:?})",
+                label,
+                idx,
+                alloc_string_indices
+            );
+            referenced_strings.insert(idx);
+        }
+    }
+
+    let mut referenced_strings = HashSet::new();
+    for iface in &parsed_config.interfaces {
+        record_string_idx(
+            iface.i_interface,
+            format_args!(
+                "Interface ({}, alt {}) iInterface",
+                iface.interface_num, iface.alt_setting
+            ),
+            &alloc_string_indices,
+            &mut referenced_strings,
+        );
+    }
+    for iad in &parsed_config.iads {
+        record_string_idx(
+            iad.i_function,
+            format_args!("IAD (first_interface={}) iFunction", iad.first_interface),
+            &alloc_string_indices,
+            &mut referenced_strings,
+        );
+    }
+    for &mac_str in &parsed_config.cdc_ethernet_mac_strings {
+        record_string_idx(
+            mac_str,
+            format_args!("CDC Ethernet iMACAddress"),
+            &alloc_string_indices,
+            &mut referenced_strings,
+        );
+    }
+    assert_eq!(
+        referenced_strings, alloc_string_indices,
+        "Allocated string indices {:?} do not match descriptor-referenced string indices {:?}",
+        alloc_string_indices, referenced_strings
+    );
+
+    // Verify CDC Union and Call Management functional descriptor interface references.
+    for cdc_union in &parsed_config.cdc_unions {
+        assert_eq!(
+            cdc_union.control_interface, cdc_union.enclosing_interface,
+            "CDC Union bControlInterface {} does not match enclosing interface {}",
+            cdc_union.control_interface, cdc_union.enclosing_interface
+        );
+        for &sub_iface in &cdc_union.subordinate_interfaces {
+            assert!(
+                alloc_interfaces.contains(&sub_iface),
+                "CDC Union bSubordinateInterface {} is not in AllocResources interfaces {:?}",
+                sub_iface,
+                alloc_interfaces
+            );
+        }
+    }
+    for &data_iface in &parsed_config.cdc_call_mgmt_data_interfaces {
+        assert!(
+            alloc_interfaces.contains(&data_iface),
+            "CDC Call Mgmt bDataInterface {} is not in AllocResources interfaces {:?}",
+            data_iface,
+            alloc_interfaces
+        );
+    }
+
+    // Verify every AllocatedEndpointSpec matches every corresponding ParsedEndpointDescriptor
+    // occurrence across all interfaces and alternate settings.
+    for spec in &alloc_endpoint_specs {
+        let matching_descs: Vec<(u8, u8, &ParsedEndpointDescriptor)> = parsed_config
+            .interfaces
+            .iter()
+            .flat_map(|iface| {
+                iface
+                    .endpoint_descriptors
+                    .iter()
+                    .filter(|d| d.addr == spec.addr)
+                    .map(move |d| (iface.interface_num, iface.alt_setting, d))
+            })
+            .collect();
+        assert!(
+            !matching_descs.is_empty(),
+            "Allocated endpoint 0x{:02x} missing from Configure() descriptors",
+            spec.addr
+        );
+        let spec_is_in = spec.direction == fusb_descriptor::EndpointDirection::In;
+        for (iface_num, alt_setting, desc) in matching_descs {
+            let desc_is_in = (desc.addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) != 0;
+            assert_eq!(
+                spec_is_in, desc_is_in,
+                "Endpoint 0x{:02x} (iface {}, alt {}) direction mismatch between AllocResources ({:?}) and descriptor",
+                spec.addr, iface_num, alt_setting, spec.direction
+            );
+            let desc_xfer_type = desc.bm_attributes & USB_ENDPOINT_XFERTYPE_MASK;
+            assert_eq!(
+                spec.transfer_type, desc_xfer_type,
+                "Endpoint 0x{:02x} (iface {}, alt {}) transfer_type mismatch: AllocResources={}, descriptor={}",
+                spec.addr, iface_num, alt_setting, spec.transfer_type, desc_xfer_type
+            );
+            let desc_mps = desc.w_max_packet_size & fusb_descriptor::ENDPOINT_MAX_PACKET_SIZE_MASK;
+            assert!(
+                spec.max_packet_size >= desc_mps,
+                "Endpoint 0x{:02x} (iface {}, alt {}) AllocResources max_packet_size {} < descriptor wMaxPacketSize {}",
+                spec.addr,
+                iface_num,
+                alt_setting,
+                spec.max_packet_size,
+                desc_mps
+            );
+        }
+    }
 }
 
 pub fn parsed_config(mock: &MockUsbFunction) -> ParsedUsbConfig {
@@ -172,235 +739,17 @@ pub fn parsed_config(mock: &MockUsbFunction) -> ParsedUsbConfig {
     parse_usb_descriptors(&config_desc)
 }
 
-#[derive(Debug, Clone)]
-pub struct InterfaceAltSetting {
-    pub interface_num: u8,
-    pub alt_setting: u8,
-    pub class: u8,
-    pub subclass: u8,
-    pub protocol: u8,
-    pub endpoints: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedUsbConfig {
-    pub interfaces: Vec<InterfaceAltSetting>,
-    pub endpoint_attributes: HashMap<u8, u8>,
-}
-
-impl ParsedUsbConfig {
-    pub fn all_interfaces(&self) -> HashSet<u8> {
-        self.interfaces.iter().map(|i| i.interface_num).collect()
-    }
-
-    pub fn all_endpoints(&self) -> HashSet<u8> {
-        self.interfaces.iter().flat_map(|i| i.endpoints.iter().copied()).collect()
-    }
-
-    pub fn default_endpoints(&self) -> Vec<u8> {
-        self.interfaces
-            .iter()
-            .filter(|i| i.alt_setting == 0)
-            .flat_map(|i| i.endpoints.iter().copied())
-            .collect()
-    }
-
-    pub fn interface_endpoints(&self, interface_num: u8, alt_setting: u8) -> Vec<u8> {
-        self.interfaces
-            .iter()
-            .find(|i| i.interface_num == interface_num && i.alt_setting == alt_setting)
-            .map(|i| i.endpoints.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn unsupported_interface_alts(&self) -> Vec<(u8, u8)> {
-        let max_alt_0 = self
-            .interfaces
-            .iter()
-            .filter(|i| i.interface_num == 0)
-            .map(|i| i.alt_setting)
-            .max()
-            .unwrap_or(0);
-        let max_iface = self.interfaces.iter().map(|i| i.interface_num).max().unwrap_or(0);
-        vec![(0, max_alt_0 + 1), (max_iface + 1, 0)]
-    }
-
-    pub fn is_rndis(&self) -> bool {
-        self.interfaces.iter().any(|i| {
-            i.class == USB_CLASS_WIRELESS
-                && i.subclass == USB_SUBCLASS_WIRELESS_MISC
-                && i.protocol == USB_PROTOCOL_WIRELESS_RNDIS
-        })
-    }
-
-    pub fn is_adb(&self) -> bool {
-        self.interfaces.iter().any(|i| {
-            i.class == USB_CLASS_VENDOR
-                && i.subclass == USB_SUBCLASS_ADB_FASTBOOT
-                && i.protocol == USB_PROTOCOL_ADB
-        })
-    }
-
-    pub fn is_fastboot(&self) -> bool {
-        self.interfaces.iter().any(|i| {
-            i.class == USB_CLASS_VENDOR
-                && i.subclass == USB_SUBCLASS_ADB_FASTBOOT
-                && i.protocol == USB_PROTOCOL_FASTBOOT
-        })
-    }
-
-    pub fn is_virtual_bus_tester(&self) -> bool {
-        self.interfaces.iter().any(|i| {
-            i.class == USB_CLASS_VENDOR
-                && i.subclass == USB_SUBCLASS_VIRTUAL_BUS_TESTER
-                && i.protocol == USB_PROTOCOL_VIRTUAL_BUS_TESTER
-        })
-    }
-
-    pub fn is_usb_zero_source_sink(&self) -> bool {
-        self.interfaces.iter().any(|i| {
-            i.class == USB_CLASS_VENDOR
-                && i.subclass == USB_SUBCLASS_ZERO
-                && i.protocol == USB_PROTOCOL_ZERO_SOURCE_SINK
-        })
-    }
-
-    pub fn is_bulk_endpoint(&self, ep_addr: u8) -> bool {
-        self.endpoint_attributes
-            .get(&ep_addr)
-            .is_some_and(|&attrs| (attrs & USB_ENDPOINT_XFERTYPE_MASK) == USB_ENDPOINT_XFER_BULK)
-    }
-
-    pub fn is_interrupt_endpoint(&self, ep_addr: u8) -> bool {
-        self.endpoint_attributes
-            .get(&ep_addr)
-            .is_some_and(|&attrs| (attrs & USB_ENDPOINT_XFERTYPE_MASK) == USB_ENDPOINT_XFER_INT)
-    }
-
-    pub fn interrupt_in_endpoints(&self) -> Vec<u8> {
-        let mut eps: Vec<u8> = self
-            .endpoint_attributes
-            .keys()
-            .copied()
-            .filter(|&addr| (addr & 0x80) != 0 && self.is_interrupt_endpoint(addr))
-            .collect();
-        eps.sort_unstable();
-        eps
-    }
-
-    /// Returns active bulk endpoints expected to pre-queue their request pool automatically upon
-    /// configuration / alternate-setting activation (or RNDIS packet filter setup). On-demand
-    /// client protocols (Fastboot, virtual-bus tester) only queue requests when a client issues a
-    /// transfer, so this returns empty for them.
-    pub fn expected_prequeued_endpoints(&self, active: &HashSet<u8>) -> Vec<u8> {
-        if self.is_fastboot() || self.is_virtual_bus_tester() {
-            return Vec::new();
-        }
-        let include_bulk_in = self.is_usb_zero_source_sink();
-        let mut eps: Vec<u8> = active
-            .iter()
-            .copied()
-            .filter(|&addr| self.is_bulk_endpoint(addr) && ((addr & 0x80) == 0 || include_bulk_in))
-            .collect();
-        eps.sort_unstable();
-        eps
-    }
-}
-
-pub fn parse_usb_descriptors(config_desc: &[u8]) -> ParsedUsbConfig {
-    let mut interfaces = Vec::new();
-    let mut endpoint_attributes = HashMap::new();
-    let mut offset = 0;
-    let mut current_interface: Option<(u8, u8, u8, u8, u8)> = None;
-    let mut current_endpoints = Vec::new();
-
-    while offset < config_desc.len() {
-        assert!(
-            offset + 2 <= config_desc.len(),
-            "Truncated USB descriptor header at offset {} (total len {})",
-            offset,
-            config_desc.len()
-        );
-        let length = config_desc[offset] as usize;
-        assert!(
-            length >= 2 && offset + length <= config_desc.len(),
-            "Invalid USB descriptor bLength {} at offset {} (total len {})",
-            length,
-            offset,
-            config_desc.len()
-        );
-        let desc_type = config_desc[offset + 1];
-        match desc_type {
-            USB_DT_INTERFACE => {
-                // Interface Descriptor (USB 2.0 §9.6.5: 9 bytes)
-                assert!(
-                    length >= USB_DT_INTERFACE_MIN_LEN,
-                    "Interface descriptor bLength {} is shorter than {} bytes",
-                    length,
-                    USB_DT_INTERFACE_MIN_LEN
-                );
-                if let Some((iface_num, alt_setting, class, subclass, protocol)) = current_interface
-                {
-                    interfaces.push(InterfaceAltSetting {
-                        interface_num: iface_num,
-                        alt_setting,
-                        class,
-                        subclass,
-                        protocol,
-                        endpoints: std::mem::take(&mut current_endpoints),
-                    });
-                }
-                let interface_num = config_desc[offset + 2];
-                let alt_setting = config_desc[offset + 3];
-                let class = config_desc[offset + 5];
-                let subclass = config_desc[offset + 6];
-                let protocol = config_desc[offset + 7];
-                current_interface = Some((interface_num, alt_setting, class, subclass, protocol));
-            }
-            USB_DT_ENDPOINT => {
-                // Endpoint Descriptor (USB 2.0 §9.6.6: 7 bytes)
-                assert!(
-                    length >= USB_DT_ENDPOINT_MIN_LEN,
-                    "Endpoint descriptor bLength {} is shorter than {} bytes",
-                    length,
-                    USB_DT_ENDPOINT_MIN_LEN
-                );
-                assert!(
-                    current_interface.is_some(),
-                    "Endpoint descriptor at offset {} precedes any Interface descriptor",
-                    offset
-                );
-                let ep_addr = config_desc[offset + 2];
-                let bm_attributes = config_desc[offset + 3];
-                endpoint_attributes.insert(ep_addr, bm_attributes);
-                current_endpoints.push(ep_addr);
-            }
-            _ => {}
-        }
-        offset += length;
-    }
-
-    if let Some((iface_num, alt_setting, class, subclass, protocol)) = current_interface {
-        interfaces.push(InterfaceAltSetting {
-            interface_num: iface_num,
-            alt_setting,
-            class,
-            subclass,
-            protocol,
-            endpoints: current_endpoints,
-        });
-    }
-
-    ParsedUsbConfig { interfaces, endpoint_attributes }
-}
-
-/// Verifies SetConfigured(true) configures endpoints and SetConfigured(false) disables them across
-/// all standard USB speeds (Full, High, Super, EnhancedSuper), asserting call sequencing.
+/// Verifies SetConfigured(true) configures the exact default endpoints and SetConfigured(false)
+/// disables them across all standard USB speeds (Full, High, Super, EnhancedSuper), plus an
+/// explicit `SetConfigured(false, UsbSpeed::Undefined)` disconnect cycle, asserting call
+/// sequencing and endpoint descriptor parameters.
 pub async fn verify_set_configured_lifecycle(
     mock: &mock::MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
-    expected_endpoints: &[u8],
+    parsed_config: &ParsedUsbConfig,
 ) {
+    let default_endpoints = parsed_config.default_endpoints();
+    let expected_default_set: HashSet<u8> = default_endpoints.iter().copied().collect();
     let mut configs_by_speed: HashMap<
         u8,
         Vec<(fusb_descriptor::UsbSpeed, fusb_function::EndpointConfiguration)>,
@@ -424,7 +773,14 @@ pub async fn verify_set_configured_lifecycle(
         {
             let mut state = mock.state.lock();
             state.events.push(MockEvent::SetConfiguredReply { configured: true });
-            for addr in expected_endpoints {
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured, expected_default_set,
+                "Configured endpoints {:?} did not match exact default endpoints {:?} at {:?}",
+                actual_configured, expected_default_set, speed
+            );
+            for addr in &default_endpoints {
                 let config = state.configured_endpoints.get(addr).unwrap_or_else(|| {
                     panic!("Endpoint 0x{:02x} not configured at {:?}", addr, speed)
                 });
@@ -459,7 +815,7 @@ pub async fn verify_set_configured_lifecycle(
             .position(|e| matches!(e, MockEvent::SetConfiguredReply { configured: true }))
             .unwrap();
 
-        for addr in expected_endpoints {
+        for addr in &default_endpoints {
             let ep_cfg_idx = events[send_true_idx..reply_true_idx]
                 .iter()
                 .position(
@@ -488,7 +844,7 @@ pub async fn verify_set_configured_lifecycle(
             .iter()
             .any(|e| matches!(e, MockEvent::Deconfigure));
         if !has_deconfigure {
-            for addr in expected_endpoints {
+            for addr in &default_endpoints {
                 let ep_dis_idx = events[send_false_idx..reply_false_idx]
                     .iter()
                     .position(
@@ -520,44 +876,159 @@ pub async fn verify_set_configured_lifecycle(
         }
     }
 
-    verify_endpoint_configuration_per_speed(&configs_by_speed);
+    // Exercise SetConfigured(false, UsbSpeed::Undefined), matching usb-peripheral's real call
+    // on disconnect / bus reset.
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true, High) before Undefined deconfig FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(true, High) before Undefined deconfig failed");
+    {
+        let state = mock.state.lock();
+        let actual_configured: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+        assert_eq!(
+            actual_configured, expected_default_set,
+            "Configured endpoints {:?} did not match exact default set {:?} before Undefined deconfig",
+            actual_configured, expected_default_set
+        );
+    }
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::Undefined)
+        .await
+        .expect("SetConfigured(false, Undefined) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(false, Undefined) failed");
+    {
+        let state = mock.state.lock();
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "Endpoints remained configured after SetConfigured(false, Undefined): {:?}",
+            state.configured_endpoints.keys()
+        );
+        for (addr, ep) in &state.endpoints {
+            assert!(
+                ep.state.lock().requests.is_empty(),
+                "Endpoint 0x{:02x} still has pending requests after SetConfigured(false, Undefined)",
+                addr
+            );
+        }
+    }
+
+    verify_endpoint_configuration_per_speed(&configs_by_speed, parsed_config);
+}
+
+fn validate_endpoint_configuration<'a>(
+    addr: u8,
+    config: &'a fusb_function::EndpointConfiguration,
+    desc: &ParsedEndpointDescriptor,
+    speed: Option<fusb_descriptor::UsbSpeed>,
+) -> &'a fusb_function::EndpointDescriptor {
+    let context = match speed {
+        Some(s) => format!("ConfigureEndpoint at {:?}", s),
+        None => "ConfigureEndpoint".to_string(),
+    };
+    let descriptor = config.descriptor.as_ref().unwrap_or_else(|| {
+        panic!("Endpoint 0x{:02x} configured without a descriptor ({})", addr, context)
+    });
+    let xfer_type = descriptor.bm_attributes & USB_ENDPOINT_XFERTYPE_MASK;
+    if xfer_type == USB_ENDPOINT_XFER_ISOC {
+        // USB 2.0 §5.6.3 allows zero-bandwidth isochronous alternate settings with wMaxPacketSize == 0.
+        let mps_bytes =
+            descriptor.w_max_packet_size & fusb_descriptor::ENDPOINT_MAX_PACKET_SIZE_MASK;
+        assert!(
+            mps_bytes <= 1024,
+            "Isoch endpoint 0x{:02x} configured with wMaxPacketSize {} > 1024 ({})",
+            addr,
+            mps_bytes,
+            context
+        );
+    } else {
+        assert_ne!(
+            descriptor.w_max_packet_size, 0,
+            "Endpoint 0x{:02x} configured with wMaxPacketSize 0 ({})",
+            addr, context
+        );
+    }
+    assert_eq!(
+        descriptor.bm_attributes, desc.bm_attributes,
+        "Endpoint 0x{:02x} ConfigureEndpoint bmAttributes 0x{:02x} != descriptor 0x{:02x} ({})",
+        addr, descriptor.bm_attributes, desc.bm_attributes, context
+    );
+    if xfer_type == USB_ENDPOINT_XFER_INT {
+        // USB 2.0 §9.6.6 Table 9-13 / USB 3.2 §9.6.6 Table 9-24 encode FS/LS interrupt bInterval
+        // linearly in 1 ms frames (1..=255) and HS/SS exponentially in 125 us microframes (1..=16).
+        match speed {
+            Some(
+                fusb_descriptor::UsbSpeed::High
+                | fusb_descriptor::UsbSpeed::Super
+                | fusb_descriptor::UsbSpeed::EnhancedSuper,
+            ) => assert!(
+                (1..=16).contains(&descriptor.b_interval),
+                "Interrupt endpoint 0x{:02x} ConfigureEndpoint bInterval {} outside 1..=16 ({})",
+                addr,
+                descriptor.b_interval,
+                context
+            ),
+            _ => assert!(
+                descriptor.b_interval >= 1,
+                "Interrupt endpoint 0x{:02x} ConfigureEndpoint has illegal bInterval 0 ({})",
+                addr,
+                context
+            ),
+        }
+    } else {
+        assert_eq!(
+            descriptor.b_interval, desc.b_interval,
+            "Endpoint 0x{:02x} ConfigureEndpoint bInterval {} != descriptor {} ({})",
+            addr, descriptor.b_interval, desc.b_interval, context
+        );
+    }
+    if let Some(comp) = &config.super_speed_companion {
+        validate_ss_companion_fields(
+            addr,
+            descriptor.bm_attributes,
+            descriptor.w_max_packet_size,
+            comp.b_max_burst,
+            comp.bm_attributes,
+            comp.w_bytes_per_interval,
+            &context,
+        );
+    }
+    descriptor
 }
 
 /// Verifies the EndpointConfiguration each driver passed to ConfigureEndpoint at each speed.
 ///
-/// Every endpoint needs a descriptor with a non-zero wMaxPacketSize, and a SuperSpeed companion
-/// descriptor is only valid at Super/EnhancedSuper. Drivers that adapt wMaxPacketSize to the
-/// negotiated speed (today usb-zero-function) must also use the 1024-byte SuperSpeed bulk packet
-/// size and provide a companion descriptor at Super/EnhancedSuper. Drivers that copy a static
-/// 512-byte descriptor at every speed and never set a companion are accepted as-is.
+/// Every endpoint needs a descriptor with a non-zero wMaxPacketSize matching its declared
+/// bmAttributes/bInterval, and a SuperSpeed companion descriptor is only valid at
+/// Super/EnhancedSuper. Drivers that adapt wMaxPacketSize to the negotiated speed (today
+/// usb-zero-function) must also use the 1024-byte SuperSpeed bulk packet size and provide a
+/// valid companion descriptor at Super/EnhancedSuper. Drivers that copy a static 512-byte
+/// descriptor at every speed and never set a companion are accepted as-is.
 fn verify_endpoint_configuration_per_speed(
     configs_by_speed: &HashMap<
         u8,
         Vec<(fusb_descriptor::UsbSpeed, fusb_function::EndpointConfiguration)>,
     >,
+    parsed_config: &ParsedUsbConfig,
 ) {
     use fusb_descriptor::UsbSpeed;
-    const USB_ENDPOINT_TYPE_MASK: u8 = 0x03;
-    const USB_ENDPOINT_BULK: u8 = 0x02;
 
     for (addr, configs) in configs_by_speed {
-        let mps_at = |wanted: UsbSpeed| {
-            configs
-                .iter()
-                .find(|(speed, _)| *speed == wanted)
-                .and_then(|(_, config)| config.descriptor.as_ref().map(|d| d.w_max_packet_size))
-        };
-        let speed_aware = mps_at(UsbSpeed::Full) != mps_at(UsbSpeed::Super);
+        let parsed_desc = parsed_config.default_endpoint_descriptor(*addr).unwrap_or_else(|| {
+            panic!("Default endpoint 0x{:02x} missing from alt-0 descriptors", addr)
+        });
+        let distinct_mps: HashSet<u16> = configs
+            .iter()
+            .filter_map(|(_, config)| config.descriptor.as_ref().map(|d| d.w_max_packet_size))
+            .collect();
+        let any_ss_comp = configs.iter().any(|(_, config)| config.super_speed_companion.is_some());
+        let speed_aware = distinct_mps.len() > 1 || any_ss_comp;
 
         for (speed, config) in configs {
-            let descriptor = config.descriptor.as_ref().unwrap_or_else(|| {
-                panic!("Endpoint 0x{:02x} configured without a descriptor at {:?}", addr, speed)
-            });
-            assert_ne!(
-                descriptor.w_max_packet_size, 0,
-                "Endpoint 0x{:02x} configured with wMaxPacketSize 0 at {:?}",
-                addr, speed
-            );
+            let descriptor =
+                validate_endpoint_configuration(*addr, config, parsed_desc, Some(*speed));
             let is_super = matches!(speed, UsbSpeed::Super | UsbSpeed::EnhancedSuper);
             if !is_super {
                 assert!(
@@ -566,6 +1037,49 @@ fn verify_endpoint_configuration_per_speed(
                     addr,
                     speed
                 );
+                if speed_aware {
+                    let xfer_type = descriptor.bm_attributes & USB_ENDPOINT_XFERTYPE_MASK;
+                    match (xfer_type, speed) {
+                        (USB_ENDPOINT_XFER_BULK, UsbSpeed::Full) => assert!(
+                            matches!(descriptor.w_max_packet_size, 8 | 16 | 32 | 64),
+                            "Speed-aware Full-Speed bulk endpoint 0x{:02x} illegal wMaxPacketSize {}",
+                            addr,
+                            descriptor.w_max_packet_size
+                        ),
+                        (USB_ENDPOINT_XFER_BULK, UsbSpeed::High) => assert_eq!(
+                            descriptor.w_max_packet_size, 512,
+                            "Speed-aware High-Speed bulk endpoint 0x{:02x} wMaxPacketSize at High",
+                            addr
+                        ),
+                        (USB_ENDPOINT_XFER_INT, UsbSpeed::Full) => assert!(
+                            (1..=64).contains(&descriptor.w_max_packet_size),
+                            "Speed-aware Full-Speed interrupt endpoint 0x{:02x} wMaxPacketSize {} outside 1..=64",
+                            addr,
+                            descriptor.w_max_packet_size
+                        ),
+                        (USB_ENDPOINT_XFER_INT, UsbSpeed::High) => {
+                            let mps_bytes = descriptor.w_max_packet_size
+                                & fusb_descriptor::ENDPOINT_MAX_PACKET_SIZE_MASK;
+                            let txn_per_uframe = (descriptor.w_max_packet_size
+                                & USB_ENDPOINT_MPS_TXN_PER_UFRAME_MASK)
+                                >> USB_ENDPOINT_MPS_TXN_PER_UFRAME_SHIFT;
+                            assert_eq!(
+                                descriptor.w_max_packet_size & USB_ENDPOINT_MPS_RESERVED_MASK,
+                                0,
+                                "Speed-aware High-Speed interrupt endpoint 0x{:02x} has reserved wMaxPacketSize bits [15:13] set: 0x{:04x}",
+                                addr,
+                                descriptor.w_max_packet_size
+                            );
+                            assert!(
+                                (1..=1024).contains(&mps_bytes) && txn_per_uframe <= 2,
+                                "Speed-aware High-Speed interrupt endpoint 0x{:02x} illegal wMaxPacketSize 0x{:04x}",
+                                addr,
+                                descriptor.w_max_packet_size
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             } else if speed_aware {
                 assert!(
                     config.super_speed_companion.is_some(),
@@ -573,11 +1087,28 @@ fn verify_endpoint_configuration_per_speed(
                     addr,
                     speed
                 );
-                if descriptor.bm_attributes & USB_ENDPOINT_TYPE_MASK == USB_ENDPOINT_BULK {
+                let xfer_type = descriptor.bm_attributes & USB_ENDPOINT_XFERTYPE_MASK;
+                if xfer_type == USB_ENDPOINT_XFER_BULK {
                     assert_eq!(
                         descriptor.w_max_packet_size, 1024,
                         "Speed-aware bulk endpoint 0x{:02x} wMaxPacketSize at {:?}",
                         addr, speed
+                    );
+                } else if xfer_type == USB_ENDPOINT_XFER_INT {
+                    assert!(
+                        (1..=1024).contains(&descriptor.w_max_packet_size),
+                        "Speed-aware SuperSpeed interrupt endpoint 0x{:02x} wMaxPacketSize {} outside 1..=1024 at {:?}",
+                        addr,
+                        descriptor.w_max_packet_size,
+                        speed
+                    );
+                } else if xfer_type == USB_ENDPOINT_XFER_ISOC {
+                    assert!(
+                        descriptor.w_max_packet_size <= 1024,
+                        "Speed-aware SuperSpeed isoch endpoint 0x{:02x} wMaxPacketSize {} exceeds 1024 at {:?}",
+                        addr,
+                        descriptor.w_max_packet_size,
+                        speed
                     );
                 }
             }
@@ -594,12 +1125,7 @@ pub async fn verify_function_closure_resilience(
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) {
-    let alt_interfaces: Vec<_> = parsed_config
-        .interfaces
-        .iter()
-        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .cloned()
-        .collect();
+    let alt_interfaces = parsed_config.alt_interfaces();
 
     // 1. Configure the function and activate any alternate settings with endpoints so all
     // endpoints are enabled before the UsbFunction channel closes.
@@ -654,26 +1180,36 @@ pub async fn verify_endpoint_closure_resilience(
     // Give some time for unbind/disconnection detection to happen asynchronously
     fasync::Timer::new(std::time::Duration::from_millis(100)).await;
 
-    // Verify driver is still responsive by sending control request
-    verify_control_unsupported(proxy).await;
+    // Verify driver is still responsive by sending a single unsupported control ping.
+    let ping_setup = setup(0, 0, 0, 0, 0);
+    let result = proxy.control(&ping_setup, &[]).await;
+    assert!(result.is_ok(), "Control ping FIDL call failed after endpoint channel closure");
+    let response = result.unwrap();
+    assert!(
+        response.is_err(),
+        "Control ping unexpectedly succeeded after endpoint channel closure"
+    );
+    assert_eq!(Status::err_from_raw(response.err().unwrap()), Status::NOT_SUPPORTED);
 }
 
 /// Verifies SetConfigured(false) idempotency when already unconfigured, reconfiguration across
 /// SetConfigured(false) -> SetConfigured(true), soft reset via SetConfigured(true) when already
-/// configured, and SetInterface(iface, 0) on default interfaces while configured.
+/// configured (including resetting alt > 0 interfaces back to default endpoints per USB 2.0
+/// §9.4.7), and SetInterface(iface, 0) on default interfaces while configured.
 pub async fn verify_set_configured_idempotency_and_reconfigure(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) {
     let default_endpoints = parsed_config.default_endpoints();
+    let expected_default_set: HashSet<u8> = default_endpoints.iter().copied().collect();
 
     // 1. SetConfigured(false) when already unconfigured (idempotent unconfiguration).
     let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
     assert!(result.is_ok());
     assert!(result.unwrap().is_ok(), "Idempotent SetConfigured(false) failed");
 
-    // 2. Reconfiguration: SetConfigured(true) after SetConfigured(false) must re-enable all
+    // 2. Reconfiguration: SetConfigured(true) after SetConfigured(false) must re-enable the exact
     // default endpoints before replying.
     let reconfig_start_idx = {
         let mut state = mock.state.lock();
@@ -691,12 +1227,13 @@ pub async fn verify_set_configured_idempotency_and_reconfigure(
 
     {
         let state = mock.state.lock();
+        let actual_configured: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+        assert_eq!(
+            actual_configured, expected_default_set,
+            "Configured endpoints {:?} did not match exact default set {:?} after reconfiguration",
+            actual_configured, expected_default_set
+        );
         for addr in &default_endpoints {
-            assert!(
-                state.configured_endpoints.contains_key(addr),
-                "Endpoint 0x{:02x} not in configured_endpoints after reconfiguration",
-                addr
-            );
             let configured_during_call = state.events[reconfig_start_idx + 1..reconfig_reply_idx]
                 .iter()
                 .any(|e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr));
@@ -708,20 +1245,182 @@ pub async fn verify_set_configured_idempotency_and_reconfigure(
         }
     }
 
-    // 3. Soft reset: SetConfigured(true) while already configured must succeed and leave default
-    // endpoints configured.
+    // 3. Soft reset: SetConfigured(true) while already configured must succeed and leave exact
+    // default endpoints configured.
     let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
     assert!(result.is_ok());
     assert!(result.unwrap().is_ok(), "Soft-reset SetConfigured(true) while configured failed");
     {
         let state = mock.state.lock();
-        for addr in &default_endpoints {
+        let actual_configured: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+        assert_eq!(
+            actual_configured, expected_default_set,
+            "Configured endpoints {:?} did not match exact default set {:?} after soft-reset SetConfigured(true)",
+            actual_configured, expected_default_set
+        );
+    }
+
+    // 3b. For drivers with alt_setting > 0 endpoints (e.g. usb-cdc-function):
+    //   (1) Activate alt > 0, wait for full queue on alt OUT endpoints, then call
+    //       SetConfigured(true, High) (soft reset per USB 2.0 §9.4.7) and assert exact
+    //       default_endpoints (all alt > 0 endpoints disabled with 0 pending requests).
+    //   (2) Re-activate alt > 0, then call SetConfigured(false, Undefined) ->
+    //       SetConfigured(true, High) and assert exact default_endpoints.
+    let alt_interfaces = parsed_config.alt_interfaces();
+    if !alt_interfaces.is_empty() {
+        let activate_alts = || async {
+            for alt_iface in &alt_interfaces {
+                proxy
+                    .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+                    .await
+                    .expect("SetInterface(alt) FIDL call failed")
+                    .map_err(Status::err_from_raw)
+                    .expect("SetInterface(alt) failed");
+                for &addr in alt_iface
+                    .endpoints
+                    .iter()
+                    .filter(|&&a| (a & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0)
+                {
+                    mock.wait_for_endpoint_full_queue(addr).await;
+                }
+            }
+        };
+        let assert_reset_to_default = |context: &str| {
+            let state = mock.state.lock();
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured, expected_default_set,
+                "{} did not reset configured endpoints to default set {:?} (got {:?})",
+                context, expected_default_set, actual_configured
+            );
+            for alt_iface in &alt_interfaces {
+                for addr in
+                    alt_iface.endpoints.iter().filter(|addr| !expected_default_set.contains(addr))
+                {
+                    let Some(ep) = state.endpoints.get(addr) else {
+                        continue;
+                    };
+                    assert!(
+                        ep.state.lock().requests.is_empty(),
+                        "Alt endpoint 0x{:02x} still has pending requests after {}",
+                        addr,
+                        context
+                    );
+                }
+            }
+        };
+
+        activate_alts().await;
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("Soft-reset SetConfigured(true) after alt activation FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("Soft-reset SetConfigured(true) after alt activation failed");
+        assert_reset_to_default("Soft-reset SetConfigured(true)");
+
+        activate_alts().await;
+        proxy
+            .set_configured(false, fusb_descriptor::UsbSpeed::Undefined)
+            .await
+            .expect("SetConfigured(false, Undefined) after alt activation FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetConfigured(false, Undefined) after alt activation failed");
+        {
+            let state = mock.state.lock();
             assert!(
-                state.configured_endpoints.contains_key(addr),
-                "Endpoint 0x{:02x} not configured after soft-reset SetConfigured(true)",
-                addr
+                state.configured_endpoints.is_empty(),
+                "Endpoints remained configured after SetConfigured(false, Undefined): {:?}",
+                state.configured_endpoints.keys()
             );
         }
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect(
+                "SetConfigured(true, High) after SetConfigured(false, Undefined) FIDL call failed",
+            )
+            .map_err(Status::err_from_raw)
+            .expect("SetConfigured(true, High) after SetConfigured(false, Undefined) failed");
+        assert_reset_to_default("SetConfigured(false, Undefined) -> SetConfigured(true, High)");
+    }
+
+    // 3c. For RNDIS functions, verify host-initiated soft reset (SetConfigured(true) while already
+    // configured with active RX pool, queued interrupt notification, and unread control response)
+    // cancels all prior requests, clears control_responses_, and allows clean re-activation.
+    if let Some(comm_iface) = parsed_config.rndis_comm_interface() {
+        let _ = activate_configured_endpoints(mock, proxy, parsed_config).await;
+        send_rndis_keepalive(proxy, comm_iface, 99).await;
+        for intr_in_addr in parsed_config.interrupt_in_endpoints() {
+            mock.wait_for_endpoint_non_empty_queue(intr_in_addr).await;
+        }
+
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("RNDIS soft-reset SetConfigured(true) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("RNDIS soft-reset SetConfigured(true) failed");
+        {
+            let state = mock.state.lock();
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured, expected_default_set,
+                "RNDIS soft-reset SetConfigured(true) did not match exact default set {:?} (got {:?})",
+                expected_default_set, actual_configured
+            );
+            for (&addr, ep) in &state.endpoints {
+                assert!(
+                    ep.state.lock().requests.is_empty(),
+                    "RNDIS endpoint 0x{:02x} still has pending requests after soft-reset SetConfigured(true)",
+                    addr
+                );
+            }
+        }
+
+        // Wait for async CANCELED completions from CancelAllRequests() to be returned to the
+        // driver's request pools before re-activating, preventing races with SetOid RX queueing.
+        crate::endpoint::wait_for_endpoint_inspect_drain("RNDIS soft-reset SetConfigured(true)")
+            .await;
+
+        // Unread keepalive response must have been cleared on soft reset, yielding the RNDIS
+        // 1-byte [0x00] error response on GET_ENCAPSULATED_RESPONSE.
+        let resp = get_encapsulated_response(proxy, comm_iface, "RNDIS after soft reset").await;
+        assert_eq!(
+            resp,
+            vec![0x00],
+            "Expected 1-byte [0x00] response confirming RNDIS control_responses_ was cleared on soft reset"
+        );
+
+        // Drain a stray interrupt notification left behind after reading the control response
+        // while rndis_ready_ is false and control_responses_ is empty.
+        send_rndis_keepalive(proxy, comm_iface, 100).await;
+        for intr_in_addr in parsed_config.interrupt_in_endpoints() {
+            mock.wait_for_endpoint_non_empty_queue(intr_in_addr).await;
+        }
+        let _ = get_encapsulated_response(proxy, comm_iface, "RNDIS drain stray resp").await;
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("RNDIS stray-notification soft-reset FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("RNDIS stray-notification soft-reset failed");
+        for intr_in_addr in parsed_config.interrupt_in_endpoints() {
+            let state = mock.state.lock();
+            if let Some(ep) = state.endpoints.get(&intr_in_addr) {
+                assert!(
+                    ep.state.lock().requests.is_empty(),
+                    "RNDIS interrupt endpoint 0x{:02x} kept stray notification after soft reset",
+                    intr_in_addr
+                );
+            }
+        }
+        crate::endpoint::wait_for_endpoint_inspect_drain("RNDIS stray-notification soft reset")
+            .await;
+
+        let _ = activate_configured_endpoints(mock, proxy, parsed_config).await;
     }
 
     // 4. Default SetInterface(iface, 0) while configured must succeed for interfaces with
@@ -750,19 +1449,300 @@ pub async fn verify_set_configured_idempotency_and_reconfigure(
         }
     }
 
-    // 5. Return to unconfigured state cleanly.
-    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_ok(), "SetConfigured(false) after reconfigure test failed");
+    // 5. Return to unconfigured state cleanly (drain EndpointInspect before next test).
+    crate::endpoint::deactivate_endpoints(mock, proxy).await;
 }
 
-/// Verifies ConfigureEndpoint error propagation, partial-failure rollback, recovery on retry,
-/// and DisableEndpoint disconnect/non-disconnect error handling.
+async fn verify_clear_feature_endpoint_halt(
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+    active_endpoints: &HashSet<u8>,
+    context: &str,
+) {
+    let supports_clear_halt =
+        parsed_config.is_cdc() || parsed_config.is_vsock() || parsed_config.is_usb_zero();
+    for ep0 in [0x00u16, 0x80u16] {
+        let req = setup(STD_EP_OUT, REQ_CLEAR_FEATURE, FEAT_ENDPOINT_HALT, ep0, 0);
+        let res = proxy.control(&req, &[]).await.unwrap_or_else(|e| {
+            panic!("CLEAR_FEATURE(0x{:02x}) FIDL failed ({}): {:?}", ep0, context, e)
+        });
+        if supports_clear_halt {
+            assert_eq!(
+                res.map_err(Status::err_from_raw),
+                Ok(Vec::new()),
+                "Expected CLEAR_FEATURE(ENDPOINT_HALT) on EP0 0x{:02x} to succeed ({})",
+                ep0,
+                context
+            );
+        } else if let Err(raw) = res {
+            let err = Status::err_from_raw(raw);
+            assert!(
+                matches!(err, Status::NOT_SUPPORTED | Status::INVALID_ARGS | Status::BAD_STATE),
+                "Unexpected CLEAR_FEATURE(0x{:02x}) error {:?} ({})",
+                ep0,
+                err,
+                context
+            );
+        }
+    }
+
+    let mut all_eps: Vec<u8> = parsed_config.all_endpoints().into_iter().collect();
+    all_eps.sort_unstable();
+    for ep in all_eps {
+        let req = setup(STD_EP_OUT, REQ_CLEAR_FEATURE, FEAT_ENDPOINT_HALT, u16::from(ep), 0);
+        let res = proxy
+            .control(&req, &[])
+            .await
+            .unwrap_or_else(|e| {
+                panic!("CLEAR_FEATURE(0x{:02x}) FIDL failed ({}): {:?}", ep, context, e)
+            })
+            .map_err(Status::err_from_raw);
+        if active_endpoints.contains(&ep) {
+            if supports_clear_halt {
+                assert_eq!(
+                    res,
+                    Ok(Vec::new()),
+                    "Expected CLEAR_FEATURE(ENDPOINT_HALT) on active ep 0x{:02x} to succeed ({})",
+                    ep,
+                    context
+                );
+            } else if let Err(err) = res {
+                assert!(
+                    matches!(err, Status::NOT_SUPPORTED | Status::INVALID_ARGS),
+                    "Unexpected CLEAR_FEATURE(0x{:02x}) error {:?} on active ep ({})",
+                    ep,
+                    err,
+                    context
+                );
+            }
+        } else {
+            let err = res.expect_err(&format!(
+                "CLEAR_FEATURE(ENDPOINT_HALT) unexpectedly succeeded on inactive ep 0x{:02x} ({})",
+                ep, context
+            ));
+            assert!(
+                matches!(err, Status::NOT_SUPPORTED | Status::INVALID_ARGS | Status::BAD_STATE),
+                "Unexpected CLEAR_FEATURE(0x{:02x}) error {:?} on inactive ep ({})",
+                ep,
+                err,
+                context
+            );
+        }
+    }
+}
+
+/// Verifies configured-state Chapter 9 negative Control/SetInterface probes and idempotent /
+/// non-interfering multi-interface SetInterface behavior (USB 2.0 §9.4.10).
+pub async fn verify_set_interface_configured_negative_and_idempotent(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let default_endpoints = parsed_config.default_endpoints();
+    let expected_default_set: HashSet<u8> = default_endpoints.iter().copied().collect();
+
+    // Configure driver (and activate alt > 0 / RNDIS packet filter so pre-queued endpoints settle).
+    let (active_endpoints, _) = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    crate::endpoint::wait_for_prequeued_interrupt_endpoints(mock, parsed_config).await;
+
+    // 1. Run full negative/malformed Control matrix and CLEAR_FEATURE(ENDPOINT_HALT) while active.
+    verify_control_unsupported(mock, proxy, parsed_config, true).await;
+    verify_clear_feature_endpoint_halt(
+        proxy,
+        parsed_config,
+        &active_endpoints,
+        "configured active",
+    )
+    .await;
+
+    let snapshot_endpoints = || -> (HashSet<u8>, HashMap<u8, usize>) {
+        let state = mock.state.lock();
+        let cfg = state.configured_endpoints.keys().copied().collect();
+        let queued = state
+            .endpoints
+            .iter()
+            .map(|(&addr, ep)| (addr, ep.state.lock().requests.len()))
+            .collect();
+        (cfg, queued)
+    };
+
+    // 2. Every unsupported (iface, alt) while configured MUST return NOT_SUPPORTED or
+    // INVALID_ARGS per usb-function.fidl and leave configured_endpoints and queued request counts
+    // unchanged.
+    let (configured_before, queued_before) = snapshot_endpoints();
+    for (unsupported_intf, unsupported_alt) in parsed_config.unsupported_interface_alts() {
+        let res = proxy
+            .set_interface(unsupported_intf, unsupported_alt)
+            .await
+            .expect("SetInterface(unsupported) FIDL call failed");
+        let err = Status::err_from_raw(res.expect_err(&format!(
+            "SetInterface({}, {}) unexpectedly succeeded while configured",
+            unsupported_intf, unsupported_alt
+        )));
+        assert!(
+            matches!(err, Status::NOT_SUPPORTED | Status::INVALID_ARGS),
+            "SetInterface({}, {}) while configured returned {:?}, expected NOT_SUPPORTED or INVALID_ARGS",
+            unsupported_intf,
+            unsupported_alt,
+            err
+        );
+        let (configured_after, queued_after) = snapshot_endpoints();
+        assert_eq!(
+            configured_after, configured_before,
+            "Rejected SetInterface({}, {}) mutated configured_endpoints ({:?} -> {:?})",
+            unsupported_intf, unsupported_alt, configured_before, configured_after
+        );
+        assert_eq!(
+            queued_after, queued_before,
+            "Rejected SetInterface({}, {}) mutated queued request counts ({:?} -> {:?})",
+            unsupported_intf, unsupported_alt, queued_before, queued_after
+        );
+    }
+
+    // 3. For multi-interface drivers with alt > 0 (e.g. usb-cdc-function):
+    //    - SetInterface(comm_iface, 0) while data_iface is at alt 1 must either succeed or return
+    //      NOT_SUPPORTED (single-alt interface per USB 2.0 §9.4.10) without disturbing
+    //      data_iface's configured endpoints.
+    //    - Idempotent SetInterface(data_iface, 1) re-selection succeeds and re-arms full RX depth.
+    //    - Idempotent SetInterface(data_iface, 0) called twice succeeds and leaves exact default
+    //      endpoints configured.
+    let alt_interfaces = parsed_config.alt_interfaces();
+    if !alt_interfaces.is_empty() {
+        let alt_iface_nums: HashSet<u8> = alt_interfaces.iter().map(|i| i.interface_num).collect();
+        let mut other_ifaces: Vec<u8> = parsed_config
+            .all_interfaces()
+            .into_iter()
+            .filter(|i| !alt_iface_nums.contains(i))
+            .collect();
+        other_ifaces.sort_unstable();
+
+        for &other_iface in &other_ifaces {
+            let before: HashSet<u8> =
+                mock.state.lock().configured_endpoints.keys().copied().collect();
+            let result = proxy
+                .set_interface(other_iface, 0)
+                .await
+                .expect("SetInterface(other_iface, 0) FIDL call failed");
+            match result {
+                Ok(()) => {}
+                Err(raw) if Status::err_from_raw(raw) == Status::NOT_SUPPORTED => {}
+                Err(raw) => panic!(
+                    "SetInterface({}, 0) failed with unexpected status {:?} while alt > 0 was active",
+                    other_iface,
+                    Status::err_from_raw(raw)
+                ),
+            }
+            let after: HashSet<u8> =
+                mock.state.lock().configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                after, before,
+                "SetInterface({}, 0) disturbed active configured endpoints ({:?} -> {:?})",
+                other_iface, before, after
+            );
+        }
+
+        for alt_iface in &alt_interfaces {
+            proxy
+                .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+                .await
+                .expect("Idempotent SetInterface(alt) FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("Idempotent SetInterface(alt) failed");
+            for &addr in alt_iface
+                .endpoints
+                .iter()
+                .filter(|&&a| (a & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0)
+            {
+                mock.wait_for_endpoint_full_queue(addr).await;
+            }
+            {
+                let state = mock.state.lock();
+                for addr in &alt_iface.endpoints {
+                    assert!(
+                        state.configured_endpoints.contains_key(addr),
+                        "Alt endpoint 0x{:02x} not configured after idempotent SetInterface({}, {})",
+                        addr,
+                        alt_iface.interface_num,
+                        alt_iface.alt_setting
+                    );
+                }
+            }
+
+            // Call SetInterface(data_iface, 0) twice (idempotent disable).
+            for attempt in 1..=2 {
+                proxy
+                    .set_interface(alt_iface.interface_num, 0)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "SetInterface({}, 0) attempt {} FIDL call failed: {:?}",
+                            alt_iface.interface_num, attempt, e
+                        )
+                    })
+                    .map_err(Status::err_from_raw)
+                    .unwrap_or_else(|s| {
+                        panic!(
+                            "SetInterface({}, 0) attempt {} failed: {:?}",
+                            alt_iface.interface_num, attempt, s
+                        )
+                    });
+                let state = mock.state.lock();
+                for addr in
+                    alt_iface.endpoints.iter().filter(|addr| !expected_default_set.contains(addr))
+                {
+                    assert!(
+                        !state.configured_endpoints.contains_key(addr),
+                        "Alt endpoint 0x{:02x} remained configured after SetInterface({}, 0) attempt {}",
+                        addr,
+                        alt_iface.interface_num,
+                        attempt
+                    );
+                    let Some(ep) = state.endpoints.get(addr) else {
+                        continue;
+                    };
+                    assert!(
+                        ep.state.lock().requests.is_empty(),
+                        "Alt endpoint 0x{:02x} still has pending requests after SetInterface({}, 0) attempt {}",
+                        addr,
+                        alt_iface.interface_num,
+                        attempt
+                    );
+                }
+            }
+        }
+
+        let final_configured: HashSet<u8> =
+            mock.state.lock().configured_endpoints.keys().copied().collect();
+        assert_eq!(
+            final_configured, expected_default_set,
+            "Configured endpoints {:?} did not match exact default set {:?} after SetInterface(data, 0) twice",
+            final_configured, expected_default_set
+        );
+        verify_clear_feature_endpoint_halt(
+            proxy,
+            parsed_config,
+            &expected_default_set,
+            "configured alt 0",
+        )
+        .await;
+    }
+
+    // 4. Return driver to unconfigured state cleanly (drain EndpointInspect before next test), and
+    // verify CLEAR_FEATURE(ENDPOINT_HALT) rejects all non-EP0 endpoints while unconfigured.
+    crate::endpoint::deactivate_endpoints(mock, proxy).await;
+    verify_clear_feature_endpoint_halt(proxy, parsed_config, &HashSet::new(), "unconfigured").await;
+}
+
+/// Verifies ConfigureEndpoint error propagation, multi-endpoint partial-failure rollback (both in
+/// SetConfigured and SetInterface), recovery on retry, and DisableEndpoint disconnect/non-disconnect
+/// error handling.
 pub async fn verify_endpoint_error_handling_and_rollback(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
-    default_endpoints: &[u8],
+    parsed_config: &ParsedUsbConfig,
 ) {
+    let default_endpoints = parsed_config.default_endpoints();
+    let expected_default_set: HashSet<u8> = default_endpoints.iter().copied().collect();
     if default_endpoints.is_empty() {
         return;
     }
@@ -796,48 +1776,89 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         );
     }
 
-    // 2. For two-endpoint bulk functions, failing the 2nd ConfigureEndpoint call must roll back
-    // the 1st endpoint via DisableEndpoint (and tolerate PEER_CLOSED during rollback).
-    if default_endpoints.len() == 2 {
+    // 2. For multi-endpoint functions (len >= 2), failing the 2nd (and, for len >= 3, the last)
+    // ConfigureEndpoint call must roll back all previously configured endpoints via
+    // DisableEndpoint (and tolerate PEER_CLOSED during rollback).
+    let mut fail_positions = Vec::new();
+    if default_endpoints.len() >= 2 {
+        fail_positions.push(2);
+    }
+    if default_endpoints.len() >= 3 {
+        fail_positions.push(default_endpoints.len());
+    }
+    for fail_nth in fail_positions {
         let start_events_len = {
             let mut state = mock.state.lock();
-            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.fail_configure_endpoint_nth = Some((fail_nth, Status::IO_NOT_PRESENT));
             state.events.len()
         };
         proxy
             .set_configured(true, fusb_descriptor::UsbSpeed::High)
             .await
             .expect("SetConfigured(true) FIDL call failed")
-            .expect_err("SetConfigured(true) succeeded despite 2nd ConfigureEndpoint failure");
+            .expect_err(&format!(
+                "SetConfigured(true) succeeded despite {}-th ConfigureEndpoint failure",
+                fail_nth
+            ));
         {
             let state = mock.state.lock();
             assert!(
                 state.configured_endpoints.is_empty(),
-                "1st endpoint was not rolled back on 2nd ConfigureEndpoint failure"
+                "Previously configured endpoints were not rolled back on {}-th ConfigureEndpoint failure: {:?}",
+                fail_nth,
+                state.configured_endpoints.keys()
             );
-            let rolled_back = state.events[start_events_len..]
+            let events = &state.events[start_events_len..];
+            let configured_before_fail: Vec<(usize, u8)> = events
                 .iter()
-                .any(|e| matches!(e, MockEvent::DisableEndpoint { .. }));
-            assert!(
-                rolled_back,
-                "DisableEndpoint was not called during partial ConfigureEndpoint rollback"
+                .enumerate()
+                .filter_map(|(idx, e)| match e {
+                    MockEvent::ConfigureEndpoint { ep_addr } => Some((idx, *ep_addr)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                configured_before_fail.len(),
+                fail_nth - 1,
+                "Expected {} ConfigureEndpoint events before {}-th failure, got {:?}",
+                fail_nth - 1,
+                fail_nth,
+                configured_before_fail
             );
+            for (cfg_idx, ep_addr) in configured_before_fail {
+                let rolled_back = events[cfg_idx + 1..].iter().any(
+                    |e| matches!(e, MockEvent::DisableEndpoint { ep_addr: a } if *a == ep_addr),
+                );
+                assert!(
+                    rolled_back,
+                    "DisableEndpoint(0x{:02x}) rollback was not called after ConfigureEndpoint on {}-th failure",
+                    ep_addr, fail_nth
+                );
+            }
         }
 
         // Rollback must also tolerate DisableEndpoint returning PEER_CLOSED.
         {
             let mut state = mock.state.lock();
-            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.fail_configure_endpoint_nth = Some((fail_nth, Status::IO_NOT_PRESENT));
             state.fail_disable_endpoint_status = Some(Status::PEER_CLOSED);
         }
         proxy
             .set_configured(true, fusb_descriptor::UsbSpeed::High)
             .await
             .expect("SetConfigured(true) FIDL call failed")
-            .expect_err("SetConfigured(true) succeeded despite rollback failure");
+            .expect_err(&format!(
+                "SetConfigured(true) succeeded despite {}-th ConfigureEndpoint rollback failure",
+                fail_nth
+            ));
         {
             let mut state = mock.state.lock();
             state.fail_disable_endpoint_status = None;
+            assert!(
+                state.configured_endpoints.is_empty(),
+                "Endpoints left configured after {}-th ConfigureEndpoint rollback with PEER_CLOSED",
+                fail_nth
+            );
         }
     }
 
@@ -854,7 +1875,7 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         .expect("SetConfigured(true) retry failed after clearing ConfigureEndpoint error");
     {
         let state = mock.state.lock();
-        for addr in default_endpoints {
+        for addr in &default_endpoints {
             assert!(
                 state.configured_endpoints.contains_key(addr),
                 "Endpoint 0x{:02x} not configured on retry after rollback",
@@ -932,7 +1953,7 @@ pub async fn verify_endpoint_error_handling_and_rollback(
             let events = &state.events[start_events_len..];
             let has_deconfigure = events.iter().any(|e| matches!(e, MockEvent::Deconfigure));
             if !has_deconfigure {
-                for addr in default_endpoints {
+                for addr in &default_endpoints {
                     assert!(
                         events.iter().any(
                             |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr)
@@ -949,6 +1970,84 @@ pub async fn verify_endpoint_error_handling_and_rollback(
                 err_status
             );
         }
+
+        // Retrying SetConfigured(false) after a failed DisableEndpoint must re-issue
+        // DisableEndpoint for every default endpoint rather than short-circuiting as unconfigured.
+        if err_status == Status::IO {
+            let retry_start = mock.state.lock().events.len();
+            proxy
+                .set_configured(false, fusb_descriptor::UsbSpeed::High)
+                .await
+                .expect("Retry SetConfigured(false) FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("Retry SetConfigured(false) failed after clearing DisableEndpoint error");
+            let state = mock.state.lock();
+            let retry_events = &state.events[retry_start..];
+            for addr in &default_endpoints {
+                assert!(
+                    retry_events.iter().any(
+                        |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr)
+                    ),
+                    "Retry SetConfigured(false) skipped DisableEndpoint(0x{:02x}) after prior IO failure",
+                    addr
+                );
+            }
+        } else if err_status == Status::BAD_STATE {
+            // Reconfiguring via SetConfigured(true) after a failed DisableEndpoint must also retry
+            // DisableEndpoint before ConfigureEndpoint (and fail without configuring if it fails).
+            let fail_cfg_start = {
+                let mut state = mock.state.lock();
+                state.fail_disable_endpoint_status = Some(Status::IO);
+                state.events.len()
+            };
+            let retry_err = Status::err_from_raw(
+                proxy
+                    .set_configured(true, fusb_descriptor::UsbSpeed::High)
+                    .await
+                    .expect("SetConfigured(true) FIDL call failed during pending-disable retry")
+                    .expect_err(
+                        "SetConfigured(true) succeeded despite pending DisableEndpoint IO error",
+                    ),
+            );
+            assert_eq!(retry_err, Status::IO);
+            let ok_cfg_start = {
+                let mut state = mock.state.lock();
+                state.fail_disable_endpoint_status = None;
+                assert!(
+                    !state.events[fail_cfg_start..]
+                        .iter()
+                        .any(|e| matches!(e, MockEvent::ConfigureEndpoint { .. })),
+                    "SetConfigured(true) called ConfigureEndpoint while pending DisableEndpoint retry failed"
+                );
+                state.events.len()
+            };
+            proxy
+                .set_configured(true, fusb_descriptor::UsbSpeed::High)
+                .await
+                .expect("SetConfigured(true) recovery FIDL call failed")
+                .map_err(Status::err_from_raw)
+                .expect("SetConfigured(true) recovery failed after clearing DisableEndpoint error");
+            {
+                let state = mock.state.lock();
+                let evs = &state.events[ok_cfg_start..];
+                for addr in &default_endpoints {
+                    let dis_idx = evs.iter().position(
+                        |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr),
+                    );
+                    let cfg_idx = evs.iter().position(
+                        |e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr),
+                    );
+                    assert!(
+                        matches!((dis_idx, cfg_idx), (Some(d), Some(c)) if d < c),
+                        "Expected DisableEndpoint before ConfigureEndpoint for 0x{:02x} on pending-disable recovery (dis={:?}, cfg={:?})",
+                        addr,
+                        dis_idx,
+                        cfg_idx
+                    );
+                }
+            }
+            crate::endpoint::deactivate_endpoints(mock, proxy).await;
+        }
     }
 
     proxy
@@ -956,11 +2055,283 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         .await
         .expect("SetConfigured(true) FIDL call failed")
         .expect("SetConfigured(true) failed");
-    proxy
-        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+
+    // 5b. Soft-reset SetConfigured(true) while already configured: for drivers that disable
+    // endpoints on soft reset (CDC, RNDIS, usb-zero), injecting DisableEndpoint(IO) must fail
+    // without configuring endpoints, reject SetInterface(alt > 0) while unconfigured, retry
+    // DisableEndpoint on the next SetConfigured(true), tolerate a 1st ConfigureEndpoint failure
+    // during recovery, and succeed once cleared.
+    let soft_start = {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = Some(Status::IO);
+        state.events.len()
+    };
+    let soft_res = proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
         .await
-        .expect("SetConfigured(false) FIDL call failed")
-        .expect("SetConfigured(false) failed");
+        .expect("Soft-reset SetConfigured(true) FIDL call failed")
+        .map_err(Status::err_from_raw);
+    let soft_disabled = {
+        let mut state = mock.state.lock();
+        state.fail_disable_endpoint_status = None;
+        state.events[soft_start..].iter().any(|e| matches!(e, MockEvent::DisableEndpoint { .. }))
+    };
+    if parsed_config.is_cdc() || parsed_config.is_rndis() || parsed_config.is_usb_zero() {
+        assert!(soft_disabled, "Expected soft-reset SetConfigured(true) to call DisableEndpoint");
+    }
+    if soft_disabled {
+        assert_eq!(
+            soft_res,
+            Err(Status::IO),
+            "Soft-reset SetConfigured(true) did not propagate DisableEndpoint(IO)"
+        );
+        assert!(
+            !mock.state.lock().events[soft_start..]
+                .iter()
+                .any(|e| matches!(e, MockEvent::ConfigureEndpoint { .. })),
+            "Soft-reset SetConfigured(true) called ConfigureEndpoint after DisableEndpoint(IO)"
+        );
+        for alt_iface in parsed_config.alt_interfaces() {
+            let si_err = Status::err_from_raw(
+                proxy
+                    .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+                    .await
+                    .expect("SetInterface after failed soft reset FIDL call failed")
+                    .expect_err("SetInterface succeeded after failed soft reset"),
+            );
+            assert_eq!(
+                si_err,
+                Status::BAD_STATE,
+                "Expected BAD_STATE from SetInterface after failed soft reset"
+            );
+        }
+        let rec_fail_start = {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = Some((1, Status::IO_NOT_PRESENT));
+            state.events.len()
+        };
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("Soft-reset recovery SetConfigured(true) FIDL call failed")
+            .expect_err("Soft-reset recovery succeeded despite 1st ConfigureEndpoint failure");
+        {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = None;
+            assert!(
+                state.configured_endpoints.is_empty(),
+                "Endpoints left configured after failed soft-reset recovery"
+            );
+            for addr in &default_endpoints {
+                assert!(
+                    state.events[rec_fail_start..].iter().any(
+                        |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr)
+                    ),
+                    "Soft-reset recovery skipped DisableEndpoint(0x{:02x}) retry",
+                    addr
+                );
+            }
+        }
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) after failed soft-reset recovery FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetConfigured(true) after failed soft-reset recovery failed");
+    } else {
+        assert_eq!(soft_res, Ok(()));
+    }
+
+    // 6. For any alt_iface with >= 2 endpoints (e.g. usb-cdc-function), failing the 2nd
+    // ConfigureEndpoint call during SetInterface must roll back the 1st alt endpoint (leaving
+    // configured_endpoints equal to exact default_endpoints), and retrying SetInterface after
+    // clearing the fault must succeed.
+    let multi_ep_alt_interfaces: Vec<_> = parsed_config
+        .interfaces
+        .iter()
+        .filter(|i| i.alt_setting > 0 && i.endpoints.len() >= 2)
+        .cloned()
+        .collect();
+    for alt_iface in &multi_ep_alt_interfaces {
+        let start_events_len = {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.events.len()
+        };
+        proxy
+            .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+            .await
+            .expect("SetInterface(alt) FIDL call failed during rollback test")
+            .expect_err("SetInterface(alt) succeeded despite 2nd ConfigureEndpoint failure");
+        {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = None;
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured,
+                expected_default_set,
+                "SetInterface({}, {}) did not roll back 1st alt endpoint to default set {:?} (got {:?})",
+                alt_iface.interface_num,
+                alt_iface.alt_setting,
+                expected_default_set,
+                actual_configured
+            );
+            let events = &state.events[start_events_len..];
+            let (first_cfg_idx, first_ep) = events
+                .iter()
+                .enumerate()
+                .find_map(|(idx, e)| match e {
+                    MockEvent::ConfigureEndpoint { ep_addr } => Some((idx, *ep_addr)),
+                    _ => None,
+                })
+                .expect("Expected 1st alt ConfigureEndpoint before rollback");
+            let rolled_back_after_cfg = events[first_cfg_idx + 1..].iter().any(
+                |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if *ep_addr == first_ep),
+            );
+            assert!(
+                rolled_back_after_cfg,
+                "DisableEndpoint(0x{:02x}) rollback was not called after 1st alt ConfigureEndpoint during SetInterface({}, {})",
+                first_ep, alt_iface.interface_num, alt_iface.alt_setting
+            );
+        }
+
+        // Retry SetInterface(iface, alt) after clearing the fault and verify recovery.
+        proxy
+            .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+            .await
+            .expect("SetInterface(alt) retry FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface(alt) retry failed after clearing ConfigureEndpoint fault");
+        {
+            let state = mock.state.lock();
+            for addr in &alt_iface.endpoints {
+                assert!(
+                    state.configured_endpoints.contains_key(addr),
+                    "Alt endpoint 0x{:02x} not configured on retry of SetInterface({}, {})",
+                    addr,
+                    alt_iface.interface_num,
+                    alt_iface.alt_setting
+                );
+            }
+        }
+
+        // 6b. While alt > 0 is already active, failing the 1st ConfigureEndpoint on a re-select of
+        // SetInterface(iface, alt) must leave default_endpoints configured and, for CDC, emit an
+        // offline NETWORK_CONNECTION (wValue == 0) interrupt notification.
+        let cdc_intr_prev_calls = if parsed_config.is_cdc() {
+            let intr_addr = parsed_config.interrupt_in_endpoints()[0];
+            loop {
+                mock.wait_for_endpoint_min_queued_requests(intr_addr, 2).await;
+                let (saw_online, calls) = {
+                    let state = mock.state.lock();
+                    let ep = state.endpoints.get(&intr_addr).unwrap();
+                    let req_len = ep.state.lock().requests.len();
+                    let online = (0..req_len).any(|i| {
+                        ep.read_request_bytes(i).is_some_and(|b| {
+                            b.len() >= 4
+                                && b[0] == USB_CLASS_INTERFACE_IN
+                                && b[1] == CDC_NOTIFICATION_NETWORK_CONNECTION
+                                && u16::from_le_bytes([b[2], b[3]]) == 1
+                        })
+                    });
+                    let items: Vec<_> = (0..req_len).map(|_| (Ok(()), 8u64)).collect();
+                    let _ = ep.complete_batch(&items);
+                    (online, ep.state.lock().queue_requests_calls)
+                };
+                if saw_online {
+                    break Some((intr_addr, calls));
+                }
+            }
+        } else {
+            None
+        };
+        mock.state.lock().fail_configure_endpoint_nth = Some((1, Status::IO_NOT_PRESENT));
+        proxy
+            .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+            .await
+            .expect("SetInterface(alt) 1st-ep failure while active FIDL call failed")
+            .expect_err("SetInterface(alt) succeeded despite 1st ConfigureEndpoint failure");
+        {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = None;
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured, expected_default_set,
+                "SetInterface({}, {}) 1st-ep failure while active did not leave default endpoints",
+                alt_iface.interface_num, alt_iface.alt_setting
+            );
+        }
+        if let Some((intr_addr, prev_calls)) = cdc_intr_prev_calls {
+            mock.wait_for_endpoint_queue_calls_above(intr_addr, prev_calls).await;
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&intr_addr).unwrap();
+            let req_len = ep.state.lock().requests.len();
+            let saw_offline = (0..req_len).any(|i| {
+                ep.read_request_bytes(i).is_some_and(|b| {
+                    b.len() >= 4
+                        && b[0] == USB_CLASS_INTERFACE_IN
+                        && b[1] == CDC_NOTIFICATION_NETWORK_CONNECTION
+                        && u16::from_le_bytes([b[2], b[3]]) == 0
+                })
+            });
+            assert!(
+                saw_offline,
+                "Expected CDC offline NETWORK_CONNECTION (wValue=0) notification after failed SetInterface({}, {}) while active",
+                alt_iface.interface_num, alt_iface.alt_setting
+            );
+        }
+
+        // Reset back to alt 0, then verify SetInterface(iface, 0) cancels SetInterface(iface, alt)
+        // cleanly while rollback DisableEndpoint is held pending.
+        proxy
+            .set_interface(alt_iface.interface_num, 0)
+            .await
+            .expect("SetInterface(alt, 0) cleanup FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface(alt, 0) cleanup failed after retry");
+
+        let rb_start = {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
+            state.hold_disable_endpoint = true;
+            state.events.len()
+        };
+        let alt_fut = proxy.set_interface(alt_iface.interface_num, alt_iface.alt_setting);
+        mock.wait_for_held_disable_after_configure(rb_start).await;
+        let reset_fut = proxy.set_interface(alt_iface.interface_num, 0);
+        let alt_err = Status::err_from_raw(
+            alt_fut
+                .await
+                .expect("Canceled SetInterface(alt) FIDL call failed")
+                .expect_err("SetInterface(alt) succeeded despite cancellation during rollback"),
+        );
+        assert_eq!(
+            alt_err,
+            Status::CANCELED,
+            "Expected CANCELED when SetInterface(alt, 0) interrupts rollback DisableEndpoint"
+        );
+        mock.release_held_disable_endpoints();
+        reset_fut
+            .await
+            .expect("Superseding SetInterface(alt, 0) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("Superseding SetInterface(alt, 0) failed after releasing rollback disable");
+        {
+            let mut state = mock.state.lock();
+            state.fail_configure_endpoint_nth = None;
+            let actual_configured: HashSet<u8> =
+                state.configured_endpoints.keys().copied().collect();
+            assert_eq!(
+                actual_configured, expected_default_set,
+                "Expected default endpoints after canceling SetInterface({}, {}) during rollback",
+                alt_iface.interface_num, alt_iface.alt_setting
+            );
+        }
+    }
+
+    crate::endpoint::deactivate_endpoints(mock, proxy).await;
 }
 
 /// Configures the function driver (`SetConfigured(true)` + alternate interface settings + RNDIS
@@ -990,12 +2361,7 @@ pub async fn activate_configured_endpoints(
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) -> (HashSet<u8>, HashSet<u8>) {
-    let alt_interfaces: Vec<_> = parsed_config
-        .interfaces
-        .iter()
-        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .cloned()
-        .collect();
+    let alt_interfaces = parsed_config.alt_interfaces();
     for alt_iface in &alt_interfaces {
         proxy
             .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
@@ -1005,7 +2371,7 @@ pub async fn activate_configured_endpoints(
             .expect("SetInterface failed");
     }
 
-    if parsed_config.is_rndis() {
+    if let Some(comm_iface) = parsed_config.rndis_comm_interface() {
         // Send RNDIS_SET_MSG for OID_GEN_CURRENT_PACKET_FILTER so RNDIS function drivers
         // enter `rndis_ready_` and queue their bulk OUT request pool.
         let mut set_payload = Vec::with_capacity(48);
@@ -1018,34 +2384,15 @@ pub async fn activate_configured_endpoints(
         set_payload.extend_from_slice(&0u32.to_le_bytes()); // reserved
         set_payload.extend_from_slice(&[0u8; 20]); // RNDIS_SET_INFO_BUFFER_LENGTH
 
-        let send_setup = fusb_descriptor::UsbSetup {
-            bm_request_type: USB_CLASS_INTERFACE_OUT,
-            b_request: CDC_SEND_ENCAPSULATED_COMMAND,
-            w_value: 0,
-            w_index: 0,
-            w_length: set_payload.len() as u16,
-        };
-        proxy
-            .control(&send_setup, &set_payload)
-            .await
-            .expect("RNDIS SEND_ENCAPSULATED_COMMAND FIDL call failed")
-            .map_err(Status::err_from_raw)
-            .expect("RNDIS SEND_ENCAPSULATED_COMMAND failed");
+        send_encapsulated_command(proxy, comm_iface, &set_payload, "RNDIS").await;
 
-        let get_setup = fusb_descriptor::UsbSetup {
-            bm_request_type: USB_CLASS_INTERFACE_IN,
-            b_request: CDC_GET_ENCAPSULATED_RESPONSE,
-            w_value: 0,
-            w_index: 0,
-            w_length: 64,
-        };
-        let resp = proxy
-            .control(&get_setup, &[])
-            .await
-            .expect("RNDIS GET_ENCAPSULATED_RESPONSE FIDL call failed")
-            .map_err(Status::err_from_raw)
-            .expect("RNDIS GET_ENCAPSULATED_RESPONSE failed");
-        assert!(!resp.is_empty(), "RNDIS GET_ENCAPSULATED_RESPONSE returned empty response");
+        let resp = get_encapsulated_response(proxy, comm_iface, "RNDIS").await;
+        assert!(
+            !resp.is_empty() && resp.len() <= usize::from(RNDIS_ENCAPSULATED_RESP_MAX_LEN),
+            "RNDIS GET_ENCAPSULATED_RESPONSE returned invalid length {} (wLength={})",
+            resp.len(),
+            RNDIS_ENCAPSULATED_RESP_MAX_LEN
+        );
 
         // Wait for and complete the single RNDIS status notification queued on the interrupt IN
         // endpoint so only bulk endpoints remain queued.
@@ -1066,7 +2413,13 @@ pub async fn activate_configured_endpoints(
     };
 
     for ep_addr in parsed_config.expected_prequeued_endpoints(&active) {
-        mock.wait_for_endpoint_full_queue(ep_addr).await;
+        if parsed_config.is_usb_zero_loopback()
+            && (ep_addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0
+        {
+            mock.wait_for_endpoint_half_queue(ep_addr).await;
+        } else {
+            mock.wait_for_endpoint_full_queue(ep_addr).await;
+        }
     }
 
     let state = mock.state.lock();
@@ -1140,16 +2493,27 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
     }
 
     // Reconfigure, hold CancelAll completion in MockEndpoint, and verify SetConfigured(false)
-    // drains cleanly once held CancelAll calls are released.
+    // drains cleanly once held CancelAll calls are released. For RNDIS (which invokes
+    // CancelAll() synchronously inside SetConfigured()), hold the CANCELED completions instead
+    // so the dispatcher stays unblocked to service the in-flight Control() probe.
     let _ = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let hold_completions_only = parsed_config.is_rndis();
     let hold_start_idx = {
         let mut state = mock.state.lock();
-        state.hold_cancel_all = true;
+        if hold_completions_only {
+            state.hold_cancel_all_completions = true;
+        } else {
+            state.hold_cancel_all = true;
+        }
         state.events.len()
     };
 
     let release_fut = async {
-        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        if hold_completions_only {
+            mock.wait_for_cancel_all_event(hold_start_idx).await;
+        } else {
+            mock.wait_for_held_cancel_all(hold_start_idx).await;
+        }
         // Verify DisableEndpoint was not called while CancelAll was still held pending.
         let premature_disable = mock.state.lock().events[hold_start_idx..]
             .iter()
@@ -1158,7 +2522,40 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
             !premature_disable,
             "DisableEndpoint called while CancelAll was still held pending"
         );
-        mock.release_held_cancel_all();
+        // Probe Control() while SetConfigured(false) drain is in flight (skip usb-zero, which
+        // processes UsbFunctionInterface requests sequentially in a single loop).
+        if let Some(comm_iface) = parsed_config.rndis_comm_interface() {
+            let (req, payload) = rndis_keepalive_request(comm_iface, 101);
+            let err = Status::err_from_raw(
+                proxy
+                    .control(&req, &payload)
+                    .await
+                    .expect("RNDIS Control probe during drain FIDL call failed")
+                    .expect_err("RNDIS Control succeeded while SetConfigured(false) was draining"),
+            );
+            assert_eq!(err, Status::BAD_STATE);
+        } else if !parsed_config.is_usb_zero() {
+            let probe_start = mock.state.lock().events.len();
+            let err = Status::err_from_raw(
+                proxy
+                    .control(&setup(0, 0, 0, 0, 0), &[])
+                    .await
+                    .expect("Control probe during drain FIDL call failed")
+                    .expect_err("Unsupported Control succeeded while draining"),
+            );
+            assert!(matches!(err, Status::NOT_SUPPORTED | Status::BAD_STATE));
+            assert!(
+                !mock.state.lock().events[probe_start..]
+                    .iter()
+                    .any(|e| matches!(e, MockEvent::ConfigureEndpoint { .. })),
+                "Unsupported Control probe during drain emitted ConfigureEndpoint"
+            );
+        }
+        if hold_completions_only {
+            mock.release_held_cancel_all_completions();
+        } else {
+            mock.release_held_cancel_all();
+        }
     };
 
     let (unconfig_res, ()) = futures::future::join(
@@ -1230,30 +2627,48 @@ pub async fn verify_overlapping_set_configured(
     }
 
     // 2. While SetConfigured(false) is draining held CancelAll, send two back-to-back
-    // SetConfigured(true) calls (testing deferred configure and superseding).
+    // SetConfigured(true) calls (testing deferred configure and superseding). For RNDIS, hold
+    // CANCELED completions instead of the synchronous CancelAll reply so overlapping calls
+    // genuinely supersede the in-flight drain.
     let _ = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let hold_completions_only = parsed_config.is_rndis();
     let hold_start_idx = {
         let mut state = mock.state.lock();
-        state.hold_cancel_all = true;
+        if hold_completions_only {
+            state.hold_cancel_all_completions = true;
+        } else {
+            state.hold_cancel_all = true;
+        }
         state.events.len()
     };
 
     let uncfg_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
     let overlap_reconfig_fut = async {
-        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        if hold_completions_only {
+            mock.wait_for_cancel_all_event(hold_start_idx).await;
+        } else {
+            mock.wait_for_held_cancel_all(hold_start_idx).await;
+        }
         let mut cfg1_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).fuse();
         let cfg2_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High);
 
+        let release = || {
+            if hold_completions_only {
+                mock.release_held_cancel_all_completions();
+            } else {
+                mock.release_held_cancel_all();
+            }
+        };
         // Wait until cfg1_fut resolves (superseded by cfg2_fut with ZX_ERR_CANCELED or Ok) or
         // a generous fallback timeout expires, ensuring both overlapping SetConfigured requests
         // have reached the driver before unblocking held CancelAll.
         let cfg1_res = futures::select! {
             res = cfg1_fut => {
-                mock.release_held_cancel_all();
+                release();
                 res
             }
             _ = fasync::Timer::new(std::time::Duration::from_millis(500)).fuse() => {
-                mock.release_held_cancel_all();
+                release();
                 cfg1_fut.await
             }
         };
@@ -1284,6 +2699,30 @@ pub async fn verify_overlapping_set_configured(
         .map_err(Status::err_from_raw)
         .expect("Second overlapping SetConfigured(true) failed");
     mock.wait_for_endpoints_configured(&default_endpoints).await;
+    {
+        let state = mock.state.lock();
+        let evs = &state.events[hold_start_idx..];
+        for addr in &default_endpoints {
+            let dis_idx = evs.iter().position(
+                |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr),
+            );
+            let cfg_idx = dis_idx.and_then(|d| {
+                evs[d + 1..]
+                    .iter()
+                    .position(
+                        |e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr),
+                    )
+                    .map(|off| d + 1 + off)
+            });
+            assert!(
+                dis_idx.is_some() && cfg_idx.is_some(),
+                "Expected DisableEndpoint before ConfigureEndpoint for 0x{:02x} when SetConfigured(true) superseded SetConfigured(false) (dis={:?}, cfg={:?})",
+                addr,
+                dis_idx,
+                cfg_idx
+            );
+        }
+    }
 
     // 3. While SetConfigured(false) is draining held CancelAll, send SetConfigured(true) followed
     // by SetConfigured(false) and verify the driver ends up unconfigured once CancelAll completes
@@ -1388,12 +2827,7 @@ pub async fn verify_function_driver_inspect(
         .collect();
     let expected_ep_count = parsed_config.all_endpoints().len();
 
-    let alt_interfaces: Vec<_> = parsed_config
-        .interfaces
-        .iter()
-        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .cloned()
-        .collect();
+    let alt_interfaces = parsed_config.alt_interfaces();
 
     proxy
         .set_configured(true, fusb_descriptor::UsbSpeed::High)
@@ -1567,10 +3001,12 @@ pub async fn verify_function_driver_inspect(
 }
 
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying,
-/// and returns the queued request depth on each newly configured OUT endpoint.
+/// validates each configured endpoint's `EndpointConfiguration`, and returns the queued request
+/// depth on each newly configured OUT endpoint.
 pub async fn verify_set_interface_lifecycle(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
     interface: u8,
     alt_setting: u8,
     endpoints_to_configure: &[u8],
@@ -1638,13 +3074,21 @@ pub async fn verify_set_interface_lifecycle(
                 interface,
                 alt_setting
             );
-            assert!(
-                state.configured_endpoints.contains_key(addr),
-                "Endpoint 0x{:02x} not in configured_endpoints after SetInterface({}, {})",
-                addr,
-                interface,
-                alt_setting
-            );
+            let config = state.configured_endpoints.get(addr).unwrap_or_else(|| {
+                panic!(
+                    "Endpoint 0x{:02x} not in configured_endpoints after SetInterface({}, {})",
+                    addr, interface, alt_setting
+                )
+            });
+            let parsed_desc = parsed_config
+                .interface_endpoint_descriptor(interface, alt_setting, *addr)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Endpoint 0x{:02x} missing from descriptor for interface ({}, alt {})",
+                        addr, interface, alt_setting
+                    )
+                });
+            let _ = validate_endpoint_configuration(*addr, config, parsed_desc, None);
         }
 
         for addr in endpoints_to_disable {
@@ -1705,8 +3149,11 @@ pub async fn verify_set_interface_lifecycle(
         }
     }
 
-    let configured_out_eps: Vec<u8> =
-        endpoints_to_configure.iter().copied().filter(|addr| (*addr & 0x80) == 0).collect();
+    let configured_out_eps: Vec<u8> = endpoints_to_configure
+        .iter()
+        .copied()
+        .filter(|addr| (*addr & fusb_descriptor::ENDPOINT_DIRECTION_MASK) == 0)
+        .collect();
     for &addr in &configured_out_eps {
         mock.wait_for_endpoint_full_queue(addr).await;
     }
