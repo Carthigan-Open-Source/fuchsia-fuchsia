@@ -13,10 +13,18 @@ use zx::sys::{ZX_OK, zx_packet_signal_t, zx_status_t};
 use zx::{HandleRef, Packet, Signals, Status, WaitAsyncOpts};
 
 use crate::ScopeDispatcher;
+use crate::scope_dispatcher::ReadyEvent;
+
+#[derive(Debug)]
+enum WaitEntry {
+    Pending { registration: ReceiverRegistration<PendingWait>, token: u64 },
+    Ready { token: u64 },
+}
 
 #[derive(Default, Debug)]
 pub struct PendingWaits {
-    waits: HashMap<Wait, ReceiverRegistration<PendingWait>>,
+    waits: HashMap<Wait, WaitEntry>,
+    next_token: u64,
 }
 
 impl PendingWaits {
@@ -27,12 +35,16 @@ impl PendingWaits {
             return Err(Status::BAD_STATE);
         }
 
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+
         // TODO(543947796): With a more direct API to fuchsia-async's underlying registration, we
         // could directly pass the wait pointer and a custom VTable and get back the key, which
         // we could use to directly cancel the registration. This would require either moving this
         // library into fuchsia-async or exposing an API like that for this library to use.
         let registration = dispatcher.global_handle().register_receiver(PendingWait {
             wait: Wait(wait.0),
+            token,
             dispatcher: Arc::downgrade(dispatcher),
         });
         wait.handle().wait_async(
@@ -42,27 +54,59 @@ impl PendingWaits {
             wait.options(),
         )?;
 
-        self.waits.insert(wait, registration);
+        self.waits.insert(wait, WaitEntry::Pending { registration, token });
 
         Ok(())
     }
 
-    fn cancel_wait(&mut self, wait: Wait) -> Result<(), Status> {
-        // if we pull the wait out while in a mutable borrow, that means the PendingWait receiver
-        // will not be able to get it to call the callback and we can return success. Otherwise
-        // we say we couldn't deregister it.
-        if self.waits.remove(&wait).is_some() { Ok(()) } else { Err(Status::NOT_FOUND) }
+    fn cancel_wait(
+        &mut self,
+        dispatcher: &ScopeDispatcher,
+        wait: Wait,
+    ) -> Result<Option<ReceiverRegistration<PendingWait>>, Status> {
+        // If we pull the wait out while holding `pending_waits`, neither `PendingWait` nor
+        // `service_loop` will invoke its callback.
+        match self.waits.remove(&wait) {
+            Some(WaitEntry::Pending { registration, .. }) => Ok(Some(registration)),
+            Some(WaitEntry::Ready { token }) => {
+                dispatcher.service_queue.lock().remove_ready_wait(&wait, token);
+                Ok(None)
+            }
+            None => Err(Status::NOT_FOUND),
+        }
     }
 
-    // Returns all the outstanding waits for cancellation.
-    pub fn drain_all(&mut self) -> Vec<Wait> {
-        self.waits.drain().map(|(wait, _)| wait).collect()
+    /// Claims a previously queued ready wait for execution in `service_loop`.
+    ///
+    /// Returns `true` if the wait was still ready with the matching `token` and has been removed
+    /// so the caller now owns executing its handler.
+    pub(crate) fn claim_ready_wait(&mut self, wait: &Wait, token: u64) -> bool {
+        if matches!(self.waits.get(wait), Some(WaitEntry::Ready { token: t }) if *t == token) {
+            self.waits.remove(wait);
+            true
+        } else {
+            false
+        }
+    }
+
+    // Returns all the outstanding waits and any live packet registrations for cancellation.
+    pub(crate) fn drain_all(&mut self) -> (Vec<Wait>, Vec<ReceiverRegistration<PendingWait>>) {
+        let mut waits = Vec::with_capacity(self.waits.len());
+        let mut registrations = Vec::new();
+        for (wait, entry) in self.waits.drain() {
+            waits.push(wait);
+            if let WaitEntry::Pending { registration, .. } = entry {
+                registrations.push(registration);
+            }
+        }
+        (waits, registrations)
     }
 }
 
 #[derive(Debug)]
-struct PendingWait {
+pub(crate) struct PendingWait {
     wait: Wait,
+    token: u64,
     // TODO(543947796): Potential performance improvement: Embed a raw pointer to the scope
     // dispatcher into the wait's state fields.
     dispatcher: Weak<ScopeDispatcher>,
@@ -75,12 +119,49 @@ impl PacketReceiver for PendingWait {
         };
         // if this fails, it means the dispatcher is gone and we shouldn't do anything.
         let Some(dispatcher) = self.dispatcher.upgrade() else { return };
-        // if we can't remove the wait object from the pending waits, that means the user has
-        // canceled the wait, either by shutting down the dispatcher or directly, so we should not
-        // call the callback.
-        if dispatcher.pending_waits.lock().waits.remove(&self.wait).is_none() {
+
+        if dispatcher.is_serialized() {
+            let old_entry = {
+                let mut pending = dispatcher.pending_waits.lock();
+                if dispatcher.is_shutting_down() {
+                    return;
+                }
+                let Some(entry) = pending.waits.get_mut(&self.wait) else {
+                    return;
+                };
+                if !matches!(entry, WaitEntry::Pending { token, .. } if *token == self.token) {
+                    return;
+                }
+                let old_entry = core::mem::replace(entry, WaitEntry::Ready { token: self.token });
+                dispatcher.service_queue.lock().push_ready_event(ReadyEvent::Wait {
+                    wait: Wait(self.wait.0),
+                    token: self.token,
+                    signal: *signal.raw_packet(),
+                });
+                old_entry
+            };
+            drop(old_entry);
+            dispatcher.service_waker.wake();
             return;
         }
+
+        // Unserialized fast path: remove the wait and invoke its callback directly on this
+        // executor thread.
+        let removed = {
+            let mut pending = dispatcher.pending_waits.lock();
+            if matches!(
+                pending.waits.get(&self.wait),
+                Some(WaitEntry::Pending { token, .. }) if *token == self.token
+            ) {
+                pending.waits.remove(&self.wait)
+            } else {
+                None
+            }
+        };
+        let Some(removed) = removed else {
+            return;
+        };
+        drop(removed);
         // we have now de-registered the wait and taken ownership of the wait object itself so
         // we can safely call the callback.
         self.wait.run(dispatcher, signal.raw_packet(), Ok(()));
@@ -206,9 +287,11 @@ pub unsafe extern "C" fn cancel_wait(
     let wait_ptr = NonNull::new(wait_ptr).expect("invalid wait pointer");
     let wait = Wait(wait_ptr);
 
-    if let Err(err) = dispatcher.pending_waits.lock().cancel_wait(wait) {
-        return err.into_raw();
-    }
+    let registration = match dispatcher.pending_waits.lock().cancel_wait(dispatcher, wait) {
+        Ok(registration) => registration,
+        Err(err) => return err.into_raw(),
+    };
+    drop(registration);
     ZX_OK
 }
 
