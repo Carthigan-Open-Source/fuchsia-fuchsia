@@ -197,7 +197,7 @@ pub unsafe extern "C" fn restricted_exit_callback_c(
     reason_code: zx::sys::zx_restricted_reason_t,
     extended_pstate_ptr_ptr: *mut ExtendedPstatePointer,
 ) -> bool {
-    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(test)]
     if let Some(hook) = test_exit_hook::TEST_EXIT_CALLBACK_HOOK.with(|slot| slot.get()) {
         // SAFETY: Only installed by unit tests in `tests` on the current thread with a context
         // pointer matching the installed hook.
@@ -1017,7 +1017,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(test)]
 mod test_exit_hook {
     use super::*;
     use std::cell::Cell;
@@ -1392,6 +1392,318 @@ mod tests {
                 assert_eq!(saved_fsw, user_fsw, "{strategy:?} / {label}: saved user FSW mismatch");
                 assert_eq!(saved_ftw, user_ftw, "{strategy:?} / {label}: saved user FTW mismatch");
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "riscv64"))]
+mod tests {
+    use super::test_exit_hook::ScopedExitCallbackHook;
+    use super::*;
+    use core::arch::asm;
+    use extended_pstate::{ExtendedPstatePointer, ExtendedPstateState};
+    use starnix_registers::{HeapRegs, RegisterState, RegisterStorageEnum};
+
+    #[repr(C)]
+    struct ObservedRiscvState {
+        caller_fs: [u64; 12],
+        after_fs: [u64; 12],
+        after_f0: u64,
+        after_vstart: u64,
+        caller_fcsr: u32,
+        after_fcsr: u32,
+    }
+
+    /// Invokes `restricted_enter_loop` with `fs0`..`fs11` and `fcsr` seeded to
+    /// `caller_fs`/`caller_fcsr`, captures the post-call register state, and resets both
+    /// `vstart` and `fcsr` to `0` before returning to Rust.
+    ///
+    /// # Safety
+    /// The caller must satisfy `restricted_enter_loop`'s preconditions for
+    /// `(enter_options, callback_context, restricted_state, user_pstate_ptr)` (either an
+    /// invalid `enter_options` causing `zx_restricted_enter` to fail immediately without
+    /// dereferencing `callback_context`, or a bound `restricted_state` paired with an active
+    /// `ScopedExitCallbackHook` compatible with `callback_context`).
+    unsafe fn call_restricted_enter_loop_with_fp_state(
+        enter_options: u32,
+        callback_context: *mut RestrictedEnterContext<'_>,
+        restricted_state: *mut zx::sys::zx_restricted_state_t,
+        user_pstate_ptr: *mut ExtendedPstatePointer,
+        caller_fs: [u64; 12],
+        caller_fcsr: u32,
+    ) -> (zx::sys::zx_status_t, ObservedRiscvState) {
+        let mut observed = ObservedRiscvState {
+            caller_fs,
+            after_fs: [0u64; 12],
+            after_f0: 0,
+            after_vstart: u64::MAX,
+            caller_fcsr,
+            after_fcsr: u32::MAX,
+        };
+        let status_raw: usize;
+
+        // SAFETY:
+        // * `s2`..`s6` are callee-saved in LP64D and preserved across `restricted_enter_loop`.
+        // * The caller guarantees `(enter_options, callback_context, restricted_state,
+        //   user_pstate_ptr)` satisfy `restricted_enter_loop`'s preconditions.
+        // * Callee-saved FP registers seeded by this block (`f8`, `f9`, `f18`..`f27`) are
+        //   declared clobbered, and both `vstart` and `fcsr` are reset to 0 before leaving
+        //   the assembly block.
+        unsafe {
+            asm!(
+                "fld  fs0, {off_caller_fs} +  0*8(s4)",
+                "fld  fs1, {off_caller_fs} +  1*8(s4)",
+                "fld  fs2, {off_caller_fs} +  2*8(s4)",
+                "fld  fs3, {off_caller_fs} +  3*8(s4)",
+                "fld  fs4, {off_caller_fs} +  4*8(s4)",
+                "fld  fs5, {off_caller_fs} +  5*8(s4)",
+                "fld  fs6, {off_caller_fs} +  6*8(s4)",
+                "fld  fs7, {off_caller_fs} +  7*8(s4)",
+                "fld  fs8, {off_caller_fs} +  8*8(s4)",
+                "fld  fs9, {off_caller_fs} +  9*8(s4)",
+                "fld fs10, {off_caller_fs} + 10*8(s4)",
+                "fld fs11, {off_caller_fs} + 11*8(s4)",
+                "lw t0, {off_caller_fcsr}(s4)",
+                "fscsr t0",
+                "sext.w a0, s6",
+                "mv a1, s5",
+                "mv a2, s2",
+                "mv a3, s3",
+                "call {enter_loop_fn}",
+                "mv s5, a0",
+                "fsd  fs0, {off_after_fs} +  0*8(s4)",
+                "fsd  fs1, {off_after_fs} +  1*8(s4)",
+                "fsd  fs2, {off_after_fs} +  2*8(s4)",
+                "fsd  fs3, {off_after_fs} +  3*8(s4)",
+                "fsd  fs4, {off_after_fs} +  4*8(s4)",
+                "fsd  fs5, {off_after_fs} +  5*8(s4)",
+                "fsd  fs6, {off_after_fs} +  6*8(s4)",
+                "fsd  fs7, {off_after_fs} +  7*8(s4)",
+                "fsd  fs8, {off_after_fs} +  8*8(s4)",
+                "fsd  fs9, {off_after_fs} +  9*8(s4)",
+                "fsd fs10, {off_after_fs} + 10*8(s4)",
+                "fsd fs11, {off_after_fs} + 11*8(s4)",
+                "fsd f0, {off_after_f0}(s4)",
+                "csrr t0, vstart",
+                "sd t0, {off_after_vstart}(s4)",
+                "frcsr t0",
+                "sw t0, {off_after_fcsr}(s4)",
+                "csrw vstart, zero",
+                "fscsr zero",
+                enter_loop_fn = sym restricted_enter_loop,
+                off_caller_fs = const std::mem::offset_of!(ObservedRiscvState, caller_fs),
+                off_after_fs = const std::mem::offset_of!(ObservedRiscvState, after_fs),
+                off_after_f0 = const std::mem::offset_of!(ObservedRiscvState, after_f0),
+                off_after_vstart = const std::mem::offset_of!(ObservedRiscvState, after_vstart),
+                off_caller_fcsr = const std::mem::offset_of!(ObservedRiscvState, caller_fcsr),
+                off_after_fcsr = const std::mem::offset_of!(ObservedRiscvState, after_fcsr),
+                in("s2") restricted_state,
+                in("s3") user_pstate_ptr,
+                in("s4") &raw mut observed,
+                inout("s5") (callback_context as usize) => status_raw,
+                in("s6") enter_options,
+                clobber_abi("C"),
+                out("f8") _, out("f9") _,
+                out("f18") _, out("f19") _, out("f20") _, out("f21") _,
+                out("f22") _, out("f23") _, out("f24") _, out("f25") _,
+                out("f26") _, out("f27") _,
+            );
+        }
+
+        (status_raw as zx::sys::zx_status_t, observed)
+    }
+
+    #[test]
+    fn test_restricted_enter_loop_preserves_riscv64_callee_saved_fp_state() {
+        let mut caller_fs = [0u64; 12];
+        for (i, reg) in caller_fs.iter_mut().enumerate() {
+            *reg = 0x1122_3344_5566_7700 + i as u64;
+        }
+
+        // Exercise both equal and unequal branches of check-before-write fcsr restoration.
+        let fcsr_cases: [(u32, u32); 4] = [
+            (0x00, 0x25), // default caller fcsr vs user RTZ + accrued flags
+            (0x20, 0x00), // caller RTZ vs user default
+            (0x40, 0x6f), // caller RDN vs user RUP + accrued flags
+            (0x20, 0x20), // matching non-zero fcsr values
+        ];
+
+        for (caller_fcsr, user_fcsr) in fcsr_cases {
+            let mut user_state = ExtendedPstateState::default();
+            let user_rv = user_state.get_riscv64_state_mut();
+            for (i, reg) in user_rv.fp_registers.iter_mut().enumerate() {
+                *reg = 0x8899_aabb_ccdd_ee00 + i as u64;
+            }
+            user_rv.fcsr = user_fcsr;
+            // Seed a non-zero restricted-mode `vstart` so `restore_extended_pstate` loads it
+            // before `zx_restricted_enter` fails, verifying `.restricted_enter_loop_ret` resets
+            // `vstart` to 0 per the RVV ABI.
+            user_rv.vcsrs.vstart = 3;
+            let expected_f0 = user_rv.fp_registers[0];
+
+            let mut user_pstate_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+            let mut restricted_state = zx::sys::zx_restricted_state_t::default();
+
+            // SAFETY: `options = u32::MAX` causes `zx_restricted_enter` to return
+            // `ZX_ERR_INVALID_ARGS` immediately after `restore_extended_pstate` without
+            // dereferencing the null callback context.
+            let (status, observed) = unsafe {
+                call_restricted_enter_loop_with_fp_state(
+                    u32::MAX,
+                    std::ptr::null_mut(),
+                    &raw mut restricted_state,
+                    &raw mut user_pstate_ptr,
+                    caller_fs,
+                    caller_fcsr,
+                )
+            };
+
+            assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
+            assert_eq!(observed.after_fs, caller_fs);
+            assert_eq!(
+                observed.after_fcsr, caller_fcsr,
+                "caller fcsr mismatch for case ({caller_fcsr:#x}, {user_fcsr:#x})"
+            );
+            assert_eq!(observed.after_vstart, 0, "user vstart leaked to caller");
+            assert_eq!(
+                observed.after_f0, expected_f0,
+                "restore_extended_pstate did not run before zx_restricted_enter"
+            );
+        }
+    }
+
+    /// Exercises `restricted_return_loop`'s `fcsr` reset (and `save_extended_pstate`'s `vstart`
+    /// zeroing) plus `.restricted_enter_loop_ret`'s caller `fs0`-`fs11`/`fcsr` restoration across
+    /// a real restricted-mode entry/exit cycle.
+    #[test]
+    fn test_restricted_return_loop_resets_fcsr_and_vstart() {
+        #[repr(C)]
+        struct CallbackObserved {
+            called: bool,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            fcsr: u32,
+            vstart: u64,
+        }
+
+        unsafe fn capture_hw_fp_state(
+            context: *mut RestrictedEnterContext<'_>,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            _extended_pstate_ptr: *mut ExtendedPstatePointer,
+        ) -> bool {
+            // SAFETY: The test passes `&raw mut callback_observed` as the opaque `context` pointer.
+            let observed = unsafe { &mut *context.cast::<CallbackObserved>() };
+            observed.called = true;
+            observed.reason_code = reason_code;
+            // SAFETY: Reading `fcsr` and `vstart` has no side effects. Clearing both afterwards
+            // ensures clean ABI state before returning to `.restricted_enter_loop_ret` even if a
+            // regression left either non-zero.
+            unsafe {
+                asm!(
+                    "frcsr {fcsr}",
+                    "csrr {vstart}, vstart",
+                    "csrw vstart, zero",
+                    "fscsr zero",
+                    fcsr = out(reg) observed.fcsr,
+                    vstart = out(reg) observed.vstart,
+                    options(nomem, nostack),
+                );
+            }
+            false
+        }
+
+        let _hook = ScopedExitCallbackHook::install(capture_hw_fp_state);
+
+        let mut exception_report = zx::sys::zx_exception_report_t::new_zeroed();
+        let mut registers = RegisterState {
+            real_registers: RegisterStorageEnum::Heap(HeapRegs::default()),
+            orig_a0: 0,
+        };
+        // A canonical unmapped user address passes Zircon's pre-entry validation and immediately
+        // faults back to `restricted_return_loop` with `ZX_RESTRICTED_REASON_EXCEPTION`, preserving
+        // the exact FP/vector state loaded by `restore_extended_pstate`.
+        registers.pc = 0x1000;
+        let restricted_state = RestrictedState::bind_and_map(&mut registers, &mut exception_report)
+            .expect("RestrictedState::bind_and_map");
+
+        let mut caller_fs = [0u64; 12];
+        for (i, reg) in caller_fs.iter_mut().enumerate() {
+            *reg = 0x1122_3344_5566_7700 + i as u64;
+        }
+
+        let cases: [(&str, u32, u32, u64); 4] = [
+            ("default caller and default user fcsr", 0x00, 0x00, 0),
+            ("default caller vs user RTZ+flags and non-zero vstart", 0x00, 0x25, 3),
+            ("caller RTZ vs distinct user RUP+flags and non-zero vstart", 0x20, 0x6f, 2),
+            ("caller RTZ vs default user fcsr and non-zero vstart", 0x20, 0x00, 1),
+        ];
+
+        for (label, caller_fcsr, user_fcsr, user_vstart) in cases {
+            registers.pc = 0x1000;
+
+            let mut user_state = ExtendedPstateState::default();
+            let user_rv = user_state.get_riscv64_state_mut();
+            for (i, reg) in user_rv.fp_registers.iter_mut().enumerate() {
+                *reg = 0x8899_aabb_ccdd_ee00 + i as u64;
+            }
+            user_rv.fcsr = user_fcsr;
+            user_rv.vcsrs.vstart = user_vstart;
+
+            let mut user_pstate_ptr =
+                ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+            let mut callback_observed = CallbackObserved {
+                called: false,
+                reason_code: u64::MAX,
+                fcsr: u32::MAX,
+                vstart: u64::MAX,
+            };
+
+            // SAFETY: `restricted_state` is bound and mapped for this thread;
+            // `ScopedExitCallbackHook` intercepts `restricted_exit_callback_c` with
+            // `callback_observed` and returns `false` on the first restricted exit.
+            let (status, observed) = unsafe {
+                call_restricted_enter_loop_with_fp_state(
+                    RESTRICTED_ENTER_OPTIONS,
+                    (&raw mut callback_observed).cast::<RestrictedEnterContext<'_>>(),
+                    restricted_state.bound_state.as_ptr(),
+                    &raw mut user_pstate_ptr,
+                    caller_fs,
+                    caller_fcsr,
+                )
+            };
+
+            assert_eq!(status, zx::sys::ZX_OK, "{label}: restricted_enter_loop failed");
+            assert!(
+                callback_observed.called,
+                "{label}: restricted_exit_callback_c was not invoked"
+            );
+            assert_eq!(
+                callback_observed.reason_code,
+                zx::sys::ZX_RESTRICTED_REASON_EXCEPTION,
+                "{label}: unexpected restricted exit reason"
+            );
+            assert_eq!(callback_observed.fcsr, 0, "{label}: fcsr was not reset before callback");
+            assert_eq!(
+                callback_observed.vstart, 0,
+                "{label}: vstart was not zeroed before callback"
+            );
+
+            // Confirm `save_extended_pstate` captured the user's fcsr and vstart before resets ran.
+            assert_eq!(
+                user_state.get_riscv64_state().fcsr,
+                user_fcsr,
+                "{label}: saved user fcsr mismatch"
+            );
+            assert_eq!(
+                user_state.get_riscv64_state().vcsrs.vstart,
+                user_vstart,
+                "{label}: saved user vstart mismatch"
+            );
+
+            // Confirm caller's callee-saved fs0-fs11 and fcsr were restored and vstart is 0.
+            assert_eq!(observed.after_fs, caller_fs, "{label}: caller fs0-fs11 mismatch");
+            assert_eq!(observed.after_fcsr, caller_fcsr, "{label}: caller fcsr mismatch");
+            assert_eq!(observed.after_vstart, 0, "{label}: vstart leaked to caller");
         }
     }
 }
