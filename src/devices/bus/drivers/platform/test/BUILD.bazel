@@ -1,0 +1,694 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+_DRIVER_TEST_REALM_COMPONENTS = [
+    "//sdk/lib/driver_test_realm:driver_manager_test",
+    "//sdk/lib/driver_test_realm:driver_test_realm_component",
+    "//sdk/lib/driver_test_realm:dtr_support_component",
+    "//sdk/lib/driver_test_realm:fake_resolver",
+    "//sdk/lib/driver_test_realm:manifest_provider",
+    "//src/devices/bin/devfs:component-for-test",
+    "//src/devices/bin/driver-host:component",
+    "//src/devices/bin/driver-host:next_component",
+    "//src/devices/bin/driver-index:component",
+    "//src/devices/bin/driver_manager/devfs:component",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+]
+
+fx_cc_test_binary(
+    name = "platform-bus",
+    srcs = ["main.cc"],
+    gn_output_name = "platform-bus-test",
+    deps = [
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/testing/devmgr-integration-test-shim",
+        "//src/lib/ddk",
+        # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete this dep.
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//src/lib/files",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+dml_outputs(
+    name = "test-board-dml",
+    dml = "meta/test-board.dml",
+    driver_name = "test-board",
+)
+
+dml_outputs(
+    name = "test-bti-board-dml",
+    dml = "meta/test-bti-board.dml",
+    driver_name = "test-bti-board",
+)
+
+dml_outputs(
+    name = "test-bti-dml",
+    dml = "meta/test-bti.dml",
+    driver_name = "test-bti",
+)
+
+dml_outputs(
+    name = "test-child-1-dml",
+    dml = "meta/test-child-1.dml",
+    driver_name = "test-child-1",
+)
+
+dml_outputs(
+    name = "test-child-2-dml",
+    dml = "meta/test-child-2.dml",
+    driver_name = "test-child-2",
+)
+
+dml_outputs(
+    name = "test-child-3-dml",
+    dml = "meta/test-child-3.dml",
+    driver_name = "test-child-3",
+)
+
+dml_outputs(
+    name = "test-gpio-dml",
+    dml = "meta/test-gpio.dml",
+    driver_name = "test-gpio",
+)
+
+dml_outputs(
+    name = "test-interrupt-controller-dml",
+    dml = "meta/test-interrupt-controller.dml",
+    driver_name = "test-interrupt-controller",
+)
+
+dml_outputs(
+    name = "test-parent-dml",
+    dml = "meta/test-parent.dml",
+    driver_name = "test-parent",
+)
+
+dml_outputs(
+    name = "test-power-dml",
+    dml = "meta/test-power.dml",
+    driver_name = "test-power",
+)
+
+dml_outputs(
+    name = "test-spi-dml",
+    dml = "meta/test-spi.dml",
+    driver_name = "test-spi",
+)
+
+driver_bind_bytecode(
+    name = "test-board-bind",
+    testonly = True,
+    bind_output = "test-board.bindbc",
+    dml = ":test-board-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "test-board-driver",
+    testonly = True,
+    srcs = [
+        "test.cc",
+        "test.h",
+        "test-board.cc",
+        "test-composite-node-spec.cc",
+        "test-gpio.cc",
+        "test-metadata.h",
+        "test-resources.h",
+        "test-spi.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-board",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/fidl-metadata",
+        "//src/lib/ddk",
+        # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete this dep.
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-board",
+    testonly = True,
+    dml = ":test-board-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-board-bind",
+        ":test-board-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-gpio-bind",
+    testonly = True,
+    bind_output = "test-gpio.bindbc",
+    dml = ":test-gpio-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-gpio-driver",
+    testonly = True,
+    srcs = ["test/gpio.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-gpio",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "test-gpio",
+    testonly = True,
+    dml = ":test-gpio-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-gpio-bind",
+        ":test-gpio-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-interrupt-controller-bind",
+    testonly = True,
+    bind_output = "test-interrupt-controller.bindbc",
+    dml = ":test-interrupt-controller-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-interrupt-controller-driver",
+    testonly = True,
+    srcs = ["test/interrupt-controller.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-interrupt-controller",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test-interrupt-controller",
+    testonly = True,
+    dml = ":test-interrupt-controller-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-interrupt-controller-bind",
+        ":test-interrupt-controller-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-power-bind",
+    testonly = True,
+    bind_output = "test-power.bindbc",
+    dml = ":test-power-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-power-driver",
+    testonly = True,
+    srcs = ["test/power.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-power",
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.powerimpl:fuchsia.hardware.powerimpl_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "test-power",
+    testonly = True,
+    dml = ":test-power-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-power-bind",
+        ":test-power-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-spi-bind",
+    testonly = True,
+    bind_output = "test-spi.bindbc",
+    dml = ":test-spi-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-spi-driver",
+    testonly = True,
+    srcs = ["test/spi.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-spi",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.spiimpl:fuchsia.hardware.spiimpl_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "test-spi",
+    testonly = True,
+    dml = ":test-spi-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-spi-bind",
+        ":test-spi-driver",
+    ],
+)
+
+dml_outputs(
+    name = "test-composite-node-spec-dml",
+    dml = "meta/test-composite-node-spec.dml",
+    driver_name = "test-composite-node-spec",
+)
+
+driver_bind_bytecode(
+    name = "test-composite-node-spec-bind",
+    testonly = True,
+    bind_output = "test-composite-node-spec.bindbc",
+    dml = ":test-composite-node-spec-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "test-composite-node-spec-driver",
+    testonly = True,
+    srcs = ["test/composite-node-spec.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-composite-node-spec",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-composite-node-spec",
+    testonly = True,
+    dml = ":test-composite-node-spec-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-composite-node-spec-bind",
+        ":test-composite-node-spec-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-child-1-bind",
+    testonly = True,
+    bind_output = "test-child-1.bindbc",
+    dml = ":test-child-1-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-child-1-driver",
+    testonly = True,
+    srcs = ["test/child-1.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-child-1",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test-child-1",
+    testonly = True,
+    dml = ":test-child-1-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-child-1-bind",
+        ":test-child-1-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-child-2-bind",
+    testonly = True,
+    bind_output = "test-child-2.bindbc",
+    dml = ":test-child-2-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-child-2-driver",
+    testonly = True,
+    srcs = ["test/child-2.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-child-2",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test-child-2",
+    testonly = True,
+    dml = ":test-child-2-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-child-2-bind",
+        ":test-child-2-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-child-3-bind",
+    testonly = True,
+    bind_output = "test-child-3.bindbc",
+    dml = ":test-child-3-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-child-3-driver",
+    testonly = True,
+    srcs = ["test/child-3.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-child-3",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test-child-3",
+    testonly = True,
+    dml = ":test-child-3-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-child-3-bind",
+        ":test-child-3-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-parent-bind",
+    testonly = True,
+    bind_output = "test-parent.bindbc",
+    dml = ":test-parent-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test-parent-driver",
+    testonly = True,
+    srcs = ["test/parent.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-parent",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test-parent",
+    testonly = True,
+    dml = ":test-parent-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-parent-bind",
+        ":test-parent-driver",
+    ],
+)
+
+fx_unittest_component(
+    name = "platform-bus-test_component",
+    binary = ":platform-bus",
+    component_name = "platform-bus-test",
+)
+
+fx_package(
+    name = "platform-bus-test",
+    testonly = True,
+    components = [
+        ":test-board",
+        ":test-child-1",
+        ":test-child-2",
+        ":test-child-3",
+        ":test-composite-node-spec",
+        ":test-gpio",
+        ":test-interrupt-controller",
+        ":test-parent",
+        ":test-power",
+        ":test-spi",
+        "//src/devices/bus/drivers/platform",
+        "//src/devices/gpio/drivers/gpio",
+        "//src/devices/power/drivers/power",
+        "//src/devices/spi/drivers/spi",
+    ] + _DRIVER_TEST_REALM_COMPONENTS,
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":platform-bus-test_component"],
+    visibility = ["//src/devices/bus/drivers/platform:__pkg__"],
+)
+
+fx_test(
+    name = "platform-bus-test_test",
+    package = ":platform-bus-test",
+)
+
+fidl_library(
+    name = "fuchsia.hardware.btitest",
+    testonly = True,
+    srcs = ["bti.test.fidl"],
+)
+
+driver_bind_bytecode(
+    name = "test-bti-board-bind",
+    testonly = True,
+    bind_output = "test-bti-board.bindbc",
+    dml = ":test-bti-board-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "test-bti-board-driver",
+    testonly = True,
+    srcs = ["test-bti-board.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-bti-board",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete this dep.
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-bti-board",
+    testonly = True,
+    dml = ":test-bti-board-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-bti-board-bind",
+        ":test-bti-board-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "test-bti-bind",
+    testonly = True,
+    bind_output = "test-bti.bindbc",
+    dml = ":test-bti-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "test-bti-driver",
+    testonly = True,
+    srcs = ["test-bti.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "test-bti",
+    deps = [
+        ":fuchsia.hardware.btitest_cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-bti",
+    testonly = True,
+    dml = ":test-bti-dml",
+    visibility = ["//src/devices/bus:__pkg__"],
+    deps = [
+        ":test-bti-bind",
+        ":test-bti-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "platform-bus-bti",
+    srcs = ["bti-test.cc"],
+    gn_output_name = "platform-bus-bti-test",
+    deps = [
+        ":fuchsia.hardware.btitest_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//src/lib/ddk",
+        # TODO(https://fxbug.dev/38132): Migrate to the new bind rules and delete this dep.
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "platform-bus-bti-test_packaged",
+    testonly = True,
+    binary = ":platform-bus-bti",
+    binary_name = "platform-bus-bti-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "platform-bus-bti-test_manifest",
+    testonly = True,
+    component_name = "platform-bus-bti-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/platform-bus-bti-test.cml",
+)
+
+fx_test_component(
+    name = "platform-bus-bti-test_component",
+    compiled_manifest = ":platform-bus-bti-test_manifest",
+    test_type = "system",
+    deps = [":platform-bus-bti-test_packaged"],
+)
+
+fx_package(
+    name = "platform-bus-bti-test",
+    testonly = True,
+    components = [
+        ":test-bti",
+        ":test-bti-board",
+        "//src/devices/bus/drivers/platform",
+    ] + _DRIVER_TEST_REALM_COMPONENTS,
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":platform-bus-bti-test_component"],
+    visibility = ["//src/devices/bus/drivers/platform:__pkg__"],
+)
+
+fx_test(
+    name = "platform-bus-bti-test_test",
+    max_log_severity = "ERROR",
+    package = ":platform-bus-bti-test",
+)
