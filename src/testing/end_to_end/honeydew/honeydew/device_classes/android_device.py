@@ -8,7 +8,6 @@ product variations isolated from test logic while reusing FuchsiaDevice
 capabilities (including self.adb) directly via inheritance.
 """
 
-import functools
 import ipaddress
 import json
 import logging
@@ -584,8 +583,24 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
             return None
 
-    def _check_connections(self, timeout: int) -> None:
-        """Checks health of all device transports including ADB."""
+    def _check_connections(self, timeout: float) -> None:
+        """Checks health of all device transports including ADB.
+
+        The ADB check (`adb.check_connection(..., wait_for_android_ready=True)`)
+        also waits for Android to be ready for use, within the time left of
+        `timeout` after the other transport checks.
+
+        Args:
+            timeout: Time in seconds left for all connection checks.
+
+        Raises:
+            errors.HoneydewTimeoutError: If a transport connection check
+                times out, or Android is not ready in time.
+            errors.TransportConnectionError: If a transport connection check
+                fails.
+            errors.NotSupportedError: If ADB is not supported on the device.
+        """
+        deadline: float = time.monotonic() + timeout
         super()._check_connections(timeout=timeout)
 
         # Skip `self.adb.check_connection()` when:
@@ -609,7 +624,16 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
         try:
             with self._health_check_leg("adb"):
-                self.adb.check_connection(timeout=timeout)
+                remaining_timeout: float = deadline - time.monotonic()
+                if remaining_timeout <= 0:
+                    raise errors.HoneydewTimeoutError(
+                        f"No time left for ADB connection check of "
+                        f"{self.device_name}"
+                    )
+                self.adb.check_connection(
+                    timeout=remaining_timeout,
+                    wait_for_android_ready=True,
+                )
         except errors.NotEnabledError:
             _LOGGER.info(
                 "ADB is not enabled on %s, so skipping the ADB connection check.",
@@ -668,22 +692,19 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     async def wait_for_online(
         self,
         timeout: float | None = None,
-        poll_interval: float | None = None,
     ) -> None:
         """Wait for Fuchsia and Android to go online and complete boot.
 
         Waits for:
         1. Fuchsia device online (`super().wait_for_online()`)
-        2. ADB device connection (`adb wait-for-device`)
-        3. `sys.boot_completed` == '1'
-        4. User 0 unlocked (`sys.user.0.ce_available` or `dumpsys user`)
-        5. `/data` or `/storage/emulated` mounted (`/proc/self/mountinfo`)
+        2. Android ready for use (`adb.check_connection(...,
+           wait_for_android_ready=True)`): ADB device connection,
+           `sys.boot_completed` == '1', user 0 unlocked, and `/data` or
+           `/storage/emulated` mounted.
 
         Args:
             timeout: Maximum time in seconds to wait for Fuchsia and Android
                 boot to complete. Defaults to 300.0 seconds.
-            poll_interval: Interval in seconds between polling attempts.
-                Defaults to 1.0 second.
 
         Raises:
             errors.FuchsiaDeviceError: If Fuchsia or Android fails to go online
@@ -695,12 +716,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             if timeout is None
             else timeout
         )
-        resolved_poll_interval: float = (
-            _DEFAULT_BOOT_POLL_INTERVAL_SECS
-            if poll_interval is None
-            else poll_interval
-        )
-        start_time: float = time.time()
+        start_time: float = time.monotonic()
         await super().wait_for_online()
         try:
             adb = self.adb
@@ -714,7 +730,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         _LOGGER.info(
             "Waiting for Android boot complete on %s...", self.device_name
         )
-        remaining_timeout: float = resolved_timeout - (time.time() - start_time)
+        remaining_timeout: float = resolved_timeout - (
+            time.monotonic() - start_time
+        )
         if remaining_timeout <= 0:
             raise errors.FuchsiaDeviceError(
                 f"Timed out after {resolved_timeout} seconds waiting for "
@@ -722,49 +740,14 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
         try:
             adb.check_connection(
-                timeout=remaining_timeout / self._adb_attempts()
+                timeout=remaining_timeout,
+                wait_for_android_ready=True,
             )
-        except adb_errors.AdbError as err:
+        except (adb_errors.AdbError, errors.HoneydewTimeoutError) as err:
             raise errors.FuchsiaDeviceError(
-                f"Failed waiting for ADB connection on {self.device_name} "
-                f"during wait_for_online: {err}"
+                f"Failed waiting for {self.device_name} to complete boot "
+                f"within {resolved_timeout} seconds: {err}"
             ) from err
-        steps = (
-            ("sys.boot_completed != '1'", self._is_boot_completed),
-            ("user not unlocked", self._is_user_unlocked),
-            ("/data storage not mounted", self._is_storage_mounted),
-        )
-        for step_desc, state_fn in steps:
-            elapsed: float = time.time() - start_time
-            remaining_timeout = resolved_timeout - elapsed
-            if remaining_timeout <= 0:
-                raise errors.FuchsiaDeviceError(
-                    f"Timed out after {resolved_timeout} seconds waiting for "
-                    f"{self.device_name} to complete boot ({step_desc})."
-                )
-            cmd_timeout: float = min(
-                remaining_timeout, _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS
-            )
-            step_state_fn = (
-                functools.update_wrapper(
-                    functools.partial(state_fn, timeout=cmd_timeout),
-                    state_fn,
-                )
-                if cmd_timeout < _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS
-                else state_fn
-            )
-            try:
-                await common.wait_for_state(
-                    state_fn=step_state_fn,
-                    expected_state=True,
-                    timeout=remaining_timeout,
-                    wait_time=resolved_poll_interval,
-                )
-            except errors.HoneydewTimeoutError as err:
-                raise errors.FuchsiaDeviceError(
-                    f"Timed out after {resolved_timeout} seconds waiting for "
-                    f"{self.device_name} to complete boot ({step_desc})."
-                ) from err
         _LOGGER.info("Reached Android boot complete on %s.", self.device_name)
 
     def _close_uiautomator(self) -> None:
@@ -899,106 +882,6 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 self.device_name,
                 err,
             )
-
-    def _is_boot_completed(
-        self,
-        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-    ) -> bool:
-        """Checks whether `sys.boot_completed` is '1'.
-
-        Args:
-            timeout: Maximum time in seconds for the ADB command.
-
-        Returns:
-            True if `sys.boot_completed` is '1', or False otherwise.
-        """
-        try:
-            return (
-                self.adb.getprop(
-                    "sys.boot_completed",
-                    timeout=timeout,
-                    attempts=1,
-                )
-                == "1"
-            )
-        except adb_errors.AdbError as err:
-            _LOGGER.debug(
-                "Error querying sys.boot_completed on %s during boot: %s",
-                self.device_name,
-                err,
-            )
-            return False
-
-    def _is_user_unlocked(
-        self,
-        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-    ) -> bool:
-        """Checks whether user 0 is unlocked (`sys.user.0.ce_available` or `dumpsys user`).
-
-        Args:
-            timeout: Maximum time in seconds for each ADB command.
-
-        Returns:
-            True if user 0 is unlocked, or False otherwise.
-        """
-        try:
-            if (
-                self.adb.getprop(
-                    "sys.user.0.ce_available",
-                    timeout=timeout,
-                    attempts=1,
-                )
-                == "true"
-            ):
-                return True
-            out: str = self.adb.run(
-                ["shell", "dumpsys", "user"],
-                timeout=timeout,
-                attempts=1,
-            )
-            return (
-                "mUserUnlocked=true" in out
-                or "State: RUNNING_UNLOCKED" in out
-                or "RUNNING_UNLOCKED" in out
-            )
-        except adb_errors.AdbError as err:
-            _LOGGER.debug(
-                "Error checking user unlock state on %s during boot: %s",
-                self.device_name,
-                err,
-            )
-            return False
-
-    def _is_storage_mounted(
-        self,
-        timeout: float = _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS,
-    ) -> bool:
-        """Checks whether `/data` or `/storage/emulated` is mounted (`/proc/self/mountinfo`).
-
-        Args:
-            timeout: Maximum time in seconds for the ADB command.
-
-        Returns:
-            True if `/data` or `/storage/emulated` storage is mounted, or False
-            otherwise.
-        """
-        try:
-            out: str = self.adb.run(
-                ["shell", "cat", "/proc/self/mountinfo"],
-                timeout=timeout,
-                attempts=1,
-            )
-            return any(
-                "/storage/emulated" in line or "/data" in line
-                for line in out.splitlines()
-            )
-        except adb_errors.AdbError as err:
-            _LOGGER.debug(
-                "Error checking storage mount state on %s during boot: %s",
-                self.device_name,
-                err,
-            )
-            return False
 
     def _is_sysui_running(
         self,

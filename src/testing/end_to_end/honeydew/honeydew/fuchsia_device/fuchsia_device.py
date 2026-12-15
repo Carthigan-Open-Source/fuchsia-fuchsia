@@ -129,6 +129,11 @@ _LOG_SEVERITIES: dict[custom_types.LEVEL, f_diagnostics_types.Severity] = {
 _CHECK_CONNECTIONS_TIMEOUT_SECS: int = 30
 # 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
 _HEALTH_CHECK_TIMEOUT_SECS: int = 160
+# `health_check()` gives its connection checks the time of its time limit less
+# this margin, which leaves time for a timed out command to be killed, for
+# diagnostic snapshots (`adb devices -l` / USB diagnostics), and for the health
+# check to record the result before SIGALRM fires.
+_HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS: float = 5.0
 _RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS = 3
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -947,6 +952,7 @@ class FuchsiaDevice(
         self._health_check_leg_statuses = []
         self._current_health_check_leg = None
         try:
+            start_time: float = time.monotonic()
             with common.time_limit(
                 timeout=_HEALTH_CHECK_TIMEOUT_SECS,
                 exception_message=f"Timeout occurred during the health check of '{self._device_info.name}'",
@@ -956,7 +962,11 @@ class FuchsiaDevice(
                     self.device_name,
                 )
 
-                self._check_connections(timeout=_CHECK_CONNECTIONS_TIMEOUT_SECS)
+                self._check_connections(
+                    timeout=_HEALTH_CHECK_TIMEOUT_SECS
+                    - _HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+                    - (time.monotonic() - start_time)
+                )
 
                 leg_summary: str = " ".join(self._health_check_leg_statuses)
                 _LOGGER.info(
@@ -1023,14 +1033,53 @@ class FuchsiaDevice(
         self._current_health_check_leg = None
         self._health_check_leg_statuses.append(f"{leg_name}=ok({elapsed:.1f}s)")
 
-    def _check_connections(self, timeout: int) -> None:
-        """Checks health of all device transports."""
+    def _check_connections(self, timeout: float) -> None:
+        """Checks health of all device transports.
+
+        Args:
+            timeout: Time in seconds left for all connection checks (e.g. of
+                the health check's time limit). Each transport connection check
+                gets `_CHECK_CONNECTIONS_TIMEOUT_SECS`, or the time left if
+                that is less. Subclasses that add checks (e.g. waiting for a
+                guest OS to boot) can bound them by the time left after these.
+
+        Raises:
+            errors.HoneydewTimeoutError: If a transport connection check
+                times out, or no time is left for it.
+            errors.TransportConnectionError: If a transport connection check
+                fails.
+        """
+        deadline: float = time.monotonic() + timeout
         # Note - FFX is invoked first to verify connectivity
         with self._health_check_leg("ffx"):
-            self.ffx.check_connection(timeout=timeout)
+            self.ffx.check_connection(
+                timeout=self._connection_check_timeout(deadline)
+            )
 
         with self._health_check_leg("fc"):
-            self.fuchsia_controller.check_connection(timeout=timeout)
+            self.fuchsia_controller.check_connection(
+                timeout=self._connection_check_timeout(deadline)
+            )
+
+    def _connection_check_timeout(self, deadline: float) -> int:
+        """Returns the timeout of a transport connection check.
+
+        Args:
+            deadline: `time.monotonic()` value by which the check must end.
+
+        Returns:
+            `_CHECK_CONNECTIONS_TIMEOUT_SECS`, or the whole seconds left until
+            `deadline` if that is less.
+
+        Raises:
+            errors.HoneydewTimeoutError: If less than a second is left.
+        """
+        remaining: float = deadline - time.monotonic()
+        if remaining < 1:
+            raise errors.HoneydewTimeoutError(
+                f"No time left for the connection checks of {self.device_name}"
+            )
+        return min(_CHECK_CONNECTIONS_TIMEOUT_SECS, int(remaining))
 
     def get_inspect_data(
         self,
