@@ -197,6 +197,13 @@ pub unsafe extern "C" fn restricted_exit_callback_c(
     reason_code: zx::sys::zx_restricted_reason_t,
     extended_pstate_ptr_ptr: *mut ExtendedPstatePointer,
 ) -> bool {
+    #[cfg(all(test, target_arch = "x86_64"))]
+    if let Some(hook) = test_exit_hook::TEST_EXIT_CALLBACK_HOOK.with(|slot| slot.get()) {
+        // SAFETY: Only installed by unit tests in `tests` on the current thread with a context
+        // pointer matching the installed hook.
+        return unsafe { hook(context, reason_code, extended_pstate_ptr_ptr) };
+    }
+
     // SAFETY:
     // `context` is a pointer to a `RestrictedEnterContext` that was passed to
     // `restricted_enter_loop`.
@@ -713,6 +720,385 @@ mod tests {
         if state64.has_arm64_sve() {
             assert_eq!(saved_after_64.get_arm64_p_regs(), &pregs64);
             assert_eq!(saved_after_64.get_arm64_ffr(), ffr64);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod test_exit_hook {
+    use super::*;
+    use std::cell::Cell;
+
+    pub(super) type TestExitCallbackHook = unsafe fn(
+        *mut RestrictedEnterContext<'_>,
+        zx::sys::zx_restricted_reason_t,
+        *mut ExtendedPstatePointer,
+    ) -> bool;
+
+    thread_local! {
+        pub(super) static TEST_EXIT_CALLBACK_HOOK: Cell<Option<TestExitCallbackHook>> =
+            const { Cell::new(None) };
+    }
+
+    pub(super) struct ScopedExitCallbackHook;
+
+    impl ScopedExitCallbackHook {
+        pub(super) fn install(hook: TestExitCallbackHook) -> Self {
+            TEST_EXIT_CALLBACK_HOOK.with(|slot| slot.set(Some(hook)));
+            Self
+        }
+    }
+
+    impl Drop for ScopedExitCallbackHook {
+        fn drop(&mut self) {
+            TEST_EXIT_CALLBACK_HOOK.with(|slot| slot.set(None));
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::test_exit_hook::ScopedExitCallbackHook;
+    use super::*;
+    use core::arch::asm;
+    use extended_pstate::x86_64::Strategy;
+    use extended_pstate::{ExtendedPstatePointer, ExtendedPstateState};
+    use starnix_registers::{HeapRegs, RegisterState, RegisterStorageEnum};
+
+    fn make_x64_user_pstate(
+        strategy: Strategy,
+        mxcsr: u32,
+        fcw: u16,
+        fsw: u16,
+        ftw: u8,
+        xmm0: u128,
+    ) -> ExtendedPstateState {
+        let mut state = ExtendedPstateState::with_strategy(strategy);
+        let mut area = state.get_x64_xsave_area();
+        area[0..2].copy_from_slice(&fcw.to_le_bytes());
+        area[2..4].copy_from_slice(&fsw.to_le_bytes());
+        area[4] = ftw;
+        area[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        area[160..176].copy_from_slice(&xmm0.to_le_bytes());
+        // Leave XSTATE_BV[0] clear when x87 is in its architectural initial configuration so
+        // `XRSTOR` keeps `XINUSE[0] == 0` and `XSAVEOPT`/`XSAVE` exercises the clean-x87 fast
+        // path; set both x87 (bit 0) and SSE (bit 1) otherwise (ignored by `FXRSTOR`).
+        let x87_is_clean = fcw == 0x037f && fsw == 0 && ftw == 0;
+        let xstate_bv: u64 = if x87_is_clean { 0x2 } else { 0x3 };
+        area[512..520].copy_from_slice(&xstate_bv.to_le_bytes());
+        state.set_x64_xsave_area(area);
+        state
+    }
+
+    #[test]
+    fn test_restricted_enter_loop_preserves_x86_64_fp_control() {
+        #[repr(C)]
+        struct ObservedX64State {
+            caller_mxcsr: u32,
+            default_mxcsr: u32,
+            after_mxcsr: u32,
+            caller_fcw: u16,
+            after_fcw: u16,
+            after_fsw: u16,
+            _pad: u16,
+            after_fenv: [u8; 28],
+            after_xmm0: u128,
+        }
+
+        const USER_XMM0: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        // User state with unmasked MXCSR=0, unmasked FCW=0, pending x87 exception FSW=0x3801,
+        // and non-empty x87 tag word (all 8 x87 registers valid / MMX state).
+        let mut user_state = make_x64_user_pstate(
+            *extended_pstate::x86_64::PREFERRED_STRATEGY,
+            0,
+            0,
+            0x3801,
+            0xff,
+            USER_XMM0,
+        );
+        let mut user_pstate_ptr = ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+        let mut restricted_state = zx::sys::zx_restricted_state_t::default();
+
+        // Both default (RNE) and custom (RTZ) caller control words have reserved FCW bit 6 set.
+        let caller_cases: [(u32, u16); 2] = [
+            (0x1f80, 0x037f), // SysV AMD64 defaults
+            (0x7f80, 0x0f7f), // RTZ rounding mode in both MXCSR and FCW
+        ];
+
+        for (caller_mxcsr, caller_fcw) in caller_cases {
+            let mut observed = ObservedX64State {
+                caller_mxcsr,
+                default_mxcsr: 0x1f80,
+                after_mxcsr: u32::MAX,
+                caller_fcw,
+                after_fcw: u16::MAX,
+                after_fsw: u16::MAX,
+                _pad: 0,
+                after_fenv: [0u8; 28],
+                after_xmm0: 0,
+            };
+            let status_raw: usize;
+
+            // SAFETY:
+            // * `%rsp` is adjusted past the 128-byte SysV red zone and 16-byte aligned before
+            //   calling `restricted_enter_loop`, and restored from `%r15` afterwards.
+            // * `options = u32::MAX` causes `zx_restricted_enter` to return `ZX_ERR_INVALID_ARGS`
+            //   immediately after `restore_extended_pstate` without dereferencing the null context.
+            // * Default x87/SSE control state (`fninit`, `MXCSR=0x1f80`) is restored before leaving
+            //   the assembly block.
+            unsafe {
+                asm!(
+                    "mov r15, rsp",
+                    "sub rsp, 128",
+                    "and rsp, -16",
+                    "ldmxcsr [r14 + {off_caller_mxcsr}]",
+                    "fldcw [r14 + {off_caller_fcw}]",
+                    "mov edi, -1",
+                    "xor esi, esi",
+                    "mov rdx, r12",
+                    "mov rcx, r13",
+                    "call {enter_loop_fn}",
+                    "mov r12d, eax",
+                    "stmxcsr [r14 + {off_after_mxcsr}]",
+                    "fnstcw [r14 + {off_after_fcw}]",
+                    "fnstsw [r14 + {off_after_fsw}]",
+                    "fnstenv [r14 + {off_after_fenv}]",
+                    "movdqu [r14 + {off_after_xmm0}], xmm0",
+                    "fninit",
+                    "ldmxcsr [r14 + {off_default_mxcsr}]",
+                    "mov rsp, r15",
+                    enter_loop_fn = sym restricted_enter_loop,
+                    off_caller_mxcsr = const std::mem::offset_of!(ObservedX64State, caller_mxcsr),
+                    off_default_mxcsr = const std::mem::offset_of!(ObservedX64State, default_mxcsr),
+                    off_after_mxcsr = const std::mem::offset_of!(ObservedX64State, after_mxcsr),
+                    off_caller_fcw = const std::mem::offset_of!(ObservedX64State, caller_fcw),
+                    off_after_fcw = const std::mem::offset_of!(ObservedX64State, after_fcw),
+                    off_after_fsw = const std::mem::offset_of!(ObservedX64State, after_fsw),
+                    off_after_fenv = const std::mem::offset_of!(ObservedX64State, after_fenv),
+                    off_after_xmm0 = const std::mem::offset_of!(ObservedX64State, after_xmm0),
+                    inout("r12") (&raw mut restricted_state as usize) => status_raw,
+                    in("r13") &raw mut user_pstate_ptr,
+                    in("r14") &raw mut observed,
+                    out("r15") _,
+                    clobber_abi("C"),
+                );
+            }
+
+            let status = status_raw as zx::sys::zx_status_t;
+            assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
+            assert_eq!(observed.after_mxcsr, caller_mxcsr);
+            assert_eq!(observed.after_fcw, caller_fcw);
+            assert_eq!(observed.after_fsw, 0);
+            let after_ftw = u16::from_le_bytes([observed.after_fenv[8], observed.after_fenv[9]]);
+            assert_eq!(after_ftw, 0xffff, "x87 stack should be empty after restricted_enter_loop");
+            assert_eq!(
+                observed.after_xmm0, USER_XMM0,
+                "restore_extended_pstate did not run before zx_restricted_enter"
+            );
+        }
+    }
+
+    #[test]
+    fn test_restricted_enter_loop_x86_64_unmasked_user_mxcsr_does_not_leak() {
+        let mut user_state = make_x64_user_pstate(
+            *extended_pstate::x86_64::PREFERRED_STRATEGY,
+            0,
+            0,
+            0x3801,
+            0xff,
+            0,
+        );
+        let mut user_pstate_ptr = ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+        let mut restricted_state = zx::sys::zx_restricted_state_t::default();
+
+        // SAFETY: `options = u32::MAX` causes `zx_restricted_enter` to return
+        // `ZX_ERR_INVALID_ARGS` immediately without dereferencing the null callback context.
+        let status = unsafe {
+            restricted_enter_loop(
+                u32::MAX,
+                std::ptr::null_mut(),
+                &raw mut restricted_state,
+                &raw mut user_pstate_ptr,
+            )
+        };
+        assert_eq!(status, zx::sys::ZX_ERR_INVALID_ARGS);
+
+        // An inexact f64 division would immediately trap with #XM if user MXCSR=0 leaked.
+        let quotient = std::hint::black_box(1.0_f64) / std::hint::black_box(3.0_f64);
+        assert!((quotient - (1.0 / 3.0)).abs() < 1e-12);
+    }
+
+    /// Exercises `restricted_return_loop`'s x87 and `MXCSR` reset paths directly via a real
+    /// restricted-mode entry/exit cycle across both `PREFERRED_STRATEGY` (`XSTATE_BV[0]`) and
+    /// `Strategy::FXSave` (`.Lcheck_fxsave_x87`), covering clean x87 and all three dirty/non-default
+    /// x87 conditions (`fcw`, `fsw`, and `ftw`).
+    #[test]
+    fn test_restricted_return_loop_resets_x87_and_mxcsr() {
+        #[repr(C)]
+        struct CallbackObserved {
+            called: bool,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            mxcsr: u32,
+            fcw: u16,
+            fsw: u16,
+            fenv: [u8; 28],
+        }
+
+        unsafe fn capture_hw_fp_state(
+            context: *mut RestrictedEnterContext<'_>,
+            reason_code: zx::sys::zx_restricted_reason_t,
+            _extended_pstate_ptr: *mut ExtendedPstatePointer,
+        ) -> bool {
+            // SAFETY: The test passes `&raw mut observed` as the opaque `context` pointer.
+            let observed = unsafe { &mut *context.cast::<CallbackObserved>() };
+            observed.called = true;
+            observed.reason_code = reason_code;
+            // SAFETY: Reading MXCSR/FCW/FSW/FENV via `stmxcsr`/`fnstcw`/`fnstsw`/`fnstenv` does
+            // not trap on pending exceptions, and `fninit` cleans up `fnstenv`'s masking side
+            // effect before returning `false` to `.restricted_enter_loop_ret`.
+            unsafe {
+                asm!(
+                    "stmxcsr [rax + {off_mxcsr}]",
+                    "fnstcw [rax + {off_fcw}]",
+                    "fnstsw [rax + {off_fsw}]",
+                    "fnstenv [rax + {off_fenv}]",
+                    "fninit",
+                    in("rax") observed as *mut CallbackObserved,
+                    off_mxcsr = const std::mem::offset_of!(CallbackObserved, mxcsr),
+                    off_fcw = const std::mem::offset_of!(CallbackObserved, fcw),
+                    off_fsw = const std::mem::offset_of!(CallbackObserved, fsw),
+                    off_fenv = const std::mem::offset_of!(CallbackObserved, fenv),
+                    options(nostack),
+                );
+            }
+            false
+        }
+
+        let _hook = ScopedExitCallbackHook::install(capture_hw_fp_state);
+
+        let mut exception_report = zx::sys::zx_exception_report_t::new_zeroed();
+        let mut registers = RegisterState {
+            real_registers: RegisterStorageEnum::Heap(HeapRegs::default()),
+            orig_rax: 0,
+        };
+        // A canonical unmapped user address passes Zircon's pre-entry validation and immediately
+        // faults back to `restricted_return_loop` with `ZX_RESTRICTED_REASON_EXCEPTION`, preserving
+        // the exact FP/x87 state loaded by `restore_extended_pstate`.
+        registers.ip = 0x1000;
+        let restricted_state = RestrictedState::bind_and_map(&mut registers, &mut exception_report)
+            .expect("RestrictedState::bind_and_map");
+
+        let preferred = *extended_pstate::x86_64::PREFERRED_STRATEGY;
+        let mut strategies = vec![preferred];
+        if preferred != Strategy::FXSave {
+            strategies.push(Strategy::FXSave);
+        }
+
+        let cases: [(&str, u32, u16, u16, u8); 4] = [
+            ("clean x87 and default MXCSR", 0x1f80, 0x037f, 0x0000, 0x00),
+            ("unmasked MXCSR and unmasked FCW", 0x0000, 0x0000, 0x0000, 0x00),
+            ("default FCW with pending FSW exception", 0x1f80, 0x037f, 0x0001, 0x00),
+            ("default FCW/FSW with non-empty FTW", 0x1f80, 0x037f, 0x0000, 0x01),
+        ];
+
+        for strategy in strategies {
+            for (label, user_mxcsr, user_fcw, user_fsw, user_ftw) in cases {
+                registers.ip = 0x1000;
+                registers.flags = 0;
+
+                let mut user_state =
+                    make_x64_user_pstate(strategy, user_mxcsr, user_fcw, user_fsw, user_ftw, 0);
+                let mut user_pstate_ptr =
+                    ExtendedPstatePointer { extended_pstate: &raw mut user_state };
+                let mut observed = CallbackObserved {
+                    called: false,
+                    reason_code: u64::MAX,
+                    mxcsr: u32::MAX,
+                    fcw: u16::MAX,
+                    fsw: u16::MAX,
+                    fenv: [0u8; 28],
+                };
+
+                // SAFETY:
+                // * `restricted_state` is bound and mapped for this thread and outlives this call.
+                // * `ScopedExitCallbackHook` intercepts `restricted_exit_callback_c` with the
+                //   matching `CallbackObserved` pointer and returns `false` on the first exit.
+                // * `user_pstate_ptr` points to valid `ExtendedPstateState` storage for `strategy`.
+                let status = unsafe {
+                    restricted_enter_loop(
+                        RESTRICTED_ENTER_OPTIONS,
+                        (&raw mut observed).cast::<RestrictedEnterContext<'_>>(),
+                        restricted_state.bound_state.as_ptr(),
+                        &raw mut user_pstate_ptr,
+                    )
+                };
+                assert_eq!(
+                    status,
+                    zx::sys::ZX_OK,
+                    "{strategy:?} / {label}: restricted_enter_loop failed"
+                );
+                assert!(
+                    observed.called,
+                    "{strategy:?} / {label}: restricted_exit_callback_c was not invoked"
+                );
+                assert_eq!(
+                    observed.reason_code,
+                    zx::sys::ZX_RESTRICTED_REASON_EXCEPTION,
+                    "{strategy:?} / {label}: unexpected restricted exit reason"
+                );
+                assert_eq!(
+                    observed.mxcsr, 0x1f80,
+                    "{strategy:?} / {label}: MXCSR was not reset before callback"
+                );
+                assert_eq!(
+                    observed.fcw, 0x037f,
+                    "{strategy:?} / {label}: x87 FCW was not reset before callback"
+                );
+                assert_eq!(
+                    observed.fsw, 0,
+                    "{strategy:?} / {label}: x87 FSW was not cleared before callback"
+                );
+                let observed_ftw = u16::from_le_bytes([observed.fenv[8], observed.fenv[9]]);
+                assert_eq!(
+                    observed_ftw, 0xffff,
+                    "{strategy:?} / {label}: x87 FTW was not empty before callback"
+                );
+
+                // Confirm `save_extended_pstate` captured the user's state before resets ran.
+                let saved_area = user_state.get_x64_xsave_area();
+                let saved_mxcsr = u32::from_le_bytes([
+                    saved_area[24],
+                    saved_area[25],
+                    saved_area[26],
+                    saved_area[27],
+                ]);
+                assert_eq!(
+                    saved_mxcsr, user_mxcsr,
+                    "{strategy:?} / {label}: saved user MXCSR mismatch"
+                );
+                let x87_is_clean = user_fcw == 0x037f && user_fsw == 0 && user_ftw == 0;
+                // Under XSAVE/XSAVEOPT, non-initial x87 state must set XSTATE_BV[0] = 1 (clean x87
+                // sets 0 on hardware, though emulators such as QEMU TCG may conservatively set 1).
+                if strategy != Strategy::FXSave && !x87_is_clean {
+                    let saved_xstate_bv =
+                        u64::from_le_bytes(saved_area[512..520].try_into().unwrap());
+                    assert_eq!(
+                        saved_xstate_bv & 1,
+                        1,
+                        "{strategy:?} / {label}: dirty x87 did not set XSTATE_BV[0]"
+                    );
+                }
+                let saved_fcw = u16::from_le_bytes([saved_area[0], saved_area[1]]);
+                let saved_fsw = u16::from_le_bytes([saved_area[2], saved_area[3]]);
+                let saved_ftw = saved_area[4];
+                assert_eq!(
+                    saved_fcw & 0x003f,
+                    user_fcw & 0x003f,
+                    "{strategy:?} / {label}: saved user FCW exception masks mismatch"
+                );
+                assert_eq!(saved_fsw, user_fsw, "{strategy:?} / {label}: saved user FSW mismatch");
+                assert_eq!(saved_ftw, user_ftw, "{strategy:?} / {label}: saved user FTW mismatch");
+            }
         }
     }
 }

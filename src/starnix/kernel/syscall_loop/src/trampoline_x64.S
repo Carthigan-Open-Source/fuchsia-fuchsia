@@ -4,6 +4,14 @@
 
 #include <starnix_asm_utils/asm.h>
 
+// LINT.IfChange(trampoline_x64_offsets)
+#define FXSAVE_FCW_OFFSET 0
+#define FXSAVE_FTW_OFFSET 4
+#define XSAVE_HEADER_OFFSET 512
+#define STRATEGY_OFFSET 832
+#define STRATEGY_FXSAVE 2
+// LINT.ThenChange(//src/starnix/lib/extended_pstate/src/x86_64.rs:trampoline_x64_offsets)
+
 //       fn restricted_enter_loop(
 // %rdi    options: u32,
 // %rsi    restricted_exit_callback_context: *mut RestrictedEnterContext<'_>,
@@ -20,7 +28,7 @@ FUNCTION(restricted_enter_loop)
   push  %r15
   push  %rsp
 
-  sub $(8*4), %rsp // Space for 4 temporaries (16-byte aligned)
+  sub $(8*6), %rsp // Space for 4 temporaries, saved MXCSR/FCW, and scratch (16-byte aligned)
 
   // Save original options
   mov %rdi, 24(%rsp)
@@ -33,6 +41,10 @@ FUNCTION(restricted_enter_loop)
 
   // Save address of the extended processor state object
   mov %rcx, (%rsp)
+
+  // Save caller's SysV AMD64 callee-saved FP control state (MXCSR and x87 FCW).
+  stmxcsr 32(%rsp)
+  fnstcw 36(%rsp)
 
   // Restore the extended processor state.
   mov %rcx, %rdi
@@ -61,8 +73,14 @@ FUNCTION(restricted_enter_loop)
   // return the error to our caller.
 
 .restricted_enter_loop_ret:
+  // Reinitialize the x87 FPU (clearing FSW and FTW / exiting MMX mode without trapping on pending
+  // unmasked exceptions) and restore caller's FCW and MXCSR without modifying %rax.
+  fninit
+  fldcw 36(%rsp)
+  ldmxcsr 32(%rsp)
+
   // Pop temporaries
-  add $(8*4), %rsp
+  add $(8*6), %rsp
   // Pop callee saved registers
   pop  %rsp
   pop  %r15
@@ -92,6 +110,41 @@ FUNCTION(restricted_return_loop)
   // Save the extended processor state.
   mov 0(%rsp), %rdi
   call save_extended_pstate
+
+  // Reset MXCSR to the SysV AMD64 default (0x1f80: all exceptions masked, round-to-nearest)
+  // before calling into normal-mode Rust code.
+  stmxcsr 40(%rsp)
+  cmpl $0x1f80, 40(%rsp)
+  je .Lskip_mxcsr_reset
+  movl $0x1f80, 40(%rsp)
+  ldmxcsr 40(%rsp)
+.Lskip_mxcsr_reset:
+
+  // Reinitialize x87 FPU state (FCW=0x037f, FSW=0, FTW=0xffff / empty stack, exiting any MMX
+  // mode without trapping on pending x87 exceptions) only when the saved state indicates x87 was
+  // in use or non-default, avoiding the ~20-30 ns per-syscall cost of unconditional `fninit`.
+  mov 0(%rsp), %rax
+  mov (%rax), %rax
+  cmpl $STRATEGY_FXSAVE, STRATEGY_OFFSET(%rax)
+  je .Lcheck_fxsave_x87
+  // For XSAVEOPT/XSAVE, XSTATE_BV[0] (bit 0 of the XSAVE header) is 0 iff hardware x87 was in
+  // its architectural initial configuration (FCW=0x037f, FSW=0, FTW=0xffff).
+  testb $1, XSAVE_HEADER_OFFSET(%rax)
+  jz .Lskip_fninit
+  fninit
+  jmp .Lskip_fninit
+.Lcheck_fxsave_x87:
+  // FXSAVE always writes legacy fcw (offset 0, u16), fsw (offset 2, u16), and abbreviated ftw
+  // (offset 4, u8: 0 means all 8 x87 registers are empty and the CPU is not in MMX mode).
+  // The 32-bit cmpl at FXSAVE_FCW_OFFSET checks the packed (fcw=0x037f, fsw=0x0000) pair
+  // together in one load.
+  cmpl $0x0000037f, FXSAVE_FCW_OFFSET(%rax)
+  jne .Ldo_fninit
+  cmpb $0, FXSAVE_FTW_OFFSET(%rax)
+  je .Lskip_fninit
+.Ldo_fninit:
+  fninit
+.Lskip_fninit:
 
   // Load callback function context pointer from stack
   mov 16(%rsp), %rdi

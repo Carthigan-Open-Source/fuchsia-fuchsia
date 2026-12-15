@@ -487,6 +487,75 @@ TEST(ExtendedPstate, Syscall) {
   EXPECT_EQ(GetTestRegisters(), kTestRegisters);
 }
 
+#ifdef __x86_64__
+// Verify that non-default user floating-point control state (including unmasked FP exceptions on
+// x86_64) neither crashes nor corrupts kernel floating-point operations when reading
+// `/proc/uptime`, and is preserved across the syscall.
+TEST(ExtendedPstate, SyscallFpControl) {
+  // Case 1: Unmasked MXCSR with non-default RTZ rounding control and sticky status flags across
+  // SYS_read on `/proc/uptime`.
+  {
+    fbl::unique_fd fd(SAFE_SYSCALL(open("/proc/uptime", O_RDONLY)));
+    ASSERT_TRUE(fd.is_valid());
+    char buf[64] = {};
+    uint32_t saved_mxcsr = 0;
+    // Unmasked exception masks (bits 7..12 = 0), RTZ rounding mode (bits 13..14 = 3), and
+    // sticky accrued flags IE | OE | PE (0x29).
+    uint32_t test_mxcsr = (3u << 13u) | 0x29u;
+    uint32_t observed_mxcsr = 0xdeadbeefu;
+    intptr_t nread = SYS_read;
+    asm volatile(
+        "stmxcsr %[saved]\n"
+        "ldmxcsr %[test]\n"
+        "syscall\n"
+        "stmxcsr %[observed]\n"
+        "ldmxcsr %[saved]\n"
+        : "+a"(nread), [saved] "=m"(saved_mxcsr), [observed] "=m"(observed_mxcsr)
+        : [test] "m"(test_mxcsr), "D"(fd.get()), "S"(buf), "d"(sizeof(buf))
+        : "rcx", "r11", "memory");
+    EXPECT_GT(nread, 0);
+    EXPECT_EQ(observed_mxcsr, test_mxcsr);
+  }
+
+  // Case 2: Unmasked x87 FCW with RTZ rounding control and a non-empty x87 stack across SYS_read
+  // on `/proc/uptime`.
+  {
+    fbl::unique_fd fd(SAFE_SYSCALL(open("/proc/uptime", O_RDONLY)));
+    ASSERT_TRUE(fd.is_valid());
+    char buf[64] = {};
+    uint16_t saved_fcw = 0;
+    // Unmasked exception masks (bits 0..5 = 0) with RTZ rounding control (bits 10..11 = 3).
+    uint16_t test_fcw = 3u << 10u;
+    uint16_t expected_fcw = 0xffffu;
+    uint16_t observed_fcw = 0xffffu;
+    double observed_st0 = 0.0;
+    intptr_t nread = SYS_read;
+    asm volatile(
+        "fnstcw %[saved]\n"
+        "fld1\n"
+        "fldcw %[test]\n"
+        "fnstcw %[expected]\n"
+        "syscall\n"
+        "fnstcw %[observed]\n"
+        "fstpl %[st0]\n"
+        "fninit\n"
+        "fldcw %[saved]\n"
+        : "+a"(nread), [saved] "=m"(saved_fcw), [expected] "=m"(expected_fcw),
+          [observed] "=m"(observed_fcw), [st0] "=m"(observed_st0)
+        : [test] "m"(test_fcw), "D"(fd.get()), "S"(buf), "d"(sizeof(buf))
+        : "rcx", "r11", "memory");
+    EXPECT_GT(nread, 0);
+    // All 6 x87 exception mask bits (0..5) must be unmasked, RTZ rounding control (bits 10..11)
+    // must be active, and the stored FCW and x87 stack value must be preserved (capturing
+    // `expected_fcw` after `fldcw` accounts for reserved bit 6 being hardwired to 1 on some CPUs).
+    EXPECT_EQ(expected_fcw & 0x003fu, 0u);
+    EXPECT_EQ(expected_fcw & 0x0c00u, 0x0c00u);
+    EXPECT_EQ(observed_fcw, expected_fcw);
+    EXPECT_EQ(observed_st0, 1.0);
+  }
+}
+#endif
+
 // Verify that FP/SIMD registers and floating-point control registers are preserved in the child
 // process across fork/clone.
 TEST(ExtendedPstate, ForkPreservesAllRegisters) {
@@ -773,6 +842,131 @@ TEST(ExtendedPstate, Signals) {
 
   ASSERT_TRUE(helper.WaitForChildren());
 }
+
+#ifdef __x86_64__
+// Non-user address with both bit 63 (non-canonical on x86_64/riscv64) and bit 55 (kernel range
+// VA[55] on aarch64 with TBI) set. Triggers a rejected restricted entry (`ZX_ERR_BAD_STATE`) on
+// Starnix and delivers `SIGSEGV` on both Linux and Starnix.
+constexpr uintptr_t kInvalidUserPc = 0x8080000000000000ULL;
+
+constexpr size_t kFpstateSwReservedOffset = 464;
+constexpr size_t kXstateBvOffset = 512;
+
+// Returns a pointer to `xstate_bv` inside an x86_64 signal `fpstate` buffer if it carries an
+// XSAVE extension header (`FP_XSTATE_MAGIC1`), or `nullptr` otherwise.
+uint64_t* FindXstateBv(fpregset_t fpregs) {
+  if (fpregs == nullptr) {
+    return nullptr;
+  }
+  auto* fpstate_bytes = reinterpret_cast<uint8_t*>(fpregs);
+  auto* sw_bytes = reinterpret_cast<_fpx_sw_bytes*>(fpstate_bytes + kFpstateSwReservedOffset);
+  if (sw_bytes->magic1 != FP_XSTATE_MAGIC1) {
+    return nullptr;
+  }
+  return reinterpret_cast<uint64_t*>(fpstate_bytes + kXstateBvOffset);
+}
+
+struct BadStateRecoveryData {
+  uintptr_t saved_pc = 0;
+  uintptr_t segv_pc = 0;
+  bool usr1_handled = false;
+  bool segv_handled = false;
+  uint32_t saved_mxcsr = 0;
+  uint16_t saved_cwd = 0;
+  uint64_t saved_xstate_bv = 0;
+  bool has_xstate_bv = false;
+  uint32_t segv_mxcsr = 0xffffffffu;
+  uint16_t segv_cwd = 0xffffu;
+  bool segv_had_fpregs = false;
+};
+
+BadStateRecoveryData bad_state_recovery_data;
+
+// Verify that returning from a signal handler via `rt_sigreturn` with an invalid user PC and
+// modified FP control state delivers `SIGSEGV` cleanly, preserves the interrupted FP state into the
+// `SIGSEGV` frame, and leaves kernel FP state intact for subsequent syscalls (e.g. reading
+// `/proc/uptime`) after `segv_action` restores the saved PC and FP control state.
+TEST(ExtendedPstate, InvalidSigreturnFpStateRecovery) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    bad_state_recovery_data = {};
+
+    // Keep the SIGSEGV handler free of floating-point arithmetic so it executes safely even if the
+    // interrupted thread had unmasked FP exceptions active in `ucontext`.
+    test_helper::ScopedSigAction segv_action(
+        SIGSEGV, +[](int sig, siginfo_t* /*info*/, void* uctx_void) {
+          if (sig != SIGSEGV) {
+            _exit(1);
+          }
+          auto* uctx = reinterpret_cast<ucontext_t*>(uctx_void);
+          bad_state_recovery_data.segv_handled = true;
+          bad_state_recovery_data.segv_pc =
+              static_cast<uintptr_t>(uctx->uc_mcontext.gregs[REG_RIP]);
+          uctx->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(bad_state_recovery_data.saved_pc);
+          if (uctx->uc_mcontext.fpregs != nullptr) {
+            auto* fpregs = uctx->uc_mcontext.fpregs;
+            bad_state_recovery_data.segv_had_fpregs = true;
+            bad_state_recovery_data.segv_mxcsr = fpregs->mxcsr;
+            bad_state_recovery_data.segv_cwd = fpregs->cwd;
+            fpregs->mxcsr = bad_state_recovery_data.saved_mxcsr;
+            fpregs->cwd = bad_state_recovery_data.saved_cwd;
+            if (bad_state_recovery_data.has_xstate_bv) {
+              if (uint64_t* xstate_bv = FindXstateBv(fpregs); xstate_bv != nullptr) {
+                *xstate_bv = bad_state_recovery_data.saved_xstate_bv;
+              }
+            }
+          }
+        });
+
+    test_helper::ScopedSigAction usr1_action(
+        SIGUSR1, +[](int sig, siginfo_t* /*info*/, void* uctx_void) {
+          if (sig != SIGUSR1) {
+            _exit(2);
+          }
+          auto* uctx = reinterpret_cast<ucontext_t*>(uctx_void);
+          bad_state_recovery_data.usr1_handled = true;
+          bad_state_recovery_data.saved_pc =
+              static_cast<uintptr_t>(uctx->uc_mcontext.gregs[REG_RIP]);
+          uctx->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(kInvalidUserPc);
+          if (uctx->uc_mcontext.fpregs != nullptr) {
+            auto* fpregs = uctx->uc_mcontext.fpregs;
+            bad_state_recovery_data.saved_mxcsr = fpregs->mxcsr;
+            bad_state_recovery_data.saved_cwd = fpregs->cwd;
+            fpregs->mxcsr = 0;
+            fpregs->cwd = 0;
+            // Ensure XSTATE_BV[0] (x87) and XSTATE_BV[1] (SSE) are set so XRSTOR restores both
+            // `cwd = 0` and `mxcsr = 0` from the legacy area on rt_sigreturn rather than leaving
+            // either component in its architectural init state.
+            if (uint64_t* xstate_bv = FindXstateBv(fpregs); xstate_bv != nullptr) {
+              bad_state_recovery_data.saved_xstate_bv = *xstate_bv;
+              bad_state_recovery_data.has_xstate_bv = true;
+              *xstate_bv |= 0x3ULL;
+            }
+          }
+        });
+
+    // Initialize x87 before raising SIGUSR1 so the child's legacy FXSAVE area is populated.
+    asm volatile("fninit" ::: "memory");
+    ASSERT_EQ(raise(SIGUSR1), 0);
+
+    ASSERT_TRUE(bad_state_recovery_data.usr1_handled);
+    ASSERT_TRUE(bad_state_recovery_data.segv_handled);
+    EXPECT_EQ(bad_state_recovery_data.segv_pc, kInvalidUserPc);
+    ASSERT_TRUE(bad_state_recovery_data.segv_had_fpregs);
+    EXPECT_EQ(bad_state_recovery_data.segv_mxcsr, 0u);
+    // All 6 x87 exception mask bits (0..5) must remain unmasked (bit 6 may be forced to 1 by CPU).
+    EXPECT_EQ(bad_state_recovery_data.segv_cwd & 0x003fu, 0u);
+
+    // Verify normal kernel FP execution (generating `/proc/uptime`) works cleanly after recovery.
+    fbl::unique_fd fd(SAFE_SYSCALL(open("/proc/uptime", O_RDONLY)));
+    ASSERT_TRUE(fd.is_valid());
+    char buf[64] = {};
+    EXPECT_GT(SAFE_SYSCALL(read(fd.get(), buf, sizeof(buf))), 0);
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+#endif
 
 // Verify that FP/SIMD registers are preserved across recoverable page faults (stack growth).
 TEST(ExtendedPstate, StackGrowth) {
