@@ -149,6 +149,10 @@
                 // lookup and write checks separately, allowing `CAP_DAC_READ_SEARCH` + a
                 // write-only ACL to create and unlink entries.
                 "PosixAcl/PosixAclTest.DirectoryCreateUnlinkWriteOnlyWithCapDacReadSearch/*",
+
+                // TODO(https://fxbug.dev/596903513): Starnix `truncate` unconditionally updates `st_mtim`
+                // and `st_ctim` even when truncating an already-0-byte `tracefs` file to size 0.
+                "TracefsTest.ZeroSizeTruncateDoesNotUpdateTimestamps",
             ],
         },
     ],

@@ -56,8 +56,10 @@ impl FileSystemOps for TraceFs {
         "tracefs".into()
     }
 
+    // Skip write-path timestamp updates to match Linux tracefs write behavior while avoiding
+    // `FsNode::info` write locks and UTC clock reads on high-frequency `trace_marker` writes.
     fn timestamp_policy(&self) -> TimestampPolicy {
-        TimestampPolicy::FilesystemManaged
+        TimestampPolicy::SkipWriteUpdates
     }
 }
 
@@ -423,7 +425,7 @@ mod tests {
             let event_queue_collection = TraceEventQueueList::from(kernel);
             let fs = TraceFs::new_fs(current_task, FileSystemOptions::default())
                 .expect("create tracefs");
-            assert_eq!(fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
+            assert_eq!(fs.timestamp_policy(), TimestampPolicy::SkipWriteUpdates);
             let info = FsNodeInfo::new(mode!(IFREG, 0o222), FsCred::root());
             let node = fs.create_node_and_allocate_node_id(
                 TraceMarkerFile::new_node(event_queue_collection.clone()),
