@@ -98,7 +98,6 @@ group("tests") {
     "shared-buffer:tests",
     "stdbind:tests",
     "structured_ui:tests",
-    "tcp-stream-ext:tests",
     "tempfile-ext:tests",
     "test_diagnostics:tests",
     "test_util:tests",

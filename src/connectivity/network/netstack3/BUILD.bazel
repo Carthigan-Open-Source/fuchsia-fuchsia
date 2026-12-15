@@ -328,6 +328,12 @@ rustc_test(
 )
 
 cml_shard(
+    name = "meta/client-debug.shard",
+    shard = "meta/client-debug.shard.cml",
+    visibility = ["//src/lib/tcp-stream-ext:__pkg__"],
+)
+
+cml_shard(
     name = "meta/routed_configs.shard",
     shard = "meta/routed_configs.shard.cml",
 )
