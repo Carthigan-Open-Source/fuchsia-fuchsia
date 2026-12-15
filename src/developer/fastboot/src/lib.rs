@@ -36,6 +36,10 @@ const MAX_PACKET_SIZE: usize = 1024;
 const DEFAULT_READ_TIMEOUT_SECS: i64 = 30;
 const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
 
+/// Default timeout for fastboot reply reads, and upper bound for the post-write RAM `OKAY`
+/// acknowledgement after uploading payload bytes.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::seconds(DEFAULT_READ_TIMEOUT_SECS);
+
 async fn write_with_timeout<T: AsyncWrite + Unpin>(
     interface: &mut T,
     buf: &[u8],
@@ -176,7 +180,7 @@ async fn read<T: AsyncRead + Unpin>(
 }
 
 async fn read_and_log_info<T: AsyncRead + Unpin>(interface: &mut T) -> Result<Reply, ReadError> {
-    read_and_log_info_with_timeout(interface, Duration::seconds(DEFAULT_READ_TIMEOUT_SECS)).await
+    read_and_log_info_with_timeout(interface, DEFAULT_READ_TIMEOUT).await
 }
 
 fn clamp_to_std_duration(duration: Duration) -> std::time::Duration {
@@ -389,18 +393,39 @@ pub async fn upload<T: AsyncRead + AsyncWrite + Unpin, R: Read + Send + 'static>
     interface: &mut T,
     listener: &impl UploadProgressListener,
 ) -> Result<Reply, FastbootError> {
-    upload_with_read_timeout(
-        ctx,
-        size,
-        buf,
-        interface,
-        listener,
-        Duration::seconds(DEFAULT_READ_TIMEOUT_SECS),
-    )
-    .await
+    upload_with_read_timeout(ctx, size, buf, interface, listener, DEFAULT_READ_TIMEOUT).await
 }
 
+/// Uploads `size` bytes from `buf` to target RAM using the fastboot `download` protocol.
+///
+/// The full `timeout` applies while waiting for `DATA` after sending `Command::Download(size)`,
+/// because a target may drain background storage tasks before accepting a new buffer. Per-chunk
+/// payload writes are capped at `DEFAULT_WRITE_TIMEOUT_SECS`, and the final post-write `OKAY`
+/// read is capped at `min(timeout, DEFAULT_READ_TIMEOUT)` so a stalled transfer fails promptly
+/// instead of waiting for a long flash-storage timeout. Non-positive timeouts clamp to zero.
+///
+/// # Errors
+///
+/// Returns `FastbootError::Read(ReadError::Timeout)` if `Command::Download` times out,
+/// `FastbootError::Upload(UploadError::CouldNotWriteToInterface(_))` on a write stall or I/O
+/// error, or `FastbootError::Upload(UploadError::CouldNotVerifyUpload(ReadError::Timeout))` if
+/// the post-write `OKAY` acknowledgement times out.
 pub async fn upload_with_read_timeout<
+    T: AsyncRead + AsyncWrite + Unpin,
+    R: Read + Send + 'static,
+>(
+    ctx: FastbootContext,
+    size: u32,
+    buf: R,
+    interface: &mut T,
+    listener: &impl UploadProgressListener,
+    timeout: Duration,
+) -> Result<Reply, FastbootError> {
+    upload_with_ack_timeout_cap(ctx, size, buf, interface, listener, timeout, DEFAULT_READ_TIMEOUT)
+        .await
+}
+
+async fn upload_with_ack_timeout_cap<
     T: AsyncRead + AsyncWrite + Unpin,
     R: Read + Send + 'static,
 >(
@@ -410,6 +435,7 @@ pub async fn upload_with_read_timeout<
     interface: &mut T,
     listener: &impl UploadProgressListener,
     timeout: Duration,
+    max_ack_timeout: Duration,
 ) -> Result<Reply, FastbootError> {
     let _lock = ctx.lock_transfer().await;
     // We are sending "Download" in our "upload" function because we are the
@@ -502,7 +528,11 @@ pub async fn upload_with_read_timeout<
 
     log::debug!("fastboot: completed writing {} bytes", size);
 
-    match read_and_log_info_with_timeout(interface, timeout).await {
+    // Keep the full caller timeout on `Command::Download` above (a target may drain background
+    // storage work before replying `DATA`), but cap the post-write RAM `OKAY` read so a stalled
+    // transfer fails promptly instead of waiting for a long flash-storage timeout.
+    let ack_timeout = std::cmp::min(timeout, max_ack_timeout);
+    match read_and_log_info_with_timeout(interface, ack_timeout).await {
         Ok(reply) => {
             listener.on_finished().await?;
             Ok(reply)
@@ -516,6 +546,13 @@ pub async fn upload_with_read_timeout<
     }
 }
 
+/// Uploads `size` bytes synchronously from `buf` to target RAM using the fastboot `download`
+/// protocol.
+///
+/// Follows the same split timeout rules and error variants as [`upload_with_read_timeout`]: the
+/// full `timeout` applies to `Command::Download` -> `DATA`, per-chunk payload writes are capped at
+/// `DEFAULT_WRITE_TIMEOUT_SECS`, the post-write `OKAY` read is capped at
+/// `min(timeout, DEFAULT_READ_TIMEOUT)`, and non-positive timeouts clamp to zero.
 pub async fn upload_from_reader<T: AsyncRead + AsyncWrite + Unpin, R: Read + ?Sized>(
     ctx: FastbootContext,
     size: u32,
@@ -523,6 +560,30 @@ pub async fn upload_from_reader<T: AsyncRead + AsyncWrite + Unpin, R: Read + ?Si
     interface: &mut T,
     listener: &impl UploadProgressListener,
     timeout: Duration,
+) -> Result<Reply, FastbootError> {
+    upload_from_reader_with_ack_timeout_cap(
+        ctx,
+        size,
+        buf,
+        interface,
+        listener,
+        timeout,
+        DEFAULT_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn upload_from_reader_with_ack_timeout_cap<
+    T: AsyncRead + AsyncWrite + Unpin,
+    R: Read + ?Sized,
+>(
+    ctx: FastbootContext,
+    size: u32,
+    buf: &mut R,
+    interface: &mut T,
+    listener: &impl UploadProgressListener,
+    timeout: Duration,
+    max_ack_timeout: Duration,
 ) -> Result<Reply, FastbootError> {
     let _lock = ctx.lock_transfer().await;
     let reply = send_with_timeout(ctx.clone(), Command::Download(size), interface, timeout).await?;
@@ -586,7 +647,9 @@ pub async fn upload_from_reader<T: AsyncRead + AsyncWrite + Unpin, R: Read + ?Si
 
     log::debug!("fastboot: completed writing {} bytes", size);
 
-    match read_and_log_info_with_timeout(interface, timeout).await {
+    // Cap the post-write RAM `OKAY` read separately from the caller's flash-storage timeout.
+    let ack_timeout = std::cmp::min(timeout, max_ack_timeout);
+    match read_and_log_info_with_timeout(interface, ack_timeout).await {
         Ok(reply) => {
             listener.on_finished().await?;
             Ok(reply)
@@ -664,7 +727,7 @@ pub async fn download<T: AsyncRead + AsyncWrite + Unpin>(
 mod test {
     use super::*;
     use crate::command::ClientVariable;
-    use crate::test_transport::TestTransport;
+    use crate::test_transport::{ScriptedPendingTransport, TestTransport};
     use std::collections::VecDeque;
     use std::io::Cursor;
     use std::pin::Pin;
@@ -1506,5 +1569,161 @@ mod test {
             .await
             .unwrap();
         assert_eq!(r2, Reply::Okay("Done".to_string()));
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_download_header_keeps_caller_timeout_above_ack_cap() {
+        let data = [0u8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+        let caller_timeout = Duration::seconds(600);
+        let max_ack_timeout = Duration::milliseconds(50);
+        let data_delay = Some(std::time::Duration::from_millis(150));
+
+        // `DATA` arrives after `max_ack_timeout` (simulating a target draining background storage
+        // tasks) but well within `caller_timeout`; both upload paths must still succeed.
+        let mut transport1 = ScriptedPendingTransport::new(
+            data_delay,
+            [Reply::Data(64), Reply::Okay("Done".to_string())],
+        );
+        let res1 = upload_with_ack_timeout_cap(
+            ctx.clone(),
+            64,
+            Cursor::new(data),
+            &mut transport1,
+            &listener,
+            caller_timeout,
+            max_ack_timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1, Reply::Okay("Done".to_string()));
+
+        let mut transport2 = ScriptedPendingTransport::new(
+            data_delay,
+            [Reply::Data(64), Reply::Okay("Done".to_string())],
+        );
+        let mut reader = &data[..];
+        let res2 = upload_from_reader_with_ack_timeout_cap(
+            ctx,
+            64,
+            &mut reader,
+            &mut transport2,
+            &listener,
+            caller_timeout,
+            max_ack_timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2, Reply::Okay("Done".to_string()));
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_caps_post_write_okay_timeout() {
+        let data = [0u8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+        let caller_timeout = Duration::seconds(600);
+        let max_ack_timeout = Duration::milliseconds(50);
+
+        // `DATA` and payload writes succeed, then the post-write `OKAY` stalls; both paths must
+        // time out at `max_ack_timeout` instead of waiting for `caller_timeout` (600s).
+        let mut transport1 = ScriptedPendingTransport::new(None, [Reply::Data(64)]);
+        let res1 = upload_with_ack_timeout_cap(
+            ctx.clone(),
+            64,
+            Cursor::new(data),
+            &mut transport1,
+            &listener,
+            caller_timeout,
+            max_ack_timeout,
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_with_ack_timeout_cap did not cap post-write OKAY timeout")
+        })
+        .await;
+        assert!(matches!(
+            res1,
+            Err(FastbootError::Upload(UploadError::CouldNotVerifyUpload(ReadError::Timeout)))
+        ));
+
+        let mut transport2 = ScriptedPendingTransport::new(None, [Reply::Data(64)]);
+        let mut reader = &data[..];
+        let res2 = upload_from_reader_with_ack_timeout_cap(
+            ctx,
+            64,
+            &mut reader,
+            &mut transport2,
+            &listener,
+            caller_timeout,
+            max_ack_timeout,
+        )
+        .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+            panic!("upload_from_reader_with_ack_timeout_cap did not cap post-write OKAY timeout")
+        })
+        .await;
+        assert!(matches!(
+            res2,
+            Err(FastbootError::Upload(UploadError::CouldNotVerifyUpload(ReadError::Timeout)))
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn test_upload_honors_short_and_non_positive_post_write_okay_timeout() {
+        let data = [0u8; 64];
+        let events = Arc::new(Mutex::new(Vec::<UploadEvent>::new()));
+        let listener = PushEventsUploadProgressListener { event_queue: events.clone() };
+        let ctx = FastbootContext::new();
+
+        for timeout in [Duration::milliseconds(50), Duration::zero(), Duration::seconds(-5)] {
+            let mut transport1 = ScriptedPendingTransport::new(None, [Reply::Data(64)]);
+            let res1 = upload_with_read_timeout(
+                ctx.clone(),
+                64,
+                Cursor::new(data),
+                &mut transport1,
+                &listener,
+                timeout,
+            )
+            .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+                panic!("upload_with_read_timeout stalled on post-write OKAY for timeout {timeout}")
+            })
+            .await;
+            assert!(
+                matches!(
+                    res1,
+                    Err(FastbootError::Upload(UploadError::CouldNotVerifyUpload(
+                        ReadError::Timeout
+                    )))
+                ),
+                "unexpected result for upload_with_read_timeout({timeout}): {res1:?}"
+            );
+
+            let mut transport2 = ScriptedPendingTransport::new(None, [Reply::Data(64)]);
+            let mut reader = &data[..];
+            let res2 = upload_from_reader(
+                ctx.clone(),
+                64,
+                &mut reader,
+                &mut transport2,
+                &listener,
+                timeout,
+            )
+            .on_timeout(std::time::Instant::now() + std::time::Duration::from_secs(5), || {
+                panic!("upload_from_reader stalled on post-write OKAY for timeout {timeout}")
+            })
+            .await;
+            assert!(
+                matches!(
+                    res2,
+                    Err(FastbootError::Upload(UploadError::CouldNotVerifyUpload(
+                        ReadError::Timeout
+                    )))
+                ),
+                "unexpected result for upload_from_reader({timeout}): {res2:?}"
+            );
+        }
     }
 }
