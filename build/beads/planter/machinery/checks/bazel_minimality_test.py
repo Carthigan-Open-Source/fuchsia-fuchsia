@@ -5062,6 +5062,22 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
             )
 
 
+def _bzl_visibility_findings(
+    bzl_rel: str,
+    bzl_base: str,
+    bzl_edited: str,
+    pkg_bazel: str,
+) -> list[dict]:
+    pkg_rel = "tools/bindc/examples/BUILD.bazel"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = _init_repo(tmpdir, {bzl_rel: bzl_base, pkg_rel: pkg_bazel})
+        with open(os.path.join(tmpdir, bzl_rel), "w", encoding="utf-8") as f:
+            f.write(bzl_edited)
+        _git(tmpdir, "add", ".")
+        _git(tmpdir, "commit", "-q", "-m", "[bazel_migration] bzl visibility")
+        return _run_minimality(tmpdir, base, "tools/bindc/examples", [bzl_rel])
+
+
 class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
     def test_restricted_directories_and_allowlists(self):
         gen_rel = "build/bazel/rules/rust/generate_unit_tests.bzl"
@@ -5195,6 +5211,223 @@ class BazelMinimalityScopeAndMacroTest(unittest.TestCase):
                 [(f["file"], f["category"]) for f in findings],
                 [(gen_rel, "bazel_rules_modification_forbidden")],
             )
+
+    def _assert_bzl_visibility_forbidden(
+        self,
+        bzl_rel: str,
+        bzl_base: str,
+        bzl_edited: str,
+        pkg_bazel: str,
+    ):
+        findings = _bzl_visibility_findings(
+            bzl_rel, bzl_base, bzl_edited, pkg_bazel
+        )
+        scope_findings = [
+            f
+            for f in findings
+            if f["file"] == bzl_rel
+            and not f["category"].startswith("buildifier_")
+        ]
+        self.assertSequenceEqual(
+            [(f["file"], f["category"]) for f in scope_findings],
+            ((bzl_rel, "bazel_rules_modification_forbidden"),),
+        )
+        self.assertIn("visibility([...])", scope_findings[0]["message"])
+
+    def test_generate_unit_tests_visibility_addition_forbidden(self):
+        gen_rel = "build/bazel/rules/rust/generate_unit_tests.bzl"
+        gen_base = (
+            HEADER
+            + '"""Unit test allowlist."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + "])\n"
+        )
+        gen_edited = (
+            HEADER
+            + '"""Unit test allowlist."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + '    "//tools/bindc/examples",\n'
+            + "])\n"
+        )
+        pkg_bazel = (
+            HEADER
+            + 'load("//build/bazel/rules/rust:generate_unit_tests.bzl", "x")\n\n'
+            + 'x(name = "demo")\n'
+        )
+        self._assert_bzl_visibility_forbidden(
+            gen_rel, gen_base, gen_edited, pkg_bazel
+        )
+
+    def test_bazel_rules_bzl_visibility_addition_allowed(self):
+        bzl_rel = "build/bazel/rules/bind/driver_bind_bytecode.bzl"
+        bzl_base = (
+            HEADER
+            + '"""Bind rule."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + '    "//src/...",\n'
+            + "])\n\n"
+            + "def driver_bind_bytecode(name):\n"
+            + "    pass\n"
+        )
+        pkg_bazel = (
+            HEADER
+            + 'load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n\n'
+            + 'driver_bind_bytecode(name = "gizmo")\n'
+        )
+        for added_entry in (
+            "//tools/bindc/examples",
+            "//tools/bindc/examples/...",
+        ):
+            with self.subTest(added_entry=added_entry):
+                bzl_edited = bzl_base.replace(
+                    '    "//src/...",\n',
+                    f'    "//src/...",\n    "{added_entry}",\n',
+                )
+                findings = _bzl_visibility_findings(
+                    bzl_rel, bzl_base, bzl_edited, pkg_bazel
+                )
+                self.assertSequenceEqual(
+                    [
+                        (f["file"], f["category"])
+                        for f in findings
+                        if f["file"] == bzl_rel
+                    ],
+                    (),
+                )
+
+    def test_bazel_rules_bzl_visibility_private_and_unloaded_forbidden(self):
+        bzl_base = (
+            HEADER
+            + '"""Bind rule."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + "])\n"
+        )
+        bzl_edited = (
+            HEADER
+            + '"""Bind rule."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + '    "//tools/bindc/examples",\n'
+            + "])\n"
+        )
+        cases = (
+            (
+                "private_bzl",
+                "build/bazel/rules/bind/private/driver_bind_bytecode.bzl",
+                HEADER
+                + 'load("//build/bazel/rules/bind/private:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n',
+            ),
+            (
+                "unloaded_bzl",
+                "build/bazel/rules/bind/driver_bind_bytecode.bzl",
+                HEADER,
+            ),
+        )
+        for case_name, bzl_rel, pkg_bazel in cases:
+            with self.subTest(case=case_name):
+                self._assert_bzl_visibility_forbidden(
+                    bzl_rel, bzl_base, bzl_edited, pkg_bazel
+                )
+
+    def test_bazel_rules_bzl_visibility_invalid_edits_forbidden(self):
+        bzl_rel = "build/bazel/rules/bind/driver_bind_bytecode.bzl"
+        bzl_base = (
+            HEADER
+            + '"""Bind rule."""\n\n'
+            + "visibility([\n"
+            + '    "//build/bazel/rules/...",\n'
+            + '    "//src/...",\n'
+            + "])\n\n"
+            + "def driver_bind_bytecode(name):\n"
+            + "    pass\n"
+        )
+        pkg_bazel = (
+            HEADER
+            + 'load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n'
+        )
+
+        def with_entry(entry: str) -> str:
+            return bzl_base.replace(
+                '    "//src/...",\n',
+                f'    "//src/...",\n    "{entry}",\n',
+            )
+
+        invalid_edits = (
+            ("broad_area_wildcard", bzl_base, with_entry("//tools/...")),
+            ("repo_wildcard", bzl_base, with_entry("//...")),
+            ("public_string", bzl_base, with_entry("public")),
+            ("out_of_scope_pkg", bzl_base, with_entry("//tools/other")),
+            (
+                "path_traversal",
+                bzl_base,
+                with_entry("//tools/bindc/examples/../other"),
+            ),
+            (
+                "leading_slash_malformed",
+                bzl_base,
+                with_entry("///tools/bindc/examples"),
+            ),
+            (
+                "double_ellipsis_malformed",
+                bzl_base,
+                with_entry("//tools/bindc/examples/.../..."),
+            ),
+            (
+                "rule_logic_changed",
+                bzl_base,
+                with_entry("//tools/bindc/examples").replace(
+                    "    pass\n", "    return name\n"
+                ),
+            ),
+            (
+                "existing_entry_removed",
+                bzl_base,
+                bzl_base.replace(
+                    '    "//src/...",\n',
+                    '    "//tools/bindc/examples",\n',
+                ),
+            ),
+            (
+                "comment_added",
+                bzl_base,
+                bzl_base.replace(
+                    '    "//src/...",\n',
+                    '    "//src/...",\n    # extra comment\n    "//tools/bindc/examples",\n',
+                ),
+            ),
+            (
+                "visibility_private_to_list",
+                HEADER + '"""Bind rule."""\n\n' + 'visibility("private")\n',
+                HEADER
+                + '"""Bind rule."""\n\n'
+                + 'visibility([\n    "//tools/bindc/examples",\n])\n',
+            ),
+            (
+                "already_covered_by_prefix",
+                HEADER
+                + '"""Bind rule."""\n\n'
+                + "visibility([\n"
+                + '    "//build/bazel/rules/...",\n'
+                + '    "//tools/bindc/...",\n'
+                + "])\n",
+                HEADER
+                + '"""Bind rule."""\n\n'
+                + "visibility([\n"
+                + '    "//build/bazel/rules/...",\n'
+                + '    "//tools/bindc/...",\n'
+                + '    "//tools/bindc/examples",\n'
+                + "])\n",
+            ),
+        )
+        for case_name, case_base, case_edited in invalid_edits:
+            with self.subTest(case=case_name):
+                self._assert_bzl_visibility_forbidden(
+                    bzl_rel, case_base, case_edited, pkg_bazel
+                )
 
     def _non_hermetic_deps_build_gn(
         self, entries: list[str], extra: str = "", raw_list: str | None = None
