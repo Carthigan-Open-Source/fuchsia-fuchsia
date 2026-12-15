@@ -6,6 +6,7 @@ package main
 
 import (
 	"compress/zlib"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -491,4 +492,127 @@ func TestWriteAndReportCoverageRemapping(t *testing.T) {
 		}
 		verifyRemappedOutputs(t, tempDir, reportDir, tracked, "//subrepo/src/foo.cc", true)
 	})
+}
+
+func writeFakeTool(t *testing.T, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "llvm-cov")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake llvm-cov: %s", err)
+	}
+	return path
+}
+
+func TestSupportsExclusionMarkersFlag(t *testing.T) {
+	cases := []struct {
+		name   string
+		script string
+		want   bool
+	}{
+		{
+			name:   "supported",
+			script: "#!/bin/sh\necho '  --respect-coverage-exclusion-markers - Exclude coverage'\n",
+			want:   true,
+		},
+		{
+			name:   "unsupported",
+			script: "#!/bin/sh\necho '  --skip-expansions - Do not export expanded source regions'\n",
+			want:   false,
+		},
+		{
+			name:   "help exits nonzero",
+			script: "#!/bin/sh\necho '  --respect-coverage-exclusion-markers'\nexit 1\n",
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := writeFakeTool(t, tc.script)
+			if got := supportsExclusionMarkersFlag(tool); got != tc.want {
+				t.Errorf("supportsExclusionMarkersFlag() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLLVMCovExclusionMarkersFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		supported bool
+	}{
+		{name: "supported", supported: true},
+		{name: "unsupported", supported: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveAndResetDiffGlobals(t)
+			origLLVMCov := llvmCov
+			origOutputDir := outputDir
+			origOutputFormat := outputFormat
+			origCompilationDir := compilationDir
+			origPathRemapping := pathRemapping
+			origSkipFunctions := skipFunctions
+			t.Cleanup(func() {
+				llvmCov = origLLVMCov
+				outputDir = origOutputDir
+				outputFormat = origOutputFormat
+				compilationDir = origCompilationDir
+				pathRemapping = origPathRemapping
+				skipFunctions = origSkipFunctions
+			})
+
+			argsLog := filepath.Join(t.TempDir(), "args.log")
+			helpLine := "  --skip-expansions"
+			if tc.supported {
+				helpLine = "  --respect-coverage-exclusion-markers"
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "export" ] && [ "$2" = "--help" ]; then
+  echo "%s"
+  exit 0
+fi
+printf '%%s\n' "$*" >> %q
+if [ "$1" = "export" ]; then
+  echo '{"type":"llvm.coverage.json.export","version":"2.0.1","data":[]}'
+fi
+`, helpLine, argsLog)
+
+			llvmCov = writeFakeTool(t, script)
+			outputDir = filepath.Join(t.TempDir(), "html")
+			outputFormat = "html"
+			compilationDir = ""
+			pathRemapping = nil
+			skipFunctions = true
+			coverageReport = false
+			reportDir = filepath.Join(t.TempDir(), "report")
+			tempDir := t.TempDir()
+			covFile := filepath.Join(tempDir, "llvm-cov.rsp")
+			if err := os.WriteFile(covFile, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			if err := showCoverageData(ctx, "merged.profdata", covFile); err != nil {
+				t.Fatalf("showCoverageData() failed: %s", err)
+			}
+			if err := exportCoverageData(ctx, "merged.profdata", covFile, tempDir); err != nil {
+				t.Fatalf("exportCoverageData() failed: %s", err)
+			}
+
+			loggedBytes, err := os.ReadFile(argsLog)
+			if err != nil {
+				t.Fatalf("reading args log: %s", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(loggedBytes)), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("got %d llvm-cov invocations (%q), want 2", len(lines), string(loggedBytes))
+			}
+			for _, line := range lines {
+				hasFlag := strings.Contains(line, "-respect-coverage-exclusion-markers=false")
+				if hasFlag != tc.supported {
+					t.Errorf("invocation %q has -respect-coverage-exclusion-markers=false = %v, want %v", line, hasFlag, tc.supported)
+				}
+			}
+		})
+	}
 }

@@ -186,12 +186,15 @@ pub async fn coverage(
     }
     let unique_binaries_vec: Vec<PathBuf> = unique_binaries.into_iter().collect();
 
-    let extra_args = to_extra_export_args(
+    let mut extra_args = to_extra_export_args(
         &cmd.path_remappings,
         cmd.compilation_dir.as_ref(),
         cmd.include_filename_regex.as_deref(),
         cmd.ignore_filename_regex.as_deref(),
     );
+    if supports_exclusion_markers_flag(&llvm_cov_bin) {
+        extra_args.push("-respect-coverage-exclusion-markers=false");
+    }
 
     let params = ExportParams {
         llvm_cov_bin,
@@ -441,6 +444,22 @@ fn to_extra_export_args<'a>(
         None => Vec::new(),
     })
     .collect()
+}
+
+/// Checks whether `llvm-cov` supports `-respect-coverage-exclusion-markers`.
+///
+/// Newer `llvm-cov` enables LCOV exclusion markers by default and fails when any
+/// mapped source file is absent on disk. Older versions reject the flag, so probe
+/// `export --help` before passing `-respect-coverage-exclusion-markers=false`.
+fn supports_exclusion_markers_flag(llvm_cov_bin: &Path) -> bool {
+    match retry_on_etxtbsy(|| Command::new(llvm_cov_bin).args(["export", "--help"]).output()) {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).contains("respect-coverage-exclusion-markers")
+                || String::from_utf8_lossy(&output.stderr)
+                    .contains("respect-coverage-exclusion-markers")
+        }
+        _ => false,
+    }
 }
 
 /// Calls `llvm-cov show` to display coverage from `merged_profile` for `bin_files`.
@@ -1280,6 +1299,106 @@ mod tests {
         assert_matches!(
             result,
             Err(CoverageError::ShowCoverageFailed { code: 2, stderr }) if stderr.contains("custom cov error")
+        );
+    }
+
+    #[test]
+    fn test_supports_exclusion_markers_flag() {
+        let _lock = SCRIPT_LOCK.lock().unwrap();
+        let test_dir = TempDir::new().unwrap();
+
+        let supported_bin = test_dir.path().join("llvm-cov-supported");
+        std::fs::write(
+            &supported_bin,
+            b"#!/bin/sh\necho '  --respect-coverage-exclusion-markers'\n",
+        )
+        .unwrap();
+        set_permissions(&supported_bin, Permissions::from_mode(0o770)).unwrap();
+        assert!(supports_exclusion_markers_flag(&supported_bin));
+
+        let unsupported_bin = test_dir.path().join("llvm-cov-unsupported");
+        std::fs::write(&unsupported_bin, b"#!/bin/sh\necho '  --skip-expansions'\n").unwrap();
+        set_permissions(&unsupported_bin, Permissions::from_mode(0o770)).unwrap();
+        assert!(!supports_exclusion_markers_flag(&unsupported_bin));
+
+        let failing_bin = test_dir.path().join("llvm-cov-failing");
+        std::fs::write(
+            &failing_bin,
+            b"#!/bin/sh\necho '  --respect-coverage-exclusion-markers'\nexit 1\n",
+        )
+        .unwrap();
+        set_permissions(&failing_bin, Permissions::from_mode(0o770)).unwrap();
+        assert!(!supports_exclusion_markers_flag(&failing_bin));
+    }
+
+    #[fuchsia::test]
+    async fn test_coverage_disables_exclusion_markers_when_supported() {
+        let _lock = SCRIPT_LOCK.lock().unwrap();
+        let env = ffx_config::test_init().unwrap();
+
+        let test_dir = TempDir::new().unwrap();
+        let test_dir_path = test_dir.path().to_path_buf();
+        let test_bin_dir = test_dir_path.join("bin");
+        create_dir(&test_bin_dir).unwrap();
+
+        let test_symbol_index_json = test_dir.path().join("symbol_index.json");
+        File::create(&test_symbol_index_json).unwrap().write_all(b"{}").unwrap();
+
+        File::create(test_bin_dir.join("llvm-profdata"))
+            .unwrap()
+            .write_all(b"#!/bin/sh\necho \"Binary IDs:\"\n")
+            .unwrap();
+        set_permissions(test_bin_dir.join("llvm-profdata"), Permissions::from_mode(0o770)).unwrap();
+
+        File::create(test_bin_dir.join("llvm-cov"))
+            .unwrap()
+            .write_all(
+                b"#!/bin/sh\n\
+                if [ \"$1\" = \"export\" ] && [ \"$2\" = \"--help\" ]; then\n\
+                  echo '  --respect-coverage-exclusion-markers'\n\
+                  exit 0\n\
+                fi\n\
+                found=0\n\
+                for arg in \"$@\"; do\n\
+                  if [ \"$arg\" = \"-respect-coverage-exclusion-markers=false\" ]; then\n\
+                    found=1\n\
+                  fi\n\
+                done\n\
+                if [ \"$found\" -ne 1 ]; then\n\
+                  echo 'missing -respect-coverage-exclusion-markers=false' >&2\n\
+                  exit 1\n\
+                fi\n\
+                echo '{\"data\":[],\"type\":\"llvm.coverage.json.export\",\"version\":\"2.0.1\"}'\n",
+            )
+            .unwrap();
+        set_permissions(test_bin_dir.join("llvm-cov"), Permissions::from_mode(0o770)).unwrap();
+
+        File::create(test_dir_path.join("foo.profraw")).unwrap();
+
+        let test_buffers = ffx_writer::TestBuffers::default();
+        let mut writer = VerifiedMachineWriter::new_test(None, &test_buffers);
+        let json_export = test_dir_path.join("test.json");
+        assert_matches!(
+            coverage(
+                CoverageCommand {
+                    test_output_dir: test_dir_path.clone(),
+                    clang_dir: test_dir_path,
+                    symbol_index_json: Some(test_symbol_index_json),
+                    export_html: None,
+                    export_lcov: None,
+                    export_json: Some(json_export),
+                    path_remappings: Vec::new(),
+                    compilation_dir: None,
+                    include_filename_regex: None,
+                    ignore_filename_regex: None,
+                    src_files: Vec::new(),
+                    verbose: false,
+                },
+                &env.context,
+                &mut writer,
+            )
+            .await,
+            Ok(())
         );
     }
 }
