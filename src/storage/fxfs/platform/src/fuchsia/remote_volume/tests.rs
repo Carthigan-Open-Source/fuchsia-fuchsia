@@ -9,7 +9,7 @@ use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::pager::{PageInRange, PagerBacked as _};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use fidl::endpoints::create_proxy;
-use fxfs::filesystem::{FlushReason, FxFilesystemBuilder, OpenFxFilesystem};
+use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
 use fxfs::lsm_tree::Query;
 use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
@@ -20,11 +20,11 @@ use fxfs::object_store::object_record::{
     BytesAndNodes, ChildValue, EncryptedCasefoldChild, EncryptionKey, ObjectAttributes,
     ObjectDescriptor, PosixOwner, Timestamp,
 };
-use fxfs::object_store::transaction::{LockKeys, Mutation, Options};
+use fxfs::object_store::transaction::{LockKeys, Mutation, Options, ReservationOptions};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
     DirType, Directory, HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE,
-    NewChildStoreOptions, ObjectStoreTrait, ProjectId, StoreOptions,
+    NewChildStoreOptions, ObjectStoreTrait, ProjectId, RemoteStoreHooks, StoreOptions,
 };
 use fxfs::serialized_types::Version;
 use fxfs_crypt_common::CryptBase;
@@ -35,8 +35,10 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::{FakeDevice, Op};
+use storage_units::BlockSize;
 use transaction_fifo::{
-    CommitResult, FifoError, FifoWriter, WireTransaction, WireTransactionFlags,
+    CommitResult, FIFO_WRITABLE_SIGNAL, FifoError, FifoWriter, METADATA_SPACE_OFFSET,
+    WireTransaction, WireTransactionFlags,
 };
 use vmo_layer::VmoLayerObject;
 
@@ -63,7 +65,7 @@ async fn test_remote_volume_layer_set() {
     store.flush().await.expect("flush failed");
 
     let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
-    let layer_set = remote_vol.get_layer_set().expect("get_layer_set failed");
+    let layer_set = remote_vol.get_layer_set().await.expect("get_layer_set failed");
     assert!(!layer_set.layers.is_empty());
 
     remote_vol.terminate().await;
@@ -763,6 +765,27 @@ async fn stream_read(vmo: &zx::Vmo, offset: u64, len: usize) -> Vec<u8> {
     .await
 }
 
+async fn layers_contain_key(
+    layers: &[ffxfs::LayerFile],
+    block_size: BlockSize,
+    key: &ObjectKey,
+) -> bool {
+    for layer_file in layers {
+        let vmo = layer_file.vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let lease = layer_file.lease.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        // SAFETY: Layer VMOs returned by `get_layer_set` are immutable persistent layer files.
+        let vmo_obj = Arc::new(
+            unsafe { VmoLayerObject::new(vmo, lease, layer_file.object_id, block_size) }.unwrap(),
+        );
+        let layer: Arc<SyncPersistentLayer<ObjectKey, ObjectValue>> =
+            SyncPersistentLayer::open(vmo_obj).unwrap();
+        if layer.seek(Bound::Included(key)).await.unwrap().get().map(|i| i.key) == Some(key) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) struct RemoteVolumeClient {
     pub(crate) writer: Arc<Mutex<FifoWriter<WireCommand>>>,
     pub(crate) proxy: ffxfs::RemoteVolumeProxy,
@@ -1333,7 +1356,7 @@ async fn test_get_layer_set_requires_vmo_backed_layers_and_rejects_missing_handl
         store.flush().await.expect("flush failed");
 
         let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
-        let err = remote_vol.get_layer_set().expect_err("expected NotSupported error");
+        let err = remote_vol.get_layer_set().await.expect_err("expected NotSupported error");
         assert!(FxfsError::NotSupported.matches(&err), "unexpected error: {err:?}");
 
         remote_vol.terminate().await;
@@ -1367,7 +1390,7 @@ async fn test_get_layer_set_requires_vmo_backed_layers_and_rejects_missing_handl
     store.flush().await.expect("flush failed");
 
     let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
-    let layer_set = remote_vol.get_layer_set().expect("get_layer_set failed");
+    let layer_set = remote_vol.get_layer_set().await.expect("get_layer_set failed");
     assert_eq!(layer_set.layers.len(), 1);
     let layer_file = layer_set.layers.into_iter().next().unwrap();
 
@@ -1375,12 +1398,22 @@ async fn test_get_layer_set_requires_vmo_backed_layers_and_rejects_missing_handl
     assert!(!rights.contains(zx::Rights::WRITE));
     assert!(!rights.contains(zx::Rights::SIGNAL));
     assert!(rights.contains(zx::Rights::WAIT));
+    let lease_rights = layer_file.lease.basic_info().unwrap().rights;
+    assert!(!lease_rights.contains(zx::Rights::SIGNAL));
+    assert!(!lease_rights.contains(zx::Rights::SIGNAL_PEER));
 
     let vmo_obj = Arc::new(
         // SAFETY: `get_layer_set` returns read-only handles to immutable persistent layer
         // files whose contents are never mutated while mapped.
-        unsafe { VmoLayerObject::new(layer_file.vmo, layer_file.object_id, fs.block_size()) }
-            .unwrap(),
+        unsafe {
+            VmoLayerObject::new(
+                layer_file.vmo,
+                layer_file.lease,
+                layer_file.object_id,
+                fs.block_size(),
+            )
+        }
+        .unwrap(),
     );
     let persistent_layer: Arc<SyncPersistentLayer<ObjectKey, ObjectValue>> =
         SyncPersistentLayer::open(vmo_obj.clone()).expect("SyncPersistentLayer::open failed");
@@ -1405,7 +1438,7 @@ async fn test_get_layer_set_requires_vmo_backed_layers_and_rejects_missing_handl
     // An in-memory `SkipListLayer` (`handle() == None`) in `immutable_layer_set()` fails with
     // `FxfsError::Inconsistent`.
     store.tree().seal();
-    let err = remote_vol.get_layer_set().expect_err("expected Inconsistent error");
+    let err = remote_vol.get_layer_set().await.expect_err("expected Inconsistent error");
     assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
 
     remote_vol.terminate().await;
@@ -3705,4 +3738,608 @@ async fn test_remote_volume_requires_minimum_version() {
     drop(store);
     drop(root_vol);
     fs.close().await.unwrap();
+}
+
+#[fuchsia::test]
+async fn test_error_propagation_closes_fifo_and_wakes_waiters() {
+    // 1. Journal termination closes FIFO, wakes a blocked writer and pending `WatchLayers`,
+    // and causes subsequent FIFO/FIDL calls to fail with `BAD_STATE`.
+    {
+        let env = TestEnv::with_fifo(2, 4 * TRANSACTION_METADATA_MAX_AMOUNT).await;
+        let (id1, id2, id3) = (
+            env.client.alloc_object_id().await,
+            env.client.alloc_object_id().await,
+            env.client.alloc_object_id().await,
+        );
+        let drain_guard = env.remote_vol.drain_state.lock().await;
+        env.client.write_tx(&env.client.make_create_file_tx(id1, "f1")).unwrap();
+        env.client.write_tx(&env.client.make_create_file_tx(id2, "f2")).unwrap();
+        assert_eq!(
+            env.client.write_tx(&env.client.make_create_file_tx(id3, "f3")),
+            Err(FifoError::Full)
+        );
+
+        // Pre-assert `FIFO_WRITABLE_SIGNAL` while full so we deterministically observe
+        // `wait_for_room` clear it and drop `writer.lock()` right before `vmo.wait_one`.
+        env.client.fifo_vmo.signal(zx::Signals::empty(), FIFO_WRITABLE_SIGNAL).unwrap();
+        let writer = env.client.writer.clone();
+        let writer_task = fasync::Task::spawn(async move {
+            fuchsia_async::unblock(move || FifoWriter::wait_for_room(&writer)).await
+        });
+        wait_until(|| async {
+            env.client
+                .fifo_vmo
+                .wait_one(FIFO_WRITABLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                == Err(zx::Status::TIMED_OUT)
+        })
+        .await;
+        drop(env.client.writer.lock());
+
+        let watch_fut = env.client.proxy.watch_layers();
+        wait_until(|| async { env.remote_vol.state.lock().layer_watcher.is_some() }).await;
+
+        env.fs.journal().terminate();
+        drop(drain_guard);
+
+        assert_eq!(writer_task.await, Err(FifoError::BadState));
+        assert_eq!(watch_fut.await.unwrap(), Err(zx::Status::BAD_STATE.into_raw()));
+        assert!(env.remote_vol.is_closed());
+        assert_eq!(
+            env.client.write_tx(&env.client.make_create_file_tx(id3, "f3")),
+            Err(FifoError::BadState)
+        );
+        assert_eq!(
+            env.client.proxy.watch_layers().await.unwrap(),
+            Err(zx::Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(env.client.alloc_object_ids(1).await, Err(zx::Status::BAD_STATE));
+        assert_eq!(env.client.get_vmo(id1, fio::VmoFlags::READ).await, Err(zx::Status::BAD_STATE));
+        assert_eq!(
+            env.client.proxy.truncate(id1, 0).await.unwrap(),
+            Err(zx::Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(
+            env.client.proxy.allocate(id1, 0, 4096, fio::AllocateMode::empty()).await.unwrap(),
+            Err(zx::Status::BAD_STATE.into_raw())
+        );
+        assert_eq!(env.client.sync(id1).await, Err(zx::Status::BAD_STATE));
+        assert_eq!(
+            env.client
+                .proxy
+                .enable_verity(id1, &fio::VerificationOptions::default())
+                .await
+                .unwrap(),
+            Err(zx::Status::BAD_STATE.into_raw())
+        );
+        env.close().await;
+    }
+
+    // 2. Maliciously inflating `available_metadata_space` in the shared VMO header closes FIFO.
+    {
+        let env = TestEnv::new().await;
+        env.client
+            .fifo_vmo
+            .write(
+                &(DEFAULT_INITIAL_METADATA_CREDITS * 10).to_ne_bytes(),
+                METADATA_SPACE_OFFSET as u64,
+            )
+            .unwrap();
+        let id1 = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(id1, "tamper")).unwrap();
+        wait_until(|| async { env.remote_vol.is_closed() }).await;
+        env.close().await;
+    }
+}
+
+#[fuchsia::test]
+async fn test_compaction_seal_watch_layers_and_post_seal_isolation() {
+    let env = TestEnv::new().await;
+
+    // 1. Pre-seal transaction left in FIFO without waking consumer is drained by `begin_flush`
+    // during `store.flush()` and published as `LayerSet { sequence: 1 }`.
+    let f1 = env.client.alloc_object_id().await;
+    let drain_guard = env.remote_vol.drain_state.lock().await;
+    let res1 = env.client.write_tx(&env.client.make_create_file_tx(f1, "f1")).unwrap();
+    assert_eq!(res1.new_layer_seq, None);
+    assert_eq!(res1.layers_sealed, 0);
+    env.client.fifo_vmo.signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+    assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), 1);
+    drop(drain_guard);
+
+    env.store.flush().await.expect("flush 1 failed");
+    let set1 = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set1.sequence, 1);
+    assert_eq!(set1.layers.len(), 1);
+    assert!(layers_contain_key(&set1.layers, env.fs.block_size(), &ObjectKey::object(f1)).await);
+
+    // 2. Post-seal transaction reports `new_layer_seq == Some(1)` and stays isolated in the
+    // mutable layer (not in `immutable_layer_set`).
+    let f2 = env.client.alloc_object_id().await;
+    let res2 = env.client.write_tx(&env.client.make_create_file_tx(f2, "f2")).unwrap();
+    assert_eq!(res2.new_layer_seq, Some(1));
+    assert_eq!(res2.layers_sealed, 1);
+    env.wait_object_exists(f2).await;
+
+    {
+        let immutable = env.store.tree().immutable_layer_set();
+        assert!(immutable.find_map(&ObjectKey::object(f1), |_| ()).await.unwrap().is_some());
+        assert!(immutable.find_map(&ObjectKey::object(f2), |_| ()).await.unwrap().is_none());
+    }
+
+    // 3. Multiple flushes coalesce in `WatchLayers` to the latest sequence.
+    env.store.flush().await.unwrap();
+    let f3 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(f3, "f3")).unwrap();
+    env.wait_object_exists(f3).await;
+    env.store.flush().await.unwrap();
+
+    let coalesced = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(coalesced.sequence, 3);
+
+    // 4. Concurrent `WatchLayers` returns `ALREADY_BOUND` to the second caller; a subsequent
+    // flush wakes the first watcher.
+    let fut1 = env.client.proxy.watch_layers();
+    let fut2 = env.client.proxy.watch_layers();
+    assert_eq!(fut2.await.unwrap(), Err(zx::Status::ALREADY_BOUND.into_raw()));
+
+    let f4 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(f4, "f4")).unwrap();
+    env.wait_object_exists(f4).await;
+    env.store.flush().await.unwrap();
+
+    assert_eq!(fut1.await.unwrap().unwrap().sequence, 4);
+    assert_eq!(env.remote_vol.get_layer_set().await.unwrap().sequence, 4);
+
+    assert_lsm_invariants(&env.store).await;
+    env.close().await;
+}
+
+#[fuchsia::test]
+async fn test_journal_compact_isolates_malformed_pre_seal_fifo_entry() {
+    let env = TestEnv::new().await;
+    let root_vol = root_volume(env.fs.clone()).await.unwrap();
+    let healthy_store = root_vol.new_volume("healthy_vol", Default::default()).await.unwrap();
+
+    let valid_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(valid_id, "before_corrupt")).unwrap();
+    env.client.sync(valid_id).await.unwrap();
+
+    // Queue a malformed pre-seal entry without waking the consumer so `begin_flush` encounters
+    // it during `force_compact()`.
+    let drain_guard = env.remote_vol.drain_state.lock().await;
+    env.client.write_tx(&wire_tx(vec![])).unwrap();
+    env.client.fifo_vmo.signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+    drop(drain_guard);
+
+    env.fs
+        .journal()
+        .force_compact()
+        .await
+        .expect("journal compaction must isolate malformed remote FIFO entry");
+
+    env.client.wait_for_closed_signal().await;
+    assert!(env.remote_vol.is_closed());
+    assert!(!env.fs.journal().is_terminated(), "host journal must remain healthy");
+    assert_eq!(
+        env.client.proxy.watch_layers().await.unwrap(),
+        Err(zx::Status::BAD_STATE.into_raw())
+    );
+
+    // Sibling volume continues committing transactions and flushing normally.
+    let mut txn =
+        healthy_store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+    let healthy_file =
+        ObjectStore::create_object(&healthy_store, &mut txn, HandleOptions::default(), None)
+            .await
+            .unwrap();
+    txn.commit().await.unwrap();
+    drop(healthy_file);
+    healthy_store.flush().await.expect("sibling volume flush must succeed");
+
+    fsck::fsck_volume(&env.fs, healthy_store.store_object_id(), None)
+        .await
+        .expect("healthy fsck failed");
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_compaction_seals_without_deadlock_during_active_object_lock() {
+    let env = TestEnv::new().await;
+
+    let f1 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(f1, "f1")).unwrap();
+    env.client.sync(f1).await.unwrap();
+    env.store.flush().await.expect("initial flush failed");
+
+    let initial_set = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(initial_set.sequence, 1);
+    assert_eq!(initial_set.layers.len(), 1);
+    drop(initial_set);
+
+    let before_mtime = match env.store.tree().find_value(&ObjectKey::object(f1)).await.unwrap() {
+        Some(ObjectValue::Object { attributes, .. }) => attributes.modification_time,
+        other => panic!("expected f1 Object record, got {other:?}"),
+    };
+
+    // Hold a server-side `txn_lock` on `f1` (simulating an in-flight server data operation).
+    // Because FIFO transactions commit without acquiring `LockKey::object`, compaction can still
+    // seal and drain queued FIFO mutations on `f1` immediately without deadlocking.
+    let obj_lock = env
+        .fs
+        .lock_manager()
+        .txn_lock(lock_keys![LockKey::object(env.store.store_object_id(), f1)])
+        .await;
+
+    let f2 = env.client.alloc_object_id().await;
+    let drain_guard = env.remote_vol.drain_state.lock().await;
+    env.client
+        .write_tx(&borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(f1),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes {
+                    modification_time: Timestamp::from_nanos(
+                        before_mtime.as_nanos().saturating_add(1),
+                    ),
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        )]))
+        .unwrap();
+    env.client.write_tx(&env.client.make_create_file_tx(f2, "f2")).unwrap();
+    env.client.fifo_vmo.signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+    drop(drain_guard);
+
+    let watch_fut = env.client.proxy.watch_layers();
+    wait_until(|| async { env.remote_vol.state.lock().layer_watcher.is_some() }).await;
+
+    env.fs
+        .journal()
+        .force_compact()
+        .await
+        .expect("force_compact must seal without deadlocking during active object lock");
+
+    let next_set = watch_fut.await.unwrap().unwrap();
+    assert_eq!(next_set.sequence, 2);
+    assert!(
+        layers_contain_key(&next_set.layers, env.fs.block_size(), &ObjectKey::object(f2)).await,
+        "sealed LayerSet (sequence 2) must contain f2"
+    );
+    match env.store.tree().find_value(&ObjectKey::object(f1)).await.unwrap() {
+        Some(ObjectValue::Object { attributes, .. }) => {
+            assert_eq!(
+                attributes.modification_time,
+                Timestamp::from_nanos(before_mtime.as_nanos().saturating_add(1))
+            );
+        }
+        other => panic!("expected updated f1 Object record, got {other:?}"),
+    }
+
+    drop(obj_lock);
+    drop(next_set);
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_driver_pager_defers_reaping_until_client_drops_layer_lease() {
+    let pager = TestVmoDriverPager::new();
+    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    let fs = new_test_fs_builder().driver_pager(Some(pager.clone())).format(device).await.unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("paged_layers_vol", Default::default()).await.unwrap();
+    let (remote_vol, client) = attach_remote_volume(
+        store.clone(),
+        Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+        None,
+        true,
+    )
+    .await;
+
+    let f1 = client.alloc_object_id().await;
+    client.write_tx(&client.make_create_file_tx(f1, "f1")).unwrap();
+    client.sync(f1).await.unwrap();
+    store.flush().await.expect("epoch 1 flush failed");
+
+    let set1 = client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set1.sequence, 1);
+    assert_eq!(set1.layers.len(), 1);
+    let l1_file = set1.layers.into_iter().next().unwrap();
+    let l1_id = l1_file.object_id;
+
+    // Also issue a second lease for `l1` via `get_layer_set()` to verify multi-lease tracking.
+    let set1_dup = remote_vol.get_layer_set().await.expect("get_layer_set failed");
+    assert_eq!(set1_dup.layers.len(), 1);
+    assert_eq!(set1_dup.layers[0].object_id, l1_id);
+
+    // Client maps the epoch 1 layer VMO into its address space while retaining its lease.
+    let l1_vmo_obj = Arc::new(
+        // SAFETY: Epoch 1 layer files are sealed and immutable while mapped.
+        unsafe { VmoLayerObject::new(l1_file.vmo, l1_file.lease, l1_id, fs.block_size()) }
+            .expect("VmoLayerObject::new failed"),
+    );
+    let l1_layer: Arc<SyncPersistentLayer<ObjectKey, ObjectValue>> =
+        SyncPersistentLayer::open(l1_vmo_obj.clone()).expect("SyncPersistentLayer::open failed");
+    let f1_key = ObjectKey::object(f1);
+    assert!(
+        l1_layer
+            .seek(Bound::Included(&f1_key))
+            .await
+            .unwrap()
+            .get()
+            .is_some_and(|item| item.key == &f1_key)
+    );
+
+    // Compact epoch 1 into epoch 2 while the client still holds both leases on `l1`.
+    let f2 = client.alloc_object_id().await;
+    client.write_tx(&client.make_create_file_tx(f2, "f2")).unwrap();
+    client.sync(f2).await.unwrap();
+    store
+        .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+        .await
+        .expect("epoch 2 major compaction failed");
+
+    let set2 = client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set2.sequence, 2);
+    assert_eq!(set2.layers.len(), 1);
+    let l2_id = set2.layers[0].object_id;
+    assert_ne!(l2_id, l1_id, "major compaction must replace epoch 1 layer");
+    assert!(layers_contain_key(&set2.layers, fs.block_size(), &f1_key).await);
+    assert!(layers_contain_key(&set2.layers, fs.block_size(), &ObjectKey::object(f2)).await);
+
+    // Drop the duplicate lease first; `l1` must remain open and un-reaped while `l1_vmo_obj`
+    // still retains its layer lease.
+    drop(set1_dup);
+    fasync::Timer::new(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !pager.is_closed(l1_id),
+        "superseded layer {l1_id} must not be closed while any client layer lease is live"
+    );
+    assert!(
+        fs.root_store().tree().find(&ObjectKey::object(l1_id)).await.unwrap().is_some(),
+        "superseded layer {l1_id} must remain in root_store while any client layer lease is live"
+    );
+    assert!(
+        l1_layer
+            .seek(Bound::Included(&f1_key))
+            .await
+            .unwrap()
+            .get()
+            .is_some_and(|item| item.key == &f1_key),
+        "epoch 1 layer must remain readable across compaction"
+    );
+
+    // Dropping the client's layer mapping drops the final `l1` lease, asserting
+    // `EVENTPAIR_PEER_CLOSED` and triggering deferred `close_layer()` and tombstoning.
+    drop(l1_layer);
+    drop(l1_vmo_obj);
+    wait_until(|| async {
+        pager.is_closed(l1_id)
+            && fs.root_store().tree().find(&ObjectKey::object(l1_id)).await.unwrap().is_none()
+    })
+    .await;
+
+    // Dropping `set2` closes `l2`'s only lease so the next major compaction reaps `l2` inline.
+    drop(set2);
+    let f3 = client.alloc_object_id().await;
+    client.write_tx(&client.make_create_file_tx(f3, "f3")).unwrap();
+    client.sync(f3).await.unwrap();
+    store
+        .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+        .await
+        .expect("epoch 3 major compaction failed");
+
+    let set3 = client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set3.sequence, 3);
+    assert_eq!(set3.layers.len(), 1);
+    assert_ne!(set3.layers[0].object_id, l2_id, "major compaction must replace epoch 2 layer");
+    assert!(
+        pager.is_closed(l2_id),
+        "superseded layer {l2_id} with no live leases must be closed inline during flush"
+    );
+    assert!(
+        fs.root_store().tree().find(&ObjectKey::object(l2_id)).await.unwrap().is_none(),
+        "superseded layer {l2_id} with no live leases must be tombstoned inline"
+    );
+
+    drop(set3);
+    client.proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    fsck::fsck(fs.clone()).await.expect("fsck failed");
+    fsck::fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck_volume failed");
+    drop((store, root_vol));
+    fs.close().await.unwrap();
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_unmount_with_pinned_layer_lease_completes_cleanly() {
+    let env = TestEnv::new().await;
+    let f1 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(f1, "f1")).unwrap();
+    env.client.sync(f1).await.unwrap();
+    env.store.flush().await.expect("epoch 1 flush failed");
+
+    let pinned_set = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(pinned_set.sequence, 1);
+    assert_eq!(pinned_set.layers.len(), 1);
+
+    let f2 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(f2, "f2")).unwrap();
+    env.client.sync(f2).await.unwrap();
+    env.store
+        .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+        .await
+        .expect("epoch 2 major compaction failed");
+
+    // Close and fsck while the client still holds `pinned_set`'s `LayerFile.lease`.
+    // `terminate_storage_inner` must wake and drain `layer_reap_scope` before flushing the
+    // graveyard rather than hanging on the live lease.
+    env.close_and_fsck().await;
+    drop(pinned_set);
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_pinned_superseded_layers_cap_closes_fifo_and_reclaims() {
+    let pager = TestVmoDriverPager::new();
+    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    let fs = new_test_fs_builder().driver_pager(Some(pager.clone())).format(device).await.unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("pinned_cap_vol", Default::default()).await.unwrap();
+    let (remote_vol, client) = attach_remote_volume(
+        store.clone(),
+        Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+        None,
+        true,
+    )
+    .await;
+
+    let mut retained_sets = Vec::new();
+    let mut superseded_layer_ids = Vec::new();
+    for i in 0..=(MAX_PINNED_SUPERSEDED_LAYERS + 1) {
+        let fid = client.alloc_object_id().await;
+        client.write_tx(&client.make_create_file_tx(fid, &format!("cap_{i}"))).unwrap();
+        client.sync(fid).await.unwrap();
+        let reason = if i == 0 {
+            FlushReason::Journal(ForceMajor::False)
+        } else {
+            FlushReason::Journal(ForceMajor::True)
+        };
+        store.flush_with_reason(reason).await.expect("flush failed");
+        // Pin `MAX_PINNED_SUPERSEDED_LAYERS` superseded layers (`i == 1..=MAX`), then exceed the
+        // cap on `i == MAX + 1`.
+        if i <= MAX_PINNED_SUPERSEDED_LAYERS {
+            let set = client.proxy.watch_layers().await.unwrap().unwrap();
+            assert_eq!(set.layers.len(), 1);
+            superseded_layer_ids.push(set.layers[0].object_id);
+            retained_sets.push(set);
+        }
+    }
+
+    // Exceeding `MAX_PINNED_SUPERSEDED_LAYERS` closes the FIFO, wakes existing deferred reap tasks,
+    // and reclaims all superseded layers.
+    assert!(remote_vol.is_closed());
+    remote_vol.layer_reap_scope.on_no_tasks().await;
+    assert_eq!(remote_vol.state.lock().pinned_superseded_layers, 0);
+    fs.graveyard().flush().await;
+    for lid in superseded_layer_ids {
+        assert!(pager.is_closed(lid), "superseded layer {lid} must be closed");
+        assert!(
+            fs.root_store().tree().find(&ObjectKey::object(lid)).await.unwrap().is_none(),
+            "superseded layer {lid} must be tombstoned"
+        );
+    }
+
+    drop(retained_sets);
+    let _ = client.proxy.close().await;
+    remote_vol.wait().await;
+    fsck::fsck(fs.clone()).await.expect("fsck failed");
+    fsck::fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck_volume failed");
+    drop((store, root_vol));
+    fs.close().await.unwrap();
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_sealed_no_compaction_on_clean_encrypted_store() {
+    let env = TestEnv::with_mode(TestVolumeMode::Encrypted).await;
+    let _f1 = env.create_file("enc_f1").await;
+    env.store.flush().await.expect("initial flush failed");
+
+    let set1 = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set1.sequence, 1);
+    let layers_before: Vec<u64> = env
+        .store
+        .tree()
+        .immutable_layer_set()
+        .layers
+        .iter()
+        .filter_map(|l| l.handle().map(|h| h.object_id()))
+        .collect();
+    assert_eq!(layers_before.len(), 1);
+
+    // 1. Direct `RemoteStoreHooks::begin_flush` on a clean encrypted store must return `Ok(None)`
+    // and deliver coalesced `sequence == 2` internally without writing a layer.
+    let mut begin_txn = env
+        .store
+        .new_transaction(
+            lock_keys![],
+            Options {
+                skip_journal_checks: true,
+                reservation: ReservationOptions::Borrowed,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    begin_txn.add(env.store.store_object_id(), Mutation::BeginFlush);
+    let res = env
+        .remote_vol
+        .begin_flush(&env.store, FlushReason::Journal(ForceMajor::False), begin_txn)
+        .await
+        .expect("begin_flush failed");
+    assert_eq!(res, None);
+    let set2 = env.client.proxy.watch_layers().await.unwrap().unwrap();
+    assert_eq!(set2.sequence, 2);
+    let layers_after_part1: Vec<u64> = env
+        .store
+        .tree()
+        .immutable_layer_set()
+        .layers
+        .iter()
+        .filter_map(|l| l.handle().map(|h| h.object_id()))
+        .collect();
+    assert_eq!(layers_after_part1, layers_before);
+
+    // 2. Through `ObjectStore::flush()`: a pending-only FIFO entry that fails validation
+    // triggers `flush_unlocked`, skips compaction via `begin_flush` returning `Ok(None)`, and
+    // exits cleanly without writing a new layer or consuming an encrypted `cached_keys` entry.
+    let drain_guard = env.remote_vol.drain_state.lock().await;
+    env.client.write_tx(&wire_tx(vec![])).unwrap();
+    env.client.fifo_vmo.signal(FIFO_READABLE_SIGNAL, zx::Signals::empty()).unwrap();
+    drop(drain_guard);
+
+    env.store.flush().await.expect("clean encrypted store flush must succeed");
+    assert!(env.remote_vol.is_closed());
+    let layers_after_part2: Vec<u64> = env
+        .store
+        .tree()
+        .immutable_layer_set()
+        .layers
+        .iter()
+        .filter_map(|l| l.handle().map(|h| h.object_id()))
+        .collect();
+    assert_eq!(layers_after_part2, layers_before);
+
+    drop((set1, set2));
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_get_layer_set_clears_matching_pending_layer_set() {
+    let env = TestEnv::new().await;
+    let _f1 = env.create_file("f1").await;
+    env.store.flush().await.expect("initial flush failed");
+
+    assert_eq!(
+        env.remote_vol.state.lock().pending_layer_set.as_ref().map(|layers| layers.sequence),
+        Some(1)
+    );
+
+    let layer_set = env.remote_vol.get_layer_set().await.unwrap();
+    assert_eq!(layer_set.sequence, 1);
+    assert_eq!(layer_set.layers.len(), 1);
+    assert!(env.remote_vol.state.lock().pending_layer_set.is_none());
+    assert!(env.remote_vol.state.lock().layer_leases.contains_key(&layer_set.layers[0].object_id));
+
+    let proxy = env.client.proxy.clone();
+    let watch_task = fasync::Task::spawn(async move { proxy.watch_layers().await });
+    wait_until(|| async { env.remote_vol.state.lock().layer_watcher.is_some() }).await;
+
+    let _f2 = env.create_file("f2").await;
+    env.store.flush().await.expect("second flush failed");
+    let next_set = watch_task.await.expect("watch_layers FIDL").expect("watch_layers error");
+    assert_eq!(next_set.sequence, 2);
+
+    drop((layer_set, next_set));
+    env.close_and_fsck().await;
 }

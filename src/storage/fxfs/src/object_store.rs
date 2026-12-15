@@ -49,7 +49,7 @@ use crate::log::*;
 use crate::lsm_tree::cache::ObjectCache;
 use crate::lsm_tree::merge::Merger;
 use crate::lsm_tree::types::{Existence, Item, ItemRef, LayerIterator};
-use crate::lsm_tree::{LSMTree, LayerSet, Query, open_layers};
+use crate::lsm_tree::{LSMTree, LayerSet, LockedLayer, Query, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties, ReadObjectHandle};
 use crate::object_store::allocator::Allocator;
 use crate::object_store::graveyard::Graveyard;
@@ -860,6 +860,50 @@ pub struct ObjectStore {
     // An optional callback to be invoked each time the ObjectStore flushes.  The callback is
     // invoked at the end of flush, while the write lock is still held.
     flush_callback: Mutex<Option<Box<dyn Fn(&ObjectStore) + Send + Sync + 'static>>>,
+
+    // Optional hooks invoked when this store is served remotely. Held as a `Weak` reference so
+    // the remote server can own `Arc<ObjectStore>` without a reference cycle.
+    remote_store_hooks: Mutex<Option<Weak<dyn RemoteStoreHooks>>>,
+}
+
+#[async_trait]
+pub trait RemoteStoreHooks: Send + Sync {
+    /// Prepares a remotely served store for flushing and commits `begin_flush_txn`
+    /// (`Mutation::BeginFlush`) if a persistent layer write is needed.
+    ///
+    /// Returns:
+    /// - `Ok(Some(sealed_seq))` if `begin_flush_txn` was committed and the caller should proceed
+    ///   with compaction, then call [`RemoteStoreHooks::end_flush`]`(sealed_seq)` followed by
+    ///   [`RemoteStoreHooks::reap_old_layers`].
+    /// - `Ok(None)` if no layer write is required: `begin_flush_txn` was dropped uncommitted, and
+    ///   the caller should skip compaction and does not need to call
+    ///   [`RemoteStoreHooks::end_flush`].
+    async fn begin_flush(
+        &self,
+        store: &ObjectStore,
+        reason: FlushReason,
+        begin_flush_txn: Transaction<'_>,
+    ) -> Result<Option<u32>, Error>;
+
+    /// Called after the new persistent layers for `sealed_layer_seq` (as returned by
+    /// [`RemoteStoreHooks::begin_flush`]) are installed in the tree, before
+    /// [`RemoteStoreHooks::reap_old_layers`].
+    async fn end_flush(&self, sealed_layer_seq: u32) -> Result<(), Error>;
+
+    /// Closes and tombstones superseded persistent layers. Called after
+    /// [`RemoteStoreHooks::end_flush`]; implementations may defer reaping until remote readers
+    /// are no longer using those layers.
+    async fn reap_old_layers(
+        &self,
+        parent_store: &Arc<ObjectStore>,
+        old_layers: Vec<LockedLayer<ObjectKey, ObjectValue>>,
+        txn_options: Options<'_>,
+    ) -> Result<(), Error>;
+
+    /// Returns `true` if there are pending remote transactions that need to be flushed.
+    fn has_pending_transactions(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Default)]
@@ -903,6 +947,7 @@ impl ObjectStore {
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(last_object_id),
             flush_callback: Mutex::new(None),
+            remote_store_hooks: Mutex::new(None),
         })
     }
 
@@ -951,7 +996,22 @@ impl ObjectStore {
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(LastObjectId::Unencrypted { id: 0 }),
             flush_callback: Mutex::new(None),
+            remote_store_hooks: Mutex::new(None),
         }
+    }
+
+    fn remote_store_hooks(&self) -> Option<Arc<dyn RemoteStoreHooks>> {
+        self.remote_store_hooks.lock().as_ref().and_then(|w| w.upgrade())
+    }
+
+    pub(crate) fn has_pending_remote_transactions(&self) -> bool {
+        self.remote_store_hooks().is_some_and(|h| h.has_pending_transactions())
+    }
+
+    /// Attaches or detaches [`RemoteStoreHooks`] for this store (set dynamically because a store
+    /// may outlive individual remote mounts).
+    pub fn set_remote_store_hooks(&self, hooks: Option<Weak<dyn RemoteStoreHooks>>) {
+        *self.remote_store_hooks.lock() = hooks;
     }
 
     /// Used to set filesystem on root_parent stores at bootstrap time after the filesystem has
@@ -1734,7 +1794,8 @@ impl ObjectStore {
                 &_guard
             }
         };
-        self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await
+        self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await?;
+        Ok(())
     }
 
     /// Trim extents beyond the end of a file for all attributes.  This will remove the entry from

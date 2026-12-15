@@ -1168,7 +1168,7 @@ mod test {
                                                 fifo: zx::Vmo::create(0).unwrap(),
                                                 fifo_capacity_slots: 0,
                                             },
-                                            LayerSet { layers: vec![] },
+                                            LayerSet { sequence: 0, layers: vec![] },
                                             &[0u8; 16],
                                         )));
                                     }

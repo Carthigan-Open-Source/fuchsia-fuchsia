@@ -46,6 +46,7 @@ _PLATFORM_SRCS = [
     "src/fuchsia/profile.rs",
     "src/fuchsia/remote_crypt.rs",
     "src/fuchsia/remote_volume.rs",
+    "src/fuchsia/remote_volume/flush.rs",
     "src/fuchsia/remote_volume/node_cache.rs",
     "src/fuchsia/remote_volume/tests.rs",
     "src/fuchsia/symlink.rs",

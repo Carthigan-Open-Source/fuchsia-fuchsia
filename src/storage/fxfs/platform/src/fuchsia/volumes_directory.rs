@@ -368,11 +368,13 @@ impl MountedVolumesGuard<'_> {
             self.volumes_directory.memory_pressure_config,
             Some(unmount_fn),
         )?;
-        let (info, initial_layers) = match (|| -> Result<_, Error> {
+        let (info, initial_layers) = match async {
             let info = remote_vol.volume_info()?;
-            let initial_layers = remote_vol.get_layer_set()?;
-            Ok((info, initial_layers))
-        })() {
+            let initial_layers = remote_vol.get_layer_set().await?;
+            Ok::<_, Error>((info, initial_layers))
+        }
+        .await
+        {
             Ok(res) => res,
             Err(e) => {
                 remote_vol.terminate().await;
@@ -5006,6 +5008,7 @@ mod tests {
                 unsafe {
                     VmoLayerObject::new(
                         layer_file.vmo,
+                        layer_file.lease,
                         layer_file.object_id,
                         filesystem.block_size(),
                     )
@@ -5119,6 +5122,7 @@ mod tests {
                 unsafe {
                     VmoLayerObject::new(
                         layer_file.vmo,
+                        layer_file.lease,
                         layer_file.object_id,
                         filesystem.block_size(),
                     )

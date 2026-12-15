@@ -41,13 +41,13 @@ use fxfs::object_store::transaction::{
 };
 use fxfs::object_store::{
     FSCRYPT_KEY_ID, HandleOptions, HandleOwner, MAX_XATTR_VALUE_SIZE, ObjectStore,
-    StoreObjectHandle, VOLUME_DATA_KEY_ID,
+    RemoteStoreHooks, StoreObjectHandle, VOLUME_DATA_KEY_ID,
 };
 use fxfs::serialized_types::{ALLOCATED_SIZE_SPLIT_VERSION, Version};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use node_cache::{NodeGetResult, RemoteNodeCache, RemoteVmo};
 use refaults_vmo::PageFaultCounter;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
@@ -59,6 +59,7 @@ use transaction_fifo::{
 };
 use vfs::execution_scope::{ActiveGuard, ExecutionScope};
 
+mod flush;
 mod node_cache;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -93,6 +94,7 @@ const DEFAULT_INITIAL_METADATA_CREDITS: u64 =
 /// transaction FIFO (`ALLOCATED_SIZE_SPLIT_VERSION`, which separates server-owned
 /// `AllocatedSize` and `GraveyardTrimEntry` keys from client-owned metadata mutations).
 pub(crate) const REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION: Version = ALLOCATED_SIZE_SPLIT_VERSION;
+const MAX_PINNED_SUPERSEDED_LAYERS: usize = 32;
 const JOURNAL_FRAMING_OVERHEAD_PER_SLOT: usize = 64;
 static_assertions::const_assert!(FIFO_SLOT_SIZE <= fxfs::filesystem::MIN_BLOCK_SIZE.get() as usize);
 
@@ -134,9 +136,33 @@ enum DrainMode {
     Close,
 }
 
-/// Synchronous FIFO reader state.
+/// Server/client `EventPair` pair tracking client leases on an active persistent layer.
+///
+/// Retains `client_lease` while the layer is active so repeated layer snapshots can hand out
+/// duplicates via `duplicate_handle()` (Zircon cannot mint a client peer from
+/// `server_lease`). Dropped once the layer is superseded so `server_lease` observes
+/// `EVENTPAIR_PEER_CLOSED` when all client duplicates are gone.
+struct LayerLease {
+    server_lease: zx::EventPair,
+    client_lease: zx::EventPair,
+}
+
+impl LayerLease {
+    fn new() -> Self {
+        let (server_lease, client_lease) = zx::EventPair::create();
+        Self { server_lease, client_lease }
+    }
+}
+
+/// Synchronous FIFO reader and `WatchLayers` hanging-get state.
 struct FifoState {
     reader: FifoReader<WireCommand>,
+    pending_layer_set: Option<ffxfs::LayerSet>,
+    layer_watcher: Option<ffxfs::RemoteVolumeWatchLayersResponder>,
+    /// Leases for active persistent layer VMOs handed out to the client, keyed by `object_id`.
+    layer_leases: FxHashMap<u64, LayerLease>,
+    /// Number of superseded layers currently awaiting lease drop in `layer_reap_scope`.
+    pinned_superseded_layers: usize,
 }
 
 fn is_quota_usage_key(data: &ObjectKeyData) -> bool {
@@ -159,6 +185,7 @@ async fn object_has_fscrypt_key(store: &ObjectStore, object_id: u64) -> Result<b
 /// remote client over a shared memory Transaction FIFO.
 pub struct FxRemoteVolume {
     parent: Weak<VolumesDirectory>,
+    weak_self: Weak<Self>,
     store: Arc<ObjectStore>,
     pager_scope: ExecutionScope,
     pager: Pager,
@@ -174,6 +201,7 @@ pub struct FxRemoteVolume {
     scope: fasync::Scope,
     request_scope: fasync::Scope,
     consumer_scope: fasync::Scope,
+    layer_reap_scope: fasync::Scope,
     consumer_wake: DropEvent,
     drain_task: Mutex<Option<Shared<fasync::Task<Result<(), zx::Status>>>>>,
     drain_state: futures::lock::Mutex<DrainReservations>,
@@ -275,8 +303,9 @@ impl FxRemoteVolume {
         let pager = Pager::new(pager_scope.clone())?;
         let node_cache = RemoteNodeCache::new(store.clone());
 
-        let this = Arc::new(Self {
+        let this = Arc::new_cyclic(|weak| Self {
             parent,
+            weak_self: weak.clone(),
             store,
             pager,
             pager_scope,
@@ -292,6 +321,7 @@ impl FxRemoteVolume {
             scope: fasync::Scope::new_with_name("fxfs-remote-vol"),
             request_scope: fasync::Scope::new_with_name("fxfs-remote-vol-requests"),
             consumer_scope: fasync::Scope::new_with_name("fxfs-remote-vol-consumer"),
+            layer_reap_scope: fasync::Scope::new_with_name("fxfs-remote-vol-layer-reap"),
             consumer_wake: DropEvent::new(),
             drain_task: Mutex::new(None),
             drain_state: futures::lock::Mutex::new(DrainReservations {
@@ -300,7 +330,13 @@ impl FxRemoteVolume {
                 credit_reservation,
                 target_credits,
             }),
-            state: Mutex::new(FifoState { reader }),
+            state: Mutex::new(FifoState {
+                reader,
+                pending_layer_set: None,
+                layer_watcher: None,
+                layer_leases: FxHashMap::default(),
+                pinned_superseded_layers: 0,
+            }),
             node_cache,
             closing: AtomicBool::new(false),
             object_id_leases: Mutex::new(ObjectIdLeaseState::default()),
@@ -321,6 +357,8 @@ impl FxRemoteVolume {
             );
         }
 
+        this.store
+            .set_remote_store_hooks(Some(Arc::downgrade(&this) as Weak<dyn RemoteStoreHooks>));
         Ok(this)
     }
 
@@ -545,6 +583,20 @@ impl FxRemoteVolume {
         }
 
         self.flush_all_files(FlushType::LastChance).await;
+        // Wait for any in-flight flush to finish after detaching hooks so no new reap tasks can be
+        // spawned, then drain deferred reap tasks before flushing the graveyard so superseded
+        // layers are tombstoned during unmount.
+        self.closing.store(true, Ordering::Release);
+        self.consumer_wake.notify(usize::MAX);
+        self.store.set_remote_store_hooks(None);
+        let fs = self.store.filesystem();
+        let _flush_guard = fs
+            .ensure_local()
+            .lock_manager()
+            .read_lock(lock_keys![LockKey::flush(self.store.store_object_id())])
+            .await;
+        drop(_flush_guard);
+        self.layer_reap_scope.on_no_tasks().await;
         self.store.filesystem().ensure_local().graveyard().flush().await;
         if self.store.crypt().is_some() {
             if let Err(e) = self.store.lock().await {
@@ -596,31 +648,6 @@ impl FxRemoteVolume {
         self.node_cache.has_placeholder_waiter(object_id)
     }
 
-    /// Returns the persistent layers from the ObjectStore's LSM tree as read-only VMOs.
-    #[trace]
-    pub fn get_layer_set(&self) -> Result<ffxfs::LayerSet, Error> {
-        let layer_set = self.store.tree().immutable_layer_set();
-        let mut layer_files = Vec::with_capacity(layer_set.layers.len());
-        let rights =
-            zx::Rights::BASIC | zx::Rights::READ | zx::Rights::MAP | zx::Rights::GET_PROPERTY;
-        for layer in layer_set.layers.iter() {
-            let handle = layer.handle().ok_or_else(|| {
-                anyhow!(FxfsError::Inconsistent)
-                    .context("immutable layer missing backing ReadObjectHandle")
-            })?;
-            let object_id = handle.object_id();
-            let vmo = handle
-                .get_vmo()
-                .ok_or_else(|| {
-                    anyhow!(FxfsError::NotSupported)
-                        .context("remote volumes require VMO-backed layers")
-                })?
-                .duplicate_handle(rights)?;
-            layer_files.push(ffxfs::LayerFile { object_id, vmo });
-        }
-        Ok(ffxfs::LayerSet { layers: layer_files })
-    }
-
     fn is_closed(&self) -> bool {
         self.state.lock().reader.is_closed()
     }
@@ -629,16 +656,22 @@ impl FxRemoteVolume {
         // Close the lease table before `state.reader.close()` signals `FIFO_CLOSED_SIGNAL` so any
         // `AllocateObjectIds` call made after observing the closed signal sees `leases.closed`.
         self.release_object_id_leases();
-        {
+        let layer_watcher = {
             let mut state = self.state.lock();
             state.reader.close();
-        }
+            state.pending_layer_set = None;
+            state.layer_leases.clear();
+            state.layer_watcher.take()
+        };
         self.consumer_wake.notify(usize::MAX);
         for res in [&drain.borrow_reservation, &drain.credit_reservation] {
             let amount = res.amount();
             if amount > 0 {
                 res.give_back(amount);
             }
+        }
+        if let Some(layer_watcher) = layer_watcher {
+            let _ = layer_watcher.send(Err(zx::Status::BAD_STATE.into_raw()));
         }
     }
 
@@ -676,6 +709,7 @@ impl FxRemoteVolume {
         if let Some(task) = terminate_storage_task {
             task.await;
         }
+        self.layer_reap_scope.on_no_tasks().await;
     }
 
     /// Cleanly terminates the remote volume without aborting in-flight RPCs mid-drain:
@@ -718,6 +752,9 @@ impl FxRemoteVolume {
     }
 
     async fn stop_consumer_and_drain_inner(&self) -> Result<(), zx::Status> {
+        let _detach_store_hooks = scopeguard::guard((), |()| {
+            self.store.set_remote_store_hooks(None);
+        });
         // `Ordering::Release` pairs with `Ordering::Acquire` loads in `fifo_consumer_loop` before
         // notifying `consumer_wake`.
         self.closing.store(true, Ordering::Release);
@@ -1627,6 +1664,24 @@ impl FxRemoteVolume {
                         },
                         move |this| async move { this.handle_allocate_object_ids(count).await },
                     );
+                }
+                Ok(ffxfs::RemoteVolumeRequest::WatchLayers { responder }) => {
+                    let reply = {
+                        let mut state = self.state.lock();
+                        if state.reader.is_closed() || self.closing.load(Ordering::Acquire) {
+                            Some((responder, Err(zx::Status::BAD_STATE.into_raw())))
+                        } else if state.layer_watcher.is_some() {
+                            Some((responder, Err(zx::Status::ALREADY_BOUND.into_raw())))
+                        } else if let Some(layers) = state.pending_layer_set.take() {
+                            Some((responder, Ok(layers)))
+                        } else {
+                            state.layer_watcher = Some(responder);
+                            None
+                        }
+                    };
+                    if let Some((responder, reply)) = reply {
+                        let _ = responder.send(reply);
+                    }
                 }
                 Ok(ffxfs::RemoteVolumeRequest::GetBackingMemory {
                     object_id,

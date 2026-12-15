@@ -424,10 +424,18 @@ type LayerFile = resource struct {
     object_id uint64;
     /// Read-only VMO handle to the persistent layer content.
     vmo zx.Handle:VMO;
+    /// Lifetime lease token for this persistent layer. Clients must keep this handle alive for
+    /// at least as long as `vmo` remains mapped or readable; dropping it allows Fxfs to close
+    /// and tombstone the layer once it is superseded by compaction.
+    lease zx.Handle:EVENTPAIR;
 };
 
 /// A stack of persistent layers representing the immutable base layers of the ObjectStore.
 type LayerSet = resource struct {
+    /// Compaction epoch corresponding to the transaction FIFO's layer sequence number.
+    /// Includes all mutations committed in epochs strictly `< sequence`; see
+    /// `RemoteVolume.WatchLayers` for the client replacement contract.
+    sequence uint32;
     /// Ordered list of persistent layer files (from top to bottom / newest to oldest).
     layers vector<LayerFile>:MAX;
 };
@@ -503,6 +511,26 @@ closed protocol RemoteVolume {
         count uint32;
     }) -> (struct {
         object_ids vector<uint64>:MAX_ALLOCATE_OBJECT_IDS;
+    }) error zx.Status;
+
+    /// Hanging-get method to watch for updates to the persistent layer set after compactions.
+    ///
+    /// The transaction FIFO carries a layer sequence number that Fxfs atomically increments each
+    /// time a layer is sealed during compaction, telling the client which epoch to apply
+    /// subsequent mutations to. A `LayerSet` with `sequence == K` includes all mutations
+    /// committed in epochs strictly `< K` and excludes mutations committed at epochs `>= K`.
+    /// Upon receipt, the client should replace its persistent base layers with the new `LayerSet`,
+    /// discard any local in-memory layers from epochs `< K`, and immediately drop the old
+    /// persistent layer handles (and leases). The client must *not* discard any local layers
+    /// created at epoch `>= K`.
+    ///
+    /// Initial layers are returned from `MountRemote`. Intermediate compactions coalesce so the
+    /// next response always reflects the latest `LayerSet`; clients should ignore and drop any
+    /// `LayerSet` whose `sequence` is not newer than the currently active one. Concurrent
+    /// `WatchLayers` calls fail with `ZX_ERR_ALREADY_BOUND`, and a closed volume fails pending
+    /// and subsequent calls with `ZX_ERR_BAD_STATE`.
+    strict WatchLayers() -> (resource struct {
+        layers LayerSet;
     }) error zx.Status;
 
     /// Returns a pager-backed VMO handle for the primary data attribute (`AttributeId::DATA`)
