@@ -31,7 +31,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{NAME_MAX, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, error};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, RangeBounds};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
@@ -1845,7 +1845,7 @@ pub(crate) struct DirEntryChildKey(FlyByteStr);
 const _: () = assert!(std::mem::size_of::<DirEntryChildKey>() == std::mem::size_of::<usize>());
 
 impl DirEntryChildKey {
-    pub fn new(name: &FsStr, casefold: bool) -> Self {
+    fn new(name: &FsStr, casefold: bool) -> Self {
         if casefold {
             Self(FlyByteStr::from(canonicalize_name(name).as_slice()))
         } else {
@@ -1863,7 +1863,7 @@ impl std::borrow::Borrow<FsStr> for DirEntryChildKey {
 /// A cached child slot in [`DirEntryChildren`], using `Weak`'s null-pointer niche so storing
 /// negative entries adds zero bytes per entry or per directory.
 #[derive(Debug)]
-pub(crate) enum DirEntryChild {
+enum DirEntryChild {
     Positive(Weak<DirEntry>),
     Negative,
 }
@@ -1886,7 +1886,7 @@ impl DirEntryChild {
         }
     }
 
-    pub(crate) fn upgrade(&self) -> Option<DirEntryHandle> {
+    fn upgrade(&self) -> Option<DirEntryHandle> {
         self.as_positive().and_then(Weak::upgrade)
     }
 }
@@ -1938,24 +1938,16 @@ pub(crate) struct DirEntryChildren {
     casefold: bool,
 }
 
-impl std::ops::Deref for DirEntryChildren {
-    type Target = BTreeMap<DirEntryChildKey, DirEntryChild>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-
 impl DirEntryChildren {
-    pub fn new(casefold: bool) -> Self {
+    fn new(casefold: bool) -> Self {
         Self { entries: BTreeMap::new(), casefold }
     }
 
-    pub fn is_casefold(&self) -> bool {
+    fn is_casefold(&self) -> bool {
         self.casefold
     }
 
-    pub fn set_casefold(&mut self, casefold: bool) {
+    fn set_casefold(&mut self, casefold: bool) {
         self.entries.clear();
         self.casefold = casefold;
     }
@@ -1980,13 +1972,26 @@ impl DirEntryChildren {
     }
 
     /// Looks up a positive child entry by name.
-    pub fn get(&self, name: &FsStr) -> Option<&Weak<DirEntry>> {
+    fn get(&self, name: &FsStr) -> Option<&Weak<DirEntry>> {
         self.entry(name).and_then(DirEntryChild::as_positive)
+    }
+
+    /// Iterates over cached positive child entries in key order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&DirEntryChildKey, &Weak<DirEntry>)> {
+        self.entries.iter().filter_map(|(k, v)| Some((k, v.as_positive()?)))
+    }
+
+    /// Iterates over cached positive child entries within `range` in key order.
+    pub(super) fn range(
+        &self,
+        range: impl RangeBounds<DirEntryChildKey>,
+    ) -> impl Iterator<Item = (&DirEntryChildKey, &Weak<DirEntry>)> {
+        self.entries.range(range).filter_map(|(k, v)| Some((k, v.as_positive()?)))
     }
 
     /// Inserts a child into the directory cache under `name`, returning the weak reference
     /// previously stored under this name, if any.
-    pub fn insert(&mut self, name: &FsStr, child: Weak<DirEntry>) -> Option<Weak<DirEntry>> {
+    fn insert(&mut self, name: &FsStr, child: Weak<DirEntry>) -> Option<Weak<DirEntry>> {
         self.entries
             .insert(DirEntryChildKey::new(name, self.casefold), DirEntryChild::Positive(child))
             .and_then(DirEntryChild::into_positive)
@@ -2011,7 +2016,7 @@ impl DirEntryChildren {
 
     /// Removes a child from the directory cache by name, returning the weak reference
     /// previously stored under this name, if any.
-    pub fn remove(&mut self, name: &FsStr) -> Option<Weak<DirEntry>> {
+    fn remove(&mut self, name: &FsStr) -> Option<Weak<DirEntry>> {
         self.remove_entry(name).and_then(|(_, child)| child.into_positive())
     }
 
@@ -2050,7 +2055,7 @@ impl DirEntryChildren {
 
     /// Removes a child entry if the cached positive weak reference matches `expected_child`.
     /// Returns `true` if the entry was found and removed.
-    pub fn remove_if_child_matches(&mut self, name: &FsStr, expected_child: &DirEntry) -> bool {
+    fn remove_if_child_matches(&mut self, name: &FsStr, expected_child: &DirEntry) -> bool {
         self.remove_if(name, |child| {
             child
                 .as_positive()
@@ -2060,8 +2065,13 @@ impl DirEntryChildren {
     }
 
     /// Removes and yields all cached weak child entries while preserving `casefold`.
-    pub fn drain(&mut self) -> impl Iterator<Item = Weak<DirEntry>> {
+    fn drain(&mut self) -> impl Iterator<Item = Weak<DirEntry>> {
         std::mem::take(&mut self.entries).into_values().filter_map(DirEntryChild::into_positive)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     #[cfg(test)]

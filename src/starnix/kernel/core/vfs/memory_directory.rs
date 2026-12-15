@@ -83,7 +83,7 @@ impl FileOps for MemoryDirectoryFile {
                 *readdir_position = children
                     .iter()
                     .take(count)
-                    .next_back()
+                    .last()
                     .map_or(Bound::Unbounded, |(name, _)| Bound::Excluded(name.clone()));
             });
         }
@@ -104,8 +104,7 @@ impl FileOps for MemoryDirectoryFile {
         file.name.entry.get_children(|children| {
             let mut last_name = None;
             let mut result = Ok(());
-            for (name, maybe_entry) in
-                children.range::<DirEntryChildKey, _>((readdir_position.as_ref(), Bound::Unbounded))
+            for (name, maybe_entry) in children.range((readdir_position.as_ref(), Bound::Unbounded))
             {
                 if let Some(entry) = maybe_entry.upgrade() {
                     let mode = entry.node.info().mode;
