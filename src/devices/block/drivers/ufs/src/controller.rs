@@ -231,9 +231,9 @@ impl<M: Mmio> ControllerState<M> {
     }
 
     /// Returns `Some(suppressed_count)` when at least [`ISR_ERROR_LOG_INTERVAL`] has elapsed since
-    /// the last ISR error log, or `None` after incrementing [`Self::suppressed_isr_errors`].
-    fn should_log_isr_error(&mut self) -> Option<u64> {
-        let now_ns = fasync::MonotonicInstant::now().into_nanos();
+    /// the last ISR error log at `now_ns`, or `None` after incrementing
+    /// [`Self::suppressed_isr_errors`].
+    fn should_log_isr_error(&mut self, now_ns: i64) -> Option<u64> {
         let interval_ns = ISR_ERROR_LOG_INTERVAL.into_nanos();
         if self
             .last_isr_error_log_ns
@@ -742,6 +742,15 @@ impl<M: Mmio> UfsController<M> {
     /// Reads and clears the active interrupt status bits it handles, logging error sources and
     /// counting auto-hibernate, UIC, link-lost, and fatal controller/device errors.
     pub fn fetch_and_clear_interrupts(&self) -> InterruptStatusReg {
+        // Read the Zircon monotonic clock directly: this runs on the dedicated OS interrupt thread
+        // (`ufs-irq-0`) where no `fuchsia_async` executor is installed.
+        self.fetch_and_clear_interrupts_with_now(|| zx::MonotonicInstant::get().into_nanos())
+    }
+
+    fn fetch_and_clear_interrupts_with_now(
+        &self,
+        now_ns: impl FnOnce() -> i64,
+    ) -> InterruptStatusReg {
         use InterruptStatusReg as Is;
         let mut state = self.state.lock();
         let uic_busy = state.uic_busy;
@@ -840,7 +849,7 @@ impl<M: Mmio> UfsController<M> {
         if dump_registers && uec_regs.is_none() {
             uec_regs = Some(state.read_uic_error_regs());
         }
-        if has_error && let Some(suppressed_isr_errors) = state.should_log_isr_error() {
+        if has_error && let Some(suppressed_isr_errors) = state.should_log_isr_error(now_ns()) {
             if let Some((uecpa, uecdl, uecn, uect, uecdme)) = uec_regs
                 && status.uic_error()
             {
@@ -2325,11 +2334,10 @@ mod tests {
 
     #[fuchsia::test]
     fn test_fetch_and_clear_interrupts_reads_uec_on_dump_and_once_when_combined() {
-        let exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
         let vmo = zx::Vmo::create(1024).unwrap();
         let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
         let mut regs = uic_hardware(&vmo, 0);
+        let t0 = 1_000;
 
         // 1. Fatal interrupt (`IS.ULLS`) without `IS.UE` still snapshots and clears `UECPA..UECDME`
         //    once during `dump_debug_registers`.
@@ -2337,20 +2345,18 @@ mod tests {
         let mut is = InterruptStatusReg::from_raw(0);
         is.set_uic_link_lost_status(true);
         regs.store32(InterruptStatusReg::OFFSET, is.0);
-        controller.fetch_and_clear_interrupts();
+        controller.fetch_and_clear_interrupts_with_now(|| t0);
         assert_eq!(controller.with_mmio(|mmio| mmio.uic_error_reads()), 5);
         assert_eq!(HostUicErrorCodePhyAdapterLayerReg::read(&regs).0, 0);
 
-        // Advance past the ISR log rate-limit window so the next error pass also dumps registers.
-        exec.set_fake_time(fasync::MonotonicInstant::now() + ISR_ERROR_LOG_INTERVAL.into());
-
-        // 2. Combined `IS.UE | IS.ULLS` reads `UECPA..UECDME` once (5 loads total, not 10).
+        // 2. Combined `IS.UE | IS.ULLS` after the ISR log rate-limit window reads `UECPA..UECDME`
+        //    once (5 loads total, not 10) and dumps registers.
         regs.store32(HostUicErrorCodePhyAdapterLayerReg::OFFSET, (1 << 31) | 0x01);
         let mut is = InterruptStatusReg::from_raw(0);
         is.set_uic_error(true);
         is.set_uic_link_lost_status(true);
         regs.store32(InterruptStatusReg::OFFSET, is.0);
-        controller.fetch_and_clear_interrupts();
+        controller.fetch_and_clear_interrupts_with_now(|| t0 + ISR_ERROR_LOG_INTERVAL.into_nanos());
         assert_eq!(controller.with_mmio(|mmio| mmio.uic_error_reads()), 10);
         assert_eq!(HostUicErrorCodePhyAdapterLayerReg::read(&regs).0, 0);
         assert_eq!(InterruptStatusReg::read(&regs).0, 0);
@@ -2358,13 +2364,14 @@ mod tests {
 
     #[fuchsia::test]
     fn test_fetch_and_clear_interrupts_rate_limits_logs_without_dropping_counts() {
-        let exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
         let vmo = zx::Vmo::create(1024).unwrap();
         let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
         let mut regs = uic_hardware(&vmo, 0);
+        let t0 = 1_000;
+        let interval_ns = ISR_ERROR_LOG_INTERVAL.into_nanos();
 
-        let fire_line_reset = |regs: &mut mmio::region::MmioRegion<mmio::vmo::VmoMemory>| {
+        let fire_line_reset = |regs: &mut mmio::region::MmioRegion<mmio::vmo::VmoMemory>,
+                               now_ns: i64| {
             regs.store32(
                 HostUicErrorCodePhyAdapterLayerReg::OFFSET,
                 (1 << 31) | UIC_PHY_ADAPTER_LAYER_LINE_RESET,
@@ -2372,17 +2379,17 @@ mod tests {
             let mut is = InterruptStatusReg::from_raw(0);
             is.set_uic_error(true);
             regs.store32(InterruptStatusReg::OFFSET, is.0);
-            controller.fetch_and_clear_interrupts();
+            controller.fetch_and_clear_interrupts_with_now(|| now_ns);
         };
 
         // First burst logs immediately; the next three within 5s are suppressed from syslog while
         // still clearing `UEC*`/`IS` and incrementing `uic_error_count`.
-        fire_line_reset(&mut regs);
+        fire_line_reset(&mut regs, t0);
         assert_eq!(controller.uic_error_count(), 1);
         assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
 
-        for expected in 2..=4 {
-            fire_line_reset(&mut regs);
+        for (expected, now_ns) in [(2, t0), (3, t0 + 1), (4, t0 + interval_ns - 1)] {
+            fire_line_reset(&mut regs, now_ns);
             assert_eq!(controller.uic_error_count(), expected);
             assert_eq!(HostUicErrorCodePhyAdapterLayerReg::read(&regs).0, 0);
             assert_eq!(InterruptStatusReg::read(&regs).0, 0);
@@ -2391,10 +2398,34 @@ mod tests {
 
         // Once the rate-limit interval elapses, the next interrupt logs again and resets the
         // suppressed counter.
-        exec.set_fake_time(fasync::MonotonicInstant::now() + ISR_ERROR_LOG_INTERVAL.into());
-        fire_line_reset(&mut regs);
+        fire_line_reset(&mut regs, t0 + interval_ns);
         assert_eq!(controller.uic_error_count(), 5);
         assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
+    }
+
+    #[fuchsia::test]
+    fn test_fetch_and_clear_interrupts_handles_errors_without_async_executor() {
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
+        let mut regs = uic_hardware(&vmo, 0);
+
+        // Run on a plain OS thread without a `fuchsia_async` executor, matching `ufs-irq-0`.
+        thread::spawn(move || {
+            for _ in 0..2 {
+                regs.store32(HostUicErrorCodePhyAdapterLayerReg::OFFSET, (1 << 31) | 0x02);
+                let mut is = InterruptStatusReg::from_raw(0);
+                is.set_uic_error(true);
+                is.set_uic_link_lost_status(true);
+                regs.store32(InterruptStatusReg::OFFSET, is.0);
+                controller.fetch_and_clear_interrupts();
+                assert_eq!(HostUicErrorCodePhyAdapterLayerReg::read(&regs).0, 0);
+                assert_eq!(InterruptStatusReg::read(&regs).0, 0);
+            }
+            assert_eq!(controller.uic_error_count(), 2);
+            assert_eq!(controller.fatal_error_count(), 2);
+        })
+        .join()
+        .expect("ISR error handling must not require a fuchsia_async executor");
     }
 
     #[fuchsia::test]
@@ -2559,13 +2590,12 @@ mod tests {
         assert_eq!(regs.load32(HostUicErrorCodeNetworkLayerReg::OFFSET), 0);
     }
 
-    #[test]
-    fn test_reset_and_enable_clears_isr_error_log_rate_limit() {
-        let mut exec = fasync::TestExecutor::new_with_fake_time();
-        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+    #[fuchsia::test]
+    async fn test_reset_and_enable_clears_isr_error_log_rate_limit() {
         let vmo = zx::Vmo::create(1024).unwrap();
         let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
         let mut regs = uic_hardware(&vmo, 0);
+        let t0 = 1_000;
 
         let fire_line_reset = |regs: &mut mmio::region::MmioRegion<mmio::vmo::VmoMemory>| {
             regs.store32(
@@ -2575,7 +2605,7 @@ mod tests {
             let mut is = InterruptStatusReg::from_raw(0);
             is.set_uic_error(true);
             regs.store32(InterruptStatusReg::OFFSET, is.0);
-            controller.fetch_and_clear_interrupts();
+            controller.fetch_and_clear_interrupts_with_now(|| t0);
         };
 
         // Trigger one logged error and one suppressed error inside `ISR_ERROR_LOG_INTERVAL`.
@@ -2585,12 +2615,11 @@ mod tests {
 
         // Resetting the controller clears the ISR error log rate limit, so the next attempt logs
         // its first error right away.
-        let mut reset_fut = std::pin::pin!(controller.reset_and_enable());
-        assert_eq!(exec.run_until_stalled(&mut reset_fut), std::task::Poll::Ready(Ok(())));
+        controller.reset_and_enable().await.unwrap();
         assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
         assert_eq!(controller.state.lock().last_isr_error_log_ns, None);
 
-        // Without advancing fake time, the first ISR error on the new attempt is not suppressed.
+        // Without advancing time, the first ISR error on the new attempt is not suppressed.
         fire_line_reset(&mut regs);
         assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
         assert!(controller.state.lock().last_isr_error_log_ns.is_some());
