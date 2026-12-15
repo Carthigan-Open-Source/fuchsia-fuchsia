@@ -21,7 +21,8 @@ import sdk.vx.specs.fidl.Encoder
 import sdk.vx.specs.fidl.ValidatorContract
 import sdk.vx.specs.fidl.PersistSpec
 import tools.fidl.fidlgen_curry.Main
-import tools.fidl.fidlgen_curry.verify.Verify
+import tools.fidl.fidlgen_curry.verify.Sha256
+import tools.fidl.fidlgen_curry.verify.LayoutCheck
 
 namespace FidlgenCurry.Tests
 

@@ -31,7 +31,8 @@ lean_proof_test(
         "//tools/fidl/fidlgen_curry/schema",
         "//tools/fidl/fidlgen_curry/schema:ir_conformance",
         "//tools/fidl/fidlgen_curry/schema:lower",
-        "//tools/fidl/fidlgen_curry/verify",
+        "//tools/fidl/fidlgen_curry/verify:layout_check",
+        "//tools/fidl/fidlgen_curry/verify:sha256",
     ],
 )
 
