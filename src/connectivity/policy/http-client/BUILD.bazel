@@ -136,6 +136,7 @@ fx_package(
         "//bundles/assembly:__subpackages__",
         "//src/connectivity/policy/http-client/integration:__pkg__",
         "//src/lib/http-sse:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
     ],
 )
 

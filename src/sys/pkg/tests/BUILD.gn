@@ -25,7 +25,6 @@ if (is_fuchsia) {
     testonly = true
     public_deps = [
       "isolated-ota:non_hermetic_tests",
-      "omaha-client:non_hermetic_tests",
       "pkg-cache-as-base-resolver:non_hermetic_tests",
       "pkgctl:non_hermetic_tests",
     ]

@@ -2,16 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# `omaha-client-test-root`, `omaha-client-test-driver`, and
-# `omaha-client-integration-tests` stay in BUILD.gn above the bazel2gn sentinel
-# because `omaha-client-integration-tests` packages GN-only
-# `//src/connectivity/network/dns:component`,
-# `//src/connectivity/network/netstack3:component-for-tests`, and
-# `//src/sys/stash:stash2_v2`.
 rustc_test(
     name = "driver",
     srcs = ["src/lib.rs"],
@@ -19,6 +25,8 @@ rustc_test(
     crate_name = "omaha_client_integration_test",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
@@ -65,4 +73,77 @@ rustc_test(
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",
     ],
+)
+
+fx_packaged_binary(
+    name = "driver_packaged_bin",
+    testonly = True,
+    binary = ":driver",
+    binary_name = "omaha_client_integration_test",
+)
+
+fx_component_manifest(
+    name = "omaha-client-test-driver-manifest",
+    testonly = True,
+    component_name = "test_driver",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fuchsia-hyper:hyper.shard",
+        "//src/storage/lib/fs_management:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test_driver.cml",
+)
+
+fx_component(
+    name = "omaha-client-test-driver",
+    testonly = True,
+    compiled_manifest = ":omaha-client-test-driver-manifest",
+    deps = [":driver_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "omaha-client-test-root-manifest",
+    testonly = True,
+    component_name = "test_root",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network:meta/isolated-network.shard",
+    ],
+    manifest = "meta/test_root.cml",
+)
+
+fx_test_component(
+    name = "omaha-client-test-root",
+    compiled_manifest = ":omaha-client-test-root-manifest",
+)
+
+fx_package(
+    name = "omaha-client-integration-tests-package",
+    package_name = "omaha-client-integration-tests",
+    testonly = True,
+    components = [
+        ":omaha-client-test-driver",
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/pkg/bin/omaha-client:component",
+        "//src/sys/pkg/bin/system-update-committer:component",
+        "//src/sys/pkg/bin/system-updater:component",
+    ],
+    resources = ["//src/sys/pkg/testing:fake-ssl-certs"],
+    subpackages = [
+        "//src/connectivity/network/dns:package",
+        "//src/connectivity/network/netstack3:package-for-tests",
+        "//src/connectivity/policy/http-client:package",
+    ],
+    test_components = [":omaha-client-test-root"],
+)
+
+fx_test(
+    name = "omaha-client-integration-tests",
+    max_log_severity = "ERROR",
+    package = ":omaha-client-integration-tests-package",
 )
