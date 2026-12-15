@@ -47,6 +47,7 @@
         },
         {
             protocol: [
+                "fuchsia.component.Binder.pre_recovery",
                 "fuchsia.fshost.Recovery",
                 "fuchsia.sysinfo.SysInfo",
             ],

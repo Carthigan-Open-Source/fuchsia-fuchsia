@@ -37,6 +37,7 @@ rustc_test("bin") {
     "//src/lib/fake-clock/fidl:fidl_rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component-test",
     "//src/lib/fuchsia-sync",
     "//src/recovery/lib/bootloader-message",

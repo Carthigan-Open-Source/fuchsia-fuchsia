@@ -28,9 +28,10 @@ use fidl_fuchsia_storage_block as fstorage_block;
 use fidl_fuchsia_sysinfo as fsysinfo;
 use fidl_fuchsia_sysmem2 as fsysmem2;
 use fidl_fuchsia_testing as ftesting;
+use fuchsia_async::TimeoutExt as _;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
 use fuchsia_sync::Mutex;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt as _, StreamExt as _};
 use mock_reboot::MockRebootService;
 use std::sync::Arc;
@@ -46,6 +47,7 @@ use zerocopy::IntoBytes as _;
 const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: usize = 7;
 const LOGS_ARCHIVE_ACCESSOR_PROTOCOL_NAME: &str = "fuchsia.diagnostics.ArchiveAccessor.logs";
+const PRE_RECOVERY_BINDER_PROTOCOL_NAME: &str = "fuchsia.component.Binder.pre_recovery";
 const TOUCH_AXIS_MAX: i64 = 1000;
 const TOUCH_SWIPE_LOW: i64 = TOUCH_AXIS_MAX / 10;
 const TOUCH_SWIPE_MID: i64 = TOUCH_AXIS_MAX / 2;
@@ -87,6 +89,7 @@ struct TestEnvBuilder {
     unconfigured_usb: bool,
     touch_screen_enabled: bool,
     archive_logs: Vec<Data<Logs>>,
+    pre_recovery_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 impl TestEnvBuilder {
@@ -98,6 +101,7 @@ impl TestEnvBuilder {
             unconfigured_usb: false,
             touch_screen_enabled: false,
             archive_logs: Vec::new(),
+            pre_recovery_gate: None,
         }
     }
 
@@ -131,6 +135,15 @@ impl TestEnvBuilder {
         self
     }
 
+    fn pre_recovery_gate(
+        mut self,
+        connected: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) -> Self {
+        self.pre_recovery_gate = Some((connected, release));
+        self
+    }
+
     async fn build(self) -> TestEnv {
         let builder = RealmBuilder::new().await.unwrap();
         let system_recovery = builder
@@ -154,6 +167,7 @@ impl TestEnvBuilder {
         let (archive_event_sender, archive_event_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
         let (blob_mount_sender, blob_mount_receiver) = mpsc::unbounded();
+        let (misc_block_connected_sender, misc_block_connected_receiver) = mpsc::unbounded();
         let hold_blob_mount = self.hold_blob_mount;
         let archive_logs_json = (!self.archive_logs.is_empty())
             .then(|| Arc::new(serde_json::to_vec(&self.archive_logs).unwrap()));
@@ -180,6 +194,7 @@ impl TestEnvBuilder {
                 "misc" => vfs::pseudo_directory! {
                     fstorage_block::BlockMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
                         let vmo_server = Arc::clone(&vmo_server);
+                        let _ = misc_block_connected_sender.unbounded_send(());
                         async move {
                             let () = vmo_server.serve(stream).await.unwrap();
                         }
@@ -477,6 +492,70 @@ impl TestEnvBuilder {
             )
             .await
             .unwrap();
+        if let Some((connected, release)) = self.pre_recovery_gate {
+            let gate = Arc::new(Mutex::new(Some((connected, release))));
+            let pre_recovery = builder
+                .add_local_child(
+                    "pre_recovery",
+                    move |handles| {
+                        let gate = Arc::clone(&gate);
+                        let scope = ExecutionScope::new();
+                        let root = vfs::pseudo_directory! {
+                            "svc" => vfs::pseudo_directory! {
+                                PRE_RECOVERY_BINDER_PROTOCOL_NAME => vfs::service::endpoint(
+                                    move |scope, channel| {
+                                        let Some((connected, release)) = gate.lock().take() else {
+                                            return;
+                                        };
+                                        let _ = connected.send(());
+                                        scope.spawn(async move {
+                                            if release.await.is_ok() {
+                                                assert!(
+                                                    !channel.is_closed(),
+                                                    "system_recovery dropped pre_recovery binder before exit"
+                                                );
+                                            }
+                                            drop(channel);
+                                        });
+                                    },
+                                ),
+                            },
+                        };
+                        vfs::directory::serve_on(
+                            root,
+                            fio::PERM_READABLE | fio::PERM_WRITABLE,
+                            scope.clone(),
+                            handles.outgoing_dir,
+                        );
+                        async move { Ok(scope.wait().await) }.boxed()
+                    },
+                    ChildOptions::new(),
+                )
+                .await
+                .unwrap();
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::protocol_by_name(PRE_RECOVERY_BINDER_PROTOCOL_NAME))
+                        .from(&pre_recovery)
+                        .to(&system_recovery),
+                )
+                .await
+                .unwrap();
+        } else {
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(
+                            Capability::protocol_by_name(PRE_RECOVERY_BINDER_PROTOCOL_NAME)
+                                .optional(),
+                        )
+                        .from(Ref::void())
+                        .to(&system_recovery),
+                )
+                .await
+                .unwrap();
+        }
         let touch_config_source = if self.touch_screen_enabled {
             builder
                 .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
@@ -575,6 +654,7 @@ impl TestEnvBuilder {
             usb_event_receiver,
             archive_event_receiver,
             blob_mount_receiver,
+            misc_block_connected_receiver,
             input_reader_receiver,
             input_reader_stream: None,
             next_report_stamp: 0,
@@ -591,6 +671,7 @@ struct TestEnv {
     usb_event_receiver: mpsc::UnboundedReceiver<UsbPeripheralEvent>,
     archive_event_receiver: mpsc::UnboundedReceiver<ArchiveEvent>,
     blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
+    misc_block_connected_receiver: mpsc::UnboundedReceiver<()>,
     input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
     input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
     next_report_stamp: u64,
@@ -652,6 +733,19 @@ impl TestEnv {
 
     async fn wait_for_blob_mount_request(&mut self) -> RecoveryMountSystemBlobVolumeResponder {
         self.blob_mount_receiver.next().await.expect("wait for blob mount request")
+    }
+
+    async fn assert_no_misc_block_connection(&mut self, msg: &str) {
+        let connected = self
+            .misc_block_connected_receiver
+            .next()
+            .map(|event| {
+                assert!(event.is_some(), "misc block service unexpectedly closed");
+                true
+            })
+            .on_timeout(zx::MonotonicDuration::from_millis(100), || false)
+            .await;
+        assert!(!connected, "{msg}");
     }
 
     async fn send_input_reports(&mut self, reports: Vec<finput::InputReport>) {
@@ -1383,4 +1477,75 @@ async fn test_view_recovery_logs_touch_swipe() {
     let reboot_options = env.wait_for_reboot().await;
     assert_eq!(reboot_options.action, Some(ShutdownAction::Reboot));
     assert_eq!(reboot_options.reasons, Some(vec![ShutdownReason::DeveloperRequest]));
+}
+
+#[fuchsia::test]
+async fn test_pre_recovery_blocks_bcb_until_exit() {
+    let (connected_sender, connected_receiver) = oneshot::channel();
+    let (release_sender, release_receiver) = oneshot::channel();
+    let mut env = TestEnvBuilder::new()
+        .recovery_args("--wipe_data\n")
+        .pre_recovery_gate(connected_sender, release_receiver)
+        .build()
+        .await;
+
+    connected_receiver.await.expect("system_recovery should connect to pre_recovery binder");
+    env.assert_no_misc_block_connection(
+        "/block/misc should not be accessed while pre_recovery is running",
+    )
+    .await;
+    assert!(
+        env.factory_reset_receiver.try_recv().is_err(),
+        "factory reset should not start while pre_recovery is running"
+    );
+
+    release_sender.send(()).expect("release pre_recovery binder");
+
+    env.misc_block_connected_receiver
+        .next()
+        .await
+        .expect("system_recovery should access /block/misc after pre_recovery exits");
+    let FactoryResetRequest::Reset { responder } = env.wait_for_factory_reset_request().await;
+    responder.send(zx::sys::ZX_OK).unwrap();
+}
+
+#[fuchsia::test]
+async fn test_pre_recovery_timeout_unblocks_recovery() {
+    let (connected_sender, connected_receiver) = oneshot::channel();
+    let (_release_sender, release_receiver) = oneshot::channel();
+    let mut env = TestEnvBuilder::new()
+        .recovery_args("--wipe_data\n")
+        .use_fake_clock()
+        .pre_recovery_gate(connected_sender, release_receiver)
+        .build()
+        .await;
+
+    connected_receiver.await.expect("system_recovery should connect to pre_recovery binder");
+    let fake_clock = env.fake_clock_control();
+    fake_clock.pause().await.expect("pause fake clock");
+
+    fake_clock
+        .advance(&ftesting::Increment::Determined(
+            zx::MonotonicDuration::from_minutes(9).into_nanos(),
+        ))
+        .await
+        .expect("advance fidl")
+        .expect("advance 9 minutes");
+    env.assert_no_misc_block_connection(
+        "/block/misc should still wait before 10-minute pre_recovery timeout",
+    )
+    .await;
+    assert!(
+        env.factory_reset_receiver.try_recv().is_err(),
+        "factory reset should still wait before 10-minute pre_recovery timeout"
+    );
+
+    fast_forward_fake_clock(&fake_clock).await;
+
+    env.misc_block_connected_receiver
+        .next()
+        .await
+        .expect("system_recovery should access /block/misc after pre_recovery timeout");
+    let FactoryResetRequest::Reset { responder } = env.wait_for_factory_reset_request().await;
+    responder.send(zx::sys::ZX_OK).unwrap();
 }

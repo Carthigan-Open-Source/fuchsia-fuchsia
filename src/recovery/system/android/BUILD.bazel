@@ -26,6 +26,7 @@ rustc_binary(
     edition = "2024",
     visibility = ["//src/recovery/system:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
@@ -100,6 +101,7 @@ rustc_binary(
     link_deps = ["//src/lib/fake-clock/lib"],
     visibility = ["//src/recovery/integration/android:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",

@@ -22,6 +22,7 @@ use carnelian::{
 };
 use euclid::size2;
 use fidl::endpoints::{DiscoverableProtocolMarker as _, ServerEnd};
+use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_power_statecontrol::ShutdownAction;
 use fidl_fuchsia_input::ConsumerControlButton;
@@ -31,7 +32,7 @@ use fidl_fuchsia_sysinfo as fsysinfo;
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
-use futures::{TryFutureExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -66,6 +67,10 @@ const MENU_HELP_BUTTONS: &str = "Use volume up/down and power.";
 const MENU_HELP_TOUCH: &str = "Swipe up/down to move.\nSwipe left/right to select.";
 const SIDELOAD_FAILED_WARNING: &str = "WARNING: Previous installation has failed.";
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
+const PRE_RECOVERY_BINDER_PATH: &str = "/svc/fuchsia.component.Binder.pre_recovery";
+// Upper bound for offline pre-recovery work before continuing best-effort recovery startup so a
+// hung `#pre_recovery` does not permanently wedge recovery UI.
+const PRE_RECOVERY_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(10);
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: u8 = 7;
 
 #[derive(Clone, Copy)]
@@ -1317,6 +1322,48 @@ async fn fetch_serial_number() -> Option<String> {
     }
 }
 
+/// Starts `#pre_recovery` (if present in this recovery build) via its optional
+/// `fuchsia.component.Binder` and waits for it to exit before touching `/block/misc` or running
+/// factory reset.
+///
+/// `#pre_recovery` must be a lazy, run-to-exit sibling component exposing
+/// `fuchsia.component.Binder` from `framework`. Because this runs before Carnelian initializes
+/// display views, the recovery UI remains blank until `#pre_recovery` exits. If `#pre_recovery`
+/// is absent (`NOT_FOUND` epitaph), fails to start, or exceeds `PRE_RECOVERY_TIMEOUT`, recovery
+/// continues best-effort (note that dropping the binder on timeout does not stop `#pre_recovery`).
+async fn wait_for_pre_recovery() {
+    let proxy = match fuchsia_component::client::connect_to_protocol_at_path::<
+        fcomponent::BinderMarker,
+    >(PRE_RECOVERY_BINDER_PATH)
+    {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            log::debug!(error:?; "pre_recovery binder unavailable; continuing");
+            return;
+        }
+    };
+    let waited = async { Some(proxy.take_event_stream().next().await) }
+        .on_timeout(PRE_RECOVERY_TIMEOUT, || None)
+        .await;
+    match waited {
+        Some(None) => {
+            log::info!("pre_recovery binder closed; continuing recovery startup");
+        }
+        Some(Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. })))
+            if epitaph == zx::Status::NOT_FOUND =>
+        {
+            log::debug!("pre_recovery not present; continuing recovery startup");
+        }
+        Some(Some(Err(error))) => {
+            log::warn!(error:?; "Error waiting for pre_recovery binder to close");
+        }
+        Some(Some(Ok(event))) => match event {},
+        None => {
+            log::error!("Timed out waiting for pre_recovery; continuing recovery startup");
+        }
+    }
+}
+
 /// Reads and clears the BCB in the /misc partition. Returns the bootloader message.
 async fn process_bootloader_message() -> Result<BootloaderMessage, Error> {
     let store = bootloader::BootloaderMessageStore::new()
@@ -1353,6 +1400,7 @@ fn main() -> Result<(), Error> {
 
     App::run(Box::new(move |_| {
         Box::pin(async move {
+            wait_for_pre_recovery().await;
             let bootloader_message = match process_bootloader_message().await {
                 Ok(bootloader_message) => bootloader_message,
                 Err(error) => {
