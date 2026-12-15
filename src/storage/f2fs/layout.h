@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include <bit>
+#include <type_traits>
 #include <utility>
 
 #include <safemath/checked_math.h>
@@ -288,6 +289,13 @@ struct Inode {
   };
 
   Le32 i_nid[kNidsPerInode];  // direct(2), indirect(2), double_indirect(1) node id
+
+  // They check the fields that f2fs reads from a device before it trusts them. They do not
+  // change the inode.
+  bool IsValidInlineLayout() const;
+  bool IsValidInlineData() const;
+  // The size of the inline area in bytes. The inode should have a valid inline layout.
+  uint32_t MaxInlineData() const;
 } __attribute__((packed));
 
 // Span of the extra attribute fields Linux f2fs defines, from i_extra_isize through
@@ -302,11 +310,11 @@ constexpr uint16_t kMinExtraAttrSize = sizeof(uint32_t);
 // |i_inline_xattr_size| shrinks its end, so together they decide how many entries
 // VnodeF2fs::GetAddrsPerInode() reports. This mirrors the checks Linux f2fs runs on both
 // fields when it loads an inode, before any later code trusts them.
-inline bool IsValidInlineLayout(const Inode &inode) {
-  if (!(inode.i_inline & kExtraAttr)) {
+inline bool Inode::IsValidInlineLayout() const {
+  if (!(i_inline & kExtraAttr)) {
     return true;
   }
-  const uint16_t extra_isize = inode.i_extra_isize;
+  const uint16_t extra_isize = i_extra_isize;
   if (extra_isize < kMinExtraAttrSize || extra_isize > kMaxExtraAttrSize ||
       extra_isize % sizeof(uint32_t)) {
     FX_LOGS(WARNING) << "inode reserves " << extra_isize
@@ -317,8 +325,8 @@ inline bool IsValidInlineLayout(const Inode &inode) {
   // Linux lets an image choose this size (its flexible inline xattr feature); this
   // implementation always reserves kInlineXattrAddrs entries, so any other size describes a
   // layout it cannot honor.
-  if (inode.i_inline & kInlineXattr) {
-    const uint16_t inline_xattr_size = inode.i_inline_xattr_size;
+  if (i_inline & kInlineXattr) {
+    const uint16_t inline_xattr_size = i_inline_xattr_size;
     if (inline_xattr_size != kInlineXattrAddrs) {
       FX_LOGS(WARNING) << "inode reserves " << inline_xattr_size
                        << " address entries for its inline xattr, and this implementation "
@@ -330,18 +338,17 @@ inline bool IsValidInlineLayout(const Inode &inode) {
   return true;
 }
 
-// The size of the inline area of |inode| in bytes. |inode| should have a valid inline layout.
-inline uint32_t MaxInlineData(const Inode &inode) {
+inline uint32_t Inode::MaxInlineData() const {
   uint16_t extra_isize = 0;
   uint16_t inline_xattr_isize = 0;
 
-  if ((inode.i_inline & kInlineXattr) || (inode.i_inline & kInlineDentry)) {
+  if ((i_inline & kInlineXattr) || (i_inline & kInlineDentry)) {
     inline_xattr_isize = kInlineXattrAddrs;
   }
-  if (inode.i_inline & kExtraAttr) {
-    extra_isize = inode.i_extra_isize;
-    if (inode.i_inline & kInlineXattr) {
-      inline_xattr_isize = inode.i_inline_xattr_size;
+  if (i_inline & kExtraAttr) {
+    extra_isize = i_extra_isize;
+    if (i_inline & kInlineXattr) {
+      inline_xattr_isize = i_inline_xattr_size;
     }
   }
 
@@ -352,18 +359,18 @@ inline uint32_t MaxInlineData(const Inode &inode) {
 // An inode keeps inline data only when its size fits in the inline area. This mirrors
 // f2fs_sanity_check_inline_data() that Linux f2fs runs when it loads an inode, which does not
 // check an inode that has blocks. |inode| should have a valid inline layout.
-inline bool IsValidInlineData(const Inode &inode) {
-  if (!(inode.i_inline & kInlineData)) {
+inline bool Inode::IsValidInlineData() const {
+  if (!(i_inline & kInlineData)) {
     return true;
   }
   // |i_blocks| counts the inode block and the xattr block.
-  bool has_blocks = inode.i_blocks > (inode.i_xattr_nid ? 2U : 1U);
-  for (const Le32 &nid : inode.i_nid) {
+  bool has_blocks = i_blocks > (i_xattr_nid ? 2U : 1U);
+  for (const Le32 &nid : i_nid) {
     has_blocks |= nid != 0;
   }
-  if (!has_blocks && inode.i_size > MaxInlineData(inode)) {
-    FX_LOGS(WARNING) << "inode keeps inline data, and its size " << inode.i_size
-                     << " is bigger than the inline area of " << MaxInlineData(inode) << " bytes";
+  if (!has_blocks && i_size > MaxInlineData()) {
+    FX_LOGS(WARNING) << "inode keeps inline data, and its size " << i_size
+                     << " is bigger than the inline area of " << MaxInlineData() << " bytes";
     return false;
   }
   return true;
@@ -627,6 +634,34 @@ enum class FileType {
 };
 
 constexpr uint32_t kHashBits = 8;
+
+// f2fs reads the structs above from the blocks of a device as they are. The checks below fail the
+// build when a change, such as a new field or a virtual function, moves their fields.
+template <typename T>
+inline constexpr bool kIsOnDiskStruct =
+    std::is_standard_layout_v<T> && std::is_trivially_copyable_v<T>;
+static_assert(kIsOnDiskStruct<Superblock> && sizeof(Superblock) == 1668);
+static_assert(kIsOnDiskStruct<Checkpoint> && sizeof(Checkpoint) == 193);
+static_assert(kIsOnDiskStruct<OrphanBlock> && sizeof(OrphanBlock) == kBlockSize);
+static_assert(kIsOnDiskStruct<Extent> && sizeof(Extent) == 12);
+static_assert(kIsOnDiskStruct<Inode> && sizeof(Inode) == 4072);
+static_assert(kIsOnDiskStruct<DirectNode> && sizeof(DirectNode) == 4072);
+static_assert(kIsOnDiskStruct<IndirectNode> && sizeof(IndirectNode) == 4072);
+static_assert(kIsOnDiskStruct<NodeFooter> && sizeof(NodeFooter) == 24);
+static_assert(kIsOnDiskStruct<Node> && sizeof(Node) == kBlockSize);
+static_assert(kIsOnDiskStruct<RawNatEntry> && sizeof(RawNatEntry) == 9);
+static_assert(kIsOnDiskStruct<NatBlock> && sizeof(NatBlock) == 4095);
+static_assert(kIsOnDiskStruct<SitEntry> && sizeof(SitEntry) == 74);
+static_assert(kIsOnDiskStruct<SitBlock> && sizeof(SitBlock) == 4070);
+static_assert(kIsOnDiskStruct<Summary> && sizeof(Summary) == 7);
+static_assert(kIsOnDiskStruct<SummaryFooter> && sizeof(SummaryFooter) == 5);
+static_assert(kIsOnDiskStruct<NatJournalEntry> && sizeof(NatJournalEntry) == 13);
+static_assert(kIsOnDiskStruct<NatJournal> && sizeof(NatJournal) == 505);
+static_assert(kIsOnDiskStruct<SitJournalEntry> && sizeof(SitJournalEntry) == 78);
+static_assert(kIsOnDiskStruct<SitJournal> && sizeof(SitJournal) == 505);
+static_assert(kIsOnDiskStruct<SummaryBlock> && sizeof(SummaryBlock) == kBlockSize);
+static_assert(kIsOnDiskStruct<DirEntry> && sizeof(DirEntry) == 11);
+static_assert(kIsOnDiskStruct<DentryBlock> && sizeof(DentryBlock) == kBlockSize);
 
 }  // namespace f2fs
 

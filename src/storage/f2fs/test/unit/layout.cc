@@ -117,7 +117,7 @@ TEST(InodeTest, MaxInlineData) {
   // too.
   inode.i_inline = kExtraAttr | kInlineDentry;
   inode.i_extra_isize = 3 * sizeof(uint32_t);
-  ASSERT_EQ(MaxInlineData(inode),
+  ASSERT_EQ(inode.MaxInlineData(),
             sizeof(uint32_t) * (kAddrsPerInode - 3 - kInlineXattrAddrs - kInlineStartOffset));
 }
 

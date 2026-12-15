@@ -524,11 +524,11 @@ zx::result<fbl::RefPtr<VnodeF2fs>> F2fs::GetVnode(ino_t ino, LockedPage* inode_p
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
-  if (!IsValidInlineLayout(node_page->GetAddress<Node>()->i)) {
+  if (!node_page->GetAddress<Node>()->i.IsValidInlineLayout()) {
     FX_LOGS(WARNING) << "inode " << ino << " has an inconsistent inline layout";
     return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
   }
-  if (!IsValidInlineData(node_page->GetAddress<Node>()->i)) {
+  if (!node_page->GetAddress<Node>()->i.IsValidInlineData()) {
     FX_LOGS(WARNING) << "inode " << ino << " should not have inline data";
     return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
   }
