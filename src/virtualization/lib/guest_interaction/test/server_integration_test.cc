@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
-#include <fidl/fuchsia.virtualization/cpp/fidl.h>
 #include <lib/fdio/directory.h>
 #include <lib/fdio/fd.h>
 #include <threads.h>
@@ -52,19 +51,8 @@ static void ConvertSocketToNonBlockingFd(zx::socket socket, fbl::unique_fd& fd) 
 }
 
 TEST_F(GuestInteractionTest, GrpcExecScriptTest) {
-  // Connect the gRPC client to the guest under test.
-  auto [ep_client, ep_server] =
-      fidl::Endpoints<fuchsia_virtualization::HostVsockEndpoint>::Create();
-  GetHostVsockEndpoint(std::move(ep_server));
-
-  fidl::SyncClient ep(std::move(ep_client));
-  fidl::Result<fuchsia_virtualization::HostVsockEndpoint::Connect> connect_result =
-      ep->Connect({{.guest_port = GUEST_INTERACTION_PORT}});
-  ASSERT_TRUE(connect_result.is_ok()) << connect_result.error_value().FormatDescription();
-
   fbl::unique_fd vsock_fd;
-  ASSERT_NO_FATAL_FAILURE(
-      ConvertSocketToNonBlockingFd(std::move(connect_result->socket()), vsock_fd));
+  ASSERT_NO_FATAL_FAILURE(ConvertSocketToNonBlockingFd(TakeVsockSocket(), vsock_fd));
 
   ClientImpl<PosixPlatform> client(vsock_fd.release());
 
@@ -250,19 +238,8 @@ TEST_F(GuestInteractionTest, GrpcExecScriptTest) {
 // to and received from the guest and then send it to and retrieve it from the
 // guest.
 TEST_F(GuestInteractionTest, GrpcPutGetTest) {
-  // Connect the gRPC client to the guest under test.
-  auto [ep_client, ep_server] =
-      fidl::Endpoints<fuchsia_virtualization::HostVsockEndpoint>::Create();
-  GetHostVsockEndpoint(std::move(ep_server));
-
-  fidl::SyncClient ep(std::move(ep_client));
-  fidl::Result<fuchsia_virtualization::HostVsockEndpoint::Connect> connect_result =
-      ep->Connect({{.guest_port = GUEST_INTERACTION_PORT}});
-  ASSERT_TRUE(connect_result.is_ok()) << connect_result.error_value().FormatDescription();
-
   fbl::unique_fd vsock_fd;
-  ASSERT_NO_FATAL_FAILURE(
-      ConvertSocketToNonBlockingFd(std::move(connect_result->socket()), vsock_fd));
+  ASSERT_NO_FATAL_FAILURE(ConvertSocketToNonBlockingFd(TakeVsockSocket(), vsock_fd));
 
   ClientImpl<PosixPlatform> client(vsock_fd.release());
 

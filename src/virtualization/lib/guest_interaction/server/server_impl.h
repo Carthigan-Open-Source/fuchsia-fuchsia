@@ -16,7 +16,6 @@
 #include <grpc++/grpc++.h>
 
 // Defined in Linux:include/uapi/linux/vm_sockets.h
-#define VMADDR_CID_ANY (-1U)
 #define VMADDR_CID_HOST 2U
 
 template <class T>
@@ -47,11 +46,27 @@ class ServerImpl {
   }
 
   void Run() {
-    grpc::ServerCompletionQueue* cq = nullptr;
-    grpc::Server* server = nullptr;
     {
       std::scoped_lock lock(mu_);
       if (shutdown_) {
+        return;
+      }
+    }
+
+    // Connect to host vsock for gRPC-based interactions.
+    int host_fd = platform_interface_.GetStubFD(VMADDR_CID_HOST, GUEST_INTERACTION_PORT);
+    if (host_fd < 0) {
+      std::cout << "Host listener unavailable (errno=" << strerror(-host_fd) << "); exiting."
+                << std::endl;
+      return;
+    }
+
+    // Initialize and begin serving gRPC completion queue.
+    grpc::ServerCompletionQueue* cq = nullptr;
+    {
+      std::scoped_lock lock(mu_);
+      if (shutdown_) {
+        platform_interface_.CloseFile(host_fd);
         return;
       }
       grpc::ServerBuilder builder;
@@ -59,58 +74,20 @@ class ServerImpl {
       cq_ = builder.AddCompletionQueue();
       server_ = builder.BuildAndStart();
       cq = cq_.get();
-      server = server_.get();
 
       new ExecCallData<T>(&service_, cq);
       new GetCallData<T>(&service_, cq);
       new PutCallData<T>(&service_, cq);
+
+      std::cout << "Connected to host listener on fd=" << host_fd << std::endl;
+      grpc::AddInsecureChannelFromFd(server_.get(), host_fd);
     }
 
+    // Begin the main gRPC loop.
     void* tag;
     bool ok;
-    // Attempt to dial a pre-registered host vsock listener so the host learns the daemon is ready
-    // without polling. Fall back to listening when no host listener is present.
-    int host_fd = platform_interface_.GetStubFD(VMADDR_CID_HOST, GUEST_INTERACTION_PORT);
-    if (host_fd >= 0) {
-      std::cout << "Connected to host listener on fd=" << host_fd << std::endl;
-      grpc::AddInsecureChannelFromFd(server, host_fd);
-      while (cq->Next(&tag, &ok)) {
-        static_cast<CallData*>(tag)->Proceed(ok);
-      }
-      return;
-    }
-    std::cerr << "Failed to connect to host listener: " << strerror(-host_fd)
-              << "; falling back to listening" << std::endl;
-
-    int sockfd = platform_interface_.GetServerFD(VMADDR_CID_ANY, GUEST_INTERACTION_PORT);
-    std::cout << "Listening on fd=" << sockfd << std::endl;
-
-    constexpr gpr_timespec deadline = {
-        .tv_nsec = 100 * 1000 * 1000,  // 100ms.
-        .clock_type = GPR_TIMESPAN,
-    };
-
-    while (true) {
-      if (int fd = platform_interface_.Accept(sockfd); fd < 0) {
-        if (errno != EAGAIN) {
-          std::cerr << "Accept failed"
-                    << " fd=" << fd << " errno=" << strerror(errno) << std::endl;
-        }
-      } else {
-        std::cout << "Serving on fd=" << fd << std::endl;
-        grpc::AddInsecureChannelFromFd(server, fd);
-      }
-
-      switch (cq->AsyncNext(&tag, &ok, deadline)) {
-        case grpc::CompletionQueue::SHUTDOWN:
-          std::cerr << "completion queue shutdown" << std::endl;
-          abort();
-        case grpc::CompletionQueue::GOT_EVENT:
-          static_cast<CallData*>(tag)->Proceed(ok);
-          break;
-        case grpc::CompletionQueue::TIMEOUT:
-          break;
-      };
+    while (cq->Next(&tag, &ok)) {
+      static_cast<CallData*>(tag)->Proceed(ok);
     }
   }
 

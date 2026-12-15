@@ -133,28 +133,6 @@ int PosixPlatform::GetStubFD(uint32_t cid, uint32_t port) {
   return sockfd;
 }
 
-int PosixPlatform::GetServerFD(uint32_t cid, uint32_t port) {
-  int sockfd = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0);
-  sockaddr_vm addr = {
-      .svm_family = AF_VSOCK,
-      .svm_reserved1 = 0,
-      .svm_port = port,
-      .svm_cid = cid,
-      .svm_zero = {0},
-  };
-  if (bind(sockfd, reinterpret_cast<sockaddr*>(&addr), sizeof(sockaddr_vm)) != 0) {
-    return errno;
-  }
-  if (listen(sockfd, 100) != 0) {
-    return errno;
-  }
-  return sockfd;
-}
-
-int PosixPlatform::Accept(uint32_t sockfd) {
-  return accept4(sockfd, nullptr, nullptr, SOCK_NONBLOCK);
-}
-
 int32_t PosixPlatform::Exec(char** args, char** env, int32_t* user_std_in, int32_t* user_std_out,
                             int32_t* user_std_err) {
   int std_in[2];

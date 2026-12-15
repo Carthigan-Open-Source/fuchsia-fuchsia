@@ -15,27 +15,11 @@
 #include <fidl/fuchsia.tracing.provider/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization/cpp/fidl.h>
-#include <lib/async/cpp/task.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/socket.h>
 
 #include "src/lib/testing/predicates/status.h"
-#include "src/virtualization/tests/lib/guest_console.h"
-
-static fit::closure MakeRecurringTask(async_dispatcher_t* dispatcher, fit::closure cb,
-                                      zx::duration frequency) {
-  return [dispatcher, cb = std::move(cb), frequency]() mutable {
-    cb();
-    async::PostDelayedTask(dispatcher, MakeRecurringTask(dispatcher, std::move(cb), frequency),
-                           frequency);
-  };
-}
-
-void GuestInteractionTest::GetHostVsockEndpoint(
-    fidl::ServerEnd<fuchsia_virtualization::HostVsockEndpoint> endpoint) {
-  fidl::Result<fuchsia_virtualization::Guest::GetHostVsockEndpoint> vsock_result =
-      guest_->GetHostVsockEndpoint({{.endpoint = std::move(endpoint)}});
-  FX_CHECK(vsock_result.is_ok()) << vsock_result.error_value().FormatDescription();
-}
+#include "src/virtualization/lib/guest_interaction/common.h"
 
 void GuestInteractionTest::SetUp() {
   using component_testing::ChildRef;
@@ -52,8 +36,12 @@ void GuestInteractionTest::SetUp() {
 
   constexpr auto kGuestManagerName = "guest_manager";
 
+  auto [acceptor_client, acceptor_server] =
+      fidl::Endpoints<fuchsia_virtualization::HostVsockAcceptor>::Create();
+
   fuchsia_virtualization::GuestConfig cfg;
   cfg.virtio_gpu(false);
+  cfg.vsock_listeners().emplace().emplace_back(GUEST_INTERACTION_PORT, std::move(acceptor_client));
 
   auto realm_builder = RealmBuilder::Create();
   realm_builder.AddChild(kGuestManagerName, kDebianGuestManagerUrl);
@@ -61,33 +49,29 @@ void GuestInteractionTest::SetUp() {
                               [&]() { return fake_netstack_.NewComponent(); });
 
   realm_builder
+      .AddRoute(
+          Route{.capabilities = {
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::HypervisorResource>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::VmexResource>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_sysinfo::SysInfo>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>},
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>},
+                },
+                .source = {ParentRef()},
+                .targets = {ChildRef{kGuestManagerName}}})
+      .AddRoute(
+          Route{.capabilities = {
+                    Protocol{fidl::DiscoverableProtocolName<fuchsia_net_virtualization::Control>},
+                },
+                .source = {ChildRef{kFakeNetstackComponentName}},
+                .targets = {ChildRef{kGuestManagerName}}})
       .AddRoute(Route{
-          .capabilities =
-              {
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::HypervisorResource>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::VmexResource>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_sysinfo::SysInfo>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>},
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>},
-              },
-          .source = {ParentRef()},
-          .targets = {ChildRef{kGuestManagerName}}})
-      .AddRoute(Route{
-          .capabilities =
-              {
-                  Protocol{fidl::DiscoverableProtocolName<fuchsia_net_virtualization::Control>},
-              },
-          .source = {ChildRef{kFakeNetstackComponentName}},
-          .targets = {ChildRef{kGuestManagerName}}})
-      .AddRoute(Route{
-          .capabilities =
-              {
-                  Protocol{
-                      fidl::DiscoverableProtocolName<fuchsia_virtualization::DebianGuestManager>},
-              },
+          .capabilities = {
+              Protocol{fidl::DiscoverableProtocolName<fuchsia_virtualization::DebianGuestManager>},
+          },
           .source = ChildRef{kGuestManagerName},
           .targets = {ParentRef()}});
 
@@ -100,48 +84,46 @@ void GuestInteractionTest::SetUp() {
 
   zx::result endpoints = fidl::CreateEndpoints<fuchsia_virtualization::Guest>();
   ASSERT_OK(endpoints.status_value());
-  auto [guest_client_end, guest_server_end] = std::move(*endpoints);
 
   FX_LOGS(INFO) << "Starting Debian Guest";
   fidl::Result<fuchsia_virtualization::DebianGuestManager::Launch> res = guest_manager_->Launch(
-      {{.guest_config = std::move(cfg), .controller = std::move(guest_server_end)}});
+      {{.guest_config = std::move(cfg), .controller = std::move(endpoints->server)}});
   ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
 
-  guest_.Bind(std::move(guest_client_end));
+  bool acceptor_closed = false;
+  class Acceptor final : public fidl::Server<fuchsia_virtualization::HostVsockAcceptor> {
+   public:
+    explicit Acceptor(zx::socket& client_socket) : client_socket_(client_socket) {}
 
-  // Start a GuestConsole.  When the console starts, it waits until it
-  // receives some sensible output from the guest to ensure that the guest is
-  // usable.
-  FX_LOGS(INFO) << "Getting Serial Console";
-  fidl::Result<fuchsia_virtualization::Guest::GetConsole> get_console_result = guest_->GetConsole();
-  ASSERT_TRUE(get_console_result.is_ok()) << get_console_result.error_value().FormatDescription();
-  FX_LOGS(INFO) << "Serial Console Received";
+    void Accept(AcceptRequest& request, AcceptCompleter::Sync& completer) override {
+      zx::socket client, device;
+      if (zx_status_t status = zx::socket::create(ZX_SOCKET_STREAM, &client, &device);
+          status != ZX_OK) {
+        EXPECT_OK(status);
+        completer.Close(status);
+        return;
+      }
+      completer.Reply(
+          fit::ok(fuchsia_virtualization::HostVsockAcceptorAcceptResponse(std::move(device))));
+      client_socket_ = std::move(client);
+    }
 
-  GuestConsole serial(std::make_unique<ZxSocket>(std::move(get_console_result->socket())));
-  ASSERT_OK(serial.Start(zx::time::infinite()));
+   private:
+    zx::socket& client_socket_;
+  } acceptor(vsock_socket_);
 
-  // Make sure the pty is running and that the guest will receive our commands.
-  ASSERT_OK(serial.RepeatCommandTillSuccess("echo guest ready", "$", "guest ready",
-                                            zx::time::infinite(), zx::sec(1)));
+  fidl::ServerBinding binding(dispatcher(), std::move(acceptor_server), &acceptor,
+                              [&](fidl::UnbindInfo) { acceptor_closed = true; });
 
-  // Wait until guest_interaction_daemon is running.
-  ASSERT_OK(serial.ExecuteBlocking(
-      "journalctl -f --no-tail -u guest_interaction_daemon | grep -m1 Listening", "$",
-      zx::time::infinite(), nullptr));
-
-  // Periodically log the guest state.
-  MakeRecurringTask(
-      dispatcher(),
-      [serial = std::move(serial), log_count = 0]() mutable {
-        ASSERT_OK(serial.ExecuteBlocking("echo " + std::to_string(++log_count) +
-                                             "; journalctl -u guest_interaction_daemon --no-pager",
-                                         "$", zx::time::infinite(), nullptr));
-      },
-      zx::sec(10))();
+  FX_LOGS(INFO) << "Waiting for guest_interaction_daemon over vsock";
+  RunLoopUntil([&]() { return vsock_socket_.is_valid() || acceptor_closed; });
+  ASSERT_FALSE(acceptor_closed)
+      << "HostVsockAcceptor closed before guest_interaction_daemon connected";
+  ASSERT_TRUE(vsock_socket_.is_valid());
 }
 
 void GuestInteractionTest::TearDown() {
-  guest_ = {};
+  vsock_socket_.reset();
   guest_manager_ = {};
   if (realm_root_) {
     bool complete = false;

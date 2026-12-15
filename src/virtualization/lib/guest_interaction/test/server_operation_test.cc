@@ -2,9 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <errno.h>
 #include <lib/fdio/fd.h>
+#include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/socket.h>
+#include <lib/zx/time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
@@ -980,8 +984,6 @@ class QueuedReadPlatform final : public PlatformInterface {
   bool DirectoryExists(std::string dir_path) override { return false; }
   bool CreateDirectory(std::string dir_path) override { return false; }
   int GetStubFD(uint32_t cid, uint32_t port) override { return -1; }
-  int GetServerFD(uint32_t cid, uint32_t port) override { return -1; }
-  int Accept(uint32_t sockfd) override { return -1; }
   int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
                int32_t* std_err) override {
     return -1;
@@ -1100,13 +1102,17 @@ namespace {
 class HostDialFakePlatform final : public PlatformInterface {
  public:
   void set_stub_fd(fbl::unique_fd fd) { stub_fd_ = std::move(fd); }
+  void set_on_get_stub_fd(fit::function<void()> callback) { on_get_stub_fd_ = std::move(callback); }
   int get_stub_fd_calls() const { return get_stub_fd_calls_; }
   std::optional<uint32_t> dialed_cid() const { return dialed_cid_; }
   std::optional<uint32_t> dialed_port() const { return dialed_port_; }
-  bool get_server_fd_called() const { return get_server_fd_called_; }
+  const std::vector<int>& closed_fds() const { return closed_fds_; }
 
   int OpenFile(std::string file_path, FileOpenMode mode) override { return -1; }
-  int CloseFile(int fd) override { return 0; }
+  int CloseFile(int fd) override {
+    closed_fds_.push_back(fd);
+    return close(fd) < 0 ? -errno : 0;
+  }
   ssize_t WriteFile(int fd, const char* file_contents, size_t write_size) override { return -1; }
   ssize_t ReadFile(int fd, char* file_buf, size_t read_size) override { return 0; }
   bool FileExists(std::string file_path) override { return false; }
@@ -1117,15 +1123,12 @@ class HostDialFakePlatform final : public PlatformInterface {
     ++get_stub_fd_calls_;
     dialed_cid_ = cid;
     dialed_port_ = port;
+    if (on_get_stub_fd_) {
+      on_get_stub_fd_();
+    }
     return stub_fd_.is_valid() ? stub_fd_.release() : -ECONNREFUSED;
   }
 
-  int GetServerFD(uint32_t cid, uint32_t port) override {
-    get_server_fd_called_ = true;
-    return -1;
-  }
-
-  int Accept(uint32_t sockfd) override { return -1; }
   int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
                int32_t* std_err) override {
     return -1;
@@ -1137,10 +1140,11 @@ class HostDialFakePlatform final : public PlatformInterface {
 
  private:
   fbl::unique_fd stub_fd_;
+  fit::function<void()> on_get_stub_fd_;
   int get_stub_fd_calls_ = 0;
   std::optional<uint32_t> dialed_cid_;
   std::optional<uint32_t> dialed_port_;
-  bool get_server_fd_called_ = false;
+  std::vector<int> closed_fds_;
 };
 
 TEST(ServerImplHostDialTest, DialsHostListenerAndServesRpc) {
@@ -1180,7 +1184,6 @@ TEST(ServerImplHostDialTest, DialsHostListenerAndServesRpc) {
   EXPECT_EQ(platform.get_stub_fd_calls(), 1);
   EXPECT_EQ(platform.dialed_cid(), VMADDR_CID_HOST);
   EXPECT_EQ(platform.dialed_port(), static_cast<uint32_t>(GUEST_INTERACTION_PORT));
-  EXPECT_FALSE(platform.get_server_fd_called());
 }
 
 TEST(ServerImplHostDialTest, RunReturnsImmediatelyAfterShutdown) {
@@ -1189,7 +1192,36 @@ TEST(ServerImplHostDialTest, RunReturnsImmediatelyAfterShutdown) {
   server.Run();
 
   EXPECT_EQ(server.platform_interface().get_stub_fd_calls(), 0);
-  EXPECT_FALSE(server.platform_interface().get_server_fd_called());
+}
+
+TEST(ServerImplHostDialTest, RunReturnsWhenGetStubFDFails) {
+  ServerImpl<HostDialFakePlatform> server;
+  server.Run();
+
+  const HostDialFakePlatform& platform = server.platform_interface();
+  EXPECT_EQ(platform.get_stub_fd_calls(), 1);
+  EXPECT_EQ(platform.dialed_cid(), VMADDR_CID_HOST);
+  EXPECT_EQ(platform.dialed_port(), static_cast<uint32_t>(GUEST_INTERACTION_PORT));
+  EXPECT_TRUE(platform.closed_fds().empty());
+}
+
+TEST(ServerImplHostDialTest, RunClosesStubFDWhenShutdownDuringGetStubFD) {
+  zx::socket host_socket, guest_socket;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &host_socket, &guest_socket), ZX_OK);
+
+  fbl::unique_fd guest_fd;
+  ASSERT_EQ(fdio_fd_create(guest_socket.release(), guest_fd.reset_and_get_address()), ZX_OK);
+  const int expected_fd = guest_fd.get();
+
+  ServerImpl<HostDialFakePlatform> server;
+  server.platform_interface().set_stub_fd(std::move(guest_fd));
+  server.platform_interface().set_on_get_stub_fd([&server] { server.Shutdown(); });
+  server.Run();
+
+  const HostDialFakePlatform& platform = server.platform_interface();
+  EXPECT_EQ(platform.get_stub_fd_calls(), 1);
+  EXPECT_EQ(platform.closed_fds(), std::vector<int>{expected_fd});
+  EXPECT_EQ(host_socket.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), nullptr), ZX_OK);
 }
 
 }  // namespace
