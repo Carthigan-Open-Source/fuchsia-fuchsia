@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
-use fuchsia_bluetooth::types::Uuid;
 use log::trace;
 use packet_encoding::{Decodable, Encodable, decodable_enum};
+use uuid::Uuid;
 
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
@@ -637,6 +637,7 @@ pub enum Header {
     AuthenticationChallenge(Vec<u8>),
     AuthenticationResponse(Vec<u8>),
     CreatorId(u32),
+    /// 16-byte UUID identifying the network client. See OBEX 1.5 Section 2.2.16.
     WanUuid(Uuid),
     ObjectClass(Vec<u8>),
     SessionParameters(Vec<u8>),
@@ -718,7 +719,7 @@ impl Header {
             }),
             Type(mime_type) => mime_type.len(),
             TimeIso8601(time) => time.len(),
-            WanUuid(_) => Uuid::BLUETOOTH_UUID_LENGTH_BYTES,
+            WanUuid(uuid) => uuid.as_bytes().len(),
             User(UserDefinedHeader { value, .. }) => value.len(),
         }
     }
@@ -821,8 +822,10 @@ impl Encodable for Header {
                 let timestamp_bytes = (time.and_utc().timestamp() as u32).to_be_bytes();
                 buf[start_index..start_index + 4].copy_from_slice(&timestamp_bytes[..])
             }
-            WanUuid(uuid) => buf[start_index..start_index + Uuid::BLUETOOTH_UUID_LENGTH_BYTES]
-                .copy_from_slice(&uuid.as_be_bytes()[..]),
+            WanUuid(uuid) => {
+                let bytes = uuid.as_bytes();
+                buf[start_index..start_index + bytes.len()].copy_from_slice(bytes);
+            }
             User(UserDefinedHeader { value, .. }) => {
                 let n = value.len();
                 buf[start_index..start_index + n].copy_from_slice(&value[..]);
@@ -933,9 +936,7 @@ impl Decodable for Header {
                 Ok(Header::CreatorId(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
             HeaderIdentifier::WanUuid => {
-                let bytes: [u8; Uuid::BLUETOOTH_UUID_LENGTH_BYTES] =
-                    data[..].try_into().map_err(|_| PacketError::BufferTooSmall)?;
-                Ok(Header::WanUuid(Uuid::from_be_bytes(bytes)))
+                Ok(Header::WanUuid(Uuid::from_slice(data).map_err(|_| PacketError::DataLength)?))
             }
             HeaderIdentifier::ObjectClass => {
                 out_buf.copy_from_slice(&data[..]);
@@ -977,6 +978,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use chrono::{NaiveDate, NaiveTime};
+    use uuid::uuid;
 
     #[fuchsia::test]
     fn convert_action_identifier_success() {
@@ -1571,7 +1573,7 @@ mod tests {
 
     #[fuchsia::test]
     fn encode_uuid_header_success() {
-        let uuid = Header::WanUuid(Uuid::new16(0x180d));
+        let uuid = Header::WanUuid(uuid!("0000180d-0000-1000-8000-00805f9b34fb"));
         // Total length should be 3 bytes (ID, length) + 16 bytes (UUID).
         assert_eq!(uuid.encoded_len(), 19);
         let mut buf = vec![0; uuid.encoded_len()];
@@ -1583,6 +1585,61 @@ mod tests {
             0x34, 0xfb, // UUID (stringified) = "0000180d-0000-1000-8000-00805f9b34fb"
         ];
         assert_eq!(buf, expected_buf);
+    }
+
+    #[fuchsia::test]
+    fn decode_uuid_header_success() {
+        let generic_uuid = uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let buf = [
+            0x50, // HI = WanUuid
+            0x00, 0x13, // Total length = 19 bytes
+            0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f, 0x92, 0x47, 0xbb, 0x68, 0x0e, 0x5f,
+            0xe0, 0xc8,
+        ];
+        let result = Header::decode(&buf).expect("can decode generic WAN UUID header");
+        assert_eq!(result, Header::WanUuid(generic_uuid));
+        assert_eq!(result.encoded_len(), buf.len());
+
+        let bt_base_uuid = uuid!("0000180d-0000-1000-8000-00805f9b34fb");
+        let buf = [
+            0x50, // HI = WanUuid
+            0x00, 0x13, // Total length = 19 bytes
+            0x00, 0x00, 0x18, 0x0d, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b,
+            0x34, 0xfb,
+        ];
+        let result = Header::decode(&buf).expect("can decode WAN UUID header");
+        assert_eq!(result, Header::WanUuid(bt_base_uuid));
+        assert_eq!(result.encoded_len(), buf.len());
+    }
+
+    #[fuchsia::test]
+    fn decode_invalid_uuid_header_is_error() {
+        // Empty payload (total header length = 3).
+        let empty_buf = [0x50, 0x00, 0x03];
+        assert_matches!(Header::decode(&empty_buf), Err(PacketError::DataLength));
+
+        // Too-short payload (15 payload bytes; total length = 18).
+        let short_buf = [
+            0x50, 0x00, 0x12, // HI = WanUuid, Total length = 18 bytes
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e,
+        ];
+        assert_matches!(Header::decode(&short_buf), Err(PacketError::DataLength));
+
+        // Too-long payload (17 payload bytes; total length = 20).
+        let long_buf = [
+            0x50, 0x00, 0x14, // HI = WanUuid, Total length = 20 bytes
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10,
+        ];
+        assert_matches!(Header::decode(&long_buf), Err(PacketError::DataLength));
+
+        // Truncated buffer (declared total length = 19, fewer than 19 bytes in slice).
+        let truncated_buf = [
+            0x50, 0x00, 0x13, // HI = WanUuid, Total length = 19 bytes
+            0x67, 0xe5, 0x50, 0x44, 0x10, 0xb1, 0x42, 0x6f,
+        ];
+        assert_matches!(Header::decode(&truncated_buf), Err(PacketError::BufferTooSmall));
     }
 
     #[fuchsia::test]
