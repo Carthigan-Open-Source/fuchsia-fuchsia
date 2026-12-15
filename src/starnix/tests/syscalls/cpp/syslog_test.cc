@@ -130,6 +130,108 @@ void DrainDevKmsgNonBlocking(int fd, std::chrono::steady_clock::time_point deadl
   FAIL() << "Timed out draining /dev/kmsg";
 }
 
+// Reads a single record from an `O_NONBLOCK` `/dev/kmsg` FD up to `deadline`, retrying on `EAGAIN`
+// and `EPIPE` (recording ring-buffer overruns in `saw_overrun` if provided) and returning
+// `ETIMEDOUT` once `deadline` elapses.
+ssize_t ReadKmsgWithDeadline(int fd, void *buf, size_t buf_size,
+                             std::chrono::steady_clock::time_point deadline,
+                             bool *saw_overrun = nullptr) {
+  if (saw_overrun != nullptr) {
+    *saw_overrun = false;
+  }
+  for (;;) {
+    ssize_t n = HANDLE_EINTR(read(fd, buf, buf_size));
+    if (n >= 0) {
+      return n;
+    }
+    if (errno == EPIPE) {
+      if (saw_overrun != nullptr) {
+        *saw_overrun = true;
+      }
+      if (std::chrono::steady_clock::now() < deadline) {
+        continue;
+      }
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    if (errno != EAGAIN) {
+      return -1;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    struct pollfd pfd = {
+        .fd = fd,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int pr = poll(&pfd, 1, RemainingTimeoutMs(deadline));
+    if (pr < 0 && errno != EINTR) {
+      return -1;
+    }
+    // Linux sets `POLLIN | POLLERR` on ring-buffer overrun, so only treat `POLLERR`/`POLLHUP` as
+    // terminal `EIO` when `POLLIN` is clear.
+    if (pr > 0 && (pfd.revents & POLLIN) == 0 &&
+        (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      errno = EIO;
+      return -1;
+    }
+  }
+}
+
+struct ParsedKmsgRecord {
+  unsigned int prefix = 0;
+  uint64_t seq = 0;
+  std::string record;
+  size_t msg_offset = 0;
+
+  std::string_view body() const { return std::string_view(record).substr(msg_offset); }
+};
+
+void ReadParsedKmsgRecord(int fd, std::chrono::steady_clock::time_point deadline,
+                          ParsedKmsgRecord *out, bool *saw_overrun = nullptr) {
+  char buf[8192];
+  ssize_t n = ReadKmsgWithDeadline(fd, buf, sizeof(buf), deadline, saw_overrun);
+  ASSERT_THAT(n, SyscallSucceedsWithValue(::testing::Gt(0)));
+  out->record.assign(buf, static_cast<size_t>(n));
+
+  std::string_view sv(out->record);
+  const char *ptr = sv.data();
+  const char *end = ptr + sv.size();
+  auto parse_comma_uint = [&](auto *val) -> bool {
+    auto [next, ec] = std::from_chars(ptr, end, *val);
+    if (ec != std::errc() || next == ptr || next >= end || *next != ',') {
+      return false;
+    }
+    ptr = next + 1;
+    return true;
+  };
+  uint64_t ts_us = 0;
+  ASSERT_TRUE(parse_comma_uint(&out->prefix) && parse_comma_uint(&out->seq) &&
+              parse_comma_uint(&ts_us))
+      << "Unexpected /dev/kmsg header: " << out->record;
+  const size_t flags_start = static_cast<size_t>(ptr - sv.data());
+  const size_t semi = sv.find(';', flags_start);
+  const size_t newline = sv.find('\n', flags_start);
+  ASSERT_TRUE(semi != std::string_view::npos && semi > flags_start && newline == sv.size() - 1 &&
+              semi < newline)
+      << "Unexpected /dev/kmsg record: " << out->record;
+  out->msg_offset = semi + 1;
+}
+
+void WaitForParsedKmsgRecord(int fd, std::string_view needle,
+                             std::chrono::steady_clock::time_point deadline,
+                             ParsedKmsgRecord *out) {
+  while (std::chrono::steady_clock::now() < deadline) {
+    ASSERT_NO_FATAL_FAILURE(ReadParsedKmsgRecord(fd, deadline, out));
+    if (cpp23::contains(out->body(), needle)) {
+      return;
+    }
+  }
+  FAIL() << "Timed out waiting for /dev/kmsg record containing: " << needle;
+}
+
 class SyslogTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -803,6 +905,103 @@ TEST_F(SyslogTest, DevKmsgNonBlockingSnapshotAndPoll) {
         }));
   }
   EXPECT_TRUE(saw_live);
+}
+
+TEST_F(SyslogTest, DevKmsgRecordFormatAndEscaping) {
+  fbl::unique_fd fd(open("/dev/kmsg", O_RDWR | O_NONBLOCK));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+
+  const auto deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  const std::string tag = MakeUniqueTag("DevKmsgFormat");
+
+  const std::string anchor = "<6>" + tag + ": anchor\n";
+  const std::string err_msg = "<3>" + tag + ": err\n";
+  const std::string notice_msg = "<5>" + tag + ": notice;a=1\n";
+  // Valid UTF-8 containing control (\n, \x1f), backslash, printable boundaries (' ', '~'), DEL
+  // (\x7f), and multi-byte non-ASCII (\xc2\x80).
+  const std::string esc_msg = "<4>" + tag + ": line1\n SUBSYSTEM=spoof\\x41\x1f ~\x7f\xc2\x80\n";
+  const std::string end_msg = "<6>" + tag + ": done\n";
+
+  const std::string_view messages[] = {anchor, err_msg, notice_msg, esc_msg, end_msg};
+  for (std::string_view msg : messages) {
+    ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), msg));
+  }
+
+  ParsedKmsgRecord rec;
+  ASSERT_NO_FATAL_FAILURE(WaitForParsedKmsgRecord(fd.get(), tag + ": anchor", deadline, &rec));
+  EXPECT_EQ(rec.prefix & 7u, 6u);
+  EXPECT_EQ(rec.body(), tag + ": anchor\n");
+  uint64_t prev_seq = rec.seq;
+
+  struct ExpectedRecord {
+    unsigned int level;
+    std::string needle;
+    std::string expected_body;
+    bool seen = false;
+  };
+  ExpectedRecord expected[] = {
+      {.level = 3, .needle = tag + ": err", .expected_body = tag + ": err\n"},
+      {.level = 5, .needle = tag + ": notice;a=1", .expected_body = tag + ": notice;a=1\n"},
+      {
+          .level = 4,
+          .needle = tag + ": line1",
+          .expected_body = tag + ": line1\\x0a SUBSYSTEM=spoof\\x5cx41\\x1f ~\\x7f\\xc2\\x80\n",
+      },
+      {.level = 6, .needle = tag + ": done", .expected_body = tag + ": done\n"},
+  };
+  auto all_seen = [&] {
+    return std::ranges::all_of(expected, [](const ExpectedRecord &entry) { return entry.seen; });
+  };
+  while (!all_seen() && std::chrono::steady_clock::now() < deadline) {
+    bool saw_overrun = false;
+    ASSERT_NO_FATAL_FAILURE(ReadParsedKmsgRecord(fd.get(), deadline, &rec, &saw_overrun));
+    if (saw_overrun) {
+      EXPECT_GT(rec.seq, prev_seq);
+    } else {
+      EXPECT_EQ(rec.seq, prev_seq + 1);
+    }
+    prev_seq = rec.seq;
+
+    for (auto &entry : expected) {
+      if (!entry.seen && cpp23::contains(rec.body(), entry.needle)) {
+        EXPECT_EQ(rec.prefix & 7u, entry.level);
+        EXPECT_EQ(rec.body(), entry.expected_body);
+        entry.seen = true;
+        break;
+      }
+    }
+  }
+  for (const auto &entry : expected) {
+    EXPECT_TRUE(entry.seen) << "Missing record: " << entry.needle;
+  }
+}
+
+TEST_F(SyslogTest, DevKmsgShortBufferReturnsEinval) {
+  fbl::unique_fd fd(open("/dev/kmsg", O_RDWR | O_NONBLOCK));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+
+  const auto deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  const std::string tag = MakeUniqueTag("DevKmsgEinval");
+
+  const std::string anchor_token = tag + ": anchor";
+  ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + anchor_token + "\n"));
+  ParsedKmsgRecord rec;
+  ASSERT_NO_FATAL_FAILURE(WaitForParsedKmsgRecord(fd.get(), anchor_token, deadline, &rec));
+  const uint64_t anchor_seq = rec.seq;
+
+  ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + tag + ": short\n"));
+  char probe_byte = 0;
+  ASSERT_THAT(ReadKmsgWithDeadline(fd.get(), &probe_byte, sizeof(probe_byte), deadline),
+              SyscallFailsWithErrno(EINVAL));
+
+  // On Linux, a short-buffer EINVAL consumes the record and advances the sequence cursor without
+  // stalling subsequent reads with an adequately sized buffer.
+  const std::string after_token = tag + ": after_einval";
+  ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + after_token + "\n"));
+  ASSERT_NO_FATAL_FAILURE(WaitForParsedKmsgRecord(fd.get(), after_token, deadline, &rec));
+  EXPECT_GE(rec.seq, anchor_seq + 2);
 }
 
 class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, bool, bool, bool>> {

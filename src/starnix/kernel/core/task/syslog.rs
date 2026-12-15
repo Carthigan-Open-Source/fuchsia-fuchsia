@@ -227,7 +227,7 @@ impl SyslogRecord {
     }
 
     /// Formats the record in `syslog(2)` / `/proc/kmsg` format (`<level>[secs.us] body\n`).
-    pub(crate) fn format_syslog_line(&self) -> Vec<u8> {
+    fn format_syslog_line(&self) -> Vec<u8> {
         let time_secs = self.timestamp_us / MICROS_PER_SECOND;
         let time_fract = self.timestamp_us % MICROS_PER_SECOND;
         let mut buf = Vec::with_capacity(self.syslog_line_len());
@@ -679,6 +679,16 @@ impl LogSubscription {
     /// Returns the next buffered or live log record, `Ok(None)` at clean EOF, `Err(EAGAIN)` when
     /// no record is immediately available, or a queued stream error such as `EIO`.
     pub(crate) fn try_next(&self) -> Result<Option<SyslogRecord>, Errno> {
+        self.try_next_with(|| ()).map(|opt| opt.map(|(record, ())| record))
+    }
+
+    /// Like [`Self::try_next`], but runs `on_record` while holding `SyslogSubscriptionLock` as the
+    /// record is dequeued so callers can assign strictly monotonic per-FD sequence numbers without
+    /// holding the lock across formatting or user memory writes.
+    pub(crate) fn try_next_with<T>(
+        &self,
+        on_record: impl FnOnce() -> T,
+    ) -> Result<Option<(SyslogRecord, T)>, Errno> {
         let (result, producer_waker) = {
             let mut guard = self.state.lock();
             if let Some(record) = guard.backlog.pop_front() {
@@ -687,9 +697,9 @@ impl LogSubscription {
                     // long-lived streaming FDs do not retain peak snapshot capacity.
                     guard.backlog = VecDeque::new();
                 }
-                (Ok(Some(record)), None)
+                (Ok(Some((record, on_record()))), None)
             } else if let Some(item) = guard.live.take() {
-                (item.map(Some), guard.producer_waker.take())
+                (item.map(|record| Some((record, on_record()))), guard.producer_waker.take())
             } else if guard.stream_closed {
                 (Ok(None), None)
             } else {

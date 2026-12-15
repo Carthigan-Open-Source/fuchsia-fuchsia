@@ -5,7 +5,7 @@
 use crate::device::kobject::DeviceMetadata;
 use crate::device::{DeviceMode, simple_device_ops};
 use crate::mm::{DesiredAddress, MappingName, MappingOptions, MemoryAccessorExt, ProtectionFlags};
-use crate::task::syslog::{self, KmsgLevel, LogSubscription};
+use crate::task::syslog::{self, KmsgLevel, LogSubscription, SyslogRecord};
 use crate::task::{CurrentTask, EventHandler, Kernel, Syslog, SyslogAccess, WaitCanceler, Waiter};
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
 use crate::vfs::{
@@ -15,11 +15,13 @@ use crate::vfs::{
 use starnix_logging::Level;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::error;
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{Errno, errno};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::vfs::FdEvents;
+use std::io::Write as _;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 pub struct DevNull;
@@ -231,22 +233,62 @@ impl FileOps for DevRandom {
     }
 }
 
+/// Maximum length in bytes of a formatted `/dev/kmsg` record, including the trailing `\n`.
+///
+/// Fuchsia FXT records can reach 32 KiB, whereas Linux `/dev/kmsg` records fit within a 4 KiB
+/// page and userspace readers (such as 4 KiB and 8 KiB `dmesg` buffers) treat `EINVAL` as fatal or
+/// fall back to `syslog(2)`.
+const KMSG_RECORD_MAX: usize = 4095;
+
+struct DevKmsgReader {
+    subscription: LogSubscription,
+    /// Monotonic per-FD sequence number preserved across seeks.
+    sequence: AtomicU64,
+}
+
 pub fn open_kmsg(
     current_task: &CurrentTask,
     _id: DeviceId,
     _node: &NamespaceNode,
     flags: OpenFlags,
 ) -> Result<Box<dyn FileOps>, Errno> {
-    let subscription = if flags.can_read() {
+    let reader = if flags.can_read() {
         Syslog::validate_access(current_task, SyslogAccess::DevKmsgRead)?;
-        Some(LogSubscription::new_snapshot_then_subscribe(current_task.kernel())?)
+        Some(DevKmsgReader {
+            subscription: LogSubscription::new_snapshot_then_subscribe(current_task.kernel())?,
+            sequence: AtomicU64::new(0),
+        })
     } else {
         None
     };
-    Ok(Box::new(DevKmsg(subscription)))
+    Ok(Box::new(DevKmsg(reader)))
 }
 
-struct DevKmsg(Option<LogSubscription>);
+struct DevKmsg(Option<DevKmsgReader>);
+
+/// Formats a [`SyslogRecord`] as a Linux `/dev/kmsg` record
+/// (`level,sequence,microseconds,-;message\n`, per `Documentation/ABI/testing/dev-kmsg`),
+/// hex-escaping non-printable ASCII, non-ASCII, and `\` bytes and capping the record at
+/// [`KMSG_RECORD_MAX`] bytes.
+fn format_kmsg_record(record: &SyslogRecord, sequence: u64) -> Vec<u8> {
+    let level = record.level as u8;
+    let micros = record.timestamp_us;
+    let mut out = Vec::with_capacity(record.message.len().saturating_add(32).min(KMSG_RECORD_MAX));
+    write!(out, "{level},{sequence},{micros},-;").expect("writing to Vec<u8> cannot fail");
+    for &byte in &record.message {
+        let escaped_len = if byte < 0x20 || byte >= 0x7f || byte == b'\\' { 4 } else { 1 };
+        if out.len() + escaped_len + 1 > KMSG_RECORD_MAX {
+            break;
+        }
+        if escaped_len == 4 {
+            write!(out, "\\x{byte:02x}").expect("writing to Vec<u8> cannot fail");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\n');
+    out
+}
 
 impl FileOps for DevKmsg {
     fileops_impl_noop_sync!();
@@ -283,13 +325,13 @@ impl FileOps for DevKmsg {
             SeekTarget::Cur(_) => return error!(ESPIPE),
             SeekTarget::Hole(_) => return error!(EINVAL, "Unsupported seek target"),
         };
-        let Some(subscription) = self.0.as_ref() else {
+        let Some(reader) = self.0.as_ref() else {
             return Ok(0);
         };
         if seek_to_end {
-            subscription.replace_subscribe(current_task.kernel())?;
+            reader.subscription.replace_subscribe(current_task.kernel())?;
         } else {
-            subscription.replace_snapshot_then_subscribe(current_task.kernel())?;
+            reader.subscription.replace_snapshot_then_subscribe(current_task.kernel())?;
         }
         Ok(0)
     }
@@ -302,7 +344,7 @@ impl FileOps for DevKmsg {
         events: FdEvents,
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
-        self.0.as_ref().map(|subscription| subscription.wait(waiter, events, handler))
+        self.0.as_ref().map(|reader| reader.subscription.wait(waiter, events, handler))
     }
 
     fn query_events(
@@ -310,7 +352,7 @@ impl FileOps for DevKmsg {
         _file: &FileObject,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        Ok(self.0.as_ref().map_or(FdEvents::empty(), LogSubscription::peek_events))
+        Ok(self.0.as_ref().map_or(FdEvents::empty(), |reader| reader.subscription.peek_events()))
     }
 
     fn read(
@@ -320,10 +362,23 @@ impl FileOps for DevKmsg {
         _offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let subscription = self.0.as_ref().expect("readable /dev/kmsg must have subscription");
-        let mut try_read = || match subscription.try_next()? {
-            Some(record) => data.write(&record.format_syslog_line()),
-            None => Ok(0),
+        let reader = self.0.as_ref().ok_or_else(|| errno!(EBADF))?;
+        let mut try_read = || {
+            // Assign the sequence number while popping the record under `SyslogSubscriptionLock`
+            // so concurrent readers on the same FD cannot invert sequence order, and still advance
+            // the cursor when a short buffer returns `EINVAL` (verified on Linux by
+            // `DevKmsgShortBufferReturnsEinval`).
+            let Some((record, sequence)) = reader
+                .subscription
+                .try_next_with(|| reader.sequence.fetch_add(1, Ordering::Relaxed))?
+            else {
+                return Ok(0);
+            };
+            let formatted = format_kmsg_record(&record, sequence);
+            if data.available() < formatted.len() {
+                return error!(EINVAL);
+            }
+            data.write(&formatted)
         };
         // Check `NONBLOCK` directly and wait via `LogSubscription::blocking_op` rather than
         // `file.blocking_op`, because `wait_async` masks `POLLHUP` from `poll`/`epoll` while
@@ -331,7 +386,7 @@ impl FileOps for DevKmsg {
         if file.flags().contains(OpenFlags::NONBLOCK) {
             try_read()
         } else {
-            subscription.blocking_op(current_task, try_read)
+            reader.subscription.blocking_op(current_task, try_read)
         }
     }
 
@@ -497,12 +552,13 @@ mod tests {
 
 #[cfg(test)]
 mod kmsg_tests {
-    use super::{DevKmsg, open_kmsg};
+    use super::{DevKmsg, KMSG_RECORD_MAX, format_kmsg_record, open_kmsg};
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::task::syslog::test_support::{
         MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, handle_wait_for_ready,
         wait_for_condition,
     };
+    use crate::task::syslog::{KmsgLevel, SyslogRecord};
     use crate::task::{CurrentTask, EventHandler, Waiter};
     use crate::testing::{anon_test_file, spawn_kernel_and_run};
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
@@ -515,6 +571,40 @@ mod kmsg_tests {
     use starnix_uapi::error;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
+
+    #[::fuchsia::test]
+    fn test_format_kmsg_record_escaping_and_cap() {
+        let mk = |message: &[u8]| SyslogRecord {
+            level: KmsgLevel::Info,
+            timestamp_us: 1_000_000,
+            message: message.to_vec(),
+        };
+        // Raw NUL and non-UTF-8 bytes (which cannot round-trip through `DevKmsg::write`) are
+        // \xHH-escaped.
+        assert_eq!(
+            format_kmsg_record(&mk(b"hi\x00\x80\xff"), 2),
+            b"6,2,1000000,-;hi\\x00\\x80\\xff\n"
+        );
+
+        // Oversized FXT records cap cleanly at `KMSG_RECORD_MAX` bytes without splitting a
+        // 4-byte \xHH escape sequence and always end with `\n`.
+        let capped = format_kmsg_record(&mk(&vec![b'\\'; 12_000]), 0);
+        assert_eq!(capped.len(), KMSG_RECORD_MAX);
+        assert!(capped.ends_with(b"\\x5c\n"));
+
+        // Non-multiple-of-4 remaining space (`6,10,1000000,-;` is 15 bytes -> 4079 payload bytes
+        // before `\n`, leaving 3 spare bytes after 1019 `\x5c` escapes) must break without
+        // splitting the next escape or emitting a trailing printable byte into the spare bytes.
+        let mut escaped_then_ascii = vec![b'\\'; 1_020];
+        escaped_then_ascii.push(b'a');
+        let capped_rem = format_kmsg_record(&mk(&escaped_then_ascii), 10);
+        assert_eq!(capped_rem.len(), KMSG_RECORD_MAX - 3);
+        assert!(capped_rem.ends_with(b"\\x5c\n"));
+
+        let capped_ascii = format_kmsg_record(&mk(&vec![b'a'; 5_000]), 0);
+        assert_eq!(capped_ascii.len(), KMSG_RECORD_MAX);
+        assert_eq!(capped_ascii.last(), Some(&b'\n'));
+    }
 
     #[::fuchsia::test]
     async fn test_dev_kmsg_closed_stream_does_not_report_pollhup() {
@@ -540,7 +630,7 @@ mod kmsg_tests {
             // stream so we verify `DevKmsg::read` wakes blocked readers on closure while
             // `query_events` and `epoll` never observe `POLLHUP`.
             let dev_kmsg = file.downcast_file::<DevKmsg>().expect("DevKmsg");
-            let base_waiters = dev_kmsg.0.as_ref().expect("subscription").waiter_count();
+            let base_waiters = dev_kmsg.0.as_ref().expect("reader").subscription.waiter_count();
             let read_file = file.clone();
             let (read_join, req) = SpawnRequestBuilder::new()
                 .with_sync_closure(move |worker_task: &CurrentTask| {
@@ -549,12 +639,15 @@ mod kmsg_tests {
                 .build_with_sync_result();
             current_task.kernel().kthreads.spawner().spawn_from_request(req);
             wait_for_condition(std::time::Duration::from_secs(5), || {
-                dev_kmsg.0.as_ref().expect("subscription").waiter_count() > base_waiters
+                dev_kmsg.0.as_ref().expect("reader").subscription.waiter_count() > base_waiters
             });
 
             mock.close_live();
             assert_eq!(read_join().expect("read worker"), Ok(0));
-            assert_eq!(dev_kmsg.0.as_ref().expect("subscription").waiter_count(), base_waiters);
+            assert_eq!(
+                dev_kmsg.0.as_ref().expect("reader").subscription.waiter_count(),
+                base_waiters
+            );
             assert_eq!(file.query_events(&current_task), Ok(FdEvents::empty()));
             assert!(
                 epoll
@@ -581,7 +674,14 @@ mod kmsg_tests {
                 super::LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
                     .expect("new_async_snapshot_then_subscribe");
             let flags = OpenFlags::RDONLY | OpenFlags::NONBLOCK;
-            let file = anon_test_file(&current_task, Box::new(DevKmsg(Some(subscription))), flags);
+            let file = anon_test_file(
+                &current_task,
+                Box::new(DevKmsg(Some(super::DevKmsgReader {
+                    subscription,
+                    sequence: std::sync::atomic::AtomicU64::new(0),
+                }))),
+                flags,
+            );
 
             let epoll_handle = EpollFileObject::new_file(&current_task);
             let epoll = epoll_handle.downcast_file::<EpollFileObject>().expect("EpollFileObject");
@@ -844,7 +944,7 @@ mod kmsg_tests {
             );
             let mut out = VecOutputBuffer::new(128);
             let n = file.read(&current_task, &mut out).expect("read live record");
-            assert!(out.data()[..n].ends_with(b"after_seek\n"));
+            assert!(out.data()[..n].ends_with(b";after_seek\n"));
         })
         .await;
     }
@@ -889,7 +989,7 @@ mod kmsg_tests {
             );
             let mut out = VecOutputBuffer::new(128);
             let n = file.read(&current_task, &mut out).expect("read after failed seek");
-            assert!(out.data()[..n].ends_with(b"after_failed_seek\n"));
+            assert!(out.data()[..n].ends_with(b";after_failed_seek\n"));
         })
         .await;
     }
