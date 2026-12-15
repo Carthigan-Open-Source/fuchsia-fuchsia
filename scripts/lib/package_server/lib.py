@@ -403,6 +403,38 @@ async def is_connected_to_device(
     )
 
 
+def _raise_if_server_exited(
+    server_task: asyncio.Task[CommandOutput | None] | None,
+) -> None:
+    """Raises `PackageServingException` if `server_task` has finished."""
+    if server_task is None or not server_task.done():
+        return
+    if server_task.cancelled():
+        raise PackageServingException(
+            "Temporary package server was cancelled before repository "
+            "registration completed."
+        )
+    if (exc := server_task.exception()) is not None:
+        raise PackageServingException(
+            "Temporary package server failed before repository "
+            f"registration completed: {exc}"
+        ) from exc
+    output = server_task.result()
+    if output is None:
+        raise PackageServingException(
+            "Temporary package server failed to start before repository "
+            "registration completed."
+        )
+    details = "\n".join(
+        part for part in (output.stderr.strip(), output.stdout.strip()) if part
+    )
+    detail_suffix = f":\n{details}" if details else ""
+    raise PackageServingException(
+        "Temporary package server exited prematurely with code "
+        f"{output.return_code}{detail_suffix}"
+    )
+
+
 async def wait_for_registration(
     *,
     repo_name: str | None = None,
@@ -410,6 +442,7 @@ async def wait_for_registration(
     interval: float = 1.0,
     timeout: float = _DEFAULT_PROBE_TIMEOUT,
     run_command: CommandRunner | None = None,
+    server_task: asyncio.Task[CommandOutput | None] | None = None,
 ) -> bool:
     """
     Polls until a `fuchsia.com` repository is registered on the target device.
@@ -424,19 +457,35 @@ async def wait_for_registration(
         timeout (float): Per-probe subprocess timeout in seconds.
         run_command (CommandRunner | None): Optional runner for `fx`
             subcommands.
+        server_task (Task[CommandOutput | None] | None): Optional background
+            task returned by `serve()`. If this task finishes before
+            registration completes, raises `PackageServingException`
+            immediately instead of polling until timeout.
 
     Returns:
         bool: True if the repository is registered within `retries` attempts.
+
+    Raises:
+        PackageServingException: If `server_task` exits before the repository
+            is registered.
     """
     runner = run_command or _default_command_runner()
     for _ in range(retries):
+        _raise_if_server_exited(server_task)
         if await is_fuchsia_repo_registered_on_device(
             repo_name=repo_name,
             timeout=timeout,
             run_command=runner,
         ):
+            # The server may have exited while the probe was running.
+            _raise_if_server_exited(server_task)
             return True
-        await asyncio.sleep(interval)
+        if server_task is None:
+            await asyncio.sleep(interval)
+        else:
+            # Returns early if the server exits during the interval.
+            await asyncio.wait((server_task,), timeout=interval)
+    _raise_if_server_exited(server_task)
     return False
 
 
@@ -523,13 +572,15 @@ async def serve(
     address: str | None = None,
     run_command: CommandRunner | None = None,
     on_warning: Callable[[str], None] | None = None,
-) -> tuple[asyncio.Task[None], asyncio.Event]:
+) -> tuple[asyncio.Task[CommandOutput | None], asyncio.Event]:
     """
     Starts a managed background package server and returns its control handles.
 
     Deregisters any stale target registration for the repository name before
     starting the server, and when the returned event is set, deregisters the
     repository from the target before terminating the server process group.
+    If the server exits on its own before the event is set, the repository is
+    deregistered and the returned task completes right away.
 
     Args:
         name (str | None): Explicit repository name, or None to derive a
@@ -550,8 +601,10 @@ async def serve(
             server shutdown fails.
 
     Returns:
-        tuple[Task[None], Event]: Background lifecycle task and the event that
-            triggers graceful deregistration and server shutdown when set.
+        tuple[Task[CommandOutput | None], Event]: Background lifecycle task
+            (resolving to the `fx serve` command output, or None if it failed
+            to start or timed out during shutdown) and the event that triggers
+            graceful deregistration and server shutdown when set.
 
     Raises:
         ValueError: If `address` is blank, malformed, or not a valid IPv4/IPv6
@@ -597,8 +650,9 @@ async def serve(
     # device. The repository config is explicitly deregistered from the device
     # (which also removes the rewrite rule) before cancelling the server task to
     # avoid the pkg-resolver's AutoClient logging that the server has gone away.
-    async def impl() -> None:
+    async def impl() -> CommandOutput | None:
         serve_task: asyncio.Task[CommandOutput | None] | None = None
+        serve_output: CommandOutput | None = None
         try:
             serve_task = asyncio.create_task(
                 runner(
@@ -608,7 +662,15 @@ async def serve(
                 )
             )
             started_event.set()
-            await cancel_event.wait()
+            # Also stop waiting if the server exits on its own.
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            try:
+                await asyncio.wait(
+                    (cancel_task, serve_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                cancel_task.cancel()
         finally:
             try:
                 deregister_output = await deregister(
@@ -631,7 +693,7 @@ async def serve(
                 repo_deregistered_event.set()
                 if serve_task is not None:
                     try:
-                        await asyncio.wait_for(
+                        serve_output = await asyncio.wait_for(
                             serve_task, timeout=_DEFAULT_SERVER_STOP_TIMEOUT
                         )
                     except TimeoutError:
@@ -640,6 +702,7 @@ async def serve(
                                 f"Timed out waiting for temporary package server ({repo_name}) to stop."
                             )
                         serve_task.cancel()
+        return serve_output
 
     task = asyncio.create_task(impl())
     try:

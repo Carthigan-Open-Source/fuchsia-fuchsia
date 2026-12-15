@@ -2247,6 +2247,73 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             await app3.main()
         mock_td.assert_awaited_once()
 
+    @parameterized.expand(
+        [
+            (
+                "failed",
+                RuntimeError,
+                ("Failed to stop package server cleanly: serve boom",),
+            ),
+            ("cancelled", asyncio.CancelledError, ()),
+        ]
+    )
+    async def test_teardown_resources_handles_finished_package_server_task(
+        self,
+        _name: str,
+        server_error: type[BaseException],
+        expected_warnings: Sequence[str],
+    ) -> None:
+        """Test _teardown_resources tears down the emulator when the package server task raised or was cancelled."""
+
+        async def server() -> None:
+            raise server_error("serve boom")
+
+        recorder = mock.create_autospec(event.EventRecorder, instance=True)
+        app = self._make_app(recorder=recorder)
+        app._emu_instance_dir = self._make_tempdir_mock("/tmp/test-emu")
+        package_server_event = asyncio.Event()
+        package_server_task = asyncio.create_task(server())
+        await asyncio.wait((package_server_task,))
+        app._package_server_event = package_server_event
+        app._package_server_task = package_server_task
+
+        with mock.patch.object(
+            main.AsyncMain, "_teardown_emulator", autospec=True
+        ) as mock_teardown_emulator:
+            await app._teardown_resources()
+
+        self.assertTrue(package_server_event.is_set())
+        self.assertIsNone(app._package_server_event)
+        self.assertIsNone(app._package_server_task)
+        self.assertSequenceEqual(
+            tuple(
+                call.args[0]
+                for call in recorder.emit_warning_message.call_args_list
+            ),
+            expected_warnings,
+        )
+        mock_teardown_emulator.assert_awaited_once_with(app)
+
+    async def test_teardown_resources_propagates_its_own_cancellation(
+        self,
+    ) -> None:
+        """Test _teardown_resources re-raises CancelledError when it is the task being cancelled."""
+        app = self._make_app()
+        package_server_event = asyncio.Event()
+        app._package_server_event = package_server_event
+        # A server that does not stop when asked to.
+        app._package_server_task = asyncio.create_task(asyncio.Event().wait())
+        teardown_task = asyncio.create_task(app._teardown_resources())
+        # The teardown sets the event right before it waits for the server.
+        await package_server_event.wait()
+
+        teardown_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await teardown_task
+
+        self.assertIsNone(app._package_server_event)
+        self.assertIsNone(app._package_server_task)
+
     _EMU_TIMEOUT = subprocess.TimeoutExpired(
         cmd=["ffx", "emu", "stop"], timeout=15
     )
@@ -3828,6 +3895,88 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertSequenceEqual(
             order, ("deregister", "serve_start", "list", "deregister")
+        )
+
+    async def test_temporary_package_server_early_exit_fails_fast_with_stderr(
+        self,
+    ) -> None:
+        """Test early temporary package server exit fails fast, surfaces stderr, and tears down emulator."""
+        self._wait_for_repo_reg_patch.stop()
+        emu_started, emu_stopped = False, False
+        repo_list_calls = 0
+        serve_stderr = (
+            "Failed to run foreground repository server: "
+            'package manifest "/out/all_package_manifests.list" does not exist\n'
+        )
+
+        async def handler(
+            *cmd_args: Any, **_kwargs: Any
+        ) -> command.CommandOutput:
+            nonlocal emu_started, emu_stopped, repo_list_calls
+            if {"target", "default", "get"}.issubset(cmd_args):
+                return _make_cmd_output(1)
+            if "target" in cmd_args and "list" in cmd_args:
+                return _make_cmd_output(
+                    stdout=(
+                        '[{"nodename":"fuchsia-temp-emulator","rcs_state":"Y",'
+                        '"addresses":[{"ip":"127.0.0.1","ssh_port":12345}]}]'
+                        if emu_started
+                        else "[]"
+                    )
+                )
+            if "emu" in cmd_args and "start" in cmd_args:
+                emu_started = True
+            elif "emu" in cmd_args and "stop" in cmd_args:
+                emu_stopped = True
+            elif "serve" in cmd_args:
+                return _make_cmd_output(1, stderr=serve_stderr)
+            elif "repository" in cmd_args and "list" in cmd_args:
+                repo_list_calls += 1
+                return _make_cmd_output(stdout='{"ok": {"data": []}}')
+            return _make_cmd_output()
+
+        self._mock_has_active_device(False)
+        self._mock_run_command(0, async_handler=handler)
+        self._setup_device_defaults(package_server_connected=False)
+        real_tempdir = tempfile.TemporaryDirectory
+        mock_tempdir = self._make_tempdir_mock(
+            os.path.join(self.tmp_dir.name, "fuchsia-temp-emulator")
+        )
+
+        def tempdir_factory(*td_args: Any, **td_kwargs: Any) -> Any:
+            if td_kwargs.get("prefix") == "fxtest-emu-":
+                return mock_tempdir
+            return real_tempdir(*td_args, **td_kwargs)
+
+        recorder = event.EventRecorder()
+        with (
+            mock.patch.object(
+                main, "tempfile", autospec=True, spec_set=True
+            ) as mock_tempfile,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            mock_tempfile.TemporaryDirectory.side_effect = tempdir_factory
+            # The timeout only bounds the test if the exit is not noticed.
+            exit_code = await asyncio.wait_for(
+                self._run_simple(
+                    "--allow-temporary-package-server",
+                    no_build=True,
+                    recorder=recorder,
+                ),
+                timeout=5.0,
+            )
+
+        self.assertEqual(exit_code, 1)
+        self.assertTrue(emu_started)
+        self.assertTrue(emu_stopped)
+        self.assertLessEqual(repo_list_calls, 1)
+        errors = await self._errors(recorder)
+        self.assertTrue(
+            any(
+                "code 1" in err and "all_package_manifests.list" in err
+                for err in errors
+            ),
+            f"Expected package server stderr in errors, got: {errors}",
         )
 
     async def test_preflight_and_device_environment_gating(self) -> None:

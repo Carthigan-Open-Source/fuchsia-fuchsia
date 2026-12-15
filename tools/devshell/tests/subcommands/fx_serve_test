@@ -197,4 +197,16 @@ EOF
   BT_ASSERT_FILE_EXISTS "${state_file}"
 }
 
+# Verifies that `fx serve` exits with the exit code of a failed
+# `//build/images/updates:prepare_repository` build and does not start the
+# repository server.
+TEST_serve_propagates_prepare_repository_failure_exit_code() {
+  echo "return 7" > "${BT_TEMP_DIR}/tools/devshell/build.mock_side_effects"
+
+  local rc=0
+  ${fx} --enable=incremental serve -C --no-device || rc=$?
+  BT_EXPECT_EQ "${rc}" 7
+  BT_EXPECT_FAIL get_server_start_state_file
+}
+
 BT_RUN_TESTS "$@"

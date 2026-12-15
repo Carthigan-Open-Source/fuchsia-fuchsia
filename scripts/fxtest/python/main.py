@@ -718,6 +718,15 @@ class AsyncMain:
                     package_server_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await package_server_task
+                except asyncio.CancelledError:
+                    # A cancelled package server is not a cancellation of this
+                    # task. Propagate only if this task is being cancelled.
+                    current_task = asyncio.current_task()
+                    if (
+                        current_task is not None
+                        and current_task.cancelling() > 0
+                    ):
+                        raise
                 except Exception as e:
                     self._recorder.emit_warning_message(
                         f"Failed to stop package server cleanly: {e}"
@@ -1246,7 +1255,14 @@ class AsyncMain:
                             recorder.emit_info_message(
                                 "Waiting for repository registration..."
                             )
-                            if await self._wait_for_repository_registration():
+                            try:
+                                registered = (
+                                    await self._wait_for_repository_registration()
+                                )
+                            except package_server.PackageServingException as e:
+                                await end_execution(str(e))
+                                return 1
+                            if registered:
                                 recorder.emit_info_message(
                                     "Repository registered successfully!"
                                 )
@@ -3432,6 +3448,10 @@ class AsyncMain:
 
         Returns:
             bool: True if the repository is registered within the timeout.
+
+        Raises:
+            package_server.PackageServingException: If the temporary package
+                server exits before the repository is registered.
         """
         exec_env = self._exec_env
         assert exec_env is not None
@@ -3441,6 +3461,7 @@ class AsyncMain:
         return await package_server.wait_for_registration(
             repo_name=repo_name,
             run_command=_fx_command_runner(exec_env, self._recorder),
+            server_task=self._package_server_task,
         )
 
     async def _resolve_target_ip(

@@ -866,6 +866,124 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(runner_exhausted.call_count, 3)
 
+    async def test_wait_for_registration_fails_fast_when_server_has_exited(
+        self,
+    ) -> None:
+        async def exits_with_stderr() -> CommandOutput | None:
+            return CommandOutput("", "missing manifest\n", 1, 0.1, None)
+
+        async def exits_with_stdout_only() -> CommandOutput | None:
+            return CommandOutput("unexpected early stdout\n", "", 0, 0.1, None)
+
+        async def exits_with_both_streams() -> CommandOutput | None:
+            return CommandOutput(
+                "build failed\n", "foreground mode\n", 1, 0.1, None
+            )
+
+        async def fails_to_start() -> CommandOutput | None:
+            return None
+
+        async def is_cancelled() -> CommandOutput | None:
+            raise asyncio.CancelledError()
+
+        async def raises_error() -> CommandOutput | None:
+            raise RuntimeError("serve boom")
+
+        cases = (
+            (exits_with_stderr, r"(?s)code 1:.*missing manifest"),
+            (exits_with_stdout_only, r"(?s)code 0:.*unexpected early stdout"),
+            (
+                exits_with_both_streams,
+                r"code 1:\nforeground mode\nbuild failed$",
+            ),
+            (fails_to_start, r"failed to start"),
+            (is_cancelled, r"cancelled"),
+            (raises_error, r"serve boom"),
+        )
+        for server, message_pattern in cases:
+            with self.subTest(message_pattern=message_pattern):
+                server_task = asyncio.create_task(server())
+                await asyncio.wait((server_task,))
+                runner = mock.AsyncMock()
+                with self.assertRaisesRegex(
+                    package_server.PackageServingException, message_pattern
+                ):
+                    await package_server.wait_for_registration(
+                        repo_name="fxtest-1234",
+                        run_command=runner,
+                        server_task=server_task,
+                    )
+                runner.assert_not_called()
+
+    async def test_wait_for_registration_fails_fast_on_exit_while_waiting(
+        self,
+    ) -> None:
+        probe_done = asyncio.Event()
+
+        async def probe_runner(
+            *args: str, **kwargs: typing.Any
+        ) -> CommandOutput | None:
+            probe_done.set()
+            return CommandOutput(
+                json.dumps({"ok": {"data": []}}), "", 0, 0.1, None
+            )
+
+        async def exits_after_first_probe() -> CommandOutput | None:
+            await probe_done.wait()
+            return CommandOutput("", "server crashed\n", 2, 0.1, None)
+
+        runner = mock.AsyncMock(side_effect=probe_runner)
+        server_task = asyncio.create_task(exits_after_first_probe())
+        with self.assertRaisesRegex(
+            package_server.PackageServingException,
+            r"(?s)code 2:.*server crashed",
+        ):
+            # The outer timeout is shorter than `interval`, so the test fails
+            # instead of sleeping if the exit is not noticed.
+            await asyncio.wait_for(
+                package_server.wait_for_registration(
+                    repo_name="fxtest-1234",
+                    retries=1,
+                    interval=60.0,
+                    run_command=runner,
+                    server_task=server_task,
+                ),
+                timeout=2.0,
+            )
+        self.assertEqual(runner.call_count, 1)
+
+    async def test_wait_for_registration_fails_fast_on_exit_during_probe(
+        self,
+    ) -> None:
+        probe_started = asyncio.Event()
+
+        async def exits_during_probe() -> CommandOutput | None:
+            await probe_started.wait()
+            return CommandOutput("", "server crashed\n", 2, 0.1, None)
+
+        server_task = asyncio.create_task(exits_during_probe())
+
+        async def probe_runner(
+            *args: str, **kwargs: typing.Any
+        ) -> CommandOutput | None:
+            probe_started.set()
+            await asyncio.wait((server_task,))
+            # The answer is stale: the server was running when it was taken.
+            registered = [{"name": "fxtest-1234", "aliases": ["fuchsia.com"]}]
+            return CommandOutput(
+                json.dumps({"ok": {"data": registered}}), "", 0, 0.1, None
+            )
+
+        with self.assertRaisesRegex(
+            package_server.PackageServingException,
+            r"(?s)code 2:.*server crashed",
+        ):
+            await package_server.wait_for_registration(
+                repo_name="fxtest-1234",
+                run_command=probe_runner,
+                server_task=server_task,
+            )
+
     async def test_serve_lifecycle_and_warnings(self) -> None:
         events: list[str] = []
         warnings: list[str] = []
@@ -896,8 +1014,9 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             on_warning=warnings.append,
         )
         cancel_event.set()
-        await task
+        serve_output = await task
 
+        self.assertEqual(serve_output, CommandOutput("", "", 0, 0.1, None))
         self.assertEqual(events, ["deregister_1", "serve", "deregister_2"])
         self.assertIsNotNone(serve_abort_signal)
         assert serve_abort_signal is not None
@@ -907,6 +1026,34 @@ class TestPackageServer(unittest.IsolatedAsyncioTestCase):
             "Failed to deregister temporary package repository fxtest-1234",
             warnings[0],
         )
+
+    async def test_serve_task_finishes_when_server_exits_on_its_own(
+        self,
+    ) -> None:
+        exit_output = CommandOutput(
+            "", "package manifest does not exist\n", 1, 0.1, None
+        )
+        deregister_calls = 0
+
+        async def fake_runner(
+            *args: str, **kwargs: typing.Any
+        ) -> CommandOutput | None:
+            nonlocal deregister_calls
+            if "serve" in args:
+                return exit_output
+            if "deregister" in args:
+                deregister_calls += 1
+            return CommandOutput("", "", 0, 0.1, None)
+
+        task, _cancel_event = await package_server.serve(
+            name="fxtest-1234", run_command=fake_runner
+        )
+        # The timeout only bounds the test if the exit is not noticed.
+        serve_output = await asyncio.wait_for(task, timeout=1.0)
+
+        self.assertEqual(serve_output, exit_output)
+        # Once for a stale registration and once after the server exited.
+        self.assertEqual(deregister_calls, 2)
 
     @mock.patch("package_server.lib.FxCmd")
     async def test_serve_forwards_build_directory_to_default_runner(
