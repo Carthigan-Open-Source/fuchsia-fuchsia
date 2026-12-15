@@ -8,6 +8,7 @@ load(":cdylib_soname_test.bzl", "cdylib_soname_test_suite")
 load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
+load(":staticlib_dynamic_libstd_test.bzl", "staticlib_dynamic_libstd_test_suite")
 load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
 load(":transition_test.bzl", "transition_test_suite")
 load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
@@ -28,6 +29,10 @@ clippy_test_suite(
 
 dylib_link_boundary_test_suite(
     name = "dylib_link_boundary_tests",
+)
+
+staticlib_dynamic_libstd_test_suite(
+    name = "staticlib_dynamic_libstd_tests",
 )
 
 staticlib_shared_link_deps_test_suite(
@@ -57,7 +62,10 @@ rustc_binary(
 filegroup(
     name = "build_only_tests",
     testonly = True,
-    srcs = [":rust_binary_with_static_cpp_standard_library"],
+    srcs = [
+        ":rust_binary_with_static_cpp_standard_library",
+        ":staticlib_dynamic_libstd_tests",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

@@ -115,6 +115,18 @@ def _rustc_staticlib_impl(
         compile_data = kwargs.get("compile_data")
         kwargs["compile_data"] = (compile_data if compile_data != None else []) + validations
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
+    if dynamic_libstd:
+        # Like GN's rustc_staticlib(), keep libstd out of the archive on
+        # Fuchsia so C/C++ consumers link the shared libstd-<hash>.so instead
+        # of a private static copy. `-Zstaticlib-allow-rdylib-deps` also lets
+        # the staticlib depend on rustc_dylib() crates.
+        kwargs["rustc_flags"] = kwargs["rustc_flags"] + select({
+            "@platforms//os:fuchsia": [
+                "-Zstaticlib-allow-rdylib-deps",
+                "-Zstaticlib-prefer-dynamic",
+            ],
+            "//conditions:default": [],
+        })
 
     library_kwargs = wrap_rust_macro_args_with_build_flags(
         kwargs = kwargs,
@@ -138,7 +150,7 @@ def _rustc_staticlib_impl(
     staticlib_link_deps = [":" + shared_link_deps_name] if link_deps == None else link_deps + [":" + shared_link_deps_name]
     if dynamic_libstd:
         staticlib_link_deps = with_fuchsia_rust_stdlib_link_deps(staticlib_link_deps) + select({
-            "@platforms//os:fuchsia": ["//build/bazel/rules/rust:zircon_for_rust_staticlib"],
+            "@platforms//os:fuchsia": ["//build/bazel/rules/rust:libstd_for_rust_staticlib"],
             "//conditions:default": [],
         })
 
@@ -178,13 +190,14 @@ keep output paths stable when migrating an existing GN target. Ignored by Bazel.
             configurable = False,
         ),
         "dynamic_libstd": attr.bool(
-            doc = """Whether the Rust standard library is dynamically linked in GN.
+            doc = """Whether the Rust standard library is dynamically linked.
 
-In Bazel, `rust_static_library` always bundles Rust `.rlib` dependencies (including
-`libstd`) into the `.a` archive. When `True` (default), `fdio` and `zircon` are
-automatically added to `link_deps` on Fuchsia to satisfy `libstd`'s native link
-dependencies; set to `False` to omit automatic `fdio`/`zircon` linking and emit
-`dynamic_libstd = false` in GN via `bazel2gn`.""",
+When `True` (default), on Fuchsia, `libstd` is left out of the `.a` archive
+(`-Zstaticlib-prefer-dynamic`), and the shared `libstd-<hash>.so` and `fdio` are
+added to `link_deps`, so C/C++ consumers link and package the shared `libstd`,
+like GN `rustc_staticlib()`. Set to `False` to bundle `libstd` into the archive
+without automatic `fdio`/`libstd` linking, and emit `dynamic_libstd = false` in
+GN via `bazel2gn`. On host, `libstd` is always bundled.""",
             default = True,
             configurable = False,
         ),
