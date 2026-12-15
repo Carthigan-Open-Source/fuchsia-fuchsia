@@ -690,9 +690,9 @@ declare_args() {
             _zircon_cpu = current_cpu
           }
           dir = [
+            "//src/firmware/phys/bin/linux-$_zircon_cpu-boot-shim",
             "//zircon/kernel/bin",
             "//zircon/kernel/phys",
-            "//zircon/kernel/phys/bin/linux-$_zircon_cpu-boot-shim",
             "//zircon/kernel/phys/test",
           ]
         },

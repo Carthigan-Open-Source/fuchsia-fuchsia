@@ -21,7 +21,7 @@ source_set("boot-shim-utils") {
 
   public_deps = [
     "//sdk/lib/fit",
-    "//zircon/kernel/phys/lib/boot-shim",
+    "//src/firmware/phys/lib/boot-shim",
   ]
 
   public_configs = [ ":include" ]

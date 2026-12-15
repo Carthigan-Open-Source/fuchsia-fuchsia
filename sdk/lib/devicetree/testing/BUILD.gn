@@ -43,6 +43,7 @@ source_set("testing") {
   visibility = [
     ":*",
     "//sdk/lib/devicetree/*",
+    "//src/firmware/phys/*",
     "//zircon/kernel/phys/*",
   ]
   public_deps = [ "//sdk/lib/devicetree" ]

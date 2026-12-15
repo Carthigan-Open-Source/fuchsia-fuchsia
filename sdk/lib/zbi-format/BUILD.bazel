@@ -24,6 +24,7 @@ fx_cc_library(
     visibility = [
         "//src/bringup/bin/userboot:__pkg__",
         "//src/firmware/lib/zircon_boot:__pkg__",
+        "//src/firmware/phys:__subpackages__",
         "//src/lib/zbitl:__subpackages__",
         "//src/sys/early_boot_instrumentation:__subpackages__",
         "//zircon/kernel:__subpackages__",
