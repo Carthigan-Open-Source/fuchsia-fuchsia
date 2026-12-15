@@ -9,7 +9,9 @@ use fidl_fuchsia_hardware_light::{
     LightServiceMarker, Rgb,
 };
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_settings::{LightGroup, LightMarker, LightProxy, LightValue};
+use fidl_fuchsia_settings::{
+    LightGroup, LightMarker, LightProxy, LightValue, LightWatcherMarker, LightWatcherProxy,
+};
 use fidl_fuchsia_ui_policy::{
     DeviceListenerRegistryMarker, DeviceListenerRegistryRequest,
     DeviceListenerRegistryRequestStream, MediaButtonsListenerProxy,
@@ -94,7 +96,7 @@ impl LightRealm {
             builder,
             settings: &setui_service,
             has_config_data: true,
-            capabilities: vec![LightMarker::PROTOCOL_NAME],
+            capabilities: vec![LightMarker::PROTOCOL_NAME, LightWatcherMarker::PROTOCOL_NAME],
         };
         // Add basic Settings service realm information.
         utils::create_realm_basic(&info).await?;
@@ -104,6 +106,10 @@ impl LightRealm {
 
     pub fn connect_to_light_marker(instance: &RealmInstance) -> LightProxy {
         return instance.root.connect_to_protocol_at_exposed_dir().expect("connecting to Light");
+    }
+
+    pub fn connect_to_light_watcher_marker(instance: &RealmInstance) -> LightWatcherProxy {
+        instance.root.connect_to_protocol_at_exposed_dir().expect("connecting to LightWatcher")
     }
 
     async fn input_device_registry_service(

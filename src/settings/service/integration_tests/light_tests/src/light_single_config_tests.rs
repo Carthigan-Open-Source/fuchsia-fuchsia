@@ -165,8 +165,12 @@ async fn test_watch_unknown_light_group_name() {
     // Wait for the listener to be registered by the settings service.
     let _ = rx.next().await.unwrap();
 
-    // Unknown name should be rejected.
-    let _ = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    // Unknown name should close the channel with NOT_FOUND.
+    let err = light_proxy.watch_light_group("unknown_name").await.expect_err("watch should fail");
+    assert!(
+        matches!(err, fidl::Error::ClientChannelClosed { epitaph, .. } if epitaph == zx::Status::NOT_FOUND),
+        "expected NOT_FOUND epitaph, got {err:?}"
+    );
 
     let _ = realm.destroy().await;
 }
@@ -236,6 +240,37 @@ async fn test_set_wrong_value_type() {
     let result =
         light_proxy.set_light_group_values(LIGHT_NAME_1, new_state).await.expect("set returns");
     assert_eq!(result, Err(LightError::InvalidValue));
+
+    let _ = realm.destroy().await;
+}
+
+#[fuchsia::test]
+async fn test_light_watcher_disabled_by_mic_mute_off() {
+    let (tx, mut rx) = mpsc::channel(0);
+    let realm = LightRealm::create_realm_with_input_device_registry(get_test_hardware_lights(), tx)
+        .await
+        .expect("realm should be created");
+    let watcher_proxy = LightRealm::connect_to_light_watcher_marker(&realm);
+
+    let light_group = get_test_light_groups().remove(LIGHT_NAME_1).unwrap();
+    let expected_light_group = LightGroup { enabled: Some(false), ..light_group };
+
+    let listener_proxy = rx.next().await.unwrap();
+    listener_proxy
+        .on_event(MediaButtonsEvent { mic_mute: Some(false), ..Default::default() })
+        .await
+        .expect("on event called");
+
+    let settings: LightGroup =
+        watcher_proxy.watch_light_group(LIGHT_NAME_1).await.expect("watch completed");
+    if check_fidl_light_group_eq(&expected_light_group, &settings) {
+        let _ = realm.destroy().await;
+        return;
+    }
+
+    let settings: LightGroup =
+        watcher_proxy.watch_light_group(LIGHT_NAME_1).await.expect("watch completed");
+    assert_fidl_light_group_eq!(&expected_light_group, &settings);
 
     let _ = realm.destroy().await;
 }
