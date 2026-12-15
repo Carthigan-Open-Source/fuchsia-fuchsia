@@ -9,6 +9,7 @@ pub mod allocated;
 pub mod buffer;
 pub mod multibuf;
 pub mod storage;
+pub mod type_erase;
 
 #[cfg(feature = "alloc")]
 pub use crate::allocated::StdVecBufferProvider;
