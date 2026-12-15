@@ -11,6 +11,7 @@
 #include <lib/elfldltl/vmar-loader.h>
 #include <lib/elfldltl/zircon.h>
 #include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 
 #include <array>
 #include <string_view>
@@ -67,13 +68,20 @@ TEST(ElfldltlSegmentWithVmoTests, GetMutableMemoryCtor) {
   // Copy-assignable.
   default_constructed = copy_constructed;
 
-  // Using it in default-constructed state accesses the invalid VMO handle.
+  // Assigning a handle-backed instance makes it usable; verify error
+  // propagation using a valid VMO handle without ZX_RIGHT_DUPLICATE /
+  // ZX_RIGHT_READ.
   {
-    // Mock up a fake segment.  All that really matters is that segment.vmo()
-    // is not set yet so GetMutableMemory will try to create a new child from
-    // the VMO provided at construction (which is none, so invalid handle).
     constexpr size_type kSegmentAddr = 0x10000;
     constexpr size_type kSegmentSize = 0x20000;
+    zx::vmo file_vmo, no_rights_vmo;
+    ASSERT_EQ(zx::vmo::create(kSegmentAddr + kSegmentSize, 0, &file_vmo), ZX_OK);
+    ASSERT_EQ(file_vmo.duplicate(ZX_RIGHT_NONE, &no_rights_vmo), ZX_OK);
+    default_constructed = GetMutableMemory{no_rights_vmo.borrow()};
+
+    // Mock up a fake segment.  All that really matters is that segment.vmo()
+    // is not set yet so GetMutableMemory will try to create a new child from
+    // the VMO provided at construction.
     LoadInfo::Segment segment = LoadInfo::DataSegment{
         kSegmentAddr,  // offset
         kSegmentAddr,  // vaddr
@@ -85,7 +93,7 @@ TEST(ElfldltlSegmentWithVmoTests, GetMutableMemoryCtor) {
         "cannot create copy-on-write VMO for segment contents",
         elfldltl::FileOffset{kSegmentAddr},
         ": ",
-        elfldltl::ZirconError{ZX_ERR_BAD_HANDLE},
+        elfldltl::ZirconError{ZX_ERR_ACCESS_DENIED},
     };
     auto result = default_constructed(expected_error, segment);
     ASSERT_TRUE(result.is_error());

@@ -7,6 +7,7 @@
 
 #include <lib/fit/result.h>
 #include <lib/zx/vmo.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 
 #include <span>
@@ -24,6 +25,7 @@ namespace internal {
 
 inline fit::result<ZirconError> ReadVmo(const zx::vmo& vmo, uint64_t offset,
                                         std::span<std::byte> buffer) {
+  ZX_DEBUG_ASSERT(vmo.is_valid());
   zx_status_t status = vmo.read(buffer.data(), offset, buffer.size());
   if (status == ZX_ERR_OUT_OF_RANGE) {
     return fit::error{ZirconError{}};  // This indicates EOF.

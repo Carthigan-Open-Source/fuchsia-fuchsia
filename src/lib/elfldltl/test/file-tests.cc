@@ -16,6 +16,7 @@
 #ifdef __Fuchsia__
 #include <lib/elfldltl/vmo.h>
 #include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 #endif
 
 namespace {
@@ -30,6 +31,7 @@ class TestFdFile : public ::testing::Test {
 
  protected:
   static constexpr bool kDestroysHandle = false;
+  static constexpr bool kInvalidHandleAsserts = false;
 
   static constexpr elfldltl::PosixError kInvalidFdError{EBADF};
 
@@ -79,15 +81,19 @@ class TestVmoFile : public ::testing::Test {
 
  protected:
   static constexpr bool kDestroysHandle = true;
+  static constexpr bool kInvalidHandleAsserts = true;
 
-  static constexpr elfldltl::ZirconError kInvalidFdError{ZX_ERR_BAD_HANDLE};
+  static constexpr elfldltl::ZirconError kInvalidFdError{ZX_ERR_ACCESS_DENIED};
 
   template <typename Diagnostics>
   using FileT = elfldltl::VmoFile<Diagnostics>;
 
   // The fixture starts with an empty VMO so that reads on GetHandle() will
-  // fail with ZX_ERR_OUT_OF_RANGE rather than ZX_ERR_BAD_HANDLE.
-  TestVmoFile() { EXPECT_EQ(zx::vmo::create(0, 0, &vmo_), ZX_OK); }
+  // fail with ZX_ERR_OUT_OF_RANGE rather than asserting on an invalid handle.
+  TestVmoFile() {
+    EXPECT_EQ(zx::vmo::create(0, 0, &vmo_), ZX_OK);
+    EXPECT_EQ(vmo_.duplicate(ZX_RIGHT_NONE, &no_rights_vmo_), ZX_OK);
+  }
 
   void Write(const void* p, size_t size) {
     // This replaces the empty VMO.
@@ -97,10 +103,15 @@ class TestVmoFile : public ::testing::Test {
 
   zx::vmo GetHandle() { return std::move(vmo_); }
 
+  zx::vmo TakeErrorVmo() { return std::move(no_rights_vmo_); }
+
   zx::unowned_vmo Borrow() { return vmo_.borrow(); }
+
+  zx::unowned_vmo BorrowErrorVmo() { return no_rights_vmo_.borrow(); }
 
  private:
   zx::vmo vmo_;
+  zx::vmo no_rights_vmo_;
 };
 
 class TestUnownedVmoFile : public TestVmoFile {
@@ -159,10 +170,22 @@ TYPED_TEST_SUITE(ElfldltlFileTests, FileTypes, elfldltl::testing::TestNames);
 
 TYPED_TEST(ElfldltlFileTests, InvalidFd) {
   auto expected = TestFixture::MakeExpectedInvalidFd();
-  typename TestFixture::InvalidFdFileT file{expected};
-
-  std::optional<int> got = file.template ReadFromFile<int>(0);
-  EXPECT_FALSE(got);
+  if constexpr (TestFixture::kInvalidHandleAsserts) {
+    auto handle = [this] {
+      if constexpr (TestFixture::kDestroysHandle) {
+        return this->TakeErrorVmo();
+      } else {
+        return this->BorrowErrorVmo();
+      }
+    }();
+    typename TestFixture::InvalidFdFileT file{std::move(handle), expected};
+    std::optional<int> got = file.template ReadFromFile<int>(0);
+    EXPECT_FALSE(got);
+  } else {
+    typename TestFixture::InvalidFdFileT file{expected};
+    std::optional<int> got = file.template ReadFromFile<int>(0);
+    EXPECT_FALSE(got);
+  }
 }
 
 TYPED_TEST(ElfldltlFileTests, Eof) {
@@ -238,11 +261,16 @@ TYPED_TEST(ElfldltlFileTests, Assignment) {
       EXPECT_THAT(other.template ReadFromFile<int>(0), Optional(Eq(i)));
     }
     if constexpr (TestFixture::kDestroysHandle) {
-      EXPECT_FALSE(file.template ReadFromFile<int>(0).has_value());
+      if constexpr (TestFixture::kInvalidHandleAsserts) {
+        EXPECT_FALSE(file.borrow()->is_valid());  // NOLINT(bugprone-use-after-move)
+      } else {
+        EXPECT_FALSE(
+            file.template ReadFromFile<int>(0).has_value());  // NOLINT(bugprone-use-after-move)
+      }
     }
   };
 
-  if constexpr (TestFixture::kDestroysHandle) {
+  if constexpr (TestFixture::kDestroysHandle && !TestFixture::kInvalidHandleAsserts) {
     test_assignment(TestFixture::MakeExpectedInvalidFd());
   } else {
     test_assignment(elfldltl::testing::ExpectOkDiagnostics());
