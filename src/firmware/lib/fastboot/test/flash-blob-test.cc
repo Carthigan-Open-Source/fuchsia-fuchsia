@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -113,8 +114,14 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
             zx::ok(fuchsia_fshost::RecoveryGetBlobImageHandleResponse::WithUnformatted({})));
         return;
       }
+      EXPECT_FALSE(IsMountTokenOpen())
+          << "GetBlobImageHandle invoked while an earlier mount_token is still open";
       zx::eventpair ep0, ep1;
       ZX_ASSERT(zx::eventpair::create(0, &ep0, &ep1) == ZX_OK);
+      {
+        std::lock_guard lock(mutex_);
+        mount_token_peer_ = std::move(ep0);
+      }
       auto [client, server] = fidl::Endpoints<fio::File>::Create();
       ZX_ASSERT(vfs_->Serve(image_file_, server.TakeChannel(),
                             fio::kPermReadable | fio::kPermWritable) == ZX_OK);
@@ -124,23 +131,57 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
               std::move(container))));
     }
 
+    void WriteDataFile(WriteDataFileRequest& request,
+                       WriteDataFileCompleter::Sync& completer) final {
+      EXPECT_FALSE(IsMountTokenOpen())
+          << "WriteDataFile invoked while mount_token is still open (would deadlock in fshost)";
+      data_file_written_ = true;
+      completer.Reply(zx::ok());
+    }
+
+    void InstallBlobImage(InstallBlobImageCompleter::Sync& completer) final {
+      EXPECT_FALSE(IsMountTokenOpen())
+          << "InstallBlobImage invoked while mount_token is still open (would deadlock in fshost)";
+      blob_image_installed_ = true;
+      completer.Reply(zx::ok());
+    }
+
     void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
       FAIL() << "Unexpected call to fuchsia.fshost/Recovery: " << name;
       completer.Close(ZX_ERR_NOT_SUPPORTED);
     }
 
+    bool IsMountTokenOpen() const {
+      std::lock_guard lock(mutex_);
+      if (!mount_token_peer_.is_valid()) {
+        return false;
+      }
+      return mount_token_peer_.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                        nullptr) == ZX_ERR_TIMED_OUT;
+    }
+
    private:
     fs::ManagedVfs* vfs_;
     fbl::RefPtr<VmoFile> image_file_;
+    mutable std::mutex mutex_;
+    zx::eventpair mount_token_peer_;
     std::atomic<zx_status_t> error_ = ZX_OK;
     std::atomic<bool> is_unformatted_ = false;
+    std::atomic<bool> data_file_written_ = false;
+    std::atomic<bool> blob_image_installed_ = false;
   };
 
   class MockFshostAdmin : public fidl::testing::TestBase<fuchsia_fshost::Admin> {
     friend class FastbootFlashBlobTest;
 
    public:
+    explicit MockFshostAdmin(const MockFshostRecovery* recovery) : recovery_(recovery) {}
+
     void ShredDataVolume(ShredDataVolumeCompleter::Sync& completer) final {
+      // In recovery mode fshost acquires system_partition_lock, which deadlocks if the blob
+      // writer's mount_token is still open.
+      EXPECT_FALSE(recovery_->IsMountTokenOpen())
+          << "ShredDataVolume invoked while mount_token is still open (would deadlock in fshost)";
       data_volume_shredded_ = true;
       completer.Reply(zx::ok());
     }
@@ -151,7 +192,42 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
     }
 
    private:
+    const MockFshostRecovery* recovery_;
     std::atomic<bool> data_volume_shredded_ = false;
+  };
+
+  class MountTokenCheckingPaver : public paver_test::FakePaver {
+   public:
+    explicit MountTokenCheckingPaver(const MockFshostRecovery* recovery) : recovery_(recovery) {}
+
+    void InitializePartitionTables(InitializePartitionTablesCompleter::Sync& completer) override {
+      EXPECT_FALSE(recovery_->IsMountTokenOpen())
+          << "InitializePartitionTables invoked while mount_token is still open";
+      paver_test::FakePaver::InitializePartitionTables(completer);
+    }
+
+    void WipePartitionTables(WipePartitionTablesCompleter::Sync& completer) override {
+      EXPECT_FALSE(recovery_->IsMountTokenOpen())
+          << "WipePartitionTables invoked while mount_token is still open";
+      paver_test::FakePaver::WipePartitionTables(completer);
+    }
+
+    void WriteOpaqueVolume(WriteOpaqueVolumeRequestView request,
+                           WriteOpaqueVolumeCompleter::Sync& completer) override {
+      EXPECT_FALSE(recovery_->IsMountTokenOpen())
+          << "WriteOpaqueVolume invoked while mount_token is still open";
+      paver_test::FakePaver::WriteOpaqueVolume(request, completer);
+    }
+
+    void WriteSparseVolume(WriteSparseVolumeRequestView request,
+                           WriteSparseVolumeCompleter::Sync& completer) override {
+      EXPECT_FALSE(recovery_->IsMountTokenOpen())
+          << "WriteSparseVolume invoked while mount_token is still open";
+      paver_test::FakePaver::WriteSparseVolume(request, completer);
+    }
+
+   private:
+    const MockFshostRecovery* recovery_;
   };
 
   class MockPowerStateControl
@@ -178,7 +254,8 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
     zx::vmo vmo;
     ASSERT_EQ(zx::vmo::create(kMaxBlobImageSize, 0, &vmo), ZX_OK);
     recovery_server_ = std::make_unique<MockFshostRecovery>(std::move(vmo), &vfs_);
-    admin_server_ = std::make_unique<MockFshostAdmin>();
+    admin_server_ = std::make_unique<MockFshostAdmin>(recovery_server_.get());
+    paver_ = std::make_unique<MountTokenCheckingPaver>(recovery_server_.get());
 
     auto svc_dir = fbl::MakeRefCounted<fs::PseudoDir>();
     svc_dir->AddEntry(
@@ -198,7 +275,7 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
     svc_dir->AddEntry(
         fidl::DiscoverableProtocolName<fuchsia_paver::Paver>,
         fbl::MakeRefCounted<fs::Service>([this](fidl::ServerEnd<fuchsia_paver::Paver> request) {
-          paver_.Connect(loop_.dispatcher(), std::move(request));
+          paver_->Connect(loop_.dispatcher(), std::move(request));
           return ZX_OK;
         }));
 
@@ -238,7 +315,22 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
 
   bool data_volume_shredded() const { return admin_server_->data_volume_shredded_; }
 
-  paver_test::FakePaver& paver() { return paver_; }
+  bool data_file_written() const { return recovery_server_->data_file_written_; }
+
+  bool is_mount_token_open() const { return recovery_server_->IsMountTokenOpen(); }
+
+  paver_test::FakePaver& paver() { return *paver_; }
+
+  void FlashSingleChunkBlob(Fastboot& fastboot) {
+    const std::vector<uint8_t> image = SparseImageBuilder(kBlockSize).FillChunk(1, 0xFF).Build();
+    ASSERT_NO_FATAL_FAILURE(DownloadData(fastboot, image));
+    TestTransport transport;
+    transport.AddInPacket("flash:blob");
+    zx::result ret = fastboot.ProcessPacket(&transport);
+    ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+    ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+    ASSERT_TRUE(is_mount_token_open());
+  }
 
   void set_get_blob_image_error(const zx_status_t status) { recovery_server_->error_ = status; }
 
@@ -252,7 +344,7 @@ class FastbootFlashBlobTest : public FastbootDownloadTest {
   std::unique_ptr<MockFshostRecovery> recovery_server_;
   std::unique_ptr<MockFshostAdmin> admin_server_;
   std::unique_ptr<MockPowerStateControl> power_mock_;
-  paver_test::FakePaver paver_;
+  std::unique_ptr<MountTokenCheckingPaver> paver_;
   fidl::ClientEnd<fio::Directory> svc_client_;
 };
 
@@ -643,6 +735,162 @@ TEST_F(FastbootFlashBlobTest, DestructorJoinsPendingSync) {
   sync_promise.set_value(ZX_ERR_IO);
   worker.join();
   EXPECT_TRUE(destroyed.load());
+}
+
+TEST_F(FastbootFlashBlobTest, UpdateSuperWipeAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  TestTransport transport;
+  transport.AddInPacket("update-super:super:wipe");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_TRUE(data_volume_shredded());
+  ASSERT_FALSE(is_mount_token_open());
+}
+
+TEST_F(FastbootFlashBlobTest, EraseUserdataAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  TestTransport transport;
+  transport.AddInPacket("erase:userdata");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_TRUE(data_volume_shredded());
+  ASSERT_FALSE(is_mount_token_open());
+}
+
+TEST_F(FastbootFlashBlobTest, WipeUserdataPropagatesSyncErrorAndResetsWriter) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  std::promise<zx_status_t> sync_promise = GetSyncPromise();
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  sync_promise.set_value(ZX_ERR_IO);
+
+  // First wipe reports the failed blob sync and drops the writer so a retry can proceed.
+  TestTransport transport;
+  transport.AddInPacket("erase:userdata");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_error());
+  ASSERT_EQ(ret.status_value(), ZX_ERR_IO);
+  ASSERT_FALSE(data_volume_shredded());
+  ASSERT_FALSE(is_mount_token_open());
+
+  transport.AddInPacket("erase:userdata");
+  ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_TRUE(data_volume_shredded());
+}
+
+TEST_F(FastbootFlashBlobTest, OemAddStagedBootloaderFileAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  std::vector<uint8_t> key_data(64, 0x42);
+  ASSERT_NO_FATAL_FAILURE(DownloadData(fastboot, key_data));
+  TestTransport transport;
+  transport.AddInPacket("oem add-staged-bootloader-file " +
+                        std::string(sshd_host::kAuthorizedKeysBootloaderFileName));
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_TRUE(data_file_written());
+  ASSERT_FALSE(is_mount_token_open());
+}
+
+TEST_F(FastbootFlashBlobTest, OemAddStagedBootloaderFilePropagatesSyncError) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  std::promise<zx_status_t> sync_promise = GetSyncPromise();
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  sync_promise.set_value(ZX_ERR_IO);
+
+  std::vector<uint8_t> key_data(64, 0x42);
+  ASSERT_NO_FATAL_FAILURE(DownloadData(fastboot, key_data));
+  TestTransport transport;
+  transport.AddInPacket("oem add-staged-bootloader-file " +
+                        std::string(sshd_host::kAuthorizedKeysBootloaderFileName));
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_error());
+  ASSERT_EQ(ret.status_value(), ZX_ERR_IO);
+  ASSERT_FALSE(data_file_written());
+  ASSERT_FALSE(is_mount_token_open());
+}
+
+TEST_F(FastbootFlashBlobTest, OemInitPartitionTablesAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  std::promise<zx_status_t> sync_promise = GetSyncPromise();
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  // Reinitializing the partition table discards existing volumes, so a sync failure is logged
+  // rather than blocking recovery.
+  sync_promise.set_value(ZX_ERR_IO);
+
+  TestTransport transport;
+  transport.AddInPacket("oem init-partition-tables");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_FALSE(is_mount_token_open());
+  ASSERT_THAT(paver().GetCommandTrace(),
+              testing::ElementsAre(paver_test::Command::kInitPartitionTables));
+}
+
+TEST_F(FastbootFlashBlobTest, OemWipePartitionTablesAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  TestTransport transport;
+  transport.AddInPacket("oem wipe-partition-tables");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_FALSE(is_mount_token_open());
+  ASSERT_THAT(paver().GetCommandTrace(),
+              testing::ElementsAre(paver_test::Command::kWipePartitionTables));
+}
+
+TEST_F(FastbootFlashBlobTest, FlashFvmAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  std::vector<uint8_t> fvm_data(256, 0x33);
+  ASSERT_NO_FATAL_FAILURE(DownloadData(fastboot, fvm_data));
+  paver().set_expected_payload_size(fvm_data.size());
+
+  TestTransport transport;
+  transport.AddInPacket("flash:fvm");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_FALSE(is_mount_token_open());
+  ASSERT_THAT(paver().GetCommandTrace(),
+              testing::ElementsAre(paver_test::Command::kWriteOpaqueVolume));
+}
+
+TEST_F(FastbootFlashBlobTest, FlashSuperAfterFlashBlobReleasesMountToken) {
+  Fastboot fastboot(kMaxDownloadSize, TakeSvcClient());
+  std::promise<zx_status_t> sync_promise = GetSyncPromise();
+  ASSERT_NO_FATAL_FAILURE(FlashSingleChunkBlob(fastboot));
+
+  sync_promise.set_value(ZX_ERR_IO);
+
+  const std::vector<uint8_t> super_image =
+      SparseImageBuilder(kBlockSize).FillChunk(1, 0xAA).Build();
+  ASSERT_NO_FATAL_FAILURE(DownloadData(fastboot, super_image));
+  paver().set_expected_payload_size(super_image.size());
+
+  TestTransport transport;
+  transport.AddInPacket("flash:super");
+  zx::result ret = fastboot.ProcessPacket(&transport);
+  ASSERT_TRUE(ret.is_ok()) << ret.status_string();
+  ASSERT_THAT(transport.TakeOutPackets(), testing::ElementsAre("OKAY"));
+  ASSERT_FALSE(is_mount_token_open());
+  ASSERT_THAT(paver().GetCommandTrace(),
+              testing::ElementsAre(paver_test::Command::kWriteSparseVolume));
 }
 
 }  // namespace

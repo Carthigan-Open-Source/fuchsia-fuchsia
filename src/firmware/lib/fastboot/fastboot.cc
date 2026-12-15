@@ -489,6 +489,8 @@ zx::result<> Fastboot::Flash(const std::string& command, Transport* transport) {
   }
 
   if (info.partition == "fvm") {
+    // Release any active blob writer before overwriting the system container.
+    DiscardBlobWriter();
     auto response = data_sink->WriteOpaqueVolume(GetWireBufferFromDownload());
     if (response.status() != ZX_OK) {
       return SendResponse(ResponseType::kFail, "Failed to invoke paver data sink write opaque fvm",
@@ -749,13 +751,8 @@ zx::result<> Fastboot::HandleShutdown(Transport* transport, ShutdownAction actio
 
   // If we were writing a new blob image, we need to wait for the background sync to complete to
   // ensure there won't be any unintended data loss.
-  if (blob_writer_) {
-    auto status = blob_writer_->JoinSyncThread();
-    blob_writer_.reset();
-    if (status.is_error()) {
-      return SendResponse(ResponseType::kFail, "Background sync failed", transport, status)
-          .take_error();
-    }
+  if (zx::result status = ReleaseBlobWriter(); status.is_error()) {
+    return SendResponse(ResponseType::kFail, "Background sync failed", transport, status);
   }
 
   if (reboot_to_userspace_fastboot) {
@@ -818,6 +815,12 @@ zx::result<> Fastboot::OemAddStagedBootloaderFile(const std::string& command,
                         transport, zx::error(recovery.status_value()));
   }
 
+  // WriteDataFile acquires the system container lock in fshost, so drop any active blob writer
+  // mount token first to avoid deadlocking.
+  if (zx::result status = ReleaseBlobWriter(); status.is_error()) {
+    return SendResponse(ResponseType::kFail, "Background sync failed", transport, status);
+  }
+
   auto response = fidl::WireCall(*recovery)->WriteDataFile(
       fidl::StringView::FromExternal(sshd_host::kAuthorizedKeyPathInData),
       download_vmo_mapper_.Release());
@@ -874,6 +877,9 @@ zx::result<> Fastboot::OemInitPartitionTables(const std::string& command, Transp
   if (data_sink.is_error()) {
     return zx::error(data_sink.status_value());
   }
+  // InitializePartitionTables invokes fshost's InitSystemPartitionTable, which acquires the
+  // system container lock. Reinitializing the table discards any staged blob image.
+  DiscardBlobWriter();
   auto response = data_sink->InitializePartitionTables();
   if (response.status() != ZX_OK) {
     return SendResponse(ResponseType::kFail, "Failed to invoke paver partition table init",
@@ -891,6 +897,8 @@ zx::result<> Fastboot::OemWipePartitionTables(const std::string& command, Transp
   if (data_sink.is_error()) {
     return zx::error(data_sink.status_value());
   }
+  // Release any active blob writer mount token before wiping the partition table.
+  DiscardBlobWriter();
   auto response = data_sink->WipePartitionTables();
   if (response.status() != ZX_OK) {
     return SendResponse(ResponseType::kFail, "Failed to invoke paver partition table wipe",
@@ -929,13 +937,8 @@ zx::result<> Fastboot::OemInstallBlobImage(const std::string& command, Transport
   // *NOTE*: InstallBlobImage requires exclusive access to the system container, and will
   // block if the system container is currently mounted. By dropping the writer state, we release
   // the mount token we got when flashing the blob volume, allowing installation to proceed.
-  if (blob_writer_) {
-    auto status = blob_writer_->JoinSyncThread();
-    blob_writer_.reset();
-    if (status.is_error()) {
-      return SendResponse(ResponseType::kFail, "Background sync failed", transport, status)
-          .take_error();
-    }
+  if (zx::result status = ReleaseBlobWriter(); status.is_error()) {
+    return SendResponse(ResponseType::kFail, "Background sync failed", transport, status);
   }
 
   auto response = fidl::WireCall(*recovery)->InstallBlobImage();
@@ -1113,16 +1116,25 @@ zx::result<> Fastboot::FlashBlob(Transport* transport) {
   return SendResponse(ResponseType::kOkay, "", transport);
 }
 
+zx::result<> Fastboot::ReleaseBlobWriter() {
+  if (!blob_writer_) {
+    return zx::ok();
+  }
+  auto status = blob_writer_->JoinSyncThread();
+  blob_writer_.reset();
+  return status;
+}
+
+void Fastboot::DiscardBlobWriter() {
+  if (zx::result status = ReleaseBlobWriter(); status.is_error()) {
+    // Don't fail the whole operation; the caller is overwriting or reinitializing the container.
+    FX_LOGST(WARNING, kFastbootLogTag) << "Background sync failed: " << status.status_string();
+  }
+}
+
 zx::result<> Fastboot::FlashSuper(Transport* transport) {
   // Make sure we aren't writing to the blob volume, since we're about to overwrite all of super.
-  if (blob_writer_) {
-    auto status = blob_writer_->JoinSyncThread();
-    blob_writer_.reset();
-    if (status.is_error()) {
-      // Don't fail the whole operation, just log the error.
-      FX_LOGST(ERROR, kFastbootLogTag) << "Background sync failed: " << status.status_string();
-    }
-  }
+  DiscardBlobWriter();
 
   const std::optional<uint64_t> unsparsed_size = GetUnsparsedSize(download_vmo_mapper_);
   if (!unsparsed_size.has_value()) {
@@ -1156,6 +1168,11 @@ zx::result<> Fastboot::WipeUserdata(Transport* transport) {
   auto fshost_admin = component::ConnectAt<fuchsia_fshost::Admin>(*svc_root);
   if (fshost_admin.is_error()) {
     return zx::error(fshost_admin.status_value());
+  }
+  // ShredDataVolume acquires the system container lock in recovery mode, so drop any active blob
+  // writer mount token first to avoid deadlocking.
+  if (zx::result status = ReleaseBlobWriter(); status.is_error()) {
+    return SendResponse(ResponseType::kFail, "Background sync failed", transport, status);
   }
   FX_LOGST(INFO, kFastbootLogTag) << "Shredding data volume. Data will be permanently lost!";
   auto response = fidl::WireCall(*fshost_admin)->ShredDataVolume();
