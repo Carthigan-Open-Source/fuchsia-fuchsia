@@ -1064,7 +1064,6 @@ mod tests {
     use delivery_blob::{CompressionMode, Type1Blob, Type2Blob, Type3Blob};
     use fidl_fuchsia_fxfs::{BlobCreatorMarker, BlobWriterProxy, CreateBlobError};
     use fidl_fuchsia_io::UnlinkOptions;
-    use fuchsia_async::epoch::Epoch;
     use fuchsia_async::{self as fasync, TimeoutExt as _};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fxfs_make_blob_image::{CompressionAlgorithm, FxBlobBuilder};
@@ -1621,8 +1620,6 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
-    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
-    #[ignore]
     async fn allow_existing_cleans_up_old_while_vmo_held() {
         let fixture = new_blob_fixture().await;
 
@@ -1644,6 +1641,9 @@ mod tests {
 
             assert_eq!(fixture.read_blob(hash).await, data);
         };
+        // Evict any unreferenced pager VMO from `read_blob` so `read_vmo` opens an unfaulted
+        // VMO and the read after overwrite genuinely faults pages from the replacement blob.
+        fixture.blob_pager().expect("blob_pager missing").clear_cache().await;
         {
             let blob_dir =
                 fixture.volume().root().clone().into_any().downcast::<BlobDirectory>().unwrap();
@@ -1667,7 +1667,6 @@ mod tests {
             assert_ne!(new_id, old_id);
 
             // The old blob data should be gone.
-            Epoch::global().barrier().await;
             fixture.fs().graveyard().flush().await;
             fixture
                 .volume()
@@ -1752,8 +1751,6 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
-    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
-    #[ignore]
     async fn allow_existing_page_in_smoke_test() {
         let fixture = new_blob_fixture().await;
 
@@ -1798,23 +1795,21 @@ mod tests {
                     .expect("transport error on get_vmo")
                     .expect("failed to get vmo");
                 write_delivery_blob_all_at_once(&writer, &vmo, &delivery_data).await;
-                // Add barrier and await graveyard so that we don't fill up the disk.
-                Epoch::global().barrier().await;
+                // Flush the graveyard so we don't fill up the disk.
                 graveyard.flush().await;
             }
         });
 
-        let mut last_koid = 0;
+        let mut last_koid = None;
         let mut reopen_count = 0;
         for _ in 0..1000 {
-            // Flush the cache first. This is racy and doesn't always cause the blob to get dropped
-            // if it happens during overwrite completion.
-            fixture.volume().volume().dirent_cache().clear();
+            // Evict any unreferenced pager VMO so the next `get_blob_vmo` reopens a fresh root VMO
+            // and faults pages while overwrites run concurrently.
+            fixture.blob_pager().expect("blob_pager missing").clear_cache().await;
 
             let child_vmo = fixture.get_blob_vmo(hash).await;
-            let koid = child_vmo.info().unwrap().parent_koid.raw_koid();
-            if last_koid != koid {
-                last_koid = koid;
+            let koid = child_vmo.info().expect("get_info failed").parent_koid.raw_koid();
+            if last_koid.replace(koid).is_some_and(|prev| prev != koid) {
                 reopen_count += 1;
             }
             assert_eq!(child_vmo.read_to_vec::<u8>(0, SIZE as u64).expect("vmo read failed"), data);
@@ -1822,34 +1817,19 @@ mod tests {
         finished.store(true, Ordering::Relaxed);
         overwrite_loop.await;
 
-        // If this never reopens, then we're probably not clearing cache correctly anymore and this
-        // test will not be hitting the code paths required. This is technically racy, but it would
-        // require overwrite to be as fast or faster than open read and close every one of the
-        // thousand iterations.
         assert_ne!(reopen_count, 0);
         fixture.close().await;
     }
 
     #[fuchsia::test(threads = 10)]
-    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
-    #[ignore]
     async fn test_overwrite_with_different_chunk_size() {
-        // The merkle verifier and chunks supplied bits can't be cloned from the original blob to
-        // the new blob because the chunk size might be different in the new blob.
+        // Overwriting an open blob with a different chunk size must still page in cleanly using the
+        // existing root VMO.
         //
-        // We need to write a blob with one chunk size and then overwrite it with another chunk
-        // size. The chunk size of the new blob can't be a multiple of the original blob's chunk
-        // size. The delivery_blob crate doesn't provide an easy way of generating a delivery blob
-        // for the same content with different chunk sizes.
-        //
-        // Below, the blob is written with the default chunk size and should have at least 2 chunks.
-        // The blob's chunk metadata is then modified to look like there is only 1 chunk. The blob
-        // must be reloaded from storage to pick up the metadata changes.
-        //
-        // The blob is then overwritten using the default chunk size. If `FxBlob::overwrite_me`
-        // clones the merkle verifier instead of recreating it then paging in the blob will fail.
-        // This is because the blob will try to verify data that isn't a multiple of the original
-        // blob's chunk size.
+        // Write a blob with the default chunk size (at least 2 chunks), then rewrite its on-disk
+        // metadata to appear as a single `BLOB_SIZE` chunk (not a multiple of 32 KiB) and reload
+        // it. Overwriting it back to the default chunk size exercises verifying the new chunks
+        // against the original root VMO's Merkle verifier.
         const BLOB_SIZE: usize = (128 + 16) * 1024;
         let fixture = new_blob_fixture().await;
         let blob_data = vec![0xAA; BLOB_SIZE];
@@ -1857,9 +1837,6 @@ mod tests {
         {
             let blob_object_id =
                 fixture.get_blob(hash).await.expect("Failed to get blob").object_id();
-            // Make sure the blob isn't in the cache. The blob must be re-opened after modifying the
-            // chunk information.
-            fixture.volume().volume().dirent_cache().clear();
             assert!(fixture.volume().volume().cache().get(blob_object_id).is_none());
 
             let blob_object = ObjectStore::open_object(
@@ -1887,7 +1864,7 @@ mod tests {
                 .await
                 .expect("Failed to write blob metadata");
         };
-        // A VMO from the original blob must be held to get `overwrite_me` to be called.
+        // Hold a VMO from the original blob so overwrite updates the active mapping in place.
         let old_blob_vmo = fixture.get_blob_vmo(hash).await;
 
         {
@@ -1908,8 +1885,6 @@ mod tests {
     }
 
     #[fuchsia::test(threads = 10)]
-    // TODO(https://fxbug.dev/535490285): Re-enable once blob overwrite is implemented.
-    #[ignore]
     async fn test_overwrite_lz4_to_zstd() {
         // There's currently no LZ4 delivery blobs so only LZ4 -> ZSTD can be tested. That's also
         // why make-blob-image is used to generate the LZ4 blob.
@@ -1927,8 +1902,11 @@ mod tests {
         device.reopen(/*read_only=*/ false);
         let fixture = open_blob_fixture(device).await;
         assert_eq!(fixture.read_blob(blob_hash).await, blob_data);
+        // Evict any unreferenced pager VMO from `read_blob` so `old_blob_vmo` opens an
+        // unfaulted VMO and the read after overwrite faults pages from the new ZSTD blob.
+        fixture.blob_pager().expect("blob_pager missing").clear_cache().await;
 
-        // A VMO from the original blob must be held to get `overwrite_me` to be called.
+        // Hold a VMO from the original blob so overwrite updates the active mapping in place.
         let old_blob_vmo = fixture.get_blob_vmo(blob_hash).await;
 
         {
