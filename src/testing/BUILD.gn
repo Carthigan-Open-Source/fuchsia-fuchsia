@@ -45,9 +45,12 @@ group("e2e_tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/testing/..." ]
 
-  # Mobly E2E tests, which are in
-  # end_to_end/mobly_driver/tests/functional_tests:bazel_tests instead, under
-  # :e2e_tests.
-  exclude_tests =
-      [ "//src/testing/end_to_end/mobly_driver/tests/functional_tests/..." ]
+  # Mobly E2E tests, which are in their own bazel_test_suite() targets instead
+  # (e.g. end_to_end/mobly_driver/tests/functional_tests:bazel_tests under
+  # :e2e_tests, and end_to_end/honeydew:bazel_functional_tests under
+  # end_to_end/honeydew:functional_tests).
+  exclude_tests = [
+    "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/...",
+    "//src/testing/end_to_end/mobly_driver/tests/functional_tests/...",
+  ]
 }

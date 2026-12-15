@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/fidl/toolchain.gni")
 import("//build/images/tools/fastboot.gni")
 import("//build/prebuilt/cipd_prebuilt.gni")
@@ -141,9 +142,9 @@ group("functional_tests") {
 
   if (host_os != "mac") {
     public_deps += [
+      ":bazel_functional_tests",
       "honeydew/affordances/android_diagnostics/tests/functional_tests:tests",
       "honeydew/affordances/android_idle/tests/functional_tests:tests",
-      "honeydew/affordances/android_package/tests/functional_tests:tests",
       "honeydew/affordances/android_session/tests/functional_tests:tests",
       "honeydew/affordances/android_settings/tests/functional_tests:tests",
       "honeydew/affordances/component/tests/functional_tests:tests",
@@ -178,6 +179,10 @@ group("functional_tests") {
       "honeydew/transports/serial/tests/functional_tests:tests",
     ]
   }
+}
+
+bazel_test_suite("bazel_functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/android_package/tests/functional_tests/..." ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
