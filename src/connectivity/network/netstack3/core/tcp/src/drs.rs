@@ -749,4 +749,50 @@ mod tests {
             max_wire_window + max_wire_window / RCVBUF_CUSHION_DIVISOR
         );
     }
+
+    // Regression test for receive-side DRS runaway without TCP timestamps:
+    // once the receive buffer exceeds BDP (DRS may grow it up to 4 * BDP;
+    // the initial buffer may also start above BDP), window progression takes
+    // `rcvbuf / bandwidth > RTT`. After `MIN_RTT_LIFETIME` (10s), those
+    // inflated window samples must not overwrite `min_rtt` and ratchet the
+    // buffer up to `settings.max()`.
+    #[test_case(512 * 1024, 4 * 480 * 1024; "grows_to_4x_bdp_and_stabilizes")]
+    #[test_case(2 << 20, 2 << 20; "initial_buffer_above_4x_bdp_stays_stable")]
+    fn recv_drs_no_runaway_past_min_rtt_lifetime_without_timestamps(
+        initial_cap: usize,
+        expected_cap: usize,
+    ) {
+        let settings = test_settings(4096, initial_cap, 8 << 20);
+        let rtt = Duration::from_millis(150);
+        let tick = Duration::from_millis(10);
+        let t0 = FakeInstant::from(Duration::from_secs(1));
+        let mut drs = RecvDrs::new(t0, Some(rtt));
+        let mut buf = RingBuffer::new(initial_cap);
+        let mut rcv_nxt = SeqNum::new(1000);
+
+        // Steady 32 KiB every 10ms = 480 KiB per 150ms RTT (BDP = 480 KiB,
+        // 4 * BDP = 1920 KiB). Run for 30s (3 * MIN_RTT_LIFETIME) with no
+        // timestamp samples and no fresh sender SRTT.
+        let seg = vec![0u8; 32 * 1024];
+        for step in 0..=3000u32 {
+            let now = t0 + tick * step;
+            assert_eq!(buf.write_at(0, &&seg[..]), seg.len());
+            buf.make_readable(seg.len(), false);
+            rcv_nxt = rcv_nxt + seg.len();
+            let _: bool = drs.on_data_received(
+                now,
+                rcv_nxt,
+                true,
+                TEST_WND_SCALE,
+                &mut buf,
+                None,
+                None,
+                &settings,
+            );
+            assert_eq!(buf.read_with(|slices| slices.iter().map(|s| s.len()).sum()), seg.len());
+        }
+
+        assert_eq!(drs.min_rtt(), Some(rtt));
+        assert_eq!(buf.target_capacity(), expected_cap);
+    }
 }
