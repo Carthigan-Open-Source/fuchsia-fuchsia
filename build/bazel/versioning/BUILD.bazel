@@ -65,6 +65,7 @@ config_setting(
         "//tools:__subpackages__",
         "//sdk/ctf/plasa:__subpackages__",
         "//src/tests/benchmarks/fidl/benchmark_suite/gen:__pkg__",
+        "//zircon/tools/zbi:__pkg__",
         "//zircon/tools/zither:__pkg__",
     ],
 )
