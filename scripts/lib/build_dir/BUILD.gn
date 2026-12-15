@@ -39,6 +39,7 @@ if (is_host) {
     imports = [ ".." ]
     visibility = [
       ":*",
+      "//scripts/debug/zxdb_cli/daemon:*",
       "//scripts/lib/fx_cmd:*",
       "//scripts/lib/package_server:*",
       "//tools/devshell/python/status:*",

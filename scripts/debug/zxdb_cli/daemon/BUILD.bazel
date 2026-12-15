@@ -20,7 +20,10 @@ py_library(
         "__init__.py",
         "constants.py",
         "daemon.py",
+        "debug_agent_bridge.py",
+        "debug_ipc_relay.py",
         "driver_utils.py",
+        "fc_loader.py",
         "ffx_utils.py",
         "handlers/__init__.py",
         "handlers/aspace.py",
@@ -51,8 +54,10 @@ py_library(
         "handlers/variables.py",
         "handlers/wait_for_event.py",
         "handlers/watch_req.py",
+        "host_env.py",
         "socket_utils.py",
         "state.py",
+        "target_discovery.py",
         "target_repo.py",
     ],
     imports = [".."],
@@ -62,12 +67,20 @@ py_library(
         "//scripts/debug/zxdb_cli/shared:cleanup_lib",
         "//scripts/debug/zxdb_cli/shared:protocol_lib",
         "//scripts/debug/zxdb_cli/shared:session_lib",
+        "//scripts/lib/build_dir",
         "//scripts/lib/ffx_cmd",
         "//scripts/lib/package_server",
         "//src/lib/debug/dap/python:lib",
         "//src/lib/debug/dap/python/zxdb:zxdb_dap",
         "//third_party/python_portpicker:portpicker",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+            "//src/developer/fuchsia-controller:fidl_bindings",
+            "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # Enable mypy for the dual-built GN target so GN host tests that run mypy
@@ -124,6 +137,20 @@ host_py_test(
 )
 
 host_py_test(
+    name = "debug_agent_bridge_test",
+    testonly = True,
+    srcs = ["tests/test_debug_agent_bridge.py"],
+    main = "tests/test_debug_agent_bridge.py",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":daemon_lib",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
     name = "daemon_events_test",
     testonly = True,
     srcs = ["tests/test_events.py"],
@@ -132,6 +159,22 @@ host_py_test(
         ":daemon_lib",
         ":test_helpers",
     ],
+)
+
+host_py_test(
+    name = "host_env_test",
+    testonly = True,
+    srcs = ["tests/test_host_env.py"],
+    main = "tests/test_host_env.py",
+    deps = [":daemon_lib"],
+)
+
+host_py_test(
+    name = "target_discovery_test",
+    testonly = True,
+    srcs = ["tests/test_target_discovery.py"],
+    main = "tests/test_target_discovery.py",
+    deps = [":daemon_lib"],
 )
 
 host_py_test(
