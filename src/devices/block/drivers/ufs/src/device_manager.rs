@@ -2858,48 +2858,102 @@ mod tests {
         }
     }
 
+    /// Returns the `ADMIN_SLOT` Query Response to a `SetFlag` or `ReadFlag` of `fDeviceInit`.
+    fn flag_resp(opcode: QueryOpcode, val: u32) -> QueryUpiu {
+        let mut resp = QueryUpiu::read_flag(Flag::DeviceInit);
+        resp.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+        resp.header.task_tag = ADMIN_SLOT;
+        resp.opcode = opcode as u8;
+        resp.value = U32::new(val);
+        resp
+    }
+
     #[fuchsia::test]
-    async fn test_device_init_limits_read_flag_timeout_to_time_left() {
+    fn test_device_init_limits_read_flag_timeout_to_time_left() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+
         let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
         assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
 
-        let timeout_task = {
-            let processor = Arc::clone(&processor);
-            fasync::Task::local(async move { processor.run_io_timeout_task().await })
-        };
-
-        // Answer `SetFlag(DeviceInit)` and the first `ReadFlag(DeviceInit)` (value `1`) right
-        // away, and leave the second `ReadFlag` unanswered. With `device_init_timeout` set to
-        // 500 ms, the second `ReadFlag` must time out at the remaining `device_init_timeout`
-        // budget (~500 ms) rather than `QUERY_TIMEOUT` (1.5 s), so total elapsed time stays well
-        // below 1200 ms while the fake thread has a full 500 ms to answer the first poll.
-        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |resp| {
-            if resp.opcode == QueryOpcode::ReadFlag as u8 {
-                resp.value = U32::new(1);
-            }
-        });
+        let mut timeout_task = std::pin::pin!(processor.run_io_timeout_task());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
 
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.device_init_timeout = zx::MonotonicDuration::from_millis(500);
 
-        let start = zx::MonotonicInstant::get();
-        assert_eq!(mgr.device_init(&processor).await, Err(UfsError::Timeout));
-        let elapsed = zx::MonotonicInstant::get() - start;
+        // Answer `SetFlag(DeviceInit)` and the first `ReadFlag(DeviceInit)` (value `1`), then
+        // leave the second `ReadFlag` unanswered. Its slot timeout must be capped to the remaining
+        // `device_init_timeout` budget rather than `QUERY_TIMEOUT` (1.5 s).
+        {
+            let mut fut = std::pin::pin!(mgr.device_init(&processor));
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            let req: QueryUpiu = utp.request(ADMIN_SLOT);
+            assert_eq!(req.opcode, QueryOpcode::SetFlag as u8);
+            utp.complete(ADMIN_SLOT, flag_resp(QueryOpcode::SetFlag, 0).as_bytes(), OCS_SUCCESS);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            let req: QueryUpiu = utp.request(ADMIN_SLOT);
+            assert_eq!(req.opcode, QueryOpcode::ReadFlag as u8);
 
-        let recorded = queries.join().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert!(
-            elapsed >= zx::MonotonicDuration::from_millis(450)
-                && elapsed < zx::MonotonicDuration::from_millis(1200),
-            "device_init ran outside expected 500 ms timeout bounds: {} ms",
-            elapsed.into_millis()
-        );
-        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+            // `schedule_slot_locked` stamps `slot.deadline` with real `zx::MonotonicInstant::get()`
+            // while `device_init` uses fake time (seeded from real time above). Keeping
+            // `elapsed_first_read` well below `expected_timeout` guarantees `slot_deadline - 1 ms`
+            // stays ahead of fake time below.
+            let elapsed_first_read = zx::MonotonicDuration::from_millis(100);
+            exec.set_fake_time(fasync::MonotonicInstant::now() + elapsed_first_read.into());
+            utp.complete(ADMIN_SLOT, flag_resp(QueryOpcode::ReadFlag, 1).as_bytes(), OCS_SUCCESS);
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            exec.set_fake_time(fasync::MonotonicInstant::now() + DEVICE_INIT_POLL_INTERVAL.into());
+            assert!(exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+            let req: QueryUpiu = utp.request(ADMIN_SLOT);
+            assert_eq!(req.opcode, QueryOpcode::ReadFlag as u8);
+
+            let expected_timeout =
+                mgr.device_init_timeout - elapsed_first_read - DEVICE_INIT_POLL_INTERVAL;
+            assert!(expected_timeout < QUERY_TIMEOUT);
+            let slot_deadline = {
+                let list = processor.request_list().lock();
+                let slot = list.slot(ADMIN_SLOT).unwrap();
+                assert_eq!(slot.timeout, expected_timeout);
+                slot.deadline.unwrap()
+            };
+            assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+            assert_eq!(
+                fasync::TestExecutor::next_timer(),
+                Some(fasync::MonotonicInstant::from_zx(slot_deadline))
+            );
+
+            exec.set_fake_time(fasync::MonotonicInstant::from_zx(
+                slot_deadline - zx::MonotonicDuration::from_millis(1),
+            ));
+            assert!(!exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+            assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+            exec.set_fake_time(fasync::MonotonicInstant::from_zx(slot_deadline));
+            assert!(exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+            assert_eq!(
+                exec.run_until_stalled(&mut fut),
+                std::task::Poll::Ready(Err(UfsError::Timeout))
+            );
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
 
         let power = test_power(&processor);
-        let mut guard = power.lock().await;
-        assert_eq!(guard.quiesce().await, Ok(()));
-        timeout_task.await;
+        let std::task::Poll::Ready(mut guard) =
+            exec.run_until_stalled(&mut std::pin::pin!(power.lock()))
+        else {
+            panic!("uncontended PowerControl::lock must complete immediately");
+        };
+        assert_eq!(
+            exec.run_until_stalled(&mut std::pin::pin!(guard.quiesce())),
+            std::task::Poll::Ready(Ok(()))
+        );
+        assert_eq!(exec.run_until_stalled(&mut timeout_task), std::task::Poll::Ready(()));
     }
 
     #[fuchsia::test]
@@ -2909,15 +2963,6 @@ mod tests {
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.device_init_timeout = zx::MonotonicDuration::from_millis(200);
-
-        let flag_resp = |opcode: QueryOpcode, val: u32| {
-            let mut resp = QueryUpiu::read_flag(Flag::DeviceInit);
-            resp.header.trans_type = crate::upiu::UpiuTransactionCode::QueryResponse as u8;
-            resp.header.task_tag = ADMIN_SLOT;
-            resp.opcode = opcode as u8;
-            resp.value = U32::new(val);
-            resp
-        };
 
         // 1. Sub-millisecond remaining budget floors `poll_timeout` at
         // `MIN_DEVICE_INIT_QUERY_TIMEOUT`, leaving `ADMIN_SLOT` free on a healthy response.

@@ -283,7 +283,7 @@ pub const REGISTER_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration:
 /// Time a register poll spins before it starts sleeping [`REGISTER_POLL_INTERVAL`] between
 /// reads, so fast completions are not delayed by a timer.
 pub const SPIN_POLL_BUDGET: zx::MonotonicDuration = zx::MonotonicDuration::from_micros(10);
-/// Fallback poll interval while waiting for in-flight requests to drain before system suspend.
+/// Fallback poll interval while in-flight requests drain before system suspend or driver stop.
 ///
 /// Normal slot completions, client transaction drops, and `request_stop()` wake the drain
 /// immediately via `drain_waker`; this timer only catches missed completion interrupts.

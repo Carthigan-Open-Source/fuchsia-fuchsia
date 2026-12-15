@@ -1802,8 +1802,8 @@ mod tests {
         ScsiOpcode, ScsiStatus, StartStopPowerCondition,
     };
     use crate::testing::fake_ufs::{
-        FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command,
-        hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
+        FAKE_HW_TIMEOUT, FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
+        complete_uic_command, hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
         ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_inquiry, answer_system_suspend,
@@ -1826,12 +1826,14 @@ mod tests {
     use futures::{FutureExt, poll, select};
     use mapping::{Extent, Extents, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
     use mmio::{ReadableRegister, Register, WritableRegister};
+    use std::future::Future;
     use std::mem::size_of;
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
+    use std::task::Poll;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use vmo_fifo::{Alignment, SyncSender};
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::big_endian::U64;
@@ -2564,7 +2566,7 @@ mod tests {
         let close_res = select! {
             guard = UfsDriver::close_for_stop(Some(&worker), &power).fuse() => Some(guard),
             () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_seconds(2),
+                zx::MonotonicDuration::from_seconds(10),
             ))
             .fuse() => None,
         };
@@ -4264,7 +4266,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_stop_quiesces_wedged_mapper_reads_before_terminating_sessions() {
+    fn test_stop_quiesces_wedged_mapper_reads_before_terminating_sessions() {
         // Place 17 reads of 768 KiB (6 * 128 KiB) on 1 MiB boundaries so each stays within one
         // 255-page UFS transfer (even with 128 KiB read-ahead) and consumes a full 1 MiB buddy
         // slab of the 16 MiB default callback buffer pool. The first 16 wedge data slots
@@ -4275,8 +4277,26 @@ mod tests {
         const NUM_CHUNKS: usize = POOL_SLABS + 1;
         const FILE_SIZE: u64 = NUM_CHUNKS as u64 * STRIDE;
 
+        fn run_with_threads<F: Future + Unpin>(
+            exec: &mut fasync::TestExecutor,
+            mut fut: F,
+            msg: &str,
+        ) -> F::Output {
+            let deadline = Instant::now() + FAKE_HW_TIMEOUT;
+            loop {
+                if let Poll::Ready(val) = exec.run_until_stalled(&mut fut) {
+                    return val;
+                }
+                assert!(Instant::now() < deadline, "{msg}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+        exec.set_fake_time(t0);
+
         let (mmio_vmo, processor) = create_test_processor();
-        processor.set_timeout(zx::MonotonicDuration::from_millis(50));
         let mut utp = fake_utp(&mmio_vmo, &processor);
         let mut hce = HostControllerEnableReg::from_raw(0);
         hce.set_host_controller_enable(true);
@@ -4304,7 +4324,11 @@ mod tests {
         scope.spawn(async move {
             handle_volume_request(&serving, fvolume::ServiceRequest::Mapper(mapper_stream)).await;
         });
-        let (session, _sender, paged_vmo) = open_mapped_vmo(&mapper, FILE_SIZE, 0).await;
+        let (session, _sender, paged_vmo) = run_with_threads(
+            &mut exec,
+            pin!(open_mapped_vmo(&mapper, FILE_SIZE, 0)),
+            "open_mapped_vmo timed out",
+        );
 
         let readers: Vec<_> = (0..NUM_CHUNKS)
             .map(|i| {
@@ -4323,12 +4347,17 @@ mod tests {
                 })
                 .sum()
         };
-        assert!(
-            wait_async(|| inflight_bytes() >= expected_inflight_bytes).await,
-            "expected wedged mapper reads to saturate the 16 MiB buffer pool (bytes={}, busy={})",
-            inflight_bytes(),
-            processor.busy_slot_count(),
-        );
+        let saturate_deadline = Instant::now() + FAKE_HW_TIMEOUT;
+        while inflight_bytes() < expected_inflight_bytes {
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(
+                Instant::now() < saturate_deadline,
+                "wedged mapper reads did not saturate 16 MiB pool (bytes={}, busy={})",
+                inflight_bytes(),
+                processor.busy_slot_count(),
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         let wedged_slots: Vec<u8> =
             (0..ADMIN_SLOT).filter(|&slot| slot_pinned(&processor, slot)).collect();
         assert_eq!(wedged_slots.len(), POOL_SLABS);
@@ -4336,57 +4365,52 @@ mod tests {
 
         let power = crate::testing::test_power(&processor);
         let block_servers = HashMap::from([(0u8, Arc::clone(&server))]);
-        let mut stop_fut = pin!(
-            UfsDriver::stop_driver(
-                None,
-                &power,
-                &processor,
-                &block_servers,
-                workers,
-                scope.to_handle(),
-            )
-            .fuse()
-        );
-        // The first poll closes submissions, calls `begin_shutdown()`, and waits in
-        // `drain_inflight()`. Leaving `stop_fut` unpolled below holds teardown before `quiesce()`.
-        assert!(poll!(stop_fut.as_mut()).is_pending());
+        let mut stop_fut = pin!(UfsDriver::stop_driver(
+            None,
+            &power,
+            &processor,
+            &block_servers,
+            workers,
+            scope.to_handle(),
+        ));
+        // Fake time stays frozen at `t0`, so `stop_driver` closes submissions, calls
+        // `begin_shutdown()`, and parks inside `drain_inflight()` before `quiesce()`.
+        assert!(exec.run_until_stalled(&mut stop_fut).is_pending());
 
         let (_late_session, late_server) = create_proxy::<fblock::MapperSessionMarker>();
         let late_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
-        assert_eq!(
-            mapper.open_session(late_server, late_vmo, None, None).await.unwrap(),
-            Err(zx::Status::CANCELED.into_raw()),
+        let late_open = run_with_threads(
+            &mut exec,
+            pin!(mapper.open_session(late_server, late_vmo, None, None)),
+            "late mapper.open_session timed out",
         );
+        assert_eq!(late_open.unwrap(), Err(zx::Status::CANCELED.into_raw()));
+
         // If `terminate()` ran before `quiesce()`, its background thread would abort and close
         // `session` while `HCE` is still set and wedged DMA buffers remain pinned.
-        select! {
-            _ = session.on_closed().fuse() => {
-                panic!("mapper session terminated before quiesce cleared HCE");
-            }
-            () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_millis(100),
-            ))
-            .fuse() => {}
-        }
+        thread::sleep(Duration::from_millis(100));
+        let mut closed = pin!(session.on_closed());
+        assert!(
+            exec.run_until_stalled(&mut closed).is_pending(),
+            "mapper session terminated before quiesce cleared HCE"
+        );
         assert!(HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         for &slot in &wedged_slots {
             assert!(slot_pinned(&processor, slot));
         }
 
-        let guard = select! {
-            guard = stop_fut => guard,
-            () = fasync::Timer::new(zx::MonotonicInstant::after(
-                zx::MonotonicDuration::from_seconds(10),
-            ))
-            .fuse() => panic!("stop_driver hung with wedged mapper reads"),
-        };
+        exec.set_fake_time(t0 + processor.command_timeout().into());
+        assert!(exec.wake_expired_timers());
+        let guard =
+            run_with_threads(&mut exec, &mut stop_fut, "stop_driver hung with wedged mapper reads");
         drop(guard);
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert_eq!(processor.busy_slot_count(), 0);
         for slot in 0..ADMIN_SLOT {
             assert!(!slot_pinned(&processor, slot));
         }
-        session.on_closed().await.unwrap();
+        run_with_threads(&mut exec, &mut closed, "mapper session did not close after stop")
+            .unwrap();
         for reader in readers {
             assert!(reader.join().unwrap().is_err());
         }

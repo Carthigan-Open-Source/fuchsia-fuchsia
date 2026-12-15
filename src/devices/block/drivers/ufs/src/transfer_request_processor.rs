@@ -35,13 +35,14 @@
 
 pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
+use crate::UfsError;
 use crate::constants::{
     ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DRAIN_POLL_INTERVAL, DWORD_ALIGN_MASK,
     INLINE_DATA_OFFSET, INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT,
-    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY,
-    SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM,
-    SENSE_FILEMARK, SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI,
-    SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
+    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
+    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
+    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
+    SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -63,9 +64,8 @@ use crate::transfer::{self, CommandDescriptorLayout, PrdtEntry};
 use crate::upiu::{
     CommandUpiu, NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode,
 };
-use crate::{UfsError, uic};
 use block_server::RequestId;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_sync::{Condvar, Mutex, MutexGuard};
 use futures::channel::oneshot;
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
@@ -440,8 +440,8 @@ pub struct ClientTransactionGuard<'a, M: Mmio> {
 
 impl<M: Mmio> Drop for ClientTransactionGuard<'_, M> {
     fn drop(&mut self) {
-        // Decrement `active_client_transactions` before waking `drain_waker` so a woken
-        // `wait_for_inflight_drain()` observes the updated count.
+        // Decrement `active_client_transactions` before waking `drain_waker` so a woken drain
+        // observes the updated count.
         drop(self.count.take());
         self.processor.drain_waker.wake();
     }
@@ -661,8 +661,12 @@ pub struct TransferRequestProcessor<M: Mmio> {
     activity_generation: AtomicU64,
     /// Wakes [`Self::wait_for_activity_change`] when `activity_generation` advances.
     activity_waker: AtomicWaker,
-    /// Wakes [`Self::wait_for_inflight_drain`] on slot completions, client transaction drops, and
-    /// [`Self::request_stop`].
+    /// Wakes [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] on slot completions,
+    /// client transaction drops, and [`Self::request_stop`].
+    ///
+    /// Holds a single waker. The system suspend drain and the driver stop drain never overlap
+    /// because each runs with the `PowerGuard` held, and a drain that loses its registration
+    /// still re-checks every [`DRAIN_POLL_INTERVAL`].
     drain_waker: AtomicWaker,
     /// Set by driver teardown so [`Self::wait_for_inflight_drain`] abandons an unbounded suspend
     /// drain and hands control back to `stop()`'s bounded drain and `quiesce()`.
@@ -891,15 +895,24 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     /// Waits up to `timeout` for all live transfer slots and multi-command client transactions to
     /// finish (ignoring a timed-out admin slot; see [`Requests::has_inflight_work`]).
     pub async fn drain_inflight(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
-        let res = uic::poll_until_with_interval(timeout, REGISTER_POLL_INTERVAL, || {
+        let deadline = fasync::MonotonicInstant::now().into_zx() + timeout;
+        loop {
             let _ = self.process_slots(ALL_SLOTS_MASK);
-            (!self.requests().has_inflight_work()).then_some(())
-        })
-        .await;
-        if res.is_err() {
-            let _ = self.process_slots(ALL_SLOTS_MASK);
+            if !self.requests().has_inflight_work() {
+                return Ok(());
+            }
+            let now = fasync::MonotonicInstant::now().into_zx();
+            if now >= deadline {
+                return Err(UfsError::Timeout);
+            }
+            let next_poll = (now + DRAIN_POLL_INTERVAL).min(deadline);
+            poll_fn(|cx| {
+                self.drain_waker.register(cx.waker());
+                if !self.requests().has_inflight_work() { Poll::Ready(()) } else { Poll::Pending }
+            })
+            .on_timeout(next_poll, || ())
+            .await;
         }
-        res
     }
 
     /// Marks driver teardown in progress so [`Self::wait_for_inflight_drain`] stops waiting.
@@ -951,18 +964,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 );
                 next_warn = now + COMMAND_TIMEOUT;
             }
-            let woken = poll_fn(|cx| {
+            poll_fn(|cx| {
                 self.drain_waker.register(cx.waker());
                 if self.is_stop_requested() || !self.requests().has_inflight_work() {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
-            });
-            select_biased! {
-                () = woken.fuse() => {}
-                () = fasync::Timer::new(DRAIN_POLL_INTERVAL).fuse() => {}
-            }
+            })
+            .on_timeout(DRAIN_POLL_INTERVAL, || ())
+            .await;
         }
     }
 
@@ -4484,7 +4495,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         });
-        assert_eq!(processor.drain_inflight(zx::MonotonicDuration::from_seconds(1)).await, Ok(()));
+        assert_eq!(processor.drain_inflight(COMMAND_TIMEOUT).await, Ok(()));
         hardware.join().unwrap();
         assert_eq!(processor.busy_slot_count(), 0);
         assert_eq!(delivered(&mut inflight_rx), Ok(()));
@@ -5263,21 +5274,22 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_nop_out_uses_nop_out_timeout_and_logs_actual_timeout() {
+    fn test_nop_out_uses_nop_out_timeout_and_logs_actual_timeout() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+
         let (mmio_vmo, processor) = create_test_processor();
         let _utp = fake_utp(&mmio_vmo, &processor);
         assert_eq!(processor.command_timeout(), COMMAND_TIMEOUT);
 
-        let timeout_task = {
-            let processor = Arc::clone(&processor);
-            fasync::Task::local(async move { processor.run_io_timeout_task().await })
-        };
+        let mut timeout_task = pin!(processor.run_io_timeout_task());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
 
         let before = zx::MonotonicInstant::get();
-        let mut nop = Box::pin(processor.send_nop_out());
-        assert!(poll!(nop.as_mut()).is_pending());
+        let mut nop = pin!(processor.send_nop_out());
+        assert!(exec.run_until_stalled(&mut nop).is_pending());
         let after = zx::MonotonicInstant::get();
-        {
+        let deadline = {
             let list = processor.request_list.lock();
             let slot = list.slot(ADMIN_SLOT).unwrap();
             assert_eq!(slot.timeout, NOP_OUT_TIMEOUT);
@@ -5286,23 +5298,33 @@ mod tests {
                 deadline >= before + NOP_OUT_TIMEOUT && deadline <= after + NOP_OUT_TIMEOUT,
                 "NOP OUT deadline out of expected range"
             );
-        }
-
-        assert_eq!(nop.await, Err(UfsError::Timeout));
-        let elapsed = zx::MonotonicInstant::get() - before;
-        assert!(
-            elapsed >= NOP_OUT_TIMEOUT - zx::MonotonicDuration::from_millis(10)
-                && elapsed < COMMAND_TIMEOUT / 2,
-            "expected NOP_OUT_TIMEOUT ({} ms), got {} ms",
-            NOP_OUT_TIMEOUT.into_millis(),
-            elapsed.into_millis()
+            deadline
+        };
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert_eq!(
+            fasync::TestExecutor::next_timer(),
+            Some(fasync::MonotonicInstant::from_zx(deadline))
         );
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(
+            deadline - zx::MonotonicDuration::from_millis(1),
+        ));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert!(exec.run_until_stalled(&mut nop).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(deadline));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut timeout_task).is_pending());
+        assert_eq!(exec.run_until_stalled(&mut nop), Poll::Ready(Err(UfsError::Timeout)));
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
 
         let power = test_power(&processor);
-        let mut guard = power.lock().await;
-        assert_eq!(guard.quiesce().await, Ok(()));
-        timeout_task.await;
+        let Poll::Ready(mut guard) = exec.run_until_stalled(&mut pin!(power.lock())) else {
+            panic!("uncontended PowerControl::lock must complete immediately");
+        };
+        assert_eq!(exec.run_until_stalled(&mut pin!(guard.quiesce())), Poll::Ready(Ok(())));
+        assert_eq!(exec.run_until_stalled(&mut timeout_task), Poll::Ready(()));
     }
 
     #[fuchsia::test]
@@ -5392,11 +5414,13 @@ mod tests {
 
         // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
         let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
         let mut drain = pin!(processor.wait_for_inflight_drain());
         assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + DRAIN_POLL_INTERVAL.into()));
         utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
         assert!(exec.run_until_stalled(&mut drain).is_pending());
-        exec.set_fake_time(fasync::MonotonicInstant::now() + DRAIN_POLL_INTERVAL.into());
+        exec.set_fake_time(start + DRAIN_POLL_INTERVAL.into());
         assert!(exec.wake_expired_timers());
         assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
         assert_eq!(delivered(&mut rx), Ok(()));
@@ -5407,6 +5431,69 @@ mod tests {
         assert!(exec.run_until_stalled(&mut drain).is_pending());
         processor.request_stop();
         assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::IoError)));
+    }
+
+    #[fuchsia::test]
+    fn test_drain_inflight_wakes_without_timer_and_bounds_timeout() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // 1. Normal slot completion wakes drain immediately with no timer advance.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 2. Dropping a `ClientTransactionGuard` wakes drain immediately with no timer advance.
+        let Poll::Ready(Ok(txn)) =
+            exec.run_until_stalled(&mut pin!(processor.begin_client_transaction()))
+        else {
+            panic!("begin_client_transaction should succeed when idle");
+        };
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        drop(txn);
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
+        let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(COMMAND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + DRAIN_POLL_INTERVAL.into()));
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(start + DRAIN_POLL_INTERVAL.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 4. A timeout shorter than `DRAIN_POLL_INTERVAL` arms its timer at the deadline and
+        // still sweeps a missed completion present when the deadline arrives.
+        let short_timeout = zx::MonotonicDuration::from_millis(25);
+        assert!(short_timeout < DRAIN_POLL_INTERVAL);
+        let mut rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(short_timeout));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        assert_eq!(fasync::TestExecutor::next_timer(), Some(start + short_timeout.into()));
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        exec.set_fake_time(start + short_timeout.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 5. A wedged slot times out once `timeout` elapses.
+        let _rx = submit_tur(&processor, 0);
+        let start = fasync::MonotonicInstant::now();
+        let mut drain = pin!(processor.drain_inflight(short_timeout));
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(start + short_timeout.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::Timeout)));
     }
 
     #[fuchsia::test]

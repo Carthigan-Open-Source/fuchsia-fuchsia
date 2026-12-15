@@ -4774,16 +4774,35 @@ pub mod tests {
         pub wp_en_sets: Vec<usize>,
     }
 
+    /// Expires `ADMIN_SLOT` immediately and wakes `run_io_timeout_task` without shortening
+    /// timeouts for healthy commands in the same test.
+    fn expire_admin_slot(processor: &TransferRequestProcessor<crate::testing::fake_ufs::FakeMmio>) {
+        processor.request_list().lock().slot_mut(ADMIN_SLOT).unwrap().deadline =
+            Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
+        processor.set_timeout(processor.command_timeout());
+    }
+
     /// Drives full UTP + UIC initial bring-up and an optional reset retry until `done` is set.
     ///
     /// Derives the current attempt from `init_phy_calls`, so a failure as early as `UfsPhy.Init`
     /// or `DME_LINKSTARTUP` still moves the fake on to `attempts[1]` for the retry.
     pub fn spawn_bring_up_hardware(
+        utp: FakeUtp,
+        uic_regs: DriverMmio,
+        attempts: [FakeBringUpLink; 2],
+        init_phy_calls: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<BringUpTrace> {
+        spawn_bring_up_hardware_with_expire(utp, uic_regs, attempts, init_phy_calls, done, None)
+    }
+
+    fn spawn_bring_up_hardware_with_expire(
         mut utp: FakeUtp,
         mut uic_regs: DriverMmio,
         attempts: [FakeBringUpLink; 2],
         init_phy_calls: Arc<AtomicUsize>,
         done: Arc<AtomicBool>,
+        expire_processor: Option<Arc<TransferRequestProcessor<crate::testing::fake_ufs::FakeMmio>>>,
     ) -> thread::JoinHandle<BringUpTrace> {
         use crate::constants::{
             LU_ENABLED, MAX_NUMBER_LU_8, PA_GRANULARITY, PA_HIBERN8TIME, PA_REMOTEVERINFO,
@@ -4834,6 +4853,9 @@ pub mod tests {
                             // Leave `UTRLDBR[ADMIN_SLOT]` asserted so `run_io_timeout_task` expires
                             // the slot and the `HCE = 0` before the retry must clear it.
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                         } else {
                             let mut resp = crate::testing::nop_in(ADMIN_SLOT);
                             if cfg.fail_step == Some(BringUpFailStep::NopOut) {
@@ -4860,6 +4882,9 @@ pub mod tests {
                             && cfg.fail_step == Some(BringUpFailStep::DeviceInitTimeout)
                         {
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                             continue;
                         }
                         if req.opcode == QueryOpcode::ReadDescriptor as u8
@@ -4868,6 +4893,9 @@ pub mod tests {
                             && cfg.fail_step == Some(BringUpFailStep::UnitDescriptorTimeout)
                         {
                             timed_out_slot_attempt = Some(attempt_idx);
+                            if let Some(processor) = expire_processor.as_deref() {
+                                expire_admin_slot(processor);
+                            }
                             continue;
                         }
                         let mut resp = req;
@@ -5081,21 +5109,19 @@ pub mod tests {
     ) -> BringUpRun {
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
         let (mmio_vmo, processor) = create_test_processor();
-        if with_timeout_task {
-            processor.set_timeout(zx::MonotonicDuration::from_millis(100));
-        }
         let utp = fake_utp(&mmio_vmo, &processor);
         let uic_regs = uic_hardware(&mmio_vmo, hcs);
         let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
         let hooks = make_hooks(&processor);
         let init_phy_calls = Arc::clone(&hooks.init_phy_calls);
         let done = Arc::new(AtomicBool::new(false));
-        let hw = spawn_bring_up_hardware(
+        let hw = spawn_bring_up_hardware_with_expire(
             utp,
             uic_regs,
             attempts,
             Arc::clone(&init_phy_calls),
             Arc::clone(&done),
+            with_timeout_task.then(|| Arc::clone(&processor)),
         );
         let scope = fasync::Scope::new();
         if with_timeout_task {
@@ -6130,15 +6156,6 @@ pub mod tests {
 
             let processor_hw = Arc::clone(&processor);
             let hardware = thread::spawn(move || {
-                let expire_admin_slot = |processor: &TransferRequestProcessor<
-                    crate::testing::fake_ufs::FakeMmio,
-                >| {
-                    processor.request_list().lock().slot_mut(ADMIN_SLOT).unwrap().deadline =
-                        Some(zx::MonotonicInstant::get() - zx::MonotonicDuration::from_seconds(1));
-                    // Re-applying the configured timeout wakes `run_io_timeout_task` without
-                    // shortening timeouts for other commands in this test.
-                    processor.set_timeout(processor.command_timeout());
-                };
                 match case {
                     StalledResumeCommand::PowerDownBoundLunTur => {
                         answer_system_suspend(
