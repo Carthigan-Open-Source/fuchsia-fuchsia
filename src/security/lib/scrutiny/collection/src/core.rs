@@ -7,7 +7,7 @@ use cm_types::Url;
 use core::slice::Iter;
 use fuchsia_merkle::Hash;
 use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
-use fuchsia_url::{PackageName, PackageVariant};
+use fuchsia_url::{PackageName, PackageVariant, RelativePackageUrl};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -91,6 +91,9 @@ pub struct Package {
     pub contents: HashMap<PathBuf, Hash>,
     /// A mapping from internal package meta paths to meta file contents.
     pub meta: HashMap<PathBuf, Vec<u8>>,
+    /// A mapping from package-local subpackage names to merkle root hashes.
+    #[serde(default)]
+    pub subpackages: HashMap<RelativePackageUrl, Hash>,
 }
 
 impl Package {
@@ -130,6 +133,60 @@ impl DataCollection for Packages {
     }
     fn collection_description() -> String {
         "Contains all the packages found in the build".to_string()
+    }
+}
+
+/// Defines a Fuchsia subpackage referenced (directly or transitively) by a
+/// top-level package, indexed by its `meta.far` merkle root hash rather than
+/// a global repository URL.
+///
+/// Entries store only content-addressed package data (no global
+/// `ComponentSource`); trust provenance is evaluated per component instance
+/// along its actual resolution chain so a shared subpackage hash cannot
+/// inherit trust across unrelated superpackages.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Subpackage {
+    /// The merkle root hash of the subpackage `meta.far` file.
+    pub merkle: Hash,
+    /// A mapping from internal package paths to merkle root hashes of content
+    /// (non-meta) files designated in the subpackage `meta.far`.
+    pub contents: HashMap<PathBuf, Hash>,
+    /// A mapping from internal package meta paths to meta file contents.
+    pub meta: HashMap<PathBuf, Vec<u8>>,
+    /// A mapping from subpackage-local names to merkle root hashes declared in
+    /// this subpackage's `meta/fuchsia.pkg/subpackages`.
+    #[serde(default)]
+    pub subpackages: HashMap<RelativePackageUrl, Hash>,
+    /// Component manifests (`meta/*.cm`) extracted from this subpackage, keyed
+    /// by package-relative resource path (e.g., `"meta/foo.cm"`).
+    #[serde(default)]
+    pub manifests: HashMap<String, ManifestData>,
+}
+
+/// Hash-indexed collection of all transitively reachable subpackages plus
+/// direct subpackage tables for top-level bootfs packages.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Subpackages {
+    pub entries: HashMap<Hash, Subpackage>,
+    #[serde(default)]
+    pub bootfs_package_subpackages: HashMap<Hash, HashMap<RelativePackageUrl, Hash>>,
+}
+
+impl Subpackages {
+    pub fn new(
+        entries: HashMap<Hash, Subpackage>,
+        bootfs_package_subpackages: HashMap<Hash, HashMap<RelativePackageUrl, Hash>>,
+    ) -> Self {
+        Self { entries, bootfs_package_subpackages }
+    }
+}
+
+impl DataCollection for Subpackages {
+    fn collection_name() -> String {
+        "Subpackages Collection".to_string()
+    }
+    fn collection_description() -> String {
+        "Contains all subpackages found in the build, keyed by meta.far merkle hash".to_string()
     }
 }
 

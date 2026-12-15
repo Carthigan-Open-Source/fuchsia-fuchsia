@@ -5,6 +5,7 @@
 // Structs used in parsing packages
 
 use fuchsia_merkle::Hash;
+use fuchsia_url::RelativePackageUrl;
 use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ pub struct PackageDefinition {
     pub cms: HashMap<PathBuf, ComponentManifest>,
     /// A mapping from internal package paths to config value files.
     pub cvfs: HashMap<String, Vec<u8>>,
+    /// A mapping from subpackage names to merkle root hashes.
+    pub subpackages: HashMap<RelativePackageUrl, Hash>,
 }
 
 impl PackageDefinition {
@@ -34,6 +37,7 @@ impl PackageDefinition {
             meta: partial.meta,
             cms: partial.cms,
             cvfs: partial.cvfs,
+            subpackages: partial.subpackages,
         }
     }
 }
@@ -51,6 +55,8 @@ pub struct PartialPackageDefinition {
     pub cms: HashMap<PathBuf, ComponentManifest>,
     /// A mapping from internal package paths to config value files.
     pub cvfs: HashMap<String, Vec<u8>>,
+    /// A mapping from subpackage names to merkle root hashes.
+    pub subpackages: HashMap<RelativePackageUrl, Hash>,
 }
 
 // TODO(https://fxbug.dev/42083956): Use cm_rust type or ComponentDecl type.

@@ -7,6 +7,7 @@ use crate::package_utils::{is_cf_v2_config_values, is_cf_v2_manifest};
 use anyhow::{Context, Result};
 use fuchsia_archive::Utf8Reader as FarReader;
 use fuchsia_hash::Hash;
+use fuchsia_pkg::MetaSubpackages;
 use fuchsia_url::fuchsia_pkg::PinnedAbsolutePackageUrl;
 use scrutiny_utils::artifact::ArtifactReader;
 use scrutiny_utils::io::ReadSeek;
@@ -34,6 +35,8 @@ pub trait PackageReader: Send + Sync {
         &mut self,
         pkg_url: &PinnedAbsolutePackageUrl,
     ) -> Result<PackageDefinition>;
+    /// Reads a subpackage definition by its `meta.far` merkle root hash.
+    fn read_subpackage_definition(&mut self, merkle: &Hash) -> Result<PartialPackageDefinition>;
     /// Identical to `read_package_definition`, except read the update package bound to this reader.
     /// If reader is not bound to an update package or an error occurs reading the update package,
     /// return an `Err(...)`.
@@ -88,6 +91,15 @@ impl PackageReader for PackagesFromUpdateReader {
         read_package_definition(pkg_url, meta_far)
     }
 
+    fn read_subpackage_definition(&mut self, merkle: &Hash) -> Result<PartialPackageDefinition> {
+        let meta_far = self
+            .blob_reader
+            .open(&Path::new(&merkle.to_string()))
+            .with_context(|| format!("Failed to open meta.far blob for subpackage {}", merkle))?;
+        read_partial_package_definition(meta_far)
+            .with_context(|| format!("Failed to construct subpackage definition for {}", merkle))
+    }
+
     fn read_update_package_definition(&mut self) -> Result<PartialPackageDefinition> {
         self.deps.insert(self.update_package_path.clone());
 
@@ -127,9 +139,12 @@ pub fn read_partial_package_definition(rs: impl ReadSeek) -> Result<PartialPacka
     let mut cf_v2_files = Vec::<String>::new();
     let mut cf_v2_config_files = Vec::<String>::new();
     let mut contains_meta_contents = false;
+    let mut contains_meta_subpackages = false;
     for item in far_reader.list().map(|e| e.path()) {
         if item == META_CONTENTS_PATH {
             contains_meta_contents = true;
+        } else if item == MetaSubpackages::PATH {
+            contains_meta_subpackages = true;
         } else {
             let path_buf: PathBuf = OsStr::new(item).into();
             if is_cf_v2_manifest(&path_buf) {
@@ -169,6 +184,17 @@ pub fn read_partial_package_definition(rs: impl ReadSeek) -> Result<PartialPacka
         })?
         .into_iter()
         .collect();
+    }
+
+    if contains_meta_subpackages {
+        let subpackages_bytes = far_reader.read_file(MetaSubpackages::PATH).with_context(|| {
+            format!("Failed to read file {} from meta.far for package", MetaSubpackages::PATH)
+        })?;
+        pkg_def.subpackages = MetaSubpackages::deserialize(subpackages_bytes.as_slice())
+            .with_context(|| {
+                format!("Failed to parse file {} from meta.far for package", MetaSubpackages::PATH)
+            })?
+            .into_subpackages();
     }
 
     // CF manifest files are encoded with persistent FIDL.
@@ -317,6 +343,67 @@ mod tests {
             assert_eq!(b, "bar".as_bytes());
         } else {
             panic!("Expected bar manifest to be Some()");
+        }
+    }
+
+    #[fuchsia::test]
+    fn read_package_definition_parses_subpackages_and_reads_subpackage_blob() {
+        use fuchsia_pkg::MetaSubpackages;
+        use fuchsia_url::RelativePackageUrl;
+
+        // Build a subpackage meta.far containing a single component manifest.
+        let sub_cm_bytes = "sub_cm".as_bytes();
+        let mut sub_map: BTreeMap<&str, (u64, Box<dyn Read>)> = BTreeMap::new();
+        sub_map.insert("meta/sub.cm", (sub_cm_bytes.len() as u64, Box::new(sub_cm_bytes)));
+        let mut sub_far = Cursor::new(Vec::new());
+        write(&mut sub_far, sub_map).unwrap();
+        let sub_far_bytes = sub_far.into_inner();
+        let sub_merkle = fuchsia_merkle::root_from_slice(&sub_far_bytes);
+
+        // Build parent package meta.far referencing the subpackage in meta/fuchsia.pkg/subpackages.
+        let sub_name = RelativePackageUrl::parse("child-sub").unwrap();
+        let meta_subpackages = MetaSubpackages::from_iter([(sub_name.clone(), sub_merkle)]);
+        let mut meta_subpackages_bytes = Vec::new();
+        meta_subpackages.serialize(&mut meta_subpackages_bytes).unwrap();
+        let parent_cm_bytes = "parent_cm".as_bytes();
+        let mut parent_map: BTreeMap<&str, (u64, Box<dyn Read>)> = BTreeMap::new();
+        parent_map
+            .insert("meta/parent.cm", (parent_cm_bytes.len() as u64, Box::new(parent_cm_bytes)));
+        parent_map.insert(
+            MetaSubpackages::PATH,
+            (meta_subpackages_bytes.len() as u64, Box::new(meta_subpackages_bytes.as_slice())),
+        );
+        let mut parent_far = Cursor::new(Vec::new());
+        write(&mut parent_far, parent_map).unwrap();
+        let parent_far_bytes = parent_far.into_inner();
+        let parent_merkle = fuchsia_merkle::root_from_slice(&parent_far_bytes);
+
+        let parent_url = PinnedAbsolutePackageUrl::new(
+            TEST_REPO_URL.clone(),
+            PackageName::from_str("parent").unwrap(),
+            Some(PackageVariant::zero()),
+            parent_merkle,
+        );
+
+        let temp_dir = tempdir().unwrap();
+        let update_pkg_path = temp_dir.path().join("update.far");
+        let mut mock_artifact_reader =
+            fake_update_package(&update_pkg_path, std::slice::from_ref(&parent_url));
+        mock_artifact_reader.append_artifact(&parent_merkle.to_string(), parent_far_bytes);
+        mock_artifact_reader.append_artifact(&sub_merkle.to_string(), sub_far_bytes);
+
+        let mut pkg_reader =
+            PackagesFromUpdateReader::new(&update_pkg_path, Box::new(mock_artifact_reader));
+        let parent_def = pkg_reader.read_package_definition(&parent_url).unwrap();
+        assert_eq!(parent_def.subpackages.len(), 1);
+        assert_eq!(parent_def.subpackages.get(&sub_name), Some(&sub_merkle));
+
+        let sub_def = pkg_reader.read_subpackage_definition(&sub_merkle).unwrap();
+        assert_eq!(sub_def.cms.len(), 1);
+        if let ComponentManifest::Version2(b) = &sub_def.cms[&PathBuf::from("meta/sub.cm")] {
+            assert_eq!(b, sub_cm_bytes);
+        } else {
+            panic!("Expected sub manifest to be Version2");
         }
     }
 }

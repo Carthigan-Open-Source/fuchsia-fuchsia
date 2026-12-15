@@ -48,6 +48,7 @@ rustc_library(
         "//src/developer:__subpackages__",
         "//src/devices:__subpackages__",
         "//src/lib/assembly:__subpackages__",
+        "//src/security/lib/scrutiny:__subpackages__",
         "//src/starnix:__subpackages__",
         "//src/sys:__subpackages__",
         "//tools/configc:__pkg__",

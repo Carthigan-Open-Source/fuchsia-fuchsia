@@ -20,13 +20,13 @@ use fuchsia_url::{PackageName, PackageVariant};
 use log::{info, warn};
 use scrutiny_collection::core::{
     Component, ComponentSource, Components, CoreDataDeps, Manifest, ManifestData, Manifests,
-    Package, Packages,
+    Package, Packages, Subpackage, Subpackages,
 };
 use scrutiny_collection::model::DataModel;
 use scrutiny_collection::static_packages::StaticPkgsCollection;
 use scrutiny_collection::zbi::Zbi;
 use scrutiny_utils::artifact::{ArtifactReader, FileArtifactReader};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::str;
@@ -35,6 +35,48 @@ use url::Url;
 
 // The root v2 component manifest.
 pub const ROOT_RESOURCE: &str = "meta/root.cm";
+
+fn extract_manifest_data(
+    cm: &ComponentManifest,
+    cvfs: &HashMap<String, Vec<u8>>,
+    label: &str,
+) -> Result<ManifestData> {
+    if let ComponentManifest::Version2(decl_bytes) = cm {
+        let cm_base64 = BASE64_STANDARD.encode(decl_bytes);
+        let mut cvf_bytes = None;
+
+        if let Ok(cm_decl) = unpersist::<fdecl::Component>(decl_bytes) {
+            if let Err(err) = cm_fidl_validator::validate(&cm_decl, &mut DirectedGraph::new()) {
+                warn!(err:%, url = label; "Invalid cm");
+            } else if let Some(schema) = cm_decl.config {
+                match schema
+                    .value_source
+                    .as_ref()
+                    .context("getting value source from config schema")?
+                {
+                    fdecl::ConfigValueSource::PackagePath(pkg_path) => {
+                        cvf_bytes = Some(
+                            cvfs.get(pkg_path)
+                                .with_context(|| {
+                                    format!("getting config values {pkg_path:?} for {label}")
+                                })?
+                                .clone(),
+                        );
+                    }
+                    fdecl::ConfigValueSource::Capabilities(_) => {}
+                    other => {
+                        warn!("unsupported config value source {:?}", other)
+                    }
+                }
+            }
+        } else {
+            warn!(url = label; "cm failed to be decoded");
+        }
+        Ok(ManifestData { cm_base64, cvf_bytes })
+    } else {
+        Ok(ManifestData { cm_base64: String::from(""), cvf_bytes: None })
+    }
+}
 
 struct StaticPackageDescription<'a> {
     pub name: &'a PackageName,
@@ -205,54 +247,72 @@ impl PackageDataCollector {
                 Component { id: *component_id, url: component_url, source: source.clone() },
             );
 
-            let cf_manifest = {
-                if let ComponentManifest::Version2(decl_bytes) = &cm {
-                    let cm_base64 = BASE64_STANDARD.encode(&decl_bytes);
-                    let mut cvf_bytes = None;
-
-                    if let Ok(cm_decl) = unpersist::<fdecl::Component>(&decl_bytes) {
-                        if let Err(err) =
-                            cm_fidl_validator::validate(&cm_decl, &mut DirectedGraph::new())
-                        {
-                            warn!(err:%, url:%; "Invalid cm");
-                        } else {
-                            if let Some(schema) = cm_decl.config {
-                                match schema
-                                    .value_source
-                                    .as_ref()
-                                    .context("getting value source from config schema")?
-                                {
-                                    fdecl::ConfigValueSource::PackagePath(pkg_path) => {
-                                        cvf_bytes = Some(
-                                            pkg.cvfs
-                                                .get(pkg_path)
-                                                .context("getting config values from package")?
-                                                .clone(),
-                                        );
-                                    }
-                                    other => {
-                                        warn!("unsupported config value source {:?}", other)
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        warn!(url:%; "cm failed to be decoded");
-                    }
-                    Manifest {
-                        component_id: *component_id,
-                        manifest: ManifestData { cm_base64, cvf_bytes },
-                    }
-                } else {
-                    Manifest {
-                        component_id: *component_id,
-                        manifest: ManifestData { cm_base64: String::from(""), cvf_bytes: None },
-                    }
-                }
-            };
-            manifests.push(cf_manifest);
+            let manifest_data = extract_manifest_data(cm, &pkg.cvfs, url.as_str())?;
+            manifests.push(Manifest { component_id: *component_id, manifest: manifest_data });
         }
         Ok(())
+    }
+
+    /// Recursively collects all transitively reachable subpackages of
+    /// non-bootfs packages, keyed by their `meta.far` merkle root hash.
+    ///
+    /// Top-level `Packages`, `Components`, and `Manifests` are intentionally
+    /// kept free of subpackages to prevent global URL namespace collisions.
+    /// Subpackage entries store content-addressed data only; trust provenance
+    /// is evaluated per component instance along its resolution chain rather
+    /// than stored as a single global source on the shared hash.
+    fn collect_non_bootfs_subpackages(
+        package_reader: &mut Box<dyn PackageReader>,
+        served_packages: &[PackageDefinition],
+    ) -> Result<HashMap<Hash, Subpackage>> {
+        let mut subpackages: HashMap<Hash, Subpackage> = HashMap::new();
+        let mut queue: VecDeque<Hash> = VecDeque::new();
+
+        for pkg in served_packages {
+            queue.extend(pkg.subpackages.values().copied());
+        }
+
+        while let Some(merkle) = queue.pop_front() {
+            if subpackages.contains_key(&merkle) {
+                continue;
+            }
+
+            let partial =
+                package_reader.read_subpackage_definition(&merkle).with_context(|| {
+                    format!("Failed to read subpackage definition for merkle {}", merkle)
+                })?;
+
+            let mut manifests = HashMap::new();
+            for (path, cm) in &partial.cms {
+                if !is_cf_v2_manifest(path) {
+                    continue;
+                }
+                let path_str = path.to_str().ok_or_else(|| {
+                    anyhow!(
+                        "Cannot format subpackage component manifest path as string: {:?}",
+                        path
+                    )
+                })?;
+                let label = format!("subpackage:{}#{}", merkle, path_str);
+                let manifest_data = extract_manifest_data(cm, &partial.cvfs, &label)?;
+                manifests.insert(path_str.to_string(), manifest_data);
+            }
+
+            queue.extend(partial.subpackages.values().copied());
+
+            subpackages.insert(
+                merkle,
+                Subpackage {
+                    merkle,
+                    contents: partial.contents,
+                    meta: partial.meta,
+                    subpackages: partial.subpackages,
+                    manifests,
+                },
+            );
+        }
+
+        Ok(subpackages)
     }
 
     /// Extracts all the components and manifests from the ZBI.
@@ -455,6 +515,7 @@ impl PackageDataCollector {
                 merkle,
                 contents: pkg.contents.clone(),
                 meta: pkg.meta.clone(),
+                subpackages: pkg.subpackages.clone(),
             };
             packages.push(package);
 
@@ -493,6 +554,9 @@ impl PackageDataCollector {
 
         let static_pkgs_result = model.get();
         let static_pkgs = Self::get_static_pkgs(&static_pkgs_result);
+        let subpackages =
+            Self::collect_non_bootfs_subpackages(&mut package_reader, &served_packages)
+                .context("Failed to collect non-bootfs subpackages")?;
         let response = PackageDataCollector::extract(served_packages, &static_pkgs, model.clone())?;
 
         let mut model_comps = vec![];
@@ -503,6 +567,9 @@ impl PackageDataCollector {
         // TODO: Collections need to forward deps to controllers.
         model.set(Components::new(model_comps)).context("Failed to store components in model")?;
         model.set(Packages::new(response.packages)).context("Failed to store packages in model")?;
+        model
+            .set(Subpackages::new(subpackages, HashMap::new()))
+            .context("Failed to store subpackages in model")?;
         model
             .set(Manifests::new(response.manifests))
             .context("Failed to store manifests in model")?;
@@ -564,9 +631,11 @@ pub mod tests {
     use fidl_fuchsia_component_decl_common as fdecl;
     use fuchsia_hash::{HASH_SIZE, Hash};
     use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
-    use fuchsia_url::{PackageName, PackageVariant};
+    use fuchsia_url::{PackageName, PackageVariant, RelativePackageUrl};
     use maplit::{hashmap, hashset};
-    use scrutiny_collection::core::{Components, CoreDataDeps, ManifestData, Manifests, Packages};
+    use scrutiny_collection::core::{
+        Components, CoreDataDeps, ManifestData, Manifests, Packages, Subpackages,
+    };
     use scrutiny_collection::zbi::Zbi;
     use scrutiny_testing::artifact::MockArtifactReader;
     use scrutiny_testing::fake::fake_component_src_pkg;
@@ -591,6 +660,7 @@ pub mod tests {
             contents: HashMap::new(),
             cms: HashMap::new(),
             cvfs: HashMap::new(),
+            subpackages: HashMap::new(),
         }
     }
 
@@ -600,6 +670,7 @@ pub mod tests {
             contents: HashMap::new(),
             cms: HashMap::new(),
             cvfs: HashMap::new(),
+            subpackages: HashMap::new(),
         }
     }
 
@@ -874,6 +945,7 @@ pub mod tests {
             contents: hashmap! {},
             cms: hashmap! {},
             cvfs: hashmap! {},
+            subpackages: hashmap! {},
         });
         mock_pkg_reader.append_pkg_def(PackageDefinition {
             url: pkg_url_two.clone(),
@@ -881,6 +953,7 @@ pub mod tests {
             contents: hashmap! {},
             cms: hashmap! {},
             cvfs: hashmap! {},
+            subpackages: hashmap! {},
         });
 
         let pkg_urls = vec![pkg_url_one.pinned().unwrap(), pkg_url_two.pinned().unwrap()];
@@ -908,5 +981,132 @@ pub mod tests {
                 },
             })
         );
+    }
+
+    #[fuchsia::test]
+    fn test_collect_non_bootfs_subpackages_nested_and_shared() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+
+        let parent_a_hash = Hash::from([1u8; HASH_SIZE]);
+        let parent_b_hash = Hash::from([2u8; HASH_SIZE]);
+        let sub1_hash = Hash::from([3u8; HASH_SIZE]);
+        let sub2_hash = Hash::from([4u8; HASH_SIZE]);
+
+        let parent_a_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/parent-a/0?hash={}",
+            parent_a_hash
+        ))
+        .unwrap();
+        let parent_b_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/parent-b/0?hash={}",
+            parent_b_hash
+        ))
+        .unwrap();
+
+        let sub1_alias_a = RelativePackageUrl::parse("alias-a").unwrap();
+        let sub1_alias_b = RelativePackageUrl::parse("alias-b").unwrap();
+        let sub2_alias = RelativePackageUrl::parse("nested-sub").unwrap();
+
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: parent_a_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: create_test_cm_map(vec![(PathBuf::from("meta/parent_a.cm"), vec![])]),
+            cvfs: hashmap! {},
+            subpackages: hashmap! { sub1_alias_a.clone() => sub1_hash },
+        });
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: parent_b_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: create_test_cm_map(vec![(PathBuf::from("meta/parent_b.cm"), vec![])]),
+            cvfs: hashmap! {},
+            subpackages: hashmap! { sub1_alias_b.clone() => sub1_hash },
+        });
+        mock_pkg_reader.append_subpkg_def(
+            sub1_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub1.cm"), vec![])]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! { sub2_alias.clone() => sub2_hash },
+            },
+        );
+        mock_pkg_reader.append_subpkg_def(
+            sub2_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub2.cm"), vec![])]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {},
+            },
+        );
+
+        mock_pkg_reader.append_update_package(
+            vec![parent_a_url.pinned().unwrap(), parent_b_url.pinned().unwrap()],
+            empty_update_pkg(),
+        );
+
+        PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        )
+        .unwrap();
+
+        // Top-level Packages and Components must NOT be polluted by subpackages.
+        let packages = &model.get::<Packages>().unwrap().entries;
+        assert_eq!(packages.len(), 2);
+        let components = &model.get::<Components>().unwrap().entries;
+        assert_eq!(components.len(), 2);
+
+        // Hash-keyed Subpackages deduplicates shared `sub1` and collects nested `sub2`.
+        let subpackages = &model.get::<Subpackages>().unwrap().entries;
+        assert_eq!(subpackages.len(), 2);
+        let sub1 = subpackages.get(&sub1_hash).expect("sub1 collected");
+        assert_eq!(sub1.merkle, sub1_hash);
+        assert!(sub1.manifests.contains_key("meta/sub1.cm"));
+        assert_eq!(sub1.subpackages.get(&sub2_alias), Some(&sub2_hash));
+
+        let sub2 = subpackages.get(&sub2_hash).expect("sub2 collected");
+        assert_eq!(sub2.merkle, sub2_hash);
+        assert!(sub2.manifests.contains_key("meta/sub2.cm"));
+    }
+
+    #[fuchsia::test]
+    fn test_collect_non_bootfs_subpackages_missing_blob_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+
+        let parent_hash = Hash::from([1u8; HASH_SIZE]);
+        let missing_sub_hash = Hash::from([9u8; HASH_SIZE]);
+        let parent_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/parent/0?hash={}",
+            parent_hash
+        ))
+        .unwrap();
+
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: parent_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: hashmap! {},
+            cvfs: hashmap! {},
+            subpackages: hashmap! {
+                RelativePackageUrl::parse("missing-sub").unwrap() => missing_sub_hash,
+            },
+        });
+        mock_pkg_reader
+            .append_update_package(vec![parent_url.pinned().unwrap()], empty_update_pkg());
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        assert!(result.is_err());
     }
 }
