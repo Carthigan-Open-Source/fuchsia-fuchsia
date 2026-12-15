@@ -4,6 +4,7 @@
 
 use std::marker::PhantomData;
 
+use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{Parse, Serialize};
 
 use super::Policy;
@@ -32,7 +33,7 @@ const fn node_bit_index(index: u32) -> u32 {
 }
 
 /// Binary map item in the extensible bitmap.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Parse, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Parse, RcuDroppable, Serialize)]
 struct BinaryMapItem {
     start_bit: u32,
     map: MapNode,
@@ -65,7 +66,7 @@ struct BinaryExtensibleBitmapMetadata {
     high_bit: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, RcuDroppable)]
 struct ExtensibleBitmap {
     items: Array<BinaryMapItem>,
 }
@@ -433,7 +434,7 @@ impl<'a> Iterator for BitIter<'a> {
 ///
 /// If `WITH_ID_ZERO` is `false` (default), the zeroth bit of the bitmap corresponds to
 /// identifier value one. If `true` (including a slot for ID 0), the first bit (index 1) corresponds to identifier value one.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Parse, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Parse, RcuDroppable, Serialize)]
 pub struct IdSet<T, const WITH_ID_ZERO: bool = false> {
     bitmap: ExtensibleBitmap,
     _phantom: PhantomData<T>,

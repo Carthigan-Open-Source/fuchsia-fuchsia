@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use fuchsia_rcu::RcuDroppable;
 use selinux_policy_derive::{Parse, Serialize, Validate};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, little_endian as le};
 
@@ -325,7 +326,7 @@ impl<T> Validate for PhantomData<T> {
 
 /// Standard policy array container, storing elements in a heap-allocated slice.
 /// Prefixed by a 32-bit count field in the binary policy format.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Validate)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, RcuDroppable, Validate)]
 pub struct Array<T> {
     elements: Box<[T]>,
 }
