@@ -390,56 +390,19 @@ committing a file), **always** follow these steps:
 
 ## Git Commit Message Formatting
 
-These guidelines are a summary of the full [commit message style
-guide](docs/contribute/commit-message-style-guide.md).
+When drafting, editing, or committing changes, follow the
+[`fuchsia-commit-message-auditor`](.agents/skills/fuchsia-commit-message-auditor/SKILL.md)
+skill and the canonical
+[commit message style guide](docs/contribute/commit-message-style-guide.md).
 
-*   **Subject Line:**
-    *   **Summary:** Use the imperative mood (e.g., "Add feature," not
-        "Added feature").
-    *   **Length:** Keep the entire subject line under 50 characters if
-        possible.
+Even when amending, squashing, or rebasing without invoking the full skill:
 
-*   **Body:**
-    *   Separate the subject from the body with a blank line.
-    *   Explain the *reason and intention* of the change, not just what
-        changed.
-    *   Wrap body lines at 72 characters.
-
-*   **Footer:**
-    *   **Issues (`Fixed:` vs. `Bug:`):** Including an issue footer is
-        recommended when applicable, but not required. Do not make up an
-        issue ID; if you do not know a relevant ID, ask the user for one.
-        Choose the tag based on whether the CL resolves the issue:
-        *   **`Fixed: <issue-id>`** (canonical in Fuchsia; `Fixes: <issue-id>`
-            is also accepted): **automatically closes** the issue when the CL
-            lands. Use `Fixed:` for single-CL bug fixes and for the **final**
-            CL in a stack that resolves the issue. Do not use `Fix:` in
-            Fuchsia—use `Fixed:`.
-        *   **`Bug: <issue-id>`**: **links/comments only** and
-            **leaves the bug open**. Use `Bug:` only for intermediate/partial
-            CLs in a stack or parent tracking bugs that should remain open
-            after merge. Using `Bug:` on a CL that completely fixes an issue
-            leaves resolved bugs open unintentionally.
-    *   **Test:** A `Test:` line is optional and only serves as an indicator
-        to human reviewers; it has no effect on presubmit tests (use
-        `Multiply: <test_name>` to trigger deflake runs for new or modified
-        tests). If included, describe the actual verification performed; omit
-        it rather than writing `Test: None` when no tests were run.
-    *   **Change-Ids:** Preserve `Change-Id` footers when editing, amending,
-        squashing, or rebasing commits. Gerrit uses these to link git commits
-        to Change Lists. If multiple commits are combined, ensure ONLY the
-        Change-Id from the _earliest_ commit in the series is retained in
-        the final commit message.
-
-**Example** (use `Fixed:` for a closing fix; use `Bug:` only when the issue
-should remain open):
-```
-Add commit message guidelines to AGENTS.md
-
-This provides a summary of the commit message style
-guide for quick reference within the agent's primary
-context file.
-
-Fixed: 12345
-Change-Id: Iabcdef1234567890abcdef1234567890abcdef12
-```
+*   **Issue footers (`Fixed:` vs. `Bug:`):** Never invent an issue ID; omit
+    issue footers rather than writing `Bug: None`. Use `Fixed: <id>` (canonical;
+    `Fixes:` is also accepted, never `Fix:`) for changes that resolve the issue,
+    and `Bug: <id>` only for intermediate CLs or tracking bugs that should stay
+    open.
+*   **`Change-Id:` and footers:** Preserve existing `Change-Id:` footers on
+    amend, squash, or rebase (keeping only the _earliest_ commit's `Change-Id:`
+    when squashing), and place all footers in a single contiguous final
+    paragraph with `Change-Id:` last.
