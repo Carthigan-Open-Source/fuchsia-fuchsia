@@ -61,7 +61,6 @@ use starnix_uapi::{
     errno, error, from_status_like_fdio, pid_t, sock_filter, ucred,
 };
 use std::cell::{Ref, RefCell};
-use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
@@ -2026,10 +2025,7 @@ impl CurrentTask {
         // CLONE_INTO_CGROUP is implemented and passed in.
         let mut cgroup2_pid_table = kernel.cgroups.lock_cgroup2_pid_table();
         // Create a `KernelSignal::Freeze` to put onto the new task, if the cgroup is frozen.
-        let child_kernel_signals = cgroup2_pid_table
-            .maybe_create_freeze_signal(&self.pid)
-            .into_iter()
-            .collect::<VecDeque<_>>();
+        let child_freeze_signal = cgroup2_pid_table.maybe_create_freeze_signal(&self.pid);
 
         let command;
         let creds;
@@ -2147,7 +2143,6 @@ impl CurrentTask {
             abstract_socket_namespace,
             abstract_vsock_namespace,
             child_signal_mask,
-            child_kernel_signals,
             vfork_event,
             scheduler_state,
             uts_ns,
@@ -2158,7 +2153,13 @@ impl CurrentTask {
         ));
         child.security_state = security::task_alloc_current_state(self);
         let parent_cpuset_path = self.read().cpuset_path.clone();
-        child.task.write().cpuset_path = parent_cpuset_path;
+        {
+            let mut child_state = child.task.write();
+            child_state.cpuset_path = parent_cpuset_path;
+            if let Some(freeze_signal) = child_freeze_signal {
+                child_state.enqueue_kernel_signal(freeze_signal);
+            }
+        }
 
         release_on_error!(child, {
             // Sync seccomp before `pids.add_task()` in both branches so lock-free readers (like
@@ -2778,10 +2779,13 @@ mod tests {
     use super::*;
     use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE, ProtectionFlags};
     use crate::ptrace::{PtraceAttachType, ptrace_attach};
+    use crate::signals::KernelSignal;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::task::{CgroupOps, FreezerOps};
     use crate::testing::{create_task, spawn_kernel_and_run};
     use crate::vfs::aio::AioContext;
     use crate::vfs::new_memfd;
+    use assert_matches::assert_matches;
     use linux_uapi::{BPF_K, BPF_RET, SECCOMP_RET_ALLOW};
     use starnix_sync::{
         DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
@@ -3463,6 +3467,37 @@ mod tests {
                 cloned_proc.thread_group().next_seccomp_filter_id.get(),
                 current_task.thread_group().next_seccomp_filter_id.get()
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_clone_in_frozen_cgroup_enqueues_freeze_signal() {
+        spawn_kernel_and_run(async move |current_task| {
+            let root = &current_task.kernel().cgroups.cgroup2;
+            let frozen = root.new_child("frozen".into()).expect("create frozen cgroup");
+
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            frozen.add_process(parent.thread_group()).expect("add parent to frozen cgroup");
+            frozen.freeze();
+
+            let child_proc = parent.clone_task_for_test(0, Some(SIGCHLD));
+            assert_matches!(
+                child_proc.read().kernel_signals_for_test().front(),
+                Some(KernelSignal::Freeze(_))
+            );
+            assert!(child_proc.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+            assert!(frozen.get_pids(current_task.kernel()).contains(&child_proc.pid));
+
+            let child_thread =
+                parent.clone_task_for_test((CLONE_THREAD | CLONE_VM | CLONE_SIGHAND) as u64, None);
+            assert_matches!(
+                child_thread.read().kernel_signals_for_test().front(),
+                Some(KernelSignal::Freeze(_))
+            );
+            assert!(child_thread.flags().contains(TaskFlags::KERNEL_SIGNALS_AVAILABLE));
+
+            frozen.thaw();
         })
         .await;
     }
