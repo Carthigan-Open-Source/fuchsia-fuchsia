@@ -136,6 +136,29 @@ with the `-b` flag:
    Once the flashing is finished, the device reboots and starts running
    Fuchsia.
 
+## Flash without wiping user data {:#flash-without-wiping-user-data}
+
+To keep user data intact when flashing a product bundle that includes an Fxfs
+image, pass `--no-wipe`:
+
+```posix-terminal
+ffx target flash --no-wipe -b <PRODUCT_BUNDLE>
+```
+
+Replace `PRODUCT_BUNDLE` with a product bundle directory or `.zip` archive.
+
+This command flashes non-Fxfs partitions from the bootloader, reboots into
+userspace fastboot, and flashes the Fxfs image to the `blob` target.
+
+Note the following requirements and trade-offs:
+
+- The device's recovery image must include userspace fastboot.
+- The `--no-wipe` flag requires a product bundle and cannot be combined with
+  `--manifest`, `--oem-stage`, or `--authorized-keys`.
+- This command does not upload SSH keys; keys stored in the preserved data
+  volume stay in use.
+- Flashing over userspace fastboot is slower than a default bootloader flash.
+
 ## Boot the device into Fastboot mode {:#boot-the-device-into-fastboot-mode}
 
 To trigger a Fuchsia device to boot into Fastboot mode, run the following

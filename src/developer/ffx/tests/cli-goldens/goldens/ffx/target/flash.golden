@@ -144,6 +144,14 @@
       "short": null,
       "description": "base name of a partition not to flash, without any slot suffix (e.g. `modem` skips `modem_a` and `modem_b`) - can be supplied multiple times. It's up to the caller to ensure the device already has compatible images in these partitions, or else the device may exhibit unexpected behavior or refuse to boot at all",
       "hidden": false
+    },
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--no-wipe",
+      "short": null,
+      "description": "keep user data: flash the Fxfs image through userspace fastboot instead of overwriting its partition from the bootloader. Requires a product bundle (cannot be combined with --manifest, --oem-stage, or --authorized-keys) and a recovery image with userspace fastboot. Slower than a normal flash. SSH keys are not uploaded",
+      "hidden": false
     }
   ],
   "notes": [

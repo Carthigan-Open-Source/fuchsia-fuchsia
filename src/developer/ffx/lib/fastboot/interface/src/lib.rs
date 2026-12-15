@@ -40,11 +40,16 @@ pub mod test {
         failing_get_vars: HashMap<String, String>,
         pub bootloader_reboots: usize,
         pub fastboot_reboots: usize,
+        /// When true, `reboot_fastboot` leaves `is-userspace` unchanged instead of setting it
+        /// to `yes`.
+        pub fastboot_reboot_stays_in_bootloader: bool,
         pub boots: usize,
         pub continue_boots: usize,
         /// Explicit timeouts passed to `continue_boot_and_wait`.
         pub continue_boot_timeouts: Vec<Duration>,
         pub set_actives: Vec<String>,
+        /// Slots passed to `set_active` while `is-userspace` was `"yes"`.
+        pub set_actives_in_userspace: Vec<String>,
         /// Variable => (Option(Value), Call Count)
         variables: HashMap<String, (Option<String>, u32)>,
     }
@@ -277,7 +282,9 @@ pub mod test {
                 listener.send(RebootEvent::OnReboot).await.unwrap();
                 let mut state = self.state.lock().unwrap();
                 state.fastboot_reboots += 1;
-                state.set_var(IS_USERSPACE_VAR.to_string(), "yes".to_string());
+                if !state.fastboot_reboot_stays_in_bootloader {
+                    state.set_var(IS_USERSPACE_VAR.to_string(), "yes".to_string());
+                }
                 Ok(())
             })
         }
@@ -325,6 +332,12 @@ pub mod test {
             Box::pin(async move {
                 let mut state = self.state.lock().unwrap();
                 state.set_actives.push(slot.to_string());
+                let in_userspace =
+                    state.variables.get(IS_USERSPACE_VAR).and_then(|(val, _)| val.as_deref())
+                        == Some("yes");
+                if in_userspace {
+                    state.set_actives_in_userspace.push(slot.to_string());
+                }
                 Ok(())
             })
         }

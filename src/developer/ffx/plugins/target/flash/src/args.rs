@@ -123,6 +123,15 @@ pub struct FlashCommand {
            or else the device may exhibit unexpected behavior or refuse to boot at all"
     )]
     pub skip_partition: Vec<String>,
+
+    #[argh(
+        switch,
+        description = "keep user data: flash the Fxfs image through userspace fastboot instead \
+           of overwriting its partition from the bootloader. Requires a product bundle (cannot \
+           be combined with --manifest, --oem-stage, or --authorized-keys) and a recovery image \
+           with userspace fastboot. Slower than a normal flash. SSH keys are not uploaded"
+    )]
+    pub no_wipe: bool,
 }
 
 impl FlashCommand {
@@ -190,6 +199,7 @@ impl FlashCommand {
             streaming_flash: self.streaming_flash,
             stream_max_chunk_bytes,
             skip_partitions: self.skip_partition,
+            no_wipe: self.no_wipe,
         }
     }
 }
@@ -257,6 +267,7 @@ mod test {
             skip_authorized_keys: false,
             streaming_flash: true,
             skip_partition: vec!["modem".to_string()],
+            no_wipe: false,
         };
 
         let params: ManifestParams = cmd.to_manifest(&env.context);
@@ -410,5 +421,14 @@ mod test {
                 .stream_max_chunk_bytes,
             None
         );
+    }
+
+    #[fuchsia::test]
+    fn test_no_wipe_flag_reaches_manifest_params() {
+        let env = ffx_config::test_env().build().expect("test env");
+        let cmd = FlashCommand::from_args(&["flash"], &["--no-wipe"]).expect("parse --no-wipe");
+        assert!(cmd.no_wipe);
+        let params = cmd.to_manifest(&env.context);
+        assert!(params.no_wipe);
     }
 }
