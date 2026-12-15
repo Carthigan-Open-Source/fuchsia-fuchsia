@@ -661,6 +661,8 @@ impl PeerTask {
                             let finish_sco_res = self.finish_sco_connection(sco, pause_token).await;
                             if let Err(err) = finish_sco_res {
                                 warn!(peer:% = self.id, err:?; "Failed to finish SCO connection");
+                                let _ = self.update_sco_state().await;
+                                continue;
                             }
                             let call_transfer_res = self.calls.transfer_to_hf();
                             if let Err(err) = call_transfer_res {
@@ -668,7 +670,10 @@ impl PeerTask {
                             }
                         },
                         // This can occur if the HF opens and closes a SCO connection immediately.
-                        Ok(_) => warn!(peer:% = self.id; "Got already closed SCO connection"),
+                        Ok(_) => {
+                            warn!(peer:% = self.id; "Got already closed SCO connection");
+                            let _ = self.update_sco_state().await;
+                        }
                         Err(err) => {
                             warn!(peer:% = self.id, err:%; "Got error waiting for SCO connection");
                             break;
@@ -999,8 +1004,9 @@ mod tests {
     use async_utils::PollExt;
     use at_commands::{self as at, SerDe};
     use bt_channel_test_support::{Transport, create_test_channels};
-    use bt_hfp::audio;
+    use bt_hfp::audio::{self, Control as _};
     use bt_hfp::call::Number;
+    use bt_hfp::sco::test_utils::connection_for_codec;
     use bt_rfcomm::ServerChannel;
     use bt_rfcomm::profile::build_rfcomm_protocol;
     use core::task::Poll;
@@ -1631,6 +1637,158 @@ mod tests {
         let (_token_requests, run_fut) =
             run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
         let (_watch_state_req, run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
+        let (req, mut run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
+        assert_matches!(req, Some(Ok(CallRequest::RequestActive { .. })));
+
+        // Make the peer task complete.
+        sender.try_send(PeerRequest::Shutdown).unwrap();
+        assert!(exec.run_until_stalled(&mut run_fut).is_ready());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn sco_connection_closed_before_handled_keeps_peer_task_running(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        // Setup the peer task.
+        let (connection, _remote) = create_and_initialize_slc(SlcState::default(), transport);
+        let (peer, mut sender, receiver, mut profile, mut a2dp_requests) =
+            setup_peer_task(Some(connection));
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<PeerHandlerMarker>();
+
+        // Pass in the client end connected to the call manager.
+        let result = exec.run_singlethreaded(sender.send(PeerRequest::Handle(proxy)));
+        assert!(result.is_ok());
+
+        let run_fut = peer.run(receiver);
+        let run_fut = pin!(run_fut);
+        let (mut stream, run_fut) = run_while(&mut exec, run_fut, wait_for_call_stream(stream));
+
+        // Send a call that is transferred to the AG, so the task waits for the HF to set up SCO.
+        let (responder, run_fut) = run_while(&mut exec, run_fut, stream.next());
+        let (client_end, mut call_stream) = fidl::endpoints::create_request_stream();
+        let next_call = NextCall {
+            call: Some(client_end),
+            remote: Some("1234567".to_string()),
+            state: Some(CallState::TransferredToAg),
+            direction: Some(CallDirection::MobileTerminated),
+            ..Default::default()
+        };
+        responder.unwrap().send(next_call).expect("Successfully send call information");
+
+        // SCO is set up by HF and closed before the task handles the connection.
+        let (sco, mut run_fut) =
+            run_while(&mut exec, run_fut, expect_sco_connection(&mut profile, false, Ok(())));
+        drop(sco.expect("SCO Connection."));
+
+        // The task should drop the closed connection, keep running, and await a new SCO connection.
+        exec.run_until_stalled(&mut run_fut).expect_pending("shouldn't be done");
+
+        // A subsequent SCO connection from the HF should succeed and transfer the call to HF.
+        let (_sco, run_fut) =
+            run_while(&mut exec, run_fut, expect_sco_connection(&mut profile, false, Ok(())));
+        let (_token_requests, run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
+        let (_watch_state_req, run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
+        let (req, mut run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
+        assert_matches!(req, Some(Ok(CallRequest::RequestActive { .. })));
+
+        // Make the peer task complete.
+        sender.try_send(PeerRequest::Shutdown).unwrap();
+        assert!(exec.run_until_stalled(&mut run_fut).is_ready());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn sco_connection_finish_error_keeps_peer_task_running(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        // Setup the peer task with controllable audio.
+        let (connection, _remote) = create_and_initialize_slc(SlcState::default(), transport);
+        let (peer, mut sender, receiver, mut profile, mut test_audio, mut a2dp_requests) =
+            setup_peer_task_audiocontrol(Some(connection));
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<PeerHandlerMarker>();
+        let result = exec.run_singlethreaded(sender.send(PeerRequest::Handle(proxy)));
+        assert!(result.is_ok());
+
+        let run_fut = peer.run(receiver);
+        let run_fut = pin!(run_fut);
+        let (mut stream, run_fut) = run_while(&mut exec, run_fut, wait_for_call_stream(stream));
+
+        // Pre-start audio for PeerId(1) so that `audio.start` returns `Error::AlreadyStarted`
+        // inside `finish_sco_connection`.
+        let (dummy_sco, _dummy_sco_stream) = connection_for_codec(PeerId(1), CodecId::CVSD, false);
+        test_audio.start(PeerId(1), dummy_sco, CodecId::CVSD).expect("pre-start audio");
+
+        // Send a call that is transferred to the AG, so the task waits for the HF to set up SCO.
+        let (responder, run_fut) = run_while(&mut exec, run_fut, stream.next());
+        let (client_end, mut call_stream) = fidl::endpoints::create_request_stream();
+        let next_call = NextCall {
+            call: Some(client_end),
+            remote: Some("1234567".to_string()),
+            state: Some(CallState::TransferredToAg),
+            direction: Some(CallDirection::MobileTerminated),
+            ..Default::default()
+        };
+        responder.unwrap().send(next_call).expect("Successfully send call information");
+
+        // HF sets up a valid SCO connection, which fails in `finish_sco_connection` because audio
+        // is already started.
+        let (sco, run_fut) =
+            run_while(&mut exec, run_fut, expect_sco_connection(&mut profile, false, Ok(())));
+        let mut sco = sco.expect("SCO Connection.");
+        let (mut token_requests, mut run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
+
+        // The task should log the error, drop the SCO connection and A2DP pause token, keep
+        // running without panicking, not transfer the call to HF, and await a new SCO connection.
+        exec.run_until_stalled(&mut run_fut).expect_pending("shouldn't be done");
+        assert_matches!(exec.run_until_stalled(&mut sco.next()), Poll::Ready(None));
+        assert_matches!(exec.run_until_stalled(&mut token_requests.next()), Poll::Ready(None));
+        let (watch_state_req, mut run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
+        assert_matches!(watch_state_req, Some(Ok(CallRequest::WatchState { .. })));
+        assert_matches!(exec.run_until_stalled(&mut call_stream.next()), Poll::Pending);
+
+        // Confirm the second ConnectSco is queued before stopping audio; otherwise
+        // TestControl::stop emits Stopped and re-arms SCO via PeerRequest handling.
+        let sco2_req = exec
+            .run_until_stalled(&mut profile.next())
+            .expect("second ConnectSco request ready")
+            .expect("profile stream open")
+            .expect("profile request ok");
+        let bredr::ProfileRequest::ConnectSco {
+            payload:
+                bredr::ProfileConnectScoRequest {
+                    initiator: Some(false),
+                    params: Some(params),
+                    connection: Some(sco2_server),
+                    ..
+                },
+            ..
+        } = sco2_req
+        else {
+            panic!("Expected incoming ConnectSco request, got {sco2_req:?}");
+        };
+
+        // Stop the pre-started audio and drain Stopped before sending
+        // OnConnectionComplete so Stopped cannot race with Active before
+        // WatchState(OngoingActive) arrives.
+        test_audio.stop(PeerId(1)).expect("stop pre-started audio");
+        exec.run_until_stalled(&mut run_fut).expect_pending("shouldn't be done");
+
+        let (_sco2, sco2_control) = sco2_server.into_stream_and_control_handle();
+        let param = params.into_iter().next().expect("at least one param");
+        sco2_control
+            .send_on_connection_complete(
+                &bredr::ScoConnectionOnConnectionCompleteRequest::ConnectedParams(param),
+            )
+            .expect("send OnConnectionComplete");
+        let (_token_requests, run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
         let (req, mut run_fut) = run_while(&mut exec, run_fut, &mut call_stream.next());
         assert_matches!(req, Some(Ok(CallRequest::RequestActive { .. })));
 

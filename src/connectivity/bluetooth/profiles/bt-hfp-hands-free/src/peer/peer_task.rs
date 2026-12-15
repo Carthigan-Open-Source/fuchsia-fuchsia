@@ -179,7 +179,10 @@ impl PeerTask {
                     match sco_connection_result {
                         Ok(sco_connection) if !sco_connection.is_closed() => self.handle_sco_connection(sco_connection).await?,
                         // This can occur if the AG opens and closes a SCO connection immediately.
-                        Ok(_closed_sco_connection) => info!("Got closed SCO connection from peer {}", self.peer_id),
+                        Ok(_closed_sco_connection) => {
+                            info!("Got closed SCO connection from peer {}", self.peer_id);
+                            self.await_remote_sco();
+                        }
                         Err(err) => {
                             warn!("Got error receiving SCO connection for peer {}.", self.peer_id);
                             Err(err)?;
@@ -537,21 +540,26 @@ impl PeerTask {
 mod tests {
     use super::*;
     use crate::peer::ag_indicators::AgIndicatorIndex;
+    use assert_matches::assert_matches;
+    use async_utils::PollExt as _;
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl_fuchsia_bluetooth_bredr as bredr;
+    use std::pin::pin;
     use test_case::test_case;
 
-    async fn create_test_peer_task(transport: Transport) -> PeerTask {
+    fn build_test_peer_task(
+        transport: Transport,
+    ) -> (PeerTask, Channel, bredr::ProfileRequestStream, fidl_hfp::PeerHandlerProxy) {
         let hf_features = HandsFreeFeatureSupport::default();
-        let (rfcomm_local, _rfcomm_remote) = create_test_channels(transport);
+        let (rfcomm_local, rfcomm_remote) = create_test_channels(transport);
 
-        let (profile_proxy, _profile_stream) =
+        let (profile_proxy, profile_stream) =
             fidl::endpoints::create_proxy_and_stream::<bredr::ProfileMarker>();
 
         let peer_id = PeerId(1);
         let procedure_manager = ProcedureManager::new(peer_id, hf_features);
 
-        let (_peer_handler_proxy, peer_handler_request_stream) =
+        let (peer_handler_proxy, peer_handler_request_stream) =
             fidl::endpoints::create_proxy_and_stream::<fidl_hfp::PeerHandlerMarker>();
 
         let at_connection = at_connection::Connection::new(peer_id, rfcomm_local);
@@ -564,7 +572,7 @@ mod tests {
         let audio_control: Arc<Mutex<Box<dyn audio::Control + 'static>>> =
             Arc::new(Mutex::new(Box::new(audio::TestControl::default())));
 
-        let mut peer_task = PeerTask {
+        let peer_task = PeerTask {
             peer_id,
             procedure_manager,
             peer_handler_request_stream,
@@ -577,6 +585,13 @@ mod tests {
             a2dp_control,
             audio_control,
         };
+
+        (peer_task, rfcomm_remote, profile_stream, peer_handler_proxy)
+    }
+
+    async fn create_test_peer_task(transport: Transport) -> PeerTask {
+        let (mut peer_task, _rfcomm_remote, _profile_stream, _peer_handler_proxy) =
+            build_test_peer_task(transport);
 
         // Set indicator indices
         let indicators = vec![
@@ -691,5 +706,58 @@ mod tests {
 
         let result = client_task.await.expect("FIDL request returns cleanly");
         assert_eq!(result, Err(zx::Status::INVALID_ARGS.into_raw()));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn sco_connection_closed_before_handled_keeps_peer_task_running(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut peer_task, _rfcomm_remote, mut profile_stream, _peer_handler_proxy) =
+            build_test_peer_task(transport);
+
+        peer_task.await_remote_sco();
+
+        let mut run_fut = pin!(peer_task.run());
+        assert!(exec.run_until_stalled(&mut run_fut).is_pending());
+
+        // Accept the ConnectSco request, send OnConnectionComplete, and immediately drop the
+        // server end so the SCO connection is already closed before PeerTask handles it.
+        let sco_request = exec
+            .run_until_stalled(&mut profile_stream.next())
+            .expect("ConnectSco request ready")
+            .expect("profile stream open")
+            .expect("profile request ok");
+        let bredr::ProfileRequest::ConnectSco { payload, .. } = sco_request else {
+            panic!("Expected ConnectSco request, got {sco_request:?}");
+        };
+        let sco_server = payload.connection.expect("connection server end");
+        let params =
+            payload.params.expect("params").into_iter().next().expect("at least one param");
+        let (sco_stream, sco_control_handle) = sco_server.into_stream_and_control_handle();
+        sco_control_handle
+            .send_on_connection_complete(
+                &bredr::ScoConnectionOnConnectionCompleteRequest::ConnectedParams(params),
+            )
+            .expect("send OnConnectionComplete");
+        drop(sco_control_handle);
+        drop(sco_stream);
+
+        // PeerTask should handle the already-closed SCO connection without panicking, stay alive,
+        // and issue a new ConnectSco request to continue awaiting remote SCO connections.
+        assert!(exec.run_until_stalled(&mut run_fut).is_pending());
+
+        let second_sco_request = exec
+            .run_until_stalled(&mut profile_stream.next())
+            .expect("second ConnectSco request ready")
+            .expect("profile stream open")
+            .expect("profile request ok");
+        assert_matches!(
+            second_sco_request,
+            bredr::ProfileRequest::ConnectSco {
+                payload: bredr::ProfileConnectScoRequest { initiator: Some(false), .. },
+                ..
+            }
+        );
     }
 }
