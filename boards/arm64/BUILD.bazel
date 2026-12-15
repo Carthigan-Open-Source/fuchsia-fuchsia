@@ -90,6 +90,7 @@ board_input_bundle_from_fuchsia_platform(
     name = "platform_drivers",
     bootfs_driver_packages = [
         "//src/connectivity/ethernet/drivers/gvnic:gvnic-package",
+        "//src/devices/block/drivers/nvme:package",
     ],
     version = build_info_version,
 )

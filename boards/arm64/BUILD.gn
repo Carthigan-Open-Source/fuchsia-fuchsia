@@ -35,16 +35,8 @@ board_input_bundle("main_bundle") {
         "//src/power/power-manager/node_config/base_node_config.json5"
   }
 
-  drivers = [
-    {
-      package_target = "//src/devices/block/drivers/nvme:package"
-      package_set = "bootfs"
-      driver_components = [ "meta/nvme.cm" ]
-    },
-  ]
-
   # Additional drivers to support running as a virtualization guest.
-  drivers += [
+  drivers = [
     {
       package_target = "//src/devices/block/drivers/ahci:package"
       package_set = "bootfs"
