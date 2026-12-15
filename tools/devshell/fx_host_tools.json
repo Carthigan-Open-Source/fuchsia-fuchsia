@@ -25,5 +25,10 @@
         "contrib": true,
         "summary": "Generate a stack of pure reverts for a submitted Gerrit CL",
         "target": "//tools/revert:fx_revert"
+    },
+    "set-main-pb": {
+        "category": "Build",
+        "summary": "set which product bundle to build in a multi-product environment",
+        "target": "//tools/devshell/host_tools/set_main_pb:set-main-pb"
     }
 }

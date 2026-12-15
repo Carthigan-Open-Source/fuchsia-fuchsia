@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_script_host_tool(
+    name = "set-main-pb",
+    runtime_tools = ["//build/prebuilt/third_party/jq"],
+    script = "set_main_pb.sh",
+    verify_args = [
+        "--dry-run",
+        "minimal.x64",
+    ],
+    visibility = ["//tools/devshell:__subpackages__"],
+)
+
+host_py_test(
+    name = "set_main_pb_test",
+    srcs = ["set_main_pb_test.py"],
+    data = [":set-main-pb"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

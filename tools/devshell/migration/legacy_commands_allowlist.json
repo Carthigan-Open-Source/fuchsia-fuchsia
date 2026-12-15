@@ -206,7 +206,6 @@
     },
     "tools/devshell/set-build-dir": {},
     "tools/devshell/set-device": {},
-    "tools/devshell/set-main-pb": {},
     "tools/devshell/setup-firewall": {},
     "tools/devshell/setup-ufw": {},
     "tools/devshell/sftp": {},
