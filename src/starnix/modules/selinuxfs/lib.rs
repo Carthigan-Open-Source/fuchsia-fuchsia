@@ -206,6 +206,7 @@ impl SeLinuxFs {
         dir.entry("member", SeLinuxApi::<MemberApi>::new_node(), mode!(IFREG, 0o666));
         dir.entry("relabel", SeLinuxApi::<RelabelApi>::new_node(), mode!(IFREG, 0o666));
         dir.entry("user", SeLinuxApi::<UserApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("validatetrans", SeLinuxApi::<ValidateTransApi>::new_node(), mode!(IFREG, 0o222));
         dir.entry("load", SeLinuxApi::<LoadApi>::new_node(), mode!(IFREG, 0o600));
         dir.entry(
             "commit_pending_bools",
@@ -471,6 +472,48 @@ impl SeLinuxApiOps for UserApi {
     }
     fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         error!(ENOTSUP)
+    }
+}
+
+/// "validatetrans" API used to validate whether a transition from an old Security Context to a new
+/// Security Context is permitted for a given object class and transitioning task Security Context.
+#[derive(Default)]
+struct ValidateTransApi;
+
+impl SeLinuxApiOps for ValidateTransApi {
+    fn api_write_permission() -> SecurityPermission {
+        SecurityPermission::ValidateTrans
+    }
+
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+        let security_server = security_server(current_task);
+        let data = str::from_utf8(&data).map_err(|_| errno!(EINVAL))?.trim_end_matches('\0');
+
+        // Requests consist of four mandatory space-separated elements:
+        //   <old_context> <new_context> <tclass> <task_context>
+        // Trailing arguments are ignored.
+        let mut parts = data.split_whitespace();
+        let (Some(old_context), Some(new_context), Some(tclass), Some(task_context)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return error!(EINVAL);
+        };
+        let parse_sid = |context: &str| {
+            security_server.security_context_to_sid(context.into()).map_err(|_| errno!(EINVAL))
+        };
+        let old_sid = parse_sid(old_context)?;
+        let new_sid = parse_sid(new_context)?;
+        let tclass =
+            u32::from_str(tclass).ok().and_then(ClassId::from_u32).ok_or_else(|| errno!(EINVAL))?;
+        let task_sid = parse_sid(task_context)?;
+
+        let allowed = security_server
+            .validate_transition_raw(old_sid, new_sid, task_sid, tclass)
+            .ok_or_else(|| errno!(EINVAL))?;
+        if !allowed {
+            return error!(EPERM);
+        }
+        Ok(())
     }
 }
 

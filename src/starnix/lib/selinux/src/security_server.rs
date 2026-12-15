@@ -755,6 +755,66 @@ impl SecurityServer {
             active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
         active_policy.parsed.compute_access_decision(source_context, target_context, target_class)
     }
+
+    /// Returns whether `task_sid` may transition an object of `target_class` from `old_sid` to
+    /// `new_sid` under the loaded policy's `validatetrans` / `mlsvalidatetrans` constraints.
+    ///
+    /// Returns `true` if the transition satisfies all constraints, if no policy is loaded, or if
+    /// `target_class` is undefined by the policy. Does not check global enforcing mode; callers
+    /// decide whether to enforce denials.
+    pub fn validate_transition(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: impl Into<KernelClass>,
+    ) -> bool {
+        self.validate_transition_for_class(
+            old_sid,
+            new_sid,
+            task_sid,
+            ObjectClass::Kernel(target_class.into()),
+        )
+        .unwrap_or(true)
+    }
+
+    /// Evaluates policy `validatetrans` / `mlsvalidatetrans` constraints for transitioning an
+    /// object of raw `target_class` from `old_sid` to `new_sid` by `task_sid`.
+    ///
+    /// Returns `None` if `target_class` is not defined by the loaded policy, `Some(true)` if
+    /// allowed (or no policy is loaded), and `Some(false)` if denied by policy.
+    // TODO: https://fxbug.dev/335397745 - APIs should not mix SecurityId and (raw) ClassId.
+    pub fn validate_transition_raw(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: ClassId,
+    ) -> Option<bool> {
+        self.validate_transition_for_class(old_sid, new_sid, task_sid, target_class.into())
+    }
+
+    fn validate_transition_for_class(
+        &self,
+        old_sid: SecurityId,
+        new_sid: SecurityId,
+        task_sid: SecurityId,
+        target_class: ObjectClass,
+    ) -> Option<bool> {
+        let scope = RcuReadScope::new();
+        let Some(active_policy) = self.read_mostly.active_policy.as_ref(&scope) else {
+            return Some(true);
+        };
+        let (old_context, new_context) =
+            active_policy.sid_table.sids_to_security_contexts(&scope, old_sid, new_sid);
+        let task_context = active_policy.sid_table.sid_to_security_context(&scope, task_sid);
+        active_policy.parsed.validate_transition(
+            old_context,
+            new_context,
+            task_context,
+            target_class,
+        )
+    }
 }
 
 impl Query for SecurityServer {

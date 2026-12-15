@@ -474,4 +474,203 @@ TEST(ConstraintsTest, UserNameSets) {
   }));
 }
 
+// `constrain` with role dominance operators (`r1 dom r2`, `r1 domby r2`, `r1 incomp r2`).
+TEST(ConstraintsTest, RoleDominanceOperators) {
+  auto file = ScopedTempFDWithLabel(MakeContext("test_constraints_u1", "test_constraints_r1",
+                                                "test_constraints_role_dom_file_t"));
+  ASSERT_TRUE(file.is_valid());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Same role (`r1 == r2`): `r1 dom r2` (`read`) and `r1 domby r2` (`write`) succeed, while
+  // `r1 incomp r2` (`getattr`) fails.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_role_dom_t"),
+      [&] {
+        fbl::unique_fd r_fd(open(file.name().c_str(), O_RDONLY));
+        EXPECT_THAT(r_fd.get(), SyscallSucceeds());
+        fbl::unique_fd w_fd(open(file.name().c_str(), O_WRONLY));
+        EXPECT_THAT(w_fd.get(), SyscallSucceeds());
+        struct stat st{};
+        EXPECT_THAT(stat(file.name().c_str(), &st), SyscallFailsWithErrno(EACCES));
+      }));
+
+  // Distinct roles with no dominance hierarchy: `r1 dom r2` and `r1 domby r2` fail, while
+  // `r1 incomp r2` (`getattr`) succeeds.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_role_dom_t"),
+      [&] {
+        EXPECT_THAT(open(file.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+        EXPECT_THAT(open(file.name().c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
+        struct stat st{};
+        EXPECT_THAT(stat(file.name().c_str(), &st), SyscallSucceeds());
+      }));
+}
+
+// `validatetrans` enforced via `setxattr("security.selinux", ...)`, exercising `u1`/`u2`,
+// `r1`/`r2`, 3rd-context `u3`/`r3`/`t3`, `associate` ordering, and per-domain permissive mode.
+TEST(ConstraintsTest, Validatetrans) {
+  const std::string old_label =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_file_a_t");
+  const std::string same_ur_new_label =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_file_b_t");
+  const std::string diff_user_new_label =
+      MakeContext("test_constraints_u2", "test_constraints_r1", "test_constraints_vt_file_b_t");
+  const std::string diff_role_new_label =
+      MakeContext("test_constraints_u1", "test_constraints_r2", "test_constraints_vt_file_b_t");
+
+  auto file_same_ur = ScopedTempFDWithLabel(old_label);
+  ASSERT_TRUE(file_same_ur.is_valid());
+  auto file_denied = ScopedTempFDWithLabel(old_label);
+  ASSERT_TRUE(file_denied.is_valid());
+  auto file_u3 = ScopedTempFDWithLabel(old_label);
+  ASSERT_TRUE(file_u3.is_valid());
+  auto file_r3 = ScopedTempFDWithLabel(old_label);
+  ASSERT_TRUE(file_r3.is_valid());
+  auto file_t3 = ScopedTempFDWithLabel(old_label);
+  ASSERT_TRUE(file_t3.is_valid());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Regular task (`u1`, `r1`, `vt_regular_t`): relabeling with unchanged user/role succeeds, while
+  // changing user or role fails with `EPERM` (even if `associate` would also fail).
+  const std::string regular_task =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_regular_t");
+  const std::string privileged_task =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_privileged_t");
+  const std::string unassociated_diff_user_label = MakeContext(
+      "test_constraints_u2", "test_constraints_r1", "test_constraints_vt_unassociated_file_t");
+
+  EXPECT_TRUE(RunSubprocessAs(regular_task, [&] {
+    EXPECT_THAT(SetLabel(file_same_ur.name(), same_ur_new_label), SyscallResultIsOk());
+    EXPECT_THAT(SetLabel(file_denied.name(), diff_user_new_label), SyscallResultIsErrno(EPERM));
+    EXPECT_THAT(SetLabel(file_denied.name(), diff_role_new_label), SyscallResultIsErrno(EPERM));
+    EXPECT_THAT(SetLabel(file_denied.name(), unassociated_diff_user_label),
+                SyscallResultIsErrno(EPERM));
+  }));
+
+  // 3rd-context `u3 == test_constraints_u3` override allows changing user/role.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u3", "test_constraints_r1", "test_constraints_vt_regular_t"),
+      [&] { EXPECT_THAT(SetLabel(file_u3.name(), diff_user_new_label), SyscallResultIsOk()); }));
+
+  // 3rd-context `r3 == test_constraints_r3` override allows changing user/role.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r3", "test_constraints_vt_regular_t"),
+      [&] { EXPECT_THAT(SetLabel(file_r3.name(), diff_role_new_label), SyscallResultIsOk()); }));
+
+  // 3rd-context `t3 == test_constraints_vt_privileged_t` override allows changing user/role.
+  EXPECT_TRUE(RunSubprocessAs(privileged_task, [&] {
+    EXPECT_THAT(SetLabel(file_t3.name(), diff_user_new_label), SyscallResultIsOk());
+  }));
+
+  // Per-domain `permissive` does not bypass `validatetrans` under global enforcing mode.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_permissive_t"),
+      [&] {
+        EXPECT_THAT(SetLabel(file_denied.name(), diff_user_new_label), SyscallResultIsErrno(EPERM));
+      }));
+}
+
+// `/sys/fs/selinux/validatetrans` is write-only (`0222`), rejects `read()` with `EINVAL`,
+// evaluates repeated queries on one fd, and requires `security { validate_trans }`.
+TEST(ConstraintsTest, ValidatetransSelinuxfs) {
+  const std::string old_label =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_file_a_t");
+  const std::string same_ur_new_label =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_file_b_t");
+  const std::string diff_user_new_label =
+      MakeContext("test_constraints_u2", "test_constraints_r1", "test_constraints_vt_file_b_t");
+  const std::string regular_task =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_regular_t");
+  const std::string privileged_task =
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_privileged_t");
+
+  auto file_class_id = ReadFile("/sys/fs/selinux/class/file/index");
+  ASSERT_THAT(file_class_id, SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  struct stat st{};
+  ASSERT_THAT(stat("/sys/fs/selinux/validatetrans", &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0222u);
+  {
+    fbl::unique_fd rd_fd(open("/sys/fs/selinux/validatetrans", O_RDONLY));
+    ASSERT_THAT(rd_fd.get(), SyscallSucceeds());
+    char buf[16];
+    EXPECT_THAT(read(rd_fd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EINVAL));
+  }
+
+  auto format_req = [&](const std::string& new_label, const std::string& task_label) {
+    return fxl::StringPrintf("%s %s %s %s", old_label.c_str(), new_label.c_str(),
+                             file_class_id.value().c_str(), task_label.c_str());
+  };
+  const std::string allowed_req = format_req(same_ur_new_label, regular_task);
+
+  EXPECT_TRUE(RunSubprocessAs(regular_task, [&] {
+    fbl::unique_fd vt_fd(open("/sys/fs/selinux/validatetrans", O_WRONLY));
+    ASSERT_THAT(vt_fd.get(), SyscallSucceeds());
+    auto write_vt = [&](std::string_view req) {
+      return write(vt_fd.get(), req.data(), req.size());
+    };
+    EXPECT_THAT(write_vt(allowed_req), SyscallSucceedsWithValue(allowed_req.size()));
+    EXPECT_THAT(write_vt(format_req(diff_user_new_label, regular_task)),
+                SyscallFailsWithErrno(EPERM));
+    const std::string override_req = format_req(diff_user_new_label, privileged_task);
+    EXPECT_THAT(write_vt(override_req), SyscallSucceedsWithValue(override_req.size()));
+    EXPECT_THAT(write_vt(fxl::StringPrintf("%s %s %s", old_label.c_str(), same_ur_new_label.c_str(),
+                                           file_class_id.value().c_str())),
+                SyscallFailsWithErrno(EINVAL));
+    const std::string trailing_req = allowed_req + " extra";
+    EXPECT_THAT(write_vt(trailing_req), SyscallSucceedsWithValue(trailing_req.size()));
+    EXPECT_THAT(write_vt(fxl::StringPrintf("%s %s 999999 %s", old_label.c_str(),
+                                           same_ur_new_label.c_str(), regular_task.c_str())),
+                SyscallFailsWithErrno(EINVAL));
+  }));
+
+  EXPECT_TRUE(RunSubprocessAs(privileged_task, [&] {
+    EXPECT_THAT(WriteExistingFile("/sys/fs/selinux/validatetrans", allowed_req),
+                SyscallResultIsErrno(EACCES));
+  }));
+}
+
+// `mlsvalidatetrans` enforced via `setxattr("security.selinux", ...)`: level upgrades (`l1 domby
+// l2`) require `t3 == test_constraints_vt_privileged_t`, and downgrades are denied for all domains.
+TEST(ConstraintsTest, MlsValidatetrans) {
+  const std::string s0_label = MakeContext("test_constraints_u1", "test_constraints_r1",
+                                           "test_constraints_vt_file_a_t", "s0");
+  const std::string s1_label = MakeContext("test_constraints_u1", "test_constraints_r1",
+                                           "test_constraints_vt_file_a_t", "s1");
+  const std::string s0_b_label = MakeContext("test_constraints_u1", "test_constraints_r1",
+                                             "test_constraints_vt_file_b_t", "s0");
+
+  auto file_regular = ScopedTempFDWithLabel(s0_label);
+  ASSERT_TRUE(file_regular.is_valid());
+  auto file_upgrade = ScopedTempFDWithLabel(s0_label);
+  ASSERT_TRUE(file_upgrade.is_valid());
+  auto file_downgrade = ScopedTempFDWithLabel(s1_label);
+  ASSERT_TRUE(file_downgrade.is_valid());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Regular task: same-level relabel (`l1 eq l2`) succeeds, level upgrade (`s0` -> `s1`) fails.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_regular_t",
+                  "s0-s2:c0.c2"),
+      [&] {
+        EXPECT_THAT(SetLabel(file_regular.name(), s0_b_label), SyscallResultIsOk());
+        EXPECT_THAT(SetLabel(file_upgrade.name(), s1_label), SyscallResultIsErrno(EPERM));
+      }));
+
+  // Privileged task (`t3 == test_constraints_vt_privileged_t`): level upgrade (`s0` -> `s1`)
+  // succeeds, while downgrade (`s1` -> `s0`) fails with `EPERM`.
+  EXPECT_TRUE(RunSubprocessAs(
+      MakeContext("test_constraints_u1", "test_constraints_r1", "test_constraints_vt_privileged_t",
+                  "s0-s2:c0.c2"),
+      [&] {
+        EXPECT_THAT(SetLabel(file_upgrade.name(), s1_label), SyscallResultIsOk());
+        EXPECT_THAT(SetLabel(file_downgrade.name(), s0_label), SyscallResultIsErrno(EPERM));
+      }));
+}
+
 }  // namespace

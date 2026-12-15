@@ -541,6 +541,14 @@
             ]
         },
         {
+            "name": "ConstraintsTest.RoleDominanceOperators",
+            "audit_expectations": [
+                "avc:  denied  { getattr } for scontext=test_constraints_u1:test_constraints_r1:test_constraints_role_dom_t:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_dom_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_dom_t:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_dom_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_dom_t:s0 tcontext=test_constraints_u1:test_constraints_r1:test_constraints_role_dom_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "ConstraintsTest.RoleNameSets",
             "audit_expectations": [
                 "avc:  denied  { write } for scontext=test_constraints_u1:test_constraints_r2:test_constraints_role_set_t:s0 tcontext=test_constraints_u1:test_constraints_r2:test_constraints_role_set_file_t:s0 tclass=file permissive=0",
@@ -577,6 +585,12 @@
                 "avc:  denied  { write } for scontext=test_constraints_u2:test_r:test_constraints_user_set_t:s0 tcontext=test_u:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { read } for scontext=test_constraints_u3:test_r:test_constraints_user_set_t:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { read } for scontext=test_u:test_r:test_constraints_user_set_t:s0 tcontext=test_constraints_u1:object_r:test_constraints_user_set_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "ConstraintsTest.ValidatetransSelinuxfs",
+            "audit_expectations": [
+                "avc:  denied  { validate_trans } for scontext=test_constraints_u1:test_constraints_r1:test_constraints_vt_privileged_t:s0 tcontext=system_u:object_r:unconfined_t:s0 tclass=security permissive=0"
             ]
         },
         {

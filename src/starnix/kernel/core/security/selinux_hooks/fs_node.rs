@@ -17,12 +17,14 @@ use crate::vfs::{
     DirEntry, FileObject, FsNodeAttrFlags, FsStr, FsString, PathBuilder, UnlinkKind, ValueOrSize,
     XattrOp,
 };
+use bstr::BStr;
 use fuchsia_rcu::RcuReadScope;
+use linux_uapi::AUDIT_SELINUX_ERR;
 use selinux::policy::{AccessVector, FsUseType};
 use selinux::{
     CommonFilePermission, CommonFilePermissionSet, CommonFsNodePermission, DirPermission,
     FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemPermission, ForClass,
-    FsNodeClass, InitialSid, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
+    FsNodeClass, InitialSid, KernelClass, PolicyCap, SecurityId, SecurityServer, TaskAttrs,
 };
 use starnix_logging::{log_debug, log_warn, track_stub};
 use starnix_uapi::arc_key::WeakKey;
@@ -1204,6 +1206,22 @@ pub(in crate::security) fn check_fs_node_setxattr_access(
             CommonFsNodePermission::RelabelTo.for_class(fs_node_class),
             audit_context,
         )?;
+        if !security_server.validate_transition(old_sid, new_sid, task_sid, fs_node_class) {
+            let audit_logger = current_task.kernel().audit_logger();
+            audit_logger.audit_log(AUDIT_SELINUX_ERR as u16, || {
+                let old_context = security_server.sid_to_security_context(old_sid).unwrap();
+                let new_context = security_server.sid_to_security_context(new_sid).unwrap();
+                let task_context = security_server.sid_to_security_context(task_sid).unwrap();
+                let tclass = KernelClass::from(fs_node_class).name();
+                format!(
+                    "op=security_validate_transition seresult=denied oldcontext={} newcontext={} taskcontext={} tclass={tclass}",
+                    BStr::new(&old_context),
+                    BStr::new(&new_context),
+                    BStr::new(&task_context),
+                )
+            });
+            return error!(EPERM);
+        }
         check_permission(
             &permission_check,
             current_task,

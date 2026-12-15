@@ -194,6 +194,20 @@ impl PolicyIndex {
         }
     }
 
+    /// Returns whether transitioning an object of `object_class` from `old_context` to
+    /// `new_context` by `task_context` satisfies all `validatetrans` and `mlsvalidatetrans`
+    /// constraints, or `None` if `object_class` is not defined by the policy.
+    pub fn validate_transition(
+        &self,
+        old_context: &SecurityContext,
+        new_context: &SecurityContext,
+        task_context: &SecurityContext,
+        object_class: impl Into<ObjectClass>,
+    ) -> Option<bool> {
+        let target_class = self.class(object_class.into())?;
+        Some(self.policy.validate_transition(old_context, new_context, task_context, target_class))
+    }
+
     /// Computes the extended permissions access decision for `source_context` and `target_context`
     /// on `object_class` for the given `xperms_kind` and `xperms_prefix`.
     pub fn compute_xperms_access_decision(

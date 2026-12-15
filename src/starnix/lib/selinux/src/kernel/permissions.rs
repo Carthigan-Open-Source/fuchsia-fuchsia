@@ -875,6 +875,8 @@ class_permission_enum! {
         SetCheckReqProt("setcheckreqprot"),
         /// Permission to switch the system between permissive and enforcing modes, via "enforce".
         SetEnforce("setenforce"),
+        /// Permission to validate context transitions via the "validatetrans" API.
+        ValidateTrans,
         // keep-sorted end
     }
 }

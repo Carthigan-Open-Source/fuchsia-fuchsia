@@ -9,7 +9,7 @@ use selinux_policy_derive::{HasName, HasPolicyId, Parse, Serialize, Validate};
 
 use super::Policy;
 use super::access_vector::AccessVector;
-use super::constraints::{Constraint, ConstraintTerm};
+use super::constraints::Constraint;
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
 use super::indexed::IdAndNameIndexed;
@@ -97,7 +97,7 @@ pub struct Class {
     permission_primary_names_count: u32,
     permissions: IdAndNameIndexed<Box<[Permission]>>,
     constraints: Box<[Constraint]>,
-    validate_transitions: Array<ConstraintTerm>,
+    validate_transitions: Array<Constraint>,
     defaults: ClassDefaults,
 }
 
@@ -119,8 +119,7 @@ impl Class {
         &self.constraints
     }
 
-    #[cfg(test)]
-    pub(super) fn validate_transitions(&self) -> &[ConstraintTerm] {
+    pub(super) fn validate_transitions(&self) -> &[Constraint] {
         &self.validate_transitions
     }
 
@@ -151,7 +150,7 @@ impl Parse for Class {
         let constraint_count = metadata.constraint_count as usize;
         let constraints = cursor.parse_elements(constraint_count)?;
 
-        let validate_transitions = Array::<ConstraintTerm>::parse(cursor)?;
+        let validate_transitions = Array::<Constraint>::parse(cursor)?;
         let defaults = ClassDefaults::parse(cursor)?;
 
         Ok(Self {
@@ -194,6 +193,9 @@ impl Validate for Class {
     fn validate(&self, policy: &Policy) -> Result<(), ValidateError> {
         self.permissions.validate(policy)?;
         self.constraints.validate(policy)?;
+        if self.constraints.iter().any(Constraint::uses_task_context) {
+            return Err(ValidateError::InvalidConstraintTermSequence);
+        }
         self.validate_transitions.validate(policy)?;
         self.defaults.validate(policy)?;
 
@@ -284,5 +286,65 @@ mod tests {
         let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut writer);
         class.serialize(&mut policy_writer).unwrap();
         assert_eq!(writer, data);
+    }
+
+    #[test]
+    fn test_class_validate_transitions_and_task_context_rules() {
+        let policy = Policy::parse_and_validate(include_bytes!(
+            "../../testdata/policies/prebuilt/minimal_policy"
+        ));
+
+        // Build a single-term Constraint referencing `u3 == { user 1 }` (TASK_FLAG | USER).
+        let u3_constraint = [
+            0u32, // permissions = 0
+            1,    // nexpr = 1
+            5,    // NAME_EXPR
+            0x11, // TASK_FLAG (0x10) | USER (0x1)
+            1,    // EQ
+            // IdSet containing user ID 1
+            64, 64, 1, 0, 1, 0, // empty ConstraintSets (7 u32s)
+            64, 0, 0, 64, 0, 0, 0,
+        ];
+        let build_class = |constraints: &[&[u32]], validate_transitions: &[&[u32]]| {
+            let mut buf = Vec::new();
+            let write_u32s = |buf: &mut Vec<u8>, words: &[u32]| {
+                buf.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+            };
+            write_u32s(&mut buf, &[4, 0, 1, 0, 0, constraints.len() as u32]);
+            buf.extend_from_slice(b"test");
+            for constraint in constraints {
+                write_u32s(&mut buf, constraint);
+            }
+            write_u32s(&mut buf, &[validate_transitions.len() as u32]);
+            for vt in validate_transitions {
+                write_u32s(&mut buf, vt);
+            }
+            write_u32s(&mut buf, &[0, 0, 0, 0]); // defaults
+            buf
+        };
+
+        // 1. Valid: `u3` in `validate_transitions` passes parse, serialize round-trip, and validate.
+        let class_bytes = build_class(&[], &[&u3_constraint]);
+        let mut cursor = PolicyCursor::new(&class_bytes);
+        let class = Class::parse(&mut cursor).unwrap();
+        assert_eq!(class.validate_transitions().len(), 1);
+        assert!(class.validate(&policy).is_ok());
+
+        let mut serialized = Vec::new();
+        let mut writer = PolicyWriter::new(PolicyVersion::V33, &mut serialized);
+        class.serialize(&mut writer).unwrap();
+        assert_eq!(serialized, class_bytes);
+
+        // 2. Invalid: `u3` in regular `constraints` is rejected by `Class::validate`.
+        let bad_constraint_class = build_class(&[&u3_constraint], &[]);
+        let mut cursor = PolicyCursor::new(&bad_constraint_class);
+        let class = Class::parse(&mut cursor).unwrap();
+        assert_eq!(class.validate(&policy), Err(ValidateError::InvalidConstraintTermSequence));
+
+        // 3. Invalid: malformed postfix expression in `validate_transitions` is rejected.
+        let bad_vt_stack_class = build_class(&[], &[&[0, 1, 1, 0, 0]]); // perms=0, nexpr=1, NOT
+        let mut cursor = PolicyCursor::new(&bad_vt_stack_class);
+        let class = Class::parse(&mut cursor).unwrap();
+        assert_eq!(class.validate(&policy), Err(ValidateError::InvalidConstraintTermSequence));
     }
 }

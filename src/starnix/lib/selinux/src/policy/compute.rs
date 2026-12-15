@@ -503,11 +503,26 @@ impl Policy {
     ) -> AccessVector {
         let mut denied = AccessVector::NONE;
         for constraint in class.constraints() {
-            if !constraint.evaluate(source, target) {
+            if !constraint.evaluate(source, target, /* task = */ None, &self.roles) {
                 denied |= constraint.access_vector();
             }
         }
         denied
+    }
+
+    /// Returns whether transitioning an object of `class` from `old` to `new` by `task` satisfies
+    /// all `validatetrans` and `mlsvalidatetrans` constraints on `class`.
+    pub fn validate_transition(
+        &self,
+        old: &SecurityContext,
+        new: &SecurityContext,
+        task: &SecurityContext,
+        class: &Class,
+    ) -> bool {
+        class
+            .validate_transitions()
+            .iter()
+            .all(|constraint| constraint.evaluate(old, new, Some(task), &self.roles))
     }
 
     /// Computes the access decision for a set of extended permissions of a given `kind` and with a
