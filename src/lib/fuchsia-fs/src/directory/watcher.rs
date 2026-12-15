@@ -139,11 +139,11 @@ impl Watcher {
             .await
             .map_err(WatcherCreateError::SendWatchRequest)?;
         zx_status::Status::ok(status).map_err(WatcherCreateError::WatchError)?;
-        let mut buf = MessageBuf::new();
-        buf.ensure_capacity_bytes(fio::MAX_BUF as usize);
         Ok(Watcher {
             ch: channel_to_async(client_end.into_channel()),
-            buf,
+            // Lazily allocate on read rather than eagerly reserving fio::MAX_BUF bytes, since
+            // most directories are small/idle and recv_from grows or replaces the buffer as needed.
+            buf: MessageBuf::new(),
             idx: 0,
             state: WatcherState::Watching,
         })
@@ -152,6 +152,11 @@ impl Watcher {
     fn reset_buf(&mut self) {
         self.idx = 0;
         self.buf.clear();
+    }
+
+    fn release_buf(&mut self) {
+        self.idx = 0;
+        self.buf = MessageBuf::new();
     }
 
     fn get_next_msg(&mut self) -> Result<WatchMessage, WatcherStreamError> {
@@ -195,15 +200,24 @@ impl Stream for Watcher {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => {
                     this.state = WatcherState::TerminateOnNextPoll;
+                    this.release_buf();
                     return Poll::Ready(Some(Err(e.into())));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
         match this.get_next_msg() {
-            Ok(msg) => Poll::Ready(Some(Ok(msg))),
+            Ok(msg) => {
+                // Drop the burst buffer once enumeration reaches IDLE and all bytes in the
+                // current message have been consumed.
+                if msg.event == WatchEvent::IDLE && this.idx >= this.buf.bytes().len() {
+                    this.release_buf();
+                }
+                Poll::Ready(Some(Ok(msg)))
+            }
             Err(e) => {
                 this.state = WatcherState::TerminateOnNextPoll;
+                this.release_buf();
                 Poll::Ready(Some(Err(e)))
             }
         }
@@ -289,10 +303,12 @@ mod tests {
         )
         .unwrap();
         let mut w = Watcher::new(&dir).await.unwrap();
+        assert_eq!(buf_capacity(&mut w), 0);
 
         let msg = one_step(&mut w).await;
         assert_eq!(WatchEvent::EXISTING, msg.event);
         assert_eq!(Path::new("."), msg.filename);
+        assert!(buf_capacity(&mut w) > 0);
 
         let msg = one_step(&mut w).await;
         assert_eq!(WatchEvent::EXISTING, msg.event);
@@ -300,6 +316,7 @@ mod tests {
 
         let msg = one_step(&mut w).await;
         assert_eq!(WatchEvent::IDLE, msg.event);
+        assert_eq!(buf_capacity(&mut w), 0);
     }
 
     #[fuchsia::test]
@@ -321,11 +338,14 @@ mod tests {
                 _ => panic!("Unexpected watch event!"),
             }
         }
+        assert_eq!(buf_capacity(&mut w), 0);
 
         let _ = File::create(tmp_dir.path().join("file1")).unwrap();
         let msg = one_step(&mut w).await;
         assert_eq!(WatchEvent::ADD_FILE, msg.event);
         assert_eq!(Path::new("file1"), msg.filename);
+        let post_idle_cap = buf_capacity(&mut w);
+        assert!(post_idle_cap > 0 && post_idle_cap < fio::MAX_BUF as usize);
     }
 
     #[fuchsia::test]
@@ -524,5 +544,69 @@ mod tests {
         assert!(!w.is_terminated());
         assert_matches!(w.next().await, None);
         assert!(w.is_terminated());
+    }
+
+    fn buf_capacity(w: &mut Watcher) -> usize {
+        #[cfg(not(feature = "fdomain"))]
+        {
+            w.buf.split_mut().0.capacity()
+        }
+        #[cfg(feature = "fdomain")]
+        {
+            w.buf.bytes.capacity()
+        }
+    }
+
+    #[cfg(not(feature = "fdomain"))]
+    #[fuchsia::test]
+    async fn test_burst_retention_and_idle_trailing_events() {
+        let (rx, tx) = zx::Channel::create();
+        let mut w = Watcher {
+            ch: channel_to_async(rx),
+            buf: MessageBuf::new(),
+            idx: 0,
+            state: WatcherState::Watching,
+        };
+
+        // Multi-message burst: MSG1 grows buf; MSG2 reuses capacity; IDLE releases it.
+        let mut msg1 = vec![fio::WatchEvent::Existing as u8, 24];
+        msg1.extend_from_slice(b"long_burst_filename_0001");
+        tx.write(&msg1, &mut []).unwrap();
+        tx.write(&[fio::WatchEvent::Existing as u8, 1, b'c'], &mut []).unwrap();
+        tx.write(&[fio::WatchEvent::Idle as u8, 0], &mut []).unwrap();
+
+        assert_eq!(one_step(&mut w).await.event, WatchEvent::EXISTING);
+        let burst_cap = buf_capacity(&mut w);
+        assert!(burst_cap >= msg1.len());
+        assert_eq!(one_step(&mut w).await.event, WatchEvent::EXISTING);
+        assert_eq!(buf_capacity(&mut w), burst_cap);
+        assert_eq!(one_step(&mut w).await.event, WatchEvent::IDLE);
+        assert_eq!(buf_capacity(&mut w), 0);
+
+        // Trailing event packed after IDLE in the same message is preserved, then released on EOF.
+        let packed = [
+            fio::WatchEvent::Existing as u8,
+            1,
+            b'a',
+            fio::WatchEvent::Idle as u8,
+            0,
+            fio::WatchEvent::Added as u8,
+            1,
+            b'b',
+        ];
+        tx.write(&packed, &mut []).unwrap();
+        drop(tx);
+
+        assert_eq!(one_step(&mut w).await.event, WatchEvent::EXISTING);
+        assert_eq!(one_step(&mut w).await.event, WatchEvent::IDLE);
+        assert!(buf_capacity(&mut w) > 0);
+        let msg = one_step(&mut w).await;
+        assert_eq!((msg.event, msg.filename.as_path()), (WatchEvent::ADD_FILE, Path::new("b")));
+        assert_matches!(
+            w.next().await,
+            Some(Err(WatcherStreamError::ChannelRead(zx::Status::PEER_CLOSED)))
+        );
+        assert_eq!(buf_capacity(&mut w), 0);
+        assert_matches!(w.next().await, None);
     }
 }
