@@ -197,6 +197,8 @@
                 "mincore04",
                 "mlock201",
                 "mlockall01",
+                "mlockall02",
+                "mlockall03",
                 "mmap14",
                 "mount02",
                 "msync03",

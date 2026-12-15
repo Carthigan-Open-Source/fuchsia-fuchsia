@@ -406,8 +406,6 @@ impl Mapping {
         if self.flags.contains(MappingFlags::LOCKED) {
             push(b"lo ");
         }
-        // TODO(https://fxbug.dev/591128691): Report "lf" for mappings locked with MLOCK_ONFAULT or
-        // MCL_ONFAULT.
         // io   -   memory mapped I/O area
         // sr   -   sequential read advise provided
         // rr   -   random read advise provided
