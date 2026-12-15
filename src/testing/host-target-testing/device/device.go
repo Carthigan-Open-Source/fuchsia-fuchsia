@@ -26,6 +26,7 @@ import (
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/packages"
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/paver"
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/sl4f"
+	"go.fuchsia.dev/fuchsia/tools/botanist/targets"
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
@@ -894,6 +895,12 @@ func (c *Client) Flash(
 	flasher.SetRetries(3)
 	flasher.SetRetrySleep(c.flashRetrySleep)
 	flasher.SetSSHPublicKey(publicKey)
+	if os.Getenv("DMC_PATH") != "" && c.nodeName != "" {
+		flasher.SetPreRetryFunc(func(ctx context.Context) error {
+			logger.Infof(ctx, "Resetting device %s to fastboot via dmc before flash retry", c.nodeName)
+			return targets.PlaceInFastboot(ctx, c.nodeName)
+		})
+	}
 
 	if productBundleDir, err := productBundle.GetProductBundleDir(ctx); err == nil {
 		logger.Infof(ctx, "Flashing with the product bundle %s", productBundleDir)

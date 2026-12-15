@@ -23,6 +23,7 @@ type Flasher struct {
 	discoveryTimeoutMs int
 	retries            int
 	retrySleep         time.Duration
+	preRetry           func(context.Context) error
 }
 
 // NewFlasher constructs a new flasher that uses `ffx` as the FFXTool used
@@ -62,6 +63,12 @@ func (f *Flasher) SetRetries(count int) {
 
 func (f *Flasher) SetRetrySleep(d time.Duration) {
 	f.retrySleep = d
+}
+
+// SetPreRetryFunc registers a recovery hook invoked before each flash retry
+// attempt (after a failed attempt).
+func (f *Flasher) SetPreRetryFunc(fn func(context.Context) error) {
+	f.preRetry = fn
 }
 
 // Flash a device with flash.json manifest.
@@ -124,11 +131,16 @@ func (f *Flasher) Flash(ctx context.Context) (string, error) {
 	}
 
 	for i := 0; i < attempts; i++ {
-		if f.retrySleep > 0 {
-			time.Sleep(f.retrySleep)
-		}
 		if i > 0 {
 			logger.Infof(ctx, "Retrying flash attempt %d/%d", i+1, attempts)
+			if f.preRetry != nil {
+				if preErr := f.preRetry(ctx); preErr != nil {
+					logger.Warningf(ctx, "Pre-retry recovery failed: %v", preErr)
+				}
+			}
+		}
+		if f.retrySleep > 0 {
+			time.Sleep(f.retrySleep)
 		}
 		stdout, err = f.ffx.runFFXCmd(ctx, args...)
 		if err == nil {

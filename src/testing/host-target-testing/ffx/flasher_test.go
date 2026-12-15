@@ -86,3 +86,53 @@ func TestDiscoveryTimeout(t *testing.T) {
 		t.Fatalf("target flash result mismatched: %s", result)
 	}
 }
+
+func TestPreRetryCalledBetweenFailedAttempts(t *testing.T) {
+	tmpDir := t.TempDir()
+	attemptFile := filepath.Join(tmpDir, "attempts")
+	ffxPath := filepath.Join(tmpDir, "ffx.sh")
+	contents := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "flash" ]; then
+    count=0
+    if [ -f "` + attemptFile + `" ]; then
+      count=$(cat "` + attemptFile + `")
+    fi
+    count=$((count + 1))
+    echo "$count" > "` + attemptFile + `"
+    if [ "$count" -eq 1 ]; then
+      echo "simulated flash stall" >&2
+      exit 1
+    fi
+    echo "flash ok"
+    exit 0
+  fi
+done
+exit 0
+`
+	if err := os.WriteFile(ffxPath, []byte(contents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ffxRunDir := NewRunDir(filepath.Join(tmpDir, "ffx-run-dir"))
+	ffxTool, err := NewFFXTool(ffxPath, ffxRunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preRetryCalls := 0
+	flasher := ffxTool.Flasher()
+	flasher.SetManifest("dir/flash.json")
+	flasher.SetRetries(3)
+	flasher.SetPreRetryFunc(func(ctx context.Context) error {
+		preRetryCalls++
+		return nil
+	})
+
+	if _, err := flasher.Flash(context.Background()); err != nil {
+		t.Fatalf("Flash() failed: %v", err)
+	}
+	if preRetryCalls != 1 {
+		t.Fatalf("preRetryCalls = %d, want 1", preRetryCalls)
+	}
+}

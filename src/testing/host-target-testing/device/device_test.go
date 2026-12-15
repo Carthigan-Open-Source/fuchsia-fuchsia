@@ -249,3 +249,78 @@ echo "$@" > "%s"
 		t.Fatalf("Expected arguments NOT to contain emulator serial %q, but got %q", emuSerial, argsStr)
 	}
 }
+
+func TestFlashRecoversViaDMCBeforeRetry(t *testing.T) {
+	nodeName := "fuchsia-14c1-4eda-ba4d"
+	serial := "11261J3DA017CR"
+	tmpDir := t.TempDir()
+
+	dmcLog := filepath.Join(tmpDir, "dmc.log")
+	dmcPath := filepath.Join(tmpDir, "dmc.sh")
+	dmcContents := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> "%s"
+if [ "$1" = "health-check" ]; then
+  echo '[{"nodename": "%s", "state": "healthy"}]'
+fi
+exit 0
+`, dmcLog, nodeName)
+	if err := os.WriteFile(dmcPath, []byte(dmcContents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DMC_PATH", dmcPath)
+
+	flashAttemptsFile := filepath.Join(tmpDir, "flash_attempts")
+	ffxPath := filepath.Join(tmpDir, "ffx.sh")
+	ffxContents := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "list" ]; then
+    echo '[{"nodename": "%s", "serial": "%s", "target_state": "Fastboot"}]'
+    exit 0
+  fi
+  if [ "$arg" = "flash" ]; then
+    count=0
+    if [ -f "%s" ]; then
+      count=$(cat "%s")
+    fi
+    count=$((count + 1))
+    echo "$count" > "%s"
+    if [ "$count" -eq 1 ]; then
+      echo "simulated fastboot timeout" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+done
+exit 0
+`, nodeName, serial, flashAttemptsFile, flashAttemptsFile, flashAttemptsFile)
+	if err := os.WriteFile(ffxPath, []byte(ffxContents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ffxRunDir := ffx.NewRunDir(filepath.Join(tmpDir, "ffx-run-dir"))
+	ffxTool, err := ffx.NewFFXTool(ffxPath, ffxRunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{
+		resolverMode:    "constant",
+		nodeName:        nodeName,
+		flashRetrySleep: 1 * time.Millisecond,
+	}
+
+	if err := client.Flash(context.Background(), ffxTool, fakeBuild{}, generatePublicKey(t)); err != nil {
+		t.Fatalf("Flash() failed: %v", err)
+	}
+
+	dmcBytes, err := os.ReadFile(dmcLog)
+	if err != nil {
+		t.Fatalf("expected dmc recovery log to exist: %v", err)
+	}
+	gotDMC := string(dmcBytes)
+	wantReset := "reset-devices " + nodeName
+	wantHealth := "health-check " + nodeName
+	if !strings.Contains(gotDMC, wantReset) || !strings.Contains(gotDMC, wantHealth) {
+		t.Fatalf("unexpected dmc calls:\n%s\nwant both %q and %q", gotDMC, wantReset, wantHealth)
+	}
+}
