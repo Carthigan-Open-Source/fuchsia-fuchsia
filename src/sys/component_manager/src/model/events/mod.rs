@@ -9,22 +9,24 @@ use cm_rust::DictionaryValue;
 use cm_types::Name;
 use fidl_fuchsia_component as fcomponent;
 use futures::channel::mpsc;
-use futures::stream::StreamExt;
+use futures::lock::Mutex;
+use futures::stream::{self, Stream, StreamExt};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Forwards events from the receiver in `receiver_lock` to `sender`. See the comment on
+/// Returns a stream of the events in the receiver in `receiver_lock`. See the comment on
 /// `crate::model::component::instance::ResolvedInstanceState` for more information on this
 /// receiver.
-pub async fn forward_capability_requested_events(
-    sender: mpsc::UnboundedSender<fcomponent::Event>,
-    receiver_lock: Arc<futures::lock::Mutex<mpsc::UnboundedReceiver<fcomponent::Event>>>,
-) {
-    if let Some(mut guard) = receiver_lock.try_lock() {
-        while let Some(event) = guard.next().await {
-            let _ = sender.unbounded_send(event);
-        }
-    }
+///
+/// The stream waits until it has locked the receiver before it returns any events, and keeps it
+/// locked until the stream is dropped, so only one stream takes events from the receiver at a time.
+/// Events are only taken from the receiver when the stream is polled, so any events that the stream
+/// hasn't returned when it's dropped stay in the receiver for the next stream.
+pub fn capability_requested_events(
+    receiver_lock: Arc<Mutex<mpsc::UnboundedReceiver<fcomponent::Event>>>,
+) -> impl Stream<Item = fcomponent::Event> {
+    stream::once(receiver_lock.lock_owned())
+        .flat_map(|mut receiver| stream::poll_fn(move |cx| receiver.poll_next_unpin(cx)))
 }
 
 /// Given a filter from an `UseEventStreamDecl`, extracts the set of strings listed under the key
@@ -38,4 +40,50 @@ pub fn names_from_filter(filter: &Option<BTreeMap<String, DictionaryValue>>) -> 
         _ => return None,
     };
     Some(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_matches::assert_matches;
+    use std::task::Poll;
+
+    fn event(moniker: &str) -> fcomponent::Event {
+        fcomponent::Event {
+            header: Some(fcomponent::EventHeader {
+                moniker: Some(moniker.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn moniker(event: Option<fcomponent::Event>) -> Option<String> {
+        event?.header?.moniker
+    }
+
+    #[fuchsia::test]
+    async fn capability_requested_events_one_stream_at_a_time() {
+        let (sender, receiver) = mpsc::unbounded();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut first = capability_requested_events(receiver.clone());
+        let mut second = capability_requested_events(receiver.clone());
+        sender.unbounded_send(event("a")).unwrap();
+        sender.unbounded_send(event("b")).unwrap();
+
+        // `first` locks the receiver when it takes an event, so `second` can't take any.
+        assert_eq!(moniker(first.next().await).as_deref(), Some("a"));
+        let mut second_next = second.next();
+        assert_matches!(futures::poll!(&mut second_next), Poll::Pending);
+
+        // Once `first` is dropped, `second` gets the events that `first` didn't take.
+        drop(first);
+        assert_eq!(moniker(second_next.await).as_deref(), Some("b"));
+        sender.unbounded_send(event("c")).unwrap();
+        assert_eq!(moniker(second.next().await).as_deref(), Some("c"));
+
+        // The stream ends when the receiver's senders are gone.
+        drop(sender);
+        assert_matches!(second.next().await, None);
+    }
 }
