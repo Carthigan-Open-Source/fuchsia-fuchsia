@@ -161,13 +161,6 @@ board_input_bundle("devicetree_board_driver") {
       "//src/sysmem/format_costs/video_decoder_nv12",
     ]
   }
-  drivers = [
-    {
-      package_target = "//src/devices/board/drivers/vim3-dml:package"
-      package_set = "bootfs"
-      driver_components = [ "meta/vim3-dml.cm" ]
-    },
-  ]
   version = build_info_version
 }
 
@@ -213,7 +206,6 @@ group("vim3-release") {
     "//src/connectivity/ethernet/drivers/realtek-8211f:package-archive",
     "//src/devices/adc/drivers/aml-saradc:package-archive",
     "//src/devices/block/drivers/aml-sdmmc:package-archive",
-    "//src/devices/board/drivers/vim3-dml:package-archive",
     "//src/devices/clock/drivers/vim3-clk:bazel_package-archive",
     "//src/devices/cpu/drivers/aml-cpu:package-archive",
     "//src/devices/gpio/drivers/aml-gpio:bazel_package-archive",

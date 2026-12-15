@@ -11,6 +11,10 @@ load(
     "fuchsia_prebuilt_board_input_bundle",
 )
 load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
+)
+load(
     ":vim3_features.bzl",
     "BASE_PROVIDED_FEATURES",
     "COMMON_FILESYSTEMS",
@@ -76,12 +80,21 @@ fuchsia_board_input_bundle(
     version = build_info_version,
 )
 
+board_input_bundle_from_fuchsia_platform(
+    name = "platform_drivers",
+    bootfs_driver_packages = [
+        "//src/devices/board/drivers/vim3-dml:package",
+    ],
+    version = build_info_version,
+)
+
 fuchsia_board_input_bundle_set(
     name = "vim3_base_bibs",
     board_input_bundles = [
         ":devicetree_board_driver",
         ":main_bundle",
         ":bazel_drivers_base",
+        ":platform_drivers",
     ],
     version = build_info_version,
     visibility = ["//vendor/google:__subpackages__"],
@@ -104,6 +117,7 @@ fuchsia_board_input_bundle_set(
         ":bazel_drivers_base",
         ":bazel_drivers_media",
         ":bazel_drivers_buttons",
+        ":platform_drivers",
     ],
     version = build_info_version,
 )

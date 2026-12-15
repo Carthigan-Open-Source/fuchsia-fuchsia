@@ -8,10 +8,14 @@ load(
     "fuchsia_board_configuration",
     "fuchsia_board_input_bundle",
 )
+load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
-fuchsia_board_input_bundle(
+board_input_bundle_from_fuchsia_platform(
     name = "board_driver",
     bootfs_driver_packages = [
         "//src/devices/board/drivers/vim3-dml:package",
