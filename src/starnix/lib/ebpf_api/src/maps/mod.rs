@@ -724,7 +724,9 @@ mod test {
         let schema = MapSchema {
             map_type: bpf_map_type_BPF_MAP_TYPE_HASH,
             key_size: 8,
-            value_size: 0x1_0000,
+            // ~512 PiB: does not overflow `usize`, but exceeds any 64-bit user address space
+            // (including arm64's ~256 TiB address space regardless of ASLR layout).
+            value_size: 0x1000_0000,
             max_entries: 0x8000_0000,
             flags: MapFlags::empty(),
         };
@@ -754,7 +756,9 @@ mod test {
         let schema = MapSchema {
             map_type: bpf_map_type_BPF_MAP_TYPE_LPM_TRIE,
             key_size: 8,
-            value_size: 0x1_0000,
+            // ~512 PiB: does not overflow `usize`, but exceeds any 64-bit user address space
+            // (including arm64's ~256 TiB address space regardless of ASLR layout).
+            value_size: 0x1000_0000,
             max_entries: 0x8000_0000,
             flags: MapFlags::NoPrealloc,
         };
