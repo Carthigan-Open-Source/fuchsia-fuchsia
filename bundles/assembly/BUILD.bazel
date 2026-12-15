@@ -770,7 +770,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/realtek-8211f:package",
+            "package_target": "//src/connectivity/ethernet/drivers/realtek-8211f:package",
             "driver_components": ["meta/realtek-8211f.cm"],
         },
     ],

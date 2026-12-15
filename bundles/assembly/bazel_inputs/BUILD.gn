@@ -270,7 +270,7 @@ group("bus_pci_driver") {
 }
 
 group("realtek_8211f_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/realtek-8211f:package" ]
+  deps = []
 }
 
 group("xhci_driver") {
