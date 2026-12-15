@@ -42,7 +42,7 @@
                 },
                 {
                     use_type: "protocol",
-                    source_name: "fuchsia.logger.LogSink",
+                    use_source_name: "fuchsia.logger.LogSink",
 
                     // PA_LOG_SINK
                     use_numbered_handle: 0x3D,
@@ -166,7 +166,7 @@
                 },
                 {
                     use_type: "protocol",
-                    source_name: "fuchsia.logger.LogSink",
+                    use_source_name: "fuchsia.logger.LogSink",
 
                     // PA_LOG_SINK
                     use_numbered_handle: 0x3D,
