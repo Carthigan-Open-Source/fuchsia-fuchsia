@@ -73,8 +73,7 @@ class Machine {
   // machine environment, use Environment::MakeArgument<> to allocate
   // and construct arguments which may be passed safely into Call().
   //
-  // On success, a 64-bit value will be returned. For 32-bit environments, this
-  // normally is the span of two registers.
+  // On success, a 64-bit value will be returned.
   //
   // If an error entering restricted mode occurs, it will be returned verbatim.
   // If the restricted mode call returns through an unexpected path, such as an
@@ -110,14 +109,7 @@ class Machine {
         // The thunk code will call syscall 0xffe on completion with the return
         // register of the called function in syscall_arg(0).
         if (registers_->syscall_number() == 0xffe) {
-          // If the environment is 32-bit, grab the first two args, otherwise
-          // just the first. Anything more complicated will require the caller
-          // to pass in a pointer as a parameter to retrieve the return value.
-          if (registers_->register_bytes() == sizeof(uint64_t)) {
-            return zx::ok(registers_->syscall_arg(0));
-          } else {
-            return zx::ok((registers_->syscall_arg(1) << 32) | registers_->syscall_arg(0));
-          }
+          return zx::ok(registers_->syscall_arg(0));
         }
         RM_LOG(ERROR) << "unexpected system call seen: " << registers_->syscall_number();
       } else {

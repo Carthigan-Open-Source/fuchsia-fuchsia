@@ -28,9 +28,6 @@ class MachineTests : public zxtest::TestWithParam<restricted_machine::MachineTyp
 
 TEST_P(MachineTests, PingValueArgs) {
   restricted_machine::Machine machine(environment_);
-  if (environment_->address_limit() != 0) {
-    ZXTEST_SKIP() << "this cannot be run on address limited environments";
-  }
   ASSERT_TRUE(machine.Initialize());
   auto r = machine.Call(restricted_machine::Environment::kPingFunctionName, 1, 2, 3, 4);
   EXPECT_TRUE(r.is_error());

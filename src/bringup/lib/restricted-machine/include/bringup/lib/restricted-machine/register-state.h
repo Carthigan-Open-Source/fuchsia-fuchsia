@@ -81,12 +81,6 @@ class RegisterState {
   // Returns true if the architecture is supported.
   virtual bool ArchSupported() const { return true; }
 
-  // Returns the size of an instruction in bytes.
-  virtual uint64_t instruction_size() const { return 4; }
-
-  // Returns the size of a general purpose register in bytes.
-  virtual uint64_t register_bytes() const { return 8; }
-
   // Prints the restricted mode state.
   virtual void PrintState(const zx_restricted_state_t& state);
 
