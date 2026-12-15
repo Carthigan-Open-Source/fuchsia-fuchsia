@@ -32,3 +32,14 @@ build_flags(
     visibility = ["//sdk/lib/c/dlfcn/dl:__subpackages__"],
 )
 # LINT.ThenChange(//sdk/lib/c/dlfcn/BUILD.gn:dl_phdr_info.config)
+
+fx_cc_library(
+    name = "dlfcn-abi",
+    hdrs = ["dlfcn-abi.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/c:weak",
+        "//sdk/lib/ld:headers",
+    ],
+    alwayslink = True,
+)

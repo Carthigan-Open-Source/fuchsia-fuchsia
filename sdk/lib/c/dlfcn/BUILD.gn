@@ -29,15 +29,6 @@ llvm_libc_source_set("dlfcn") {
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:weak migrate
-source_set("dlfcn-abi") {
-  public = [ "dlfcn-abi.h" ]
-  public_deps = [
-    "..:weak",
-    "//sdk/lib/ld:headers",
-  ]
-}
-
 # LINT.IfChange(dl_phdr_info.config)
 config("dl_phdr_info.config") {
   visibility = [ ":dl_phdr_info" ]
@@ -133,5 +124,14 @@ source_set("dl_phdr_info") {
   visibility = [
     ":*",
     "//sdk/lib/c/dlfcn/dl/*",
+  ]
+}
+
+source_set("dlfcn-abi") {
+  public = [ "dlfcn-abi.h" ]
+  visibility = [ "//*" ]
+  public_deps = [
+    "//sdk/lib/c:weak",
+    "//sdk/lib/ld:headers",
   ]
 }
