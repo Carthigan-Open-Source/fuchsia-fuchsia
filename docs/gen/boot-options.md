@@ -999,7 +999,7 @@ When enabled, the kernel idle/power thread selects deep processor and domain
 idle states from the registered energy model (for example, one registered by a
 platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
 PSCI CPU_SUSPEND idle states are supported; states that stop the local
-architectural timer are skipped unless an always-on wakeup timer is configured.
+architectural timer are skipped.
 
 ### kernel.power.opp-down-hysteresis-us=\<u64>
 
