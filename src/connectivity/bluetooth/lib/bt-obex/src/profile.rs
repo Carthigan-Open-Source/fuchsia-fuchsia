@@ -2,13 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::profile::{rfcomm_connect_parameters, server_channel_from_protocol};
 use bt_rfcomm::ServerChannel;
+use bt_rfcomm::profile::{
+    is_rfcomm_protocol, rfcomm_connect_parameters, server_channel_from_protocol,
+};
+use fidl_fuchsia_bluetooth as fidl_bt;
+use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{
-    l2cap_connect_parameters, psm_from_protocol, Attribute, DataElement, ProtocolDescriptor, Psm,
+    Attribute, DataElement, ProtocolDescriptor, Psm, l2cap_connect_parameters, psm_from_protocol,
 };
 use fuchsia_bluetooth::types::PeerId;
-use {fidl_fuchsia_bluetooth as fidl_bt, fidl_fuchsia_bluetooth_bredr as bredr};
 
 use crate::client::ObexClient;
 use crate::error::Error;
@@ -70,10 +73,20 @@ fn parse_goep_l2cap_psm_attribute(attribute: &Attribute) -> Option<Psm> {
         return None;
     }
 
-    if let DataElement::Uint16(psm) = attribute.element {
-        Some(Psm::new(psm))
-    } else {
-        None
+    if let DataElement::Uint16(psm) = attribute.element { Some(Psm::new(psm)) } else { None }
+}
+
+/// Attempts to determine the OBEX [`TransportType`] from the provided `protocol` descriptor list.
+///
+/// RFCOMM requires a valid Server Channel (with either an empty L2CAP entry or `Psm::RFCOMM`).
+/// Returns `None` if `protocol` is invalid or mixes a non-RFCOMM L2CAP PSM with RFCOMM.
+pub fn transport_type_from_protocol(protocol: &Vec<ProtocolDescriptor>) -> Option<TransportType> {
+    match psm_from_protocol(protocol) {
+        Some(Psm::RFCOMM) | None => {
+            server_channel_from_protocol(protocol).map(|_| TransportType::Rfcomm)
+        }
+        Some(_) if !is_rfcomm_protocol(protocol) => Some(TransportType::L2cap),
+        Some(_) => None,
     }
 }
 
@@ -130,6 +143,8 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
+    use bt_rfcomm::profile::build_rfcomm_protocol;
+    use test_case::test_case;
 
     #[test]
     fn parse_invalid_goep_attribute_is_none() {
@@ -224,5 +239,121 @@ mod tests {
         let result = parse_obex_search_result(&obex_protocol_rfcomm(server_channel), &attributes)
             .expect("valid search result");
         assert_eq!(result, expected);
+    }
+
+    #[test_case(
+        vec![ProtocolDescriptor {
+            protocol: bredr::ProtocolIdentifier::L2Cap,
+            params: vec![DataElement::Uint16(0x1033)],
+        }],
+        Some(TransportType::L2cap);
+        "l2cap_only"
+    )]
+    #[test_case(
+        obex_protocol_l2cap(Psm::new(0x1033)),
+        Some(TransportType::L2cap);
+        "obex_l2cap"
+    )]
+    #[test_case(
+        build_rfcomm_protocol(ServerChannel::try_from(8).unwrap()),
+        Some(TransportType::Rfcomm);
+        "rfcomm_incoming"
+    )]
+    #[test_case(
+        obex_protocol_rfcomm(ServerChannel::try_from(8).unwrap()),
+        Some(TransportType::Rfcomm);
+        "obex_rfcomm"
+    )]
+    #[test_case(
+        vec![
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::L2Cap,
+                params: vec![DataElement::Uint16(bredr::PSM_RFCOMM)],
+            },
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::Rfcomm,
+                params: vec![DataElement::Uint8(8)],
+            },
+        ],
+        Some(TransportType::Rfcomm);
+        "rfcomm_with_psm_rfcomm"
+    )]
+    #[test_case(
+        vec![
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::L2Cap,
+                params: vec![DataElement::Uint16(0x1033)],
+            },
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::Rfcomm,
+                params: vec![DataElement::Uint8(8)],
+            },
+        ],
+        None;
+        "l2cap_psm_with_rfcomm"
+    )]
+    #[test_case(
+        vec![ProtocolDescriptor {
+            protocol: bredr::ProtocolIdentifier::L2Cap,
+            params: vec![DataElement::Uint16(bredr::PSM_RFCOMM)],
+        }],
+        None;
+        "psm_rfcomm"
+    )]
+    #[test_case(vec![], None; "empty")]
+    #[test_case(
+        vec![ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] }],
+        None;
+        "l2cap_missing_psm"
+    )]
+    #[test_case(
+        vec![ProtocolDescriptor {
+            protocol: bredr::ProtocolIdentifier::L2Cap,
+            params: vec![DataElement::Uint8(5)],
+        }],
+        None;
+        "l2cap_invalid_psm_type"
+    )]
+    #[test_case(
+        vec![
+            ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] },
+            ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::Rfcomm, params: vec![] },
+        ],
+        None;
+        "rfcomm_missing_channel"
+    )]
+    #[test_case(
+        vec![
+            ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] },
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::Rfcomm,
+                params: vec![DataElement::Uint8(0)],
+            },
+        ],
+        None;
+        "rfcomm_channel_zero"
+    )]
+    #[test_case(
+        vec![
+            ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] },
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::Rfcomm,
+                params: vec![DataElement::Uint8(31)],
+            },
+        ],
+        None;
+        "rfcomm_channel_out_of_range"
+    )]
+    #[test_case(
+        vec![ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::Obex, params: vec![] }],
+        None;
+        "obex_only"
+    )]
+    #[fuchsia::test]
+    fn transport_type_from_protocol_cases(
+        protocol: Vec<ProtocolDescriptor>,
+        expected: Option<TransportType>,
+    ) {
+        assert_eq!(transport_type_from_protocol(&protocol), expected);
     }
 }

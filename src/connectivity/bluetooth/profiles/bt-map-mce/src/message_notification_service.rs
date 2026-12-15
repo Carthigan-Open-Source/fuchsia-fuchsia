@@ -7,6 +7,7 @@ use bt_map::packets::event_report::*;
 use bt_map::{Error, MapSupportedFeatures};
 use bt_obex::header::{Header, HeaderIdentifier, HeaderSet};
 use bt_obex::operation::{OpCode, ResponseCode as OperationResponseCode};
+use bt_obex::profile::transport_type_from_protocol;
 use bt_obex::server::*;
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_bluetooth_map::{
@@ -27,8 +28,6 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::pin::pin;
 use uuid::{Uuid, uuid};
-
-use crate::profile::transport_type_from_protocol;
 
 const MAS_INSTANCE_ID_TAG_ID: MasInstanceId = 0x0F;
 /// MAP v1.4.2 Section 6.3 Table 6.5.
@@ -164,7 +163,9 @@ impl Session {
 
         let SessionMaterial { responder, relayer_proxy, mut signal_sender } = session_material;
 
-        let transport_type = transport_type_from_protocol(&protocol)?;
+        let transport_type = transport_type_from_protocol(&protocol).ok_or_else(|| {
+            Error::other(format!("can't determine TransportType from protocols {protocol:?}"))
+        })?;
         let (handler, mut notification_receiver) = ServerHandler::new();
 
         let obex_server_task = match handler.start_obex(channel, transport_type).await {
@@ -453,6 +454,23 @@ pub(crate) mod tests {
             .expect("write successful");
     }
 
+    fn l2cap_protocol() -> Vec<ProtocolDescriptor> {
+        vec![ProtocolDescriptor {
+            protocol: bredr::ProtocolIdentifier::L2Cap,
+            params: vec![DataElement::Uint16(1234)],
+        }]
+    }
+
+    fn rfcomm_protocol() -> Vec<ProtocolDescriptor> {
+        vec![
+            ProtocolDescriptor { protocol: bredr::ProtocolIdentifier::L2Cap, params: vec![] },
+            ProtocolDescriptor {
+                protocol: bredr::ProtocolIdentifier::Rfcomm,
+                params: vec![DataElement::Uint8(8)],
+            },
+        ]
+    }
+
     // Starts the MNS session and returns the high-level AccessorProxy
     // Accessor server request stream, remote peer end of the OBEX connection,
     // and the repository notifier client that can be used for testing.
@@ -460,6 +478,7 @@ pub(crate) mod tests {
     fn run_mns_session(
         exec: &mut fasync::TestExecutor,
         transport: Transport,
+        protocol: Vec<ProtocolDescriptor>,
     ) -> (Channel, NotificationRegistrationRequestStream, Session, Receiver<SessionSignal>) {
         // Set up fake client request for notifications.
         let (accessor_proxy, mut accessor_requests) = create_proxy_and_stream::<AccessorMarker>();
@@ -503,13 +522,7 @@ pub(crate) mod tests {
         // Test out Session start.
         let (local, mut remote) = create_test_channels(transport);
         {
-            let run_fut = session.run(
-                vec![ProtocolDescriptor {
-                    protocol: bredr::ProtocolIdentifier::L2Cap,
-                    params: vec![DataElement::Uint16(1234)],
-                }],
-                local,
-            );
+            let run_fut = session.run(protocol, local);
             let mut run_fut = pin!(run_fut);
 
             // Should be pending since OBEX connection wasn't established yet.
@@ -579,7 +592,7 @@ pub(crate) mod tests {
     fn new_event_report(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
         let (mut remote, mut relayer_stream, _session, mut signal_receiver) =
-            run_mns_session(&mut exec, transport);
+            run_mns_session(&mut exec, transport, l2cap_protocol());
 
         // Mimic incoming event report from remote MNS client.
         send_packet(&mut exec, &mut remote, new_msg_event_report_packet(TEST_MAS_ID_1, 1234));
@@ -649,7 +662,7 @@ pub(crate) mod tests {
         let mut exec: fuchsia_async::TestExecutor = fasync::TestExecutor::new();
 
         let (_remote, notifier_stream, _session, mut signal_receiver) =
-            run_mns_session(&mut exec, transport);
+            run_mns_session(&mut exec, transport, l2cap_protocol());
 
         // Mimic client dropping the NotificationRegistration stream.
         drop(notifier_stream);
@@ -676,7 +689,7 @@ pub(crate) mod tests {
         let mut exec: fuchsia_async::TestExecutor = fasync::TestExecutor::new();
 
         let (mut remote, _notifier_stream, _session, mut signal_receiver) =
-            run_mns_session(&mut exec, transport);
+            run_mns_session(&mut exec, transport, l2cap_protocol());
 
         // Mimic a OBEX DISCONNECT request from remote MNS client.
         send_packet(
@@ -700,5 +713,27 @@ pub(crate) mod tests {
         let None = exec.run_until_stalled(&mut signal_fut).expect("not pending") else {
             panic!("unexpected signal sender status");
         };
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn new_event_report_over_rfcomm(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut remote, mut relayer_stream, _session, _signal_receiver) =
+            run_mns_session(&mut exec, transport, rfcomm_protocol());
+
+        send_packet(&mut exec, &mut remote, new_msg_event_report_packet(TEST_MAS_ID_1, 1234));
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        let relayer_request =
+            expect_stream_item(&mut exec, &mut relayer_stream).expect("should be ready");
+        let NotificationRegistrationRequest::NewEventReport { payload, responder } =
+            relayer_request
+        else {
+            panic!("expected new event report request");
+        };
+        assert_eq!(payload.notification.and_then(|n| n.mas_instance_id), Some(TEST_MAS_ID_1));
+        assert!(responder.send().is_ok());
     }
 }
