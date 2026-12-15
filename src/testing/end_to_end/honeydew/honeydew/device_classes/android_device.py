@@ -624,6 +624,10 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
         try:
             with self._health_check_leg("adb"):
+                if not self.adb.is_available:
+                    raise errors.NotEnabledError(
+                        f"ADB transport is marked unavailable on '{self.device_name}'."
+                    )
                 remaining_timeout: float = deadline - time.monotonic()
                 if remaining_timeout <= 0:
                     raise errors.HoneydewTimeoutError(
@@ -636,7 +640,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 )
         except errors.NotEnabledError:
             _LOGGER.info(
-                "ADB is not enabled on %s, so skipping the ADB connection check.",
+                "ADB is not enabled or is marked unavailable on %s, so skipping the ADB connection check.",
                 self.device_name,
             )
 
@@ -648,11 +652,16 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 offline. If None, uses default timeouts.
 
         Raises:
+            errors.NotEnabledError: If FFX transport is marked unavailable.
             errors.FuchsiaDeviceError: If Fuchsia device is not offline.
         """
         start_time: float = time.monotonic()
         try:
             adb = self.adb
+            if not adb.is_available:
+                raise errors.NotEnabledError(
+                    f"ADB transport is marked unavailable on '{self.device_name}'."
+                )
             _LOGGER.info(
                 "Waiting for ADB to disconnect on %s...", self.device_name
             )
@@ -668,7 +677,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
         except (errors.NotSupportedError, errors.NotEnabledError):
             _LOGGER.info(
-                "ADB is not enabled or supported on %s, so skipping ADB wait_for_offline.",
+                "ADB is not enabled, supported, or available on %s, so skipping ADB wait_for_offline.",
                 self.device_name,
             )
         except adb_errors.AdbError as err:
@@ -707,25 +716,31 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 boot to complete. Defaults to 300.0 seconds.
 
         Raises:
+            errors.NotEnabledError: If FFX transport is marked unavailable.
             errors.FuchsiaDeviceError: If Fuchsia or Android fails to go online
                 and complete boot within timeout (matching the
                 `RebootCapableDevice.wait_for_online` exception contract).
         """
+        start_time: float = time.monotonic()
+        await super().wait_for_online()
+        try:
+            adb = self.adb
+            if not adb.is_available:
+                raise errors.NotEnabledError(
+                    f"ADB transport is marked unavailable on '{self.device_name}'."
+                )
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            _LOGGER.info(
+                "ADB is not enabled, supported, or available on %s, so skipping Android wait_for_online.",
+                self.device_name,
+            )
+            return
+
         resolved_timeout: float = (
             _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS
             if timeout is None
             else timeout
         )
-        start_time: float = time.monotonic()
-        await super().wait_for_online()
-        try:
-            adb = self.adb
-        except (errors.NotSupportedError, errors.NotEnabledError):
-            _LOGGER.info(
-                "ADB is not enabled or supported on %s, so skipping Android wait_for_online.",
-                self.device_name,
-            )
-            return
 
         _LOGGER.info(
             "Waiting for Android boot complete on %s...", self.device_name
@@ -770,11 +785,12 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             errors.HoneydewError: On Fuchsia Controller communications failure.
         """
         self._close_uiautomator()
-        adb_enabled: bool = True
+        adb_available: bool = False
         try:
-            self.adb.on_device_boot()
+            adb = self.adb
+            adb.on_device_boot()
+            adb_available = adb.is_available
         except (errors.NotSupportedError, errors.NotEnabledError):
-            adb_enabled = False
             _LOGGER.info(
                 "ADB is not enabled or supported on %s, so skipping ADB on_device_boot.",
                 self.device_name,
@@ -794,7 +810,7 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         self.__dict__.pop("buttons", None)
         self.__dict__.pop("ui_navigation", None)
 
-        if adb_enabled:
+        if adb_available:
             self._on_boot_complete()
 
     async def reboot(self) -> None:

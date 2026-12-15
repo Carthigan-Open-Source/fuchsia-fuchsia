@@ -1361,3 +1361,28 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         power_switch.power_off.assert_not_called()
         power_switch.power_on.assert_not_called()
         serial_transport.send.assert_not_called()
+
+    async def test_set_available_guards_operations(self) -> None:
+        """Verifies set_available(False) raises NotEnabledError on sync, async, and property Fastboot operations."""
+        # Prime cached PersistentProperty before disabling to confirm even cached
+        # properties enforce runtime availability.
+        _ = self.fastboot_obj.node_id
+        try:
+            self.fastboot_obj.set_available(False)
+            self.assertFalse(self.fastboot_obj.is_available)
+            with self.assertRaises(errors.NotEnabledError):
+                _ = self.fastboot_obj.node_id
+            with self.assertRaises(errors.NotEnabledError):
+                self.fastboot_obj.is_in_fastboot_mode()
+            with self.assertRaises(errors.NotEnabledError):
+                self.fastboot_obj.run(["getvar", "all"])
+            with self.assertRaises(errors.NotEnabledError):
+                self.fastboot_obj.wait_for_fastboot_mode()
+            with self.assertRaises(errors.NotEnabledError):
+                self.fastboot_obj.wait_for_fuchsia_mode()
+            with self.assertRaises(errors.NotEnabledError):
+                self.fastboot_obj.boot_to_fastboot_mode()
+            with self.assertRaises(errors.NotEnabledError):
+                await self.fastboot_obj.boot_to_fuchsia_mode()
+        finally:
+            self.fastboot_obj.set_available(True)

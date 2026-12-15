@@ -61,6 +61,28 @@ class Serial(transport.Transport):
         """Verifies that Serial transport is supported by the Fuchsia device."""
         # All Fuchsia devices support Serial transport.
 
+    @property
+    def is_available(self) -> bool:
+        """Returns True because Serial transport is always available."""
+        return True
+
+    def set_available(self, available: bool) -> None:
+        """Serial transport runtime availability cannot be changed.
+
+        Serial is used to enable or disable other transports on the target, so
+        changing Serial runtime availability is not supported.
+
+        Args:
+            available: Unused.
+
+        Raises:
+            errors.NotSupportedError: Always raised.
+        """
+        raise errors.NotSupportedError(
+            f"Changing runtime availability of Serial transport on "
+            f"'{self._device_name}' is not supported."
+        )
+
     def read(
         self,
         size: int = 512,

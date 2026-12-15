@@ -1089,6 +1089,13 @@ class FfxImpl(ffx_interface.FFX):
         """
         self._target_addr = target_addr
 
+        if not self.is_available:
+            _LOGGER.info(
+                "FFX is marked unavailable on %s, so skipping FFX connection check on address change.",
+                self._target_name,
+            )
+            return
+
         self.check_connection(
             timeout=_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS
         )

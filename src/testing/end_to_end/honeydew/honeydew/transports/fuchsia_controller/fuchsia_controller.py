@@ -88,6 +88,7 @@ class FuchsiaController(transport.Transport):
         self._device_address_change: FuchsiaDeviceAddressChange | None = (
             device_address_change
         )
+        self._context_stale: bool = False
         if self._device_address_change:
             self._device_address_change.register_for_on_device_address_change(
                 fn=self._on_device_address_change
@@ -99,7 +100,7 @@ class FuchsiaController(transport.Transport):
         else:
             self._target = self._target_name
 
-        self.ctx: fuchsia_controller.Context
+        self._ctx: fuchsia_controller.Context
 
         self.verify_supported()
         self.create_context()
@@ -108,6 +109,24 @@ class FuchsiaController(transport.Transport):
     def verify_supported(self) -> None:
         """Verifies that Fuchsia-Controller transport is supported by the Fuchsia device."""
         # All Fuchsia devices support Fuchsia-Controller transport.
+
+    def set_available(self, available: bool) -> None:
+        """Sets whether Fuchsia-Controller is currently expected to be available."""
+        was_available: bool = self.is_available
+        super().set_available(available)
+        if available and not was_available:
+            self._context_stale = True
+
+    @property
+    def ctx(self) -> fuchsia_controller.Context:
+        """Returns a fresh Fuchsia-Controller Context, recreating it if stale."""
+        self._ensure_fresh_context()
+        return self._ctx
+
+    @ctx.setter
+    def ctx(self, value: fuchsia_controller.Context) -> None:
+        self._ctx = value
+        self._context_stale = False
 
     def create_context(self) -> None:
         """Creates the fuchsia-controller context in ffx strict mode.
@@ -124,13 +143,19 @@ class FuchsiaController(transport.Transport):
                 self._target,
                 config,
             )
-            self.ctx = fuchsia_controller.Context(
+            self._ctx = fuchsia_controller.Context(
                 config=config, target=self._target
             )
+            self._context_stale = False
         except _CONTROLLER_ERRORS as err:
             raise fc_errors.FuchsiaControllerError(
                 "Failed to create Fuchsia-Controller context"
             ) from err
+
+    def _ensure_fresh_context(self) -> None:
+        """Recreates the Fuchsia-Controller context if an address change or reconnect was deferred."""
+        if self._context_stale:
+            self.create_context()
 
     def check_connection(self, timeout: float | None = None) -> None:
         """Checks the Fuchsia-Controller connection from host to Fuchsia device.
@@ -163,6 +188,7 @@ class FuchsiaController(transport.Transport):
                 times out.
         """
         try:
+            ctx = self.ctx
             _LOGGER.info(
                 "Waiting for Fuchsia-Controller to check the "
                 "connection from host to %s...",
@@ -170,7 +196,7 @@ class FuchsiaController(transport.Transport):
             )
             # `Context.target_wait()` takes `uint64_t` seconds where `0` means
             # wait indefinitely.
-            self.ctx.target_wait(
+            ctx.target_wait(
                 timeout=(0 if timeout is None else math.ceil(timeout))
             )
             _LOGGER.info(
@@ -225,6 +251,15 @@ class FuchsiaController(transport.Transport):
         self._target_addr = target_addr
         self._target = str(self._target_addr)
 
+        if not self.is_available:
+            self._context_stale = True
+            _LOGGER.info(
+                "FuchsiaController is marked unavailable on %s, so skipping "
+                "FC context creation and connection check on address change.",
+                self._target_name,
+            )
+            return
+
         self.create_context()
         self.check_connection(
             timeout=_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS
@@ -235,7 +270,8 @@ class FuchsiaController(transport.Transport):
     ) -> tuple[fuchsia_controller.Channel, fuchsia_controller.Channel]:
         """Opens a pair of connected channels, usef for FIDL endpoints.
 
-        Raises: FuchsiaControllerError: On failure to create the channels.
+        Raises:
+            FuchsiaControllerError: On failure to create the channels.
         """
         try:
             return self.ctx.channel_create()
@@ -249,7 +285,8 @@ class FuchsiaController(transport.Transport):
     ) -> tuple[fuchsia_controller.Socket, fuchsia_controller.Socket]:
         """Opens a pair of connected sockets, used for FIDL endpoints.
 
-        Raises: FuchsiaControllerError: On failure to create the sockets.
+        Raises:
+            FuchsiaControllerError: On failure to create the sockets.
         """
         try:
             return self.ctx.socket_create()

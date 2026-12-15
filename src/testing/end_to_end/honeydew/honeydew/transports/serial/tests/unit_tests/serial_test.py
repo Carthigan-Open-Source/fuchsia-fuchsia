@@ -354,3 +354,12 @@ class SerialTests(unittest.TestCase):
         )
         self.assertEqual(output, "$ echo hello\r\nhello\r\n[DONE]\r\n")
         mock_logger_debug.assert_not_called()
+
+    def test_set_available_not_supported(self) -> None:
+        """Verifies Serial.is_available is always True and set_available raises NotSupportedError."""
+        self.assertTrue(self.serial_obj.is_available)
+        with self.assertRaises(honeydew_errors.NotSupportedError):
+            self.serial_obj.set_available(False)
+        with self.assertRaises(honeydew_errors.NotSupportedError):
+            self.serial_obj.set_available(True)
+        self.assertTrue(self.serial_obj.is_available)

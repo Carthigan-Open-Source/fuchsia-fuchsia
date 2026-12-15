@@ -616,6 +616,7 @@ class Adb(transport.Transport):
         if self._usb is not None:
             self._usb.after_connect()
 
+    @transport.allow_when_unavailable
     def on_device_boot(
         self,
         timeout: float | None = DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
@@ -649,6 +650,12 @@ class Adb(transport.Transport):
             self._rooted_by_context = False
             self._root_ref_count = 0
             self._cached_adbd_pid = None
+        if not self.is_available:
+            _LOGGER.info(
+                "ADB is marked unavailable on %s, so skipping post-boot ADB connection check.",
+                self._device_name,
+            )
+            return
         # Android is still booting, so only check that ADB connects.
         self.check_connection(timeout=resolved_timeout)
         # A device reboot spawns a fresh adbd process in Starnix with a new PID;
@@ -2238,10 +2245,13 @@ class Adb(transport.Transport):
                 attempts=attempts,
             )
 
+    @transport.allow_when_unavailable
     def close(self) -> None:
-        """Cleans up the ADB transport.
+        """Cleans up host-side ADB transport resources.
 
-        Safe to call multiple times.
+        Stops the isolated ADB server and deletes the temporary vendor keys
+        directory without talking to the target. Safe to call multiple times,
+        including while ADB is marked unavailable.
         """
         # Unregister so an explicit close() is not repeated at process exit and
         # the atexit registry no longer keeps this instance alive.

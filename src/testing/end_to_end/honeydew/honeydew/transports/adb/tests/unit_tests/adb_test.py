@@ -4032,6 +4032,34 @@ class AdbTests(unittest.TestCase):
         finally:
             obj.close()
 
+    def test_set_available_guards_operations(self) -> None:
+        """Verifies set_available(False) raises NotEnabledError on ADB operations and allows opted-out lifecycle hooks."""
+        try:
+            self.adb_obj.set_available(False)
+            self.assertFalse(self.adb_obj.is_available)
+            with self.assertRaises(errors.NotEnabledError):
+                _ = self.adb_obj.serial_number
+            with self.assertRaises(errors.NotEnabledError):
+                self.adb_obj.check_connection(timeout=5.0)
+            with self.assertRaises(errors.NotEnabledError):
+                self.adb_obj.run(["shell", "echo", "hi"])
+            with self.assertRaises(errors.NotEnabledError):
+                self.adb_obj.restart_server()
+            with self.assertRaises(errors.NotEnabledError):
+                self.adb_obj.root()
+            with self.assertRaises(errors.NotEnabledError):
+                self.adb_obj.unroot()
+
+            # on_device_boot resets cached state and skips check_connection when unavailable.
+            self.adb_obj._is_root = True
+            self.adb_obj.on_device_boot()
+            self.assertFalse(self.adb_obj._is_root)
+
+            # close() remains callable while unavailable so teardown cleans up host resources.
+            self.adb_obj.close()
+        finally:
+            self.adb_obj.set_available(True)
+
 
 class ResolveVendorKeysPathTests(unittest.TestCase):
     """Unit tests for _resolve_vendor_keys_path."""

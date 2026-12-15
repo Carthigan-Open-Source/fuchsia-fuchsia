@@ -2042,3 +2042,35 @@ class FfxTests(unittest.TestCase):
                 json.dumps({"ssh": {"connect_timeout": 2}}),
             ],
         )
+
+    def test_set_available_guards_operations_and_address_change(self) -> None:
+        """Verifies set_available(False) raises NotEnabledError on FFX operations and skips address-change check."""
+        ffx_obj = self.ffx_obj_with_ip
+        # Prime cached PersistentProperty before disabling to confirm even cached
+        # properties enforce runtime availability.
+        _ = ffx_obj.config
+        try:
+            ffx_obj.set_available(False)
+            self.assertFalse(ffx_obj.is_available)
+            with self.assertRaises(errors.NotEnabledError):
+                _ = ffx_obj.config
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.check_connection()
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.run(["target", "show"])
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.popen(["target", "show"])
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.wait_for_rcs_connection()
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.wait_for_rcs_disconnection()
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.notify_intentional_disconnect()
+            with self.assertRaises(errors.NotEnabledError):
+                ffx_obj.get_target_status()
+
+            new_usb = custom_types.UsbAddress(target_id=77)
+            ffx_obj._on_device_address_change(new_usb)
+            self.assertEqual(ffx_obj._target_addr, new_usb)
+        finally:
+            ffx_obj.set_available(True)

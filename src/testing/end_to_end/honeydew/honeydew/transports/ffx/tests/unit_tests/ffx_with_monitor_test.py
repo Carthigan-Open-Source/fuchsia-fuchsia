@@ -542,6 +542,17 @@ class FfxWithMonitorTests(unittest.TestCase):
         )
         mock_run.assert_called_once()
 
+    def test_set_available_guards_operations(self) -> None:
+        """Verify set_available(False) raises NotEnabledError on FFXWithMonitor operations."""
+        try:
+            self.ffx_monitor_obj.set_available(False)
+            with self.assertRaises(errors.NotEnabledError):
+                self.ffx_monitor_obj.check_connection()
+            with self.assertRaises(errors.NotEnabledError):
+                self.ffx_monitor_obj.wait_for_rcs_connection()
+        finally:
+            self.ffx_monitor_obj.set_available(True)
+
 
 if __name__ == "__main__":
     unittest.main()

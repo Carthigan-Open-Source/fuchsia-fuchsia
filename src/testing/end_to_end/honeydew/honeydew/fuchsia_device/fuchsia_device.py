@@ -1051,14 +1051,34 @@ class FuchsiaDevice(
         """
         deadline: float = time.monotonic() + timeout
         # Note - FFX is invoked first to verify connectivity
-        with self._health_check_leg("ffx"):
-            self.ffx.check_connection(
-                timeout=self._connection_check_timeout(deadline)
+        try:
+            with self._health_check_leg("ffx"):
+                if not self.ffx.is_available:
+                    raise errors.NotEnabledError(
+                        f"FFX transport is marked unavailable on '{self.device_name}'."
+                    )
+                self.ffx.check_connection(
+                    timeout=self._connection_check_timeout(deadline)
+                )
+        except errors.NotEnabledError:
+            _LOGGER.info(
+                "FFX is not enabled or is marked unavailable on %s, so skipping the FFX connection check.",
+                self.device_name,
             )
 
-        with self._health_check_leg("fc"):
-            self.fuchsia_controller.check_connection(
-                timeout=self._connection_check_timeout(deadline)
+        try:
+            with self._health_check_leg("fc"):
+                if not self.fuchsia_controller.is_available:
+                    raise errors.NotEnabledError(
+                        f"FuchsiaController transport is marked unavailable on '{self.device_name}'."
+                    )
+                self.fuchsia_controller.check_connection(
+                    timeout=self._connection_check_timeout(deadline)
+                )
+        except errors.NotEnabledError:
+            _LOGGER.info(
+                "FuchsiaController is not enabled or is marked unavailable on %s, so skipping the FC connection check.",
+                self.device_name,
             )
 
     def _connection_check_timeout(self, deadline: float) -> int:
@@ -1181,7 +1201,8 @@ class FuchsiaDevice(
             FuchsiaControllerError: On communications failure.
         """
         # Create a new Fuchsia controller context for new device connection.
-        self.fuchsia_controller.create_context()
+        if self.fuchsia_controller.is_available:
+            self.fuchsia_controller.create_context()
 
         # Ensure device is healthy
         self.health_check()
@@ -1496,6 +1517,7 @@ class FuchsiaDevice(
                 offline. If None (default), waits indefinitely.
 
         Raises:
+            errors.NotEnabledError: If FFX transport is marked unavailable.
             errors.FuchsiaDeviceError: If device is not offline.
         """
         _LOGGER.info("Waiting for %s to go offline...", self.device_name)
@@ -1515,6 +1537,7 @@ class FuchsiaDevice(
         """Wait for Fuchsia device to go online.
 
         Raises:
+            errors.NotEnabledError: If FFX transport is marked unavailable.
             errors.FuchsiaDeviceError: If device is not online.
         """
         _LOGGER.info("Waiting for %s to go online...", self.device_name)
@@ -1686,6 +1709,8 @@ class FuchsiaDevice(
             raise errors.FuchsiaDeviceError(
                 f"Boot ID not populated in IdentifyHost response for {self.device_name}"
             )
+        except errors.NotEnabledError:
+            raise
         except errors.FIDL_ERRORS + (
             RuntimeError,
             AssertionError,

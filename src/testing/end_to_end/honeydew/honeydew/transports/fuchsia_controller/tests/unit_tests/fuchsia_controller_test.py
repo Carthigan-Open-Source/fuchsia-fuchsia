@@ -3,9 +3,12 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.transports.fuchsia_controller.py."""
 
+import ast
+import inspect
 import ipaddress
 import math
 import multiprocessing
+import textwrap
 import unittest
 from typing import Any
 from unittest import mock
@@ -219,6 +222,173 @@ class FuchsiaControllerTests(unittest.TestCase):
         mock_check_connection.assert_called_once_with(
             self.fuchsia_controller_obj_with_device_ip,
             timeout=fc_transport._ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS,
+        )
+
+    @mock.patch.object(
+        fuchsia_controller.Context,
+        "target_wait",
+        autospec=True,
+    )
+    def test_set_available_and_address_change_recovery(
+        self,
+        mock_target_wait: mock.Mock,
+    ) -> None:
+        """Verifies set_available(False) guards FC methods, skips address-change reconnect, and refreshes on recovery."""
+        fc_obj = self.fuchsia_controller_obj_with_device_ip
+        self.assertTrue(fc_obj.is_available)
+        invalid_value: Any = "false"
+        with self.assertRaises(TypeError):
+            fc_obj.set_available(invalid_value)
+
+        try:
+            fc_obj.set_available(False)
+            self.assertFalse(fc_obj.is_available)
+            with self.assertRaises(errors.NotEnabledError):
+                _ = fc_obj.ctx
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.ctx = mock.MagicMock(spec=fuchsia_controller.Context)
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.create_context()
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.check_connection(timeout=5)
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.connect_device_proxy(
+                    custom_types.FidlEndpoint("/core/foo", "fuchsia.Foo")
+                )
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.channel_create()
+            with self.assertRaises(errors.NotEnabledError):
+                fc_obj.socket_create()
+
+            new_usb = custom_types.UsbAddress(target_id=42)
+            with mock.patch.object(
+                fc_obj, "create_context", wraps=fc_obj.create_context
+            ) as mock_create_context:
+                fc_obj._on_device_address_change(new_usb)
+                self.assertEqual(fc_obj._target_addr, new_usb)
+                self.assertEqual(fc_obj._target, "usb:cid:42")
+                self.assertTrue(fc_obj._context_stale)
+                mock_create_context.assert_not_called()
+                mock_target_wait.assert_not_called()
+
+                fc_obj.set_available(True)
+                self.assertTrue(fc_obj.is_available)
+                fc_obj.check_connection(timeout=5)
+                mock_create_context.assert_called_once_with()
+                mock_target_wait.assert_called_once()
+                self.assertFalse(fc_obj._context_stale)
+
+                # Even without an address change, re-enabling marks context stale.
+                fc_obj.set_available(False)
+                fc_obj.set_available(True)
+                self.assertTrue(fc_obj._context_stale)
+                mock_create_context.reset_mock()
+
+                with mock.patch.object(
+                    fuchsia_controller.Context,
+                    "connect_device_proxy",
+                    autospec=True,
+                ) as mock_connect_proxy:
+                    fc_obj.connect_device_proxy(
+                        custom_types.FidlEndpoint("/core/foo", "fuchsia.Foo")
+                    )
+                mock_create_context.assert_called_once_with()
+                self.assertFalse(fc_obj._context_stale)
+                mock_connect_proxy.assert_called_once_with(
+                    fc_obj.ctx, "/core/foo", "fuchsia.Foo"
+                )
+
+                # Verify channel_create, socket_create, and direct ctx access
+                # all refresh a stale context automatically via the ctx property.
+                with (
+                    mock.patch.object(
+                        fuchsia_controller.Context,
+                        "channel_create",
+                        autospec=True,
+                    ) as mock_channel_create,
+                    mock.patch.object(
+                        fuchsia_controller.Context,
+                        "socket_create",
+                        autospec=True,
+                    ) as mock_socket_create,
+                ):
+                    for label, invoke, expected_mock in (
+                        (
+                            "channel_create",
+                            fc_obj.channel_create,
+                            mock_channel_create,
+                        ),
+                        (
+                            "socket_create",
+                            fc_obj.socket_create,
+                            mock_socket_create,
+                        ),
+                        ("ctx", lambda: fc_obj.ctx, None),
+                    ):
+                        with self.subTest(method=label):
+                            fc_obj.set_available(False)
+                            fc_obj.set_available(True)
+                            self.assertTrue(fc_obj._context_stale)
+                            mock_create_context.reset_mock()
+                            invoke()
+                            mock_create_context.assert_called_once_with()
+                            self.assertFalse(fc_obj._context_stale)
+                            if expected_mock is not None:
+                                expected_mock.assert_called_once_with(
+                                    fc_obj.ctx
+                                )
+
+                # Assigning ctx directly while available clears _context_stale.
+                fc_obj.set_available(False)
+                fc_obj.set_available(True)
+                self.assertTrue(fc_obj._context_stale)
+                mock_ctx = mock.MagicMock(spec=fuchsia_controller.Context)
+                fc_obj.ctx = mock_ctx
+                self.assertFalse(fc_obj._context_stale)
+                self.assertIs(fc_obj.ctx, mock_ctx)
+        finally:
+            fc_obj.set_available(True)
+
+    def test_all_ctx_access_goes_through_ctx_property(self) -> None:
+        """Verifies FuchsiaController methods access self.ctx rather than self._ctx directly."""
+        source = textwrap.dedent(
+            inspect.getsource(fc_transport.FuchsiaController)
+        )
+        tree = ast.parse(source)
+        class_def = tree.body[0]
+        self.assertIsInstance(class_def, ast.ClassDef)
+        assert isinstance(class_def, ast.ClassDef)
+
+        allowed_private_ctx_methods = {"ctx", "create_context"}
+        violations: list[str] = []
+        for stmt in class_def.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if stmt.name in allowed_private_ctx_methods:
+                continue
+            for node in ast.walk(stmt):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == "_ctx"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                ):
+                    # Allow the bare type declaration `self._ctx: Context` in `__init__`.
+                    if stmt.name == "__init__" and any(
+                        isinstance(init_stmt, ast.AnnAssign)
+                        and init_stmt.target is node
+                        and init_stmt.value is None
+                        for init_stmt in stmt.body
+                    ):
+                        continue
+                    violations.append(stmt.name)
+                    break
+
+        self.assertEqual(
+            violations,
+            [],
+            "FuchsiaController methods must access self.ctx (not self._ctx) "
+            "so stale contexts are refreshed automatically.",
         )
 
     @mock.patch.object(
