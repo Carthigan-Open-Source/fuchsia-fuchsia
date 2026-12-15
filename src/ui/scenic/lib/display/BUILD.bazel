@@ -7,6 +7,96 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
+    name = "display",
+    srcs = [
+        "color_converter.cc",
+        "display.cc",
+        "display_coordinator_listener.cc",
+        "display_manager.cc",
+        "display_power_manager.cc",
+        "util.cc",
+        "vsync_source.cc",
+        "vsync_source_manager.cc",
+    ],
+    hdrs = [
+        "color_converter.h",
+        "display.h",
+        "display_coordinator_listener.h",
+        "display_manager.h",
+        "display_power_manager.h",
+        "util.h",
+        "vsync_source.h",
+        "vsync_source_manager.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because vsync_source.cc
+    # lacks a trailing newline and //src/ui/lib/escher does not propagate
+    # -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        # TODO(https://fxbug.dev/42097798): Remove this when we externalize Displays.
+        "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/trace",
+    ],
+    # TODO(https://fxbug.dev/446717362): Scenic also has a display:: namespace.
+    tags = ["assert_no_deps=//src/graphics/display/lib:__subpackages__"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/display/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland:__subpackages__",
+    ],
+    deps = [
+        ":types",
+        "//:glm",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.display.color:fuchsia.ui.display.color_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/display/coordinator_proxy",
+        "//src/ui/scenic/lib/scheduling:vsync_timing",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Temporary: put into its own source_set so that it is easy to remove all
+# dependencies at the same time.
+fx_cc_library(
+    name = "singleton_display_service",
+    srcs = [
+        "singleton_display_service.cc",
+    ],
+    hdrs = [
+        "singleton_display_service.h",
+    ],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/display/tests:__pkg__",
+    ],
+    deps = [
+        ":display",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fsl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "types",
     hdrs = [
         "fidl_id_types.h",
