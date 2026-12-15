@@ -25191,6 +25191,8 @@ pub const F2FS_IOC_START_ATOMIC_WRITE: __u32 = 62721;
 pub const F2FS_IOC_COMMIT_ATOMIC_WRITE: __u32 = 62722;
 pub const F2FS_IOC_ABORT_ATOMIC_WRITE: __u32 = 62725;
 pub const F2FS_IOC_GET_FEATURES: __u32 = 2147808524;
+pub const SYNC_IOC_MERGE: __u32 = 3224387075;
+pub const SYNC_IOC_FILE_INFO: __u32 = 3224911364;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct xt_match {
