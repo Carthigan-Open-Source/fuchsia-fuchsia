@@ -180,6 +180,7 @@ zx::result<> DisplayEngine::ResetDisplayEngine() {
   if (zx::result<> power_off_result = vpu_->PowerOff(); power_off_result.is_error()) {
     fdf::error("Failed to power off VPU before reset: {}", power_off_result);
   }
+  ReleaseBootloaderCanvasOnce();
   if (zx::result<> power_on_result = vpu_->PowerOn(); power_on_result.is_error()) {
     fdf::error("Failed to power on VPU during reset: {}", power_on_result);
     return power_on_result.take_error();
@@ -709,6 +710,7 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
       }
       video_input_unit_->DisableLayer(config_stamp);
       last_submitted_config_stamp_ = config_stamp;
+      ReleaseBootloaderCanvasOnce();
       {
         fbl::AutoLock lock2(&capture_mutex_);
         current_image_is_afbc_ = false;
@@ -760,6 +762,7 @@ void DisplayEngine::Deinitialize() {
   if (vpu_) {
     (void)vpu_->PowerOff();
   }
+  ReleaseBootloaderCanvasOnce();
 
   std::vector<std::unique_ptr<ImageInfo>> images_to_destroy =
       ResetSubmittedImagesAndDrainPendingRelease();
@@ -1142,6 +1145,23 @@ zx::result<> DisplayEngine::ReleaseCapture(display::DriverCaptureImageId capture
   return zx::ok();
 }
 
+void DisplayEngine::ReleaseBootloaderCanvasOnce() {
+  if (bootloader_canvas_released_.load(std::memory_order_acquire) || !canvas_.is_valid() ||
+      bootloader_canvas_released_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  // U-Boot uses canvas slot 0x40 for the boot splash logo on Amlogic boards;
+  // `aml-canvas` keeps it reserved until we free it after takeover.
+  constexpr uint8_t kBootloaderSplashCanvasIndex = 0x40;
+  fidl::WireResult result = canvas_->Free(kBootloaderSplashCanvasIndex);
+  if (!result.ok()) {
+    fdf::warn("Failed to release bootloader canvas slot: {}", result.error().FormatDescription());
+  } else if (result->is_error() && result->error_value() != ZX_ERR_INVALID_ARGS) {
+    fdf::warn("Failed to release bootloader canvas slot: {}",
+              zx::make_result(result->error_value()));
+  }
+}
+
 void DisplayEngine::OnVsync(zx::time_monotonic timestamp) {
   display::DriverConfigStamp current_config_stamp = display::kInvalidDriverConfigStamp;
   if (fully_initialized()) {
@@ -1157,7 +1177,6 @@ void DisplayEngine::OnVsync(zx::time_monotonic timestamp) {
       engine_events_.OnDisplayVsync(display_id_, timestamp, current_config_stamp);
     }
   }
-
   // Update the latched stamp and drain pending-release images after emitting
   // VSync so VSync delivery is not delayed by vector allocation/erasure, and
   // destroy drained images outside both mutexes (which may invoke synchronous
@@ -1165,6 +1184,7 @@ void DisplayEngine::OnVsync(zx::time_monotonic timestamp) {
   std::vector<std::unique_ptr<ImageInfo>> images_to_destroy =
       DrainPendingReleaseImagesSubmittedBefore(current_config_stamp);
   images_to_destroy.clear();
+  ReleaseBootloaderCanvasOnce();
 }
 
 void DisplayEngine::OnCaptureComplete() {

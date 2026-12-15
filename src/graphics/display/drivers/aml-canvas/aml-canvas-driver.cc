@@ -65,13 +65,13 @@ zx::result<std::unique_ptr<AmlCanvas>> AmlCanvasDriver::CreateAndServeCanvas(
   }
   fdf::MmioBuffer mmio = std::move(mmio_result).value();
 
-  fbl::AllocChecker alloc_checker;
-  auto canvas = fbl::make_unique_checked<AmlCanvas>(&alloc_checker, std::move(mmio), std::move(bti),
-                                                    std::move(inspector));
-  if (!alloc_checker.check()) {
-    fdf::error("Failed to allocate AmlCanvas");
-    return zx::error(ZX_ERR_NO_MEMORY);
+  zx::result<std::unique_ptr<AmlCanvas>> canvas_result =
+      AmlCanvas::Create(std::move(mmio), std::move(bti), std::move(inspector));
+  if (canvas_result.is_error()) {
+    fdf::error("Failed to create AmlCanvas: {}", canvas_result);
+    return canvas_result.take_error();
   }
+  std::unique_ptr<AmlCanvas> canvas = std::move(canvas_result).value();
 
   zx_status_t status = canvas->ServeOutgoing(outgoing());
   if (status != ZX_OK) {

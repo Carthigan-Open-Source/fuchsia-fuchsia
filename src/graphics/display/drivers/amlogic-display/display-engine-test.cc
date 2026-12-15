@@ -429,12 +429,19 @@ class FakeCanvas : public fidl::WireServer<fuchsia_hardware_amlogiccanvas::Devic
   }
 
   void Free(FreeRequestView request, FreeCompleter::Sync& completer) override {
+    constexpr uint8_t kBootloaderSplashCanvasIndex = 0x40;
+    if (request->canvas_idx == kBootloaderSplashCanvasIndex && !in_use_[request->canvas_idx]) {
+      bootloader_canvas_release_count_++;
+      completer.ReplySuccess();
+      return;
+    }
     EXPECT_TRUE(in_use_[request->canvas_idx]);
     in_use_[request->canvas_idx] = false;
     completer.ReplySuccess();
   }
 
   bool IsInUse(uint8_t canvas_idx) const { return in_use_[canvas_idx]; }
+  size_t bootloader_canvas_release_count() const { return bootloader_canvas_release_count_; }
 
   void CheckThatNoEntriesInUse() {
     for (uint32_t i = 0; i < std::size(in_use_); i++) {
@@ -445,6 +452,7 @@ class FakeCanvas : public fidl::WireServer<fuchsia_hardware_amlogiccanvas::Devic
  private:
   static constexpr uint32_t kCanvasEntries = 256;
   bool in_use_[kCanvasEntries] = {};
+  size_t bootloader_canvas_release_count_ = 0;
   std::optional<fidl::ServerBinding<fuchsia_hardware_amlogiccanvas::Device>> binding_;
 };
 
@@ -1729,6 +1737,59 @@ TEST_F(AfbcAndCaptureEngineTest, InvalidOrNonMonotonicConfigStampCannotBypassDef
 
   EXPECT_OK(display_engine_->ReleaseCapture(capture_image_id_));
   display_engine_->ReleaseImage(afbc_image_id_);
+}
+
+TEST_F(AfbcAndCaptureEngineTest, BootloaderCanvasReleasedOnceAfterFirstLatchedVsync) {
+  ASSERT_NO_FATAL_FAILURE(ImportAfbcAndCaptureImages());
+
+  auto release_count = [&] {
+    return driver_test_.RunInEnvironmentTypeContext<size_t>([](AmlogicDisplayTestEnvironment& env) {
+      return env.canvas().bootloader_canvas_release_count();
+    });
+  };
+
+  // Before any Fuchsia frame latches, bootloader splash slot 0x40 must stay reserved.
+  EXPECT_EQ(release_count(), 0u);
+  display_engine_->SubmitConfiguration(kPanelDisplayId, kAstroModeId,
+                                       display::ColorConversion::kIdentity, linear_layers_,
+                                       display::DriverConfigStamp(1));
+  EXPECT_EQ(release_count(), 0u);
+
+  // VSync with RDMA still pending must not release slot 0x40.
+  vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback([] { return 0; });
+  display_engine_->OnVsyncForTesting(zx::time_monotonic(0));
+  EXPECT_EQ(release_count(), 0u);
+
+  // Once stamp 1 latches on VSync, slot 0x40 is released exactly once.
+  vpu_mmio_[VPU_RDMA_STATUS].SetReadCallback(
+      [] { return RdmaStatusReg::Get().FromValue(0).set_done(1u << kRdmaChannel).reg_value(); });
+  vpu_mmio_[VPP_DUMMY_DATA1].SetReadCallback([] { return 0; });
+  vpu_mmio_[VPP_OSD_SC_DUMMY_DATA].SetReadCallback([] { return 1; });
+  display_engine_->OnVsyncForTesting(zx::time_monotonic(0));
+  EXPECT_EQ(release_count(), 1u);
+
+  // Subsequent VSyncs do not issue duplicate FIDL calls.
+  display_engine_->OnVsyncForTesting(zx::time_monotonic(1));
+  EXPECT_EQ(release_count(), 1u);
+
+  ReleaseAfbcAndCaptureImages();
+}
+
+TEST_F(AfbcAndCaptureEngineTest, BootloaderCanvasReleasedOnDeinitializeBeforeFirstVsync) {
+  auto release_count = [&] {
+    return driver_test_.RunInEnvironmentTypeContext<size_t>([](AmlogicDisplayTestEnvironment& env) {
+      return env.canvas().bootloader_canvas_release_count();
+    });
+  };
+
+  EXPECT_EQ(release_count(), 0u);
+  if (rdma_dispatcher_->get() != nullptr) {
+    fdf_dispatcher_shutdown_async(rdma_dispatcher_->get());
+    driver_test_.runtime().RunUntil([this] { return rdma_dispatcher_shutdown_.signaled(); });
+    rdma_dispatcher_ = fdf::UnownedSynchronizedDispatcher{};
+  }
+  display_engine_->Deinitialize();
+  EXPECT_EQ(release_count(), 1u);
 }
 
 }  // namespace
