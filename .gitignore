@@ -93,7 +93,9 @@ tables_generator_tests_*.txt
 
 # Third party repos.
 /third_party/*
+!/third_party/AGENTS.md
 !/third_party/BUILD.gn
+!/third_party/README.md
 !/third_party/abseil-cpp
 /third_party/abseil-cpp/src
 !/third_party/acpica
