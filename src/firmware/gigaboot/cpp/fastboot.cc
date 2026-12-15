@@ -667,8 +667,8 @@ zx::result<> Fastboot::EfiGetVar(std::string_view cmd, fastboot::Transport *tran
   }
 
   const std::string_view in_var_name = args.args[2];
-  efi::String var_name = efi::String(in_var_name);
-  if (!var_name.IsValid()) {
+  std::optional<efi::String> var_name = efi::String::FromUtf8(in_var_name);
+  if (!var_name) {
     printer_("UTF8->UC2 convertion failed for variable name: '%s'\n", in_var_name.data());
     return SendResponse(ResponseType::kFail, "UTF8->UC2 convertion failed for variable name",
                         transport);
@@ -685,10 +685,10 @@ zx::result<> Fastboot::EfiGetVar(std::string_view cmd, fastboot::Transport *tran
     }
     guid = res_guid.value();
   } else if (args.num_args == 3) {
-    auto res_guid = efi_variables_->GetGuid(var_name);
+    auto res_guid = efi_variables_->GetGuid(*var_name);
     if (res_guid.is_error()) {
       printer_("Vendor GUID search failed (%s) for: '%s'\n", xefi_strerror(res_guid.error_value()),
-               var_name.c_str());
+               var_name->c_str());
       if (res_guid.error_value() == EFI_INVALID_PARAMETER) {
         return SendResponse(ResponseType::kFail,
                             "Multiple entries found with specified name. Please provide GUID",
@@ -701,12 +701,7 @@ zx::result<> Fastboot::EfiGetVar(std::string_view cmd, fastboot::Transport *tran
   }
 
   // Print VariableName
-  efi::VariableId v_id{std::move(var_name), guid};
-  if (!v_id.name.IsValid()) {
-    const auto err_str = "Failed to convert UCS2 variable name to UTF8\n";
-    printer_(err_str);
-    return SendResponse(ResponseType::kFail, err_str, transport);
-  }
+  efi::VariableId v_id{*std::move(var_name), guid};
   printer_("%s %s:\n", ToStr(guid).data(), v_id.name.c_str());
 
   // Get and print Value

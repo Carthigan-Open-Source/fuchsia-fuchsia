@@ -244,15 +244,9 @@ std::optional<fbl::Vector<char>> GetCommandlineFromLoadOptions() {
     return std::nullopt;
   }
 
-  fbl::Vector<char> utf8 = efi::String::ToUtf8(
+  return efi::String::ToUtf8(
       std::u16string_view(reinterpret_cast<char16_t*>(gEfiLoadedImage->LoadOptions),
                           gEfiLoadedImage->LoadOptionsSize / sizeof(char16_t)));
-  if (utf8.is_empty()) {
-    printf("Warning: Gigaboot commandline is not valid UTF-16; ignoring\n");
-    return std::nullopt;
-  }
-
-  return utf8;
 }
 
 std::optional<fbl::Vector<char>> GetCommandlineFromDisk() {
