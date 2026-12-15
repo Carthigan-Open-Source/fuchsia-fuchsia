@@ -30,13 +30,17 @@ impl Server {
                 match params.try_into() {
                     Ok(params) => {
                         let _: fasync::JoinHandle<()> = self.scope.spawn(async move {
+                            // SocketDown receives writes pipelined right behind the RPC,
+                            // so total duration already excludes cold-start RTT.
                             let report = socket::Transfer { socket, params }.receive().await;
                             match report {
-                                Ok(report) => responder.send(&report.into()).unwrap_or_else(|e| {
-                                    if !e.is_closed() {
-                                        error!("error responding to transfer {e:?}")
-                                    }
-                                }),
+                                Ok(report) => responder
+                                    .send(&report.total_report().into())
+                                    .unwrap_or_else(|e| {
+                                        if !e.is_closed() {
+                                            error!("error responding to transfer {e:?}")
+                                        }
+                                    }),
                                 Err(e) => {
                                     error!("SocketDown failed with {e:?}");
                                     responder

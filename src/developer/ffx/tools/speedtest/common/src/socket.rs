@@ -11,7 +11,14 @@ use futures::AsyncReadExt;
 use futures::AsyncWriteExt;
 #[cfg(feature = "fdomain")]
 use futures::StreamExt;
+use schemars::JsonSchema;
+use serde::Serialize;
 use thiserror::Error;
+
+/// Matches FDomain container's `ASYNC_READ_BUFSIZE` so the alignment read in
+/// streaming mode drains an entire first wire frame rather than leaving
+/// already-received bytes queued in host memory for the steady-state loop.
+const FDOMAIN_STREAMING_READ_BUFSIZE: usize = 256 * 1024;
 
 pub struct Transfer {
     pub socket: flex_client::Socket,
@@ -64,6 +71,37 @@ impl TryFrom<TransferParams> for fspeedtest::TransferParams {
 #[derive(Debug)]
 pub struct Report {
     pub duration: Duration,
+}
+
+/// Initial alignment chunk received before steady-state RX timing starts.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, JsonSchema)]
+pub struct FirstChunkReport {
+    /// Number of bytes received in the initial alignment chunk.
+    pub bytes: NonZeroU32,
+    /// Elapsed time from starting the receive until the alignment chunk
+    /// arrived, including any cold-start round-trip latency.
+    pub duration: Duration,
+}
+
+#[derive(Debug)]
+pub struct ReceiveReport {
+    /// Bytes timed for steady-state throughput (the remainder after the
+    /// initial alignment chunk, or the full transfer when it arrived in a
+    /// single read).
+    pub transfer_len: NonZeroU32,
+    /// Duration over `transfer_len` bytes.
+    pub duration: Duration,
+    /// Initial alignment chunk excluded from steady-state timing when the
+    /// transfer spanned multiple reads.
+    pub first_chunk: Option<FirstChunkReport>,
+}
+
+impl ReceiveReport {
+    pub fn total_report(&self) -> Report {
+        Report {
+            duration: self.duration + self.first_chunk.map_or(Duration::ZERO, |fc| fc.duration),
+        }
+    }
 }
 
 impl From<Report> for fspeedtest::TransferReport {
@@ -182,7 +220,7 @@ impl Transfer {
         Ok(Report { duration: end - start })
     }
 
-    pub async fn receive(self) -> Result<Report, TransferError> {
+    pub async fn receive(self) -> Result<ReceiveReport, TransferError> {
         let Self {
             socket,
             params:
@@ -198,20 +236,63 @@ impl Transfer {
         let mut socket =
             ReadSocket::from_socket(flex_client::socket_to_async(socket), streaming_read)?;
         let buffer_len = usize::try_from(buffer_len.get())?;
-        let mut data_len = usize::try_from(data_len.get())?;
-        let mut buffer = vec![0x00; buffer_len];
+        let mut remaining = usize::try_from(data_len.get())?;
+        let first_read_max = if streaming_read {
+            buffer_len.max(FDOMAIN_STREAMING_READ_BUFSIZE)
+        } else {
+            buffer_len
+        }
+        .min(remaining);
+        let mut buffer = vec![0x00; first_read_max];
         let start = Instant::now();
 
-        while data_len != 0 {
-            let recv = buffer_len.min(data_len);
+        // Treat the first non-empty read as an alignment chunk so steady-state
+        // receive timing starts once data is actually arriving on the wire,
+        // avoiding cold-start RTT bias when the receiver begins before the
+        // remote sender has received its start RPC.
+        let Some(first_bytes) = NonZeroU32::new(u32::try_from(socket.read(&mut buffer).await?)?)
+        else {
+            return Err(TransferError::Hangup);
+        };
+        let first_chunk_end = Instant::now();
+        remaining -= usize::try_from(first_bytes.get())?;
+
+        let Some(measured_len) = NonZeroU32::new(u32::try_from(remaining)?) else {
+            return Ok(ReceiveReport {
+                transfer_len: data_len,
+                duration: first_chunk_end.saturating_duration_since(start),
+                first_chunk: None,
+            });
+        };
+
+        while remaining != 0 {
+            let recv = buffer_len.min(remaining);
             let recv = socket.read(&mut buffer[..recv]).await?;
             if recv == 0 {
                 return Err(TransferError::Hangup);
             }
-            data_len -= recv;
+            remaining -= recv;
         }
         let end = Instant::now();
-        Ok(Report { duration: end - start })
+        let steady_duration = end.saturating_duration_since(first_chunk_end);
+        // If the remainder drained synchronously from local buffers within a
+        // single clock tick, steady-state throughput would divide by zero; fall
+        // back to full-transfer timing instead.
+        if steady_duration.is_zero() {
+            return Ok(ReceiveReport {
+                transfer_len: data_len,
+                duration: end.saturating_duration_since(start),
+                first_chunk: None,
+            });
+        }
+        Ok(ReceiveReport {
+            transfer_len: measured_len,
+            duration: steady_duration,
+            first_chunk: Some(FirstChunkReport {
+                bytes: first_bytes,
+                duration: first_chunk_end.saturating_duration_since(start),
+            }),
+        })
     }
 }
 
@@ -220,29 +301,126 @@ mod test {
     use super::*;
 
     use assert_matches::assert_matches;
+    use fuchsia_async as fasync;
+    use test_case::test_case;
 
-    #[fuchsia::test]
-    async fn receive_hangup() {
+    fn test_params(
+        data_len: u32,
+        buffer_len: u32,
+        #[cfg_attr(not(feature = "fdomain"), expect(unused))] streaming_read: bool,
+    ) -> TransferParams {
+        TransferParams {
+            data_len: NonZeroU32::new(data_len).unwrap(),
+            buffer_len: NonZeroU32::new(buffer_len).unwrap(),
+            #[cfg(feature = "fdomain")]
+            fdomain_params: FDomainTransferParams {
+                streaming_read,
+                writes_in_flight: NonZeroU32::new(1).unwrap(),
+            },
+        }
+    }
+
+    fn create_socket_pair() -> (impl Sized, flex_client::Socket, flex_client::Socket) {
         #[cfg(feature = "fdomain")]
         let client = fdomain_local::local_client_empty();
         #[cfg(not(feature = "fdomain"))]
         let client = fidl::endpoints::ZirconClient;
-        let (socket, _) = client.create_stream_socket();
-        let result = Transfer {
-            socket,
-            params: TransferParams {
-                data_len: NonZeroU32::new(10).unwrap(),
-                buffer_len: NonZeroU32::new(100).unwrap(),
-                #[cfg(feature = "fdomain")]
-                fdomain_params: FDomainTransferParams {
-                    streaming_read: false,
-                    writes_in_flight: NonZeroU32::new(1).unwrap(),
-                },
-            },
-        }
-        .receive()
-        .await;
+        let (a, b) = client.create_stream_socket();
+        (client, a, b)
+    }
+
+    async fn write_chunk(socket: &mut flex_client::AsyncSocket, data: &[u8]) {
+        #[cfg(feature = "fdomain")]
+        socket.fdomain_write_all(data).await.expect("fdomain write failed");
+        #[cfg(not(feature = "fdomain"))]
+        socket.write_all(data).await.expect("socket write failed");
+    }
+
+    #[fuchsia::test]
+    async fn receive_hangup() {
+        let (_client, socket, _) = create_socket_pair();
+        let result = Transfer { socket, params: test_params(10, 100, false) }.receive().await;
 
         assert_matches!(result, Err(TransferError::Hangup));
+    }
+
+    #[fuchsia::test]
+    async fn receive_hangup_after_first_chunk() {
+        let (_client, rx, tx) = create_socket_pair();
+        let writer = async move {
+            let mut tx = flex_client::socket_to_async(tx);
+            write_chunk(&mut tx, &[0xAA; 50]).await;
+            drop(tx);
+        };
+        let reader = Transfer { socket: rx, params: test_params(100, 50, false) }.receive();
+        let ((), result) = futures::future::join(writer, reader).await;
+
+        assert_matches!(result, Err(TransferError::Hangup));
+    }
+
+    #[fuchsia::test]
+    async fn receive_single_chunk_fallback() {
+        let (_client, rx, tx) = create_socket_pair();
+        let writer = async move {
+            let mut tx = flex_client::socket_to_async(tx);
+            write_chunk(&mut tx, &[0xAA; 100]).await;
+        };
+        let reader = Transfer { socket: rx, params: test_params(100, 100, false) }.receive();
+        let ((), result) = futures::future::join(writer, reader).await;
+        let report = result.expect("receive should succeed");
+
+        assert_eq!(report.first_chunk, None);
+        assert_eq!(report.transfer_len.get(), 100);
+        assert_eq!(report.duration, report.total_report().duration);
+    }
+
+    // In streaming mode, first_len (FDOMAIN_STREAMING_READ_BUFSIZE) is larger
+    // than buffer_len (100) and strictly less than total data_len, so the two
+    // writes cannot coalesce into a single read even under scheduling delays,
+    // while still verifying the alignment read drains more than buffer_len.
+    #[test_case(100, 200, 100, false; "normal")]
+    #[cfg_attr(
+        feature = "fdomain",
+        test_case(FDOMAIN_STREAMING_READ_BUFSIZE as u32, 100, 100, true; "streaming")
+    )]
+    #[fuchsia::test]
+    async fn receive_excludes_first_chunk_delay(
+        first_len: u32,
+        second_len: u32,
+        buffer_len: u32,
+        streaming_read: bool,
+    ) {
+        let data_len = first_len + second_len;
+        let cold_start = Duration::from_millis(100);
+        let steady_delay = Duration::from_millis(20);
+        let (_client, rx, tx) = create_socket_pair();
+        let writer = async move {
+            let mut tx = flex_client::socket_to_async(tx);
+            fasync::Timer::new(cold_start).await;
+            write_chunk(&mut tx, &vec![0xAA; first_len as usize]).await;
+            fasync::Timer::new(steady_delay).await;
+            write_chunk(&mut tx, &vec![0xBB; second_len as usize]).await;
+        };
+        let before = Instant::now();
+        let reader =
+            Transfer { socket: rx, params: test_params(data_len, buffer_len, streaming_read) }
+                .receive();
+        // Poll `reader` before `writer` so `receive()` records its start time
+        // strictly before `writer` starts the `cold_start` timer.
+        let (result, ()) = futures::future::join(reader, writer).await;
+        let elapsed = before.elapsed();
+        let report = result.expect("receive should succeed");
+
+        let first_chunk = report.first_chunk.expect("multi-chunk receive should set first_chunk");
+        assert_eq!(first_chunk.bytes.get() + report.transfer_len.get(), data_len);
+        if streaming_read {
+            assert!(first_chunk.bytes.get() > buffer_len);
+        } else {
+            assert_eq!(first_chunk.bytes.get(), first_len);
+            assert_eq!(report.transfer_len.get(), second_len);
+        }
+        assert!(first_chunk.duration >= cold_start);
+        assert!(report.duration > Duration::ZERO);
+        assert!(elapsed.saturating_sub(report.duration) >= cold_start);
     }
 }
