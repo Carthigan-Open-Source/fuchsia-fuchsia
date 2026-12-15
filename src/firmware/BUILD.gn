@@ -21,6 +21,7 @@ group("tests") {
     "lib/zbi/test",
     "lib/zircon_boot/test",
     "paver:tests",
+    "phys:tests",
   ]
 }
 
