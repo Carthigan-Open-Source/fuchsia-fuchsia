@@ -83,7 +83,7 @@ class LocalDriver(base.BaseDriver):
         self._ap_ssh_key = ap_ssh_key
         self._ssh_key = ssh_key
 
-        self._target_address_type: Optional[str] = target_address_type
+        self._target_address_type: Optional[str] = target_address_type or None
 
         if (
             self._target_address_type
@@ -94,8 +94,8 @@ class LocalDriver(base.BaseDriver):
                 f"{self._target_address_type}"
             )
 
-    def _get_test_targets(self) -> List[str]:
-        """Returns Fuchsia target names to use in Mobly test.
+    def _get_test_targets(self) -> List[api_ffx.TargetInfo]:
+        """Returns Fuchsia targets to use in Mobly test.
 
         * If multi-device test, return all discovered target(s).
         * If single-device test and default device is not set, return all
@@ -104,7 +104,7 @@ class LocalDriver(base.BaseDriver):
           target(s).
 
         Returns:
-          A list of Fuchsia target names.
+          A list of Fuchsia targets.
 
         Raises:
           common.DriverException if device discovery command fails or no devices
@@ -115,7 +115,7 @@ class LocalDriver(base.BaseDriver):
         for i in range(10):
             try:
                 res = self._ffx_client.target_list()
-                if len(res.all_nodes) > 0:
+                if len(res.all_targets) > 0:
                     break
             except (
                 api_ffx.CommandException,
@@ -135,22 +135,51 @@ class LocalDriver(base.BaseDriver):
                 )
             raise common.DriverException("Failed to enumerate local targets")
 
-        test_targets: List[str] = res.all_nodes
+        test_targets = res.all_targets
         if self._multi_device:
             print("Multi-device: test with all discovered target(s).")
-        elif not res.default_nodes:
+        elif not res.default_targets:
             print("No default target set: test with all discovered target(s).")
         else:
             print("Default target set: test with default target(s).")
-            test_targets = res.default_nodes
+            test_targets = res.default_targets
 
         if len(test_targets) == 0:
             # Raise exception here because any meaningful Mobly test should run
             # against at least one Fuchsia target.
             raise common.DriverException("No devices found after retries.")
 
-        print(f"Target(s) to use in Mobly test: {test_targets}")
+        print(
+            f"Target(s) to use in Mobly test: {[t.nodename for t in test_targets]}"
+        )
         return test_targets
+
+    def _get_address_config(self, target: api_ffx.TargetInfo) -> Dict[str, str]:
+        """Returns the Mobly config entry for the target's address.
+
+        Uses the target's IP address when `target_address_type` is "ip" or unset
+        (None), and falls back to its USB address when `target_address_type` is
+        "usb" or unset.
+
+        Raises:
+          common.DriverException if the target has no usable address.
+        """
+        if (
+            self._target_address_type in (None, "ip")
+            and target.ssh_address is not None
+        ):
+            return {"device_ip_port": str(target.ssh_address)}
+        if (
+            self._target_address_type in (None, "usb")
+            and target.usb_address is not None
+        ):
+            return {"device_usb": str(target.usb_address)}
+        wanted = {"ip": "IP", "usb": "USB"}.get(
+            self._target_address_type or "", "IP or USB"
+        )
+        raise common.DriverException(
+            f"Target {target.nodename} has no {wanted} address."
+        )
 
     def _generate_config_from_env(self) -> api_mobly.MoblyConfigComponent:
         """Returns Mobly device config generated from local environment.
@@ -178,42 +207,13 @@ class LocalDriver(base.BaseDriver):
         for target in self._get_test_targets():
             fx_device = {
                 "type": api_infra.FUCHSIA_DEVICE,
-                "name": target,
+                "name": target.nodename,
             }
             if self._ssh_key:
                 fx_device["ssh_key"] = self._ssh_key
-
-            try:
-                target_serial = self._ffx_client.get_target_serial(
-                    target_name=target
-                )
-                if target_serial is not None:
-                    fx_device["device_serial"] = target_serial
-            except Exception:
-                pass
-
-            if self._target_address_type == "usb":
-                target_usb_address: api_ffx.TargetUsbAddress = (
-                    self._ffx_client.get_target_usb_address(target_name=target)
-                )
-                fx_device["device_usb"] = str(target_usb_address)
-            else:
-                try:
-                    target_ssh_address: api_ffx.TargetSshAddress = (
-                        self._ffx_client.get_target_ssh_address(
-                            target_name=target
-                        )
-                    )
-                    fx_device["device_ip_port"] = str(target_ssh_address)
-                except Exception as e:
-                    if self._target_address_type == "ip":
-                        raise e
-                    target_usb_address = (
-                        self._ffx_client.get_target_usb_address(
-                            target_name=target
-                        )
-                    )
-                    fx_device["device_usb"] = str(target_usb_address)
+            if target.serial is not None:
+                fx_device["device_serial"] = target.serial
+            fx_device.update(self._get_address_config(target))
 
             mobly_controllers.append(fx_device)
 
