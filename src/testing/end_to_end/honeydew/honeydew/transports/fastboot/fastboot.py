@@ -60,8 +60,9 @@ def _get_fastboot_binary() -> str:
         # build definition.
         # If Honeydew is run outside of the build system, this package will not
         # be present so we wrap the import in a try-except block.
+        # A py_data_package() subpackage, which Pyrefly doesn't see.
         # pylint: disable-next=import-outside-toplevel
-        import honeydew.data as data
+        import honeydew.data as data  # pyrefly: ignore[missing-import]
 
         bin_fd = tempfile.NamedTemporaryFile(suffix="fastboot", delete=False)
         bin_path = bin_fd.name

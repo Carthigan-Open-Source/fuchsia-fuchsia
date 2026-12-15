@@ -35,7 +35,8 @@ matching the Fuchsia build host requirement (//build/config/BUILDCONFIG.gn).
 import posix
 import sys
 
-import _signal
+# typeshed has no stub for this built-in module.
+import _signal  # pyrefly: ignore[missing-import]
 import _socket
 
 # Not typing.TYPE_CHECKING, to skip that import; mypy treats this as True.

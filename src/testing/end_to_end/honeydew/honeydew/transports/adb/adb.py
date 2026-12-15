@@ -111,7 +111,8 @@ def _extract_keys_tar(
 def _get_bundled_keys_tar() -> tempfile.TemporaryDirectory[str] | None:
     """Extracts bundled adb_keys.tar from honeydew.data if present."""
     try:
-        import honeydew.data as data
+        # A py_data_package() subpackage, which Pyrefly doesn't see.
+        import honeydew.data as data  # pyrefly: ignore[missing-import]
 
         with resources.as_file(
             resources.files(data).joinpath("adb_keys.tar")
@@ -190,7 +191,8 @@ def _get_adb_binary() -> str:
         return bin_path
 
     try:
-        import honeydew.data as data
+        # A py_data_package() subpackage, which Pyrefly doesn't see.
+        import honeydew.data as data  # pyrefly: ignore[missing-import]
 
         bin_fd = tempfile.NamedTemporaryFile(suffix="adb", delete=False)
         bin_path = bin_fd.name

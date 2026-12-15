@@ -8,8 +8,7 @@ import os
 from typing import Any
 
 from mobly import keys, records
-
-from . import api_infra
+from mobly_driver.api import api_infra
 
 LATEST_RES_SYMLINK_NAME: str = "latest"
 

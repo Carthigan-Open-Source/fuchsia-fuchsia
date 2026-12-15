@@ -149,20 +149,18 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     `py_binary()` targets that previously ran mypy in GN, add `#
     @bazel2gn:raw_attribute:enable_mypy = true` to avoid dropping type checking
     in both builds ([Python mypy][bazel2gn-mypy]).
-  - **Missing imports:** Until https://fxbug.dev/584035303 is fixed,
-    `//:pyproject.toml` sets `ignore-missing-imports = ["*"]`, so a passing
-    build doesn't prove that imports resolve. Depend on the target that provides
-    each imported module, and set `imports` where needed (such as `imports =
-    [".."]` for package roots, or `imports = ["."]` for bare sibling imports).
-    Never set `imports` on `bazel2gn`-synced `py_binary()` targets
+  - **Missing imports:** Pyrefly reports imports that don't resolve
+    (`missing-import`, `missing-module-attribute`). Depend on the target that
+    provides each imported module, and set `imports` where needed (such as
+    `imports = [".."]` for package roots, or `imports = ["."]` for bare sibling
+    imports). Never set `imports` on `bazel2gn`-synced `py_binary()` targets
     (`pyrefly_aspect` already searches their `main` directory); for exported
     `py_library()` targets in flat directories, use package-qualified imports
     (`from <pkg> import ...`) instead of `imports = ["."]` so their directory
-    doesn't leak onto `sys.path`. To check, comment out that `pyproject.toml`
-    line locally (don't commit it) and run `fx bazel build --config=host
-    <target>`. Leave imports that can't resolve in Bazel (for example, locally
-    generated modules) as they are: Pyrefly rejects unused `# pyrefly:
-    ignore[missing-import]` comments while the wildcard is set.
+    doesn't leak onto `sys.path`. Only for imports that can't resolve in Bazel
+    (for example, locally generated modules or `py_data_package()` subpackages
+    of a source package), add `# pyrefly: ignore[<error code>]` with a comment
+    explaining why.
 - **Platform and CPU constraints (`target_compatible_with`):** See [BUILD.bazel
   files][bazel-target-compat] for full details:
   - **Host targets:** Host tools, host tests, and host-only libraries must set

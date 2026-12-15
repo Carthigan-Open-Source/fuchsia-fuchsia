@@ -88,7 +88,7 @@ def _import_test_data(metric_name: str) -> types.ModuleType:
     try:
         # `test_data` is the data package that the test provides. It holds the
         # expected metric names files, so it's imported only when publishing.
-        import test_data  # pylint: disable=import-outside-toplevel
+        import test_data  # pylint: disable=import-outside-toplevel  # pyrefly: ignore[missing-import]
     except ModuleNotFoundError as e:
         raise ModuleNotFoundError(
             f"{metric_name}.txt must be in the test's test_data package "
