@@ -3773,7 +3773,14 @@ mod tests {
     fn volume_new_closes_synchronously_on_invalid_block_size() {
         let (parent, child) = make_valid_layer_vmo(storage_units::BlockSize::SIZE_4KIB);
         assert_volume_new_closes_synchronously_on_error(
-            ffxfs::VolumeInfo { store_object_id: 1, root_directory_object_id: 2, block_size: 0 },
+            ffxfs::VolumeInfo {
+                store_object_id: 1,
+                root_directory_object_id: 2,
+                graveyard_directory_object_id: 3,
+                block_size: 0,
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
+            },
             ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
             vec![parent],
         );
@@ -3793,7 +3800,10 @@ mod tests {
             ffxfs::VolumeInfo {
                 store_object_id: 1,
                 root_directory_object_id: 2,
+                graveyard_directory_object_id: 3,
                 block_size: block_size.get(),
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
             },
             ffxfs::LayerSet {
                 layers: vec![
@@ -3813,7 +3823,10 @@ mod tests {
             ffxfs::VolumeInfo {
                 store_object_id: 1,
                 root_directory_object_id: u64::MAX,
+                graveyard_directory_object_id: 3,
                 block_size: block_size.get(),
+                fifo: zx::Vmo::create(0).unwrap(),
+                fifo_capacity_slots: 0,
             },
             ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
             vec![parent],

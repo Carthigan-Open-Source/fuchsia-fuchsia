@@ -81,6 +81,7 @@ _PLATFORM_DEPS = [
     "//src/storage/fxfs/crypto",
     "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
     "//src/storage/fxfs/trace",
+    "//src/storage/fxfs/transaction_fifo",
     "//src/storage/fxfs/unicode",
     "//src/storage/fxfs/vmo_layer",
     "//src/storage/lib/block_client/rust:block-client",

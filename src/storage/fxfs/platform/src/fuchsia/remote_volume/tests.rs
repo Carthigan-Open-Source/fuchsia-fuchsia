@@ -5,29 +5,42 @@
 use super::node_cache::CacheSlot;
 use super::*;
 use crate::fuchsia::driver_pager::TestVmoDriverPager;
+use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::pager::{PageInRange, PagerBacked as _};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use fidl::endpoints::create_proxy;
-use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
+use fxfs::filesystem::{FlushReason, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
+use fxfs::lsm_tree::Query;
 use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
-use fxfs::lsm_tree::types::{Layer, LayerIterator};
+use fxfs::lsm_tree::types::{BoxedLayerIterator, Existence, Item, Layer, LayerIterator};
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle as _, WriteObjectHandle};
-use fxfs::object_store::object_record::EncryptionKey;
+use fxfs::object_store::journal::JournalOptions;
+use fxfs::object_store::object_record::{
+    BytesAndNodes, ChildValue, EncryptedCasefoldChild, EncryptionKey, ObjectAttributes,
+    ObjectDescriptor, PosixOwner, Timestamp,
+};
 use fxfs::object_store::transaction::{LockKeys, Mutation, Options};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
-    DirType, Directory, HandleOptions, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions,
-    ObjectDescriptor, StoreOptions, Timestamp,
+    DirType, Directory, HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE,
+    NewChildStoreOptions, ObjectStoreTrait, ProjectId, StoreOptions,
 };
+use fxfs::serialized_types::Version;
 use fxfs_crypt_common::CryptBase;
-use fxfs_crypto::{Crypt, ObjectType, key_to_cipher};
+use fxfs_crypto::{Crypt, KeyPurpose, ObjectType, key_to_cipher};
 use fxfs_insecure_crypto::new_insecure_crypt;
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::ops::Bound;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::{FakeDevice, Op};
+use transaction_fifo::{
+    CommitResult, FifoError, FifoWriter, WireTransaction, WireTransactionFlags,
+};
 use vmo_layer::VmoLayerObject;
+
+const TEST_ID_BATCH_SIZE: u32 = 32;
 
 fn new_test_fs_builder() -> FxFilesystemBuilder {
     FxFilesystemBuilder::new().driver_pager(Some(TestVmoDriverPager::new()))
@@ -121,7 +134,7 @@ async fn test_remote_volume_query_filesystem() {
 async fn test_terminate_storage_cancellation_and_concurrency() {
     use std::time::Duration;
 
-    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+    let device = DeviceHolder::new(FakeDevice::new(65536, 512));
     let crypt = Arc::new(new_insecure_crypt());
     let (file_id, device) = {
         let fs = new_test_fs_builder().format(device).await.unwrap();
@@ -325,7 +338,7 @@ async fn test_child_vmo_flags_private_clone_and_zero_children() {
 async fn test_dirty_pinning_flush_and_remount() {
     use std::time::Duration;
 
-    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+    let device = DeviceHolder::new(FakeDevice::new(65536, 512));
     let (file_id, device) = {
         let fs = new_test_fs_builder().format(device).await.unwrap();
         let root_vol = root_volume(fs.clone()).await.unwrap();
@@ -409,7 +422,7 @@ async fn test_failed_last_chance_flush_force_clean() {
 
     let fail_writes = Arc::new(AtomicBool::new(false));
     let fail_writes_cb = fail_writes.clone();
-    let mut fake_device = FakeDevice::new(16384, 512);
+    let mut fake_device = FakeDevice::new(65536, 512);
     fake_device.set_op_callback(move |op| match op {
         Op::Write if fail_writes_cb.load(Ordering::Relaxed) => {
             Err(anyhow::anyhow!("injected write failure"))
@@ -659,7 +672,7 @@ async fn test_fs_inspect_volume_data() {
 
 #[fuchsia::test(threads = 4)]
 async fn test_remote_volume_get_backing_memory_and_stream_io() {
-    let env = StatelessTestEnv::new_encrypted().await;
+    let env = TestEnv::new_encrypted().await;
     let mut txn = env.store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
     let fscrypt_file = ObjectStore::create_object(
         &env.store,
@@ -710,12 +723,22 @@ async fn test_remote_volume_get_backing_memory_and_stream_io() {
     env.close().await;
 }
 
+fn wire_tx(mutations: Vec<Mutation>) -> WireTransaction {
+    WireTransaction { flags: WireTransactionFlags::empty(), mutations }
+}
+
+fn borrowed_tx(mutations: Vec<Mutation>) -> WireTransaction {
+    WireTransaction { flags: WireTransactionFlags::BORROW_METADATA, mutations }
+}
+
 async fn wait_until<F, Fut>(mut predicate: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    let deadline = fasync::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30));
     while !predicate().await {
+        assert!(fasync::MonotonicInstant::now() < deadline, "wait_until timed out after 30s");
         fasync::Timer::new(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(5)))
             .await;
     }
@@ -740,40 +763,334 @@ async fn stream_read(vmo: &zx::Vmo, offset: u64, len: usize) -> Vec<u8> {
     .await
 }
 
-struct StatelessTestEnv {
+pub(crate) struct RemoteVolumeClient {
+    pub(crate) writer: Arc<Mutex<FifoWriter<WireCommand>>>,
+    pub(crate) proxy: ffxfs::RemoteVolumeProxy,
+    pub(crate) fifo_vmo: zx::Vmo,
+    id_pool: Mutex<VecDeque<u64>>,
+    pub(crate) root_dir_id: u64,
+    pub(crate) graveyard_dir_id: u64,
+}
+
+impl RemoteVolumeClient {
+    pub(crate) fn from_volume_info(
+        proxy: ffxfs::RemoteVolumeProxy,
+        info: ffxfs::VolumeInfo,
+    ) -> Self {
+        let writer_vmo = info.fifo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let writer = FifoWriter::<WireCommand>::new(writer_vmo, info.fifo_capacity_slots).unwrap();
+        Self {
+            writer: Arc::new(Mutex::new(writer)),
+            proxy,
+            fifo_vmo: info.fifo,
+            id_pool: Mutex::new(VecDeque::new()),
+            root_dir_id: info.root_directory_object_id,
+            graveyard_dir_id: info.graveyard_directory_object_id,
+        }
+    }
+
+    pub(crate) async fn alloc_object_ids(&self, count: u32) -> Result<Vec<u64>, zx::Status> {
+        self.proxy
+            .allocate_object_ids(count)
+            .await
+            .expect("allocate_object_ids FIDL")
+            .map_err(zx::Status::err_from_raw)
+    }
+
+    pub(crate) async fn alloc_object_id(&self) -> u64 {
+        if let Some(id) = self.id_pool.lock().pop_front() {
+            return id;
+        }
+        let batch = self.alloc_object_ids(TEST_ID_BATCH_SIZE).await.unwrap();
+        let mut pool = self.id_pool.lock();
+        pool.extend(batch);
+        pool.pop_front().unwrap()
+    }
+
+    pub(crate) async fn wait_for_closed_signal(&self) {
+        fasync::OnSignals::new(&self.fifo_vmo, FIFO_CLOSED_SIGNAL)
+            .await
+            .expect("OnSignals FIFO_CLOSED_SIGNAL failed");
+    }
+
+    fn write_cmd(&self, cmd: &WireCommand) -> Result<CommitResult, FifoError> {
+        self.writer.lock().write_transaction(cmd)
+    }
+
+    pub(crate) fn write_tx(&self, tx: &WireTransaction) -> Result<CommitResult, FifoError> {
+        self.write_cmd(&WireCommand::Transaction(tx.clone()))
+    }
+
+    pub(crate) async fn get_vmo(
+        &self,
+        object_id: u64,
+        flags: fio::VmoFlags,
+    ) -> Result<zx::Vmo, zx::Status> {
+        self.proxy
+            .get_backing_memory(object_id, flags)
+            .await
+            .expect("get_backing_memory FIDL")
+            .map_err(zx::Status::err_from_raw)
+    }
+
+    async fn write_xattr(&self, object_id: u64, value: &[u8]) -> Result<AttributeId, zx::Status> {
+        self.proxy
+            .write_attribute(object_id, ffxfs::AttributeTarget::NewExtendedAttribute, value)
+            .await
+            .expect("write_attribute FIDL")
+            .map(AttributeId)
+            .map_err(zx::Status::err_from_raw)
+    }
+
+    async fn write_symlink_data(
+        &self,
+        object_id: u64,
+        value: &[u8],
+    ) -> Result<AttributeId, zx::Status> {
+        self.proxy
+            .write_attribute(object_id, ffxfs::AttributeTarget::Data, value)
+            .await
+            .expect("write_attribute FIDL")
+            .map(AttributeId)
+            .map_err(zx::Status::err_from_raw)
+    }
+
+    async fn read_attr(
+        &self,
+        object_id: u64,
+        attribute_id: AttributeId,
+    ) -> Result<Vec<u8>, zx::Status> {
+        self.proxy
+            .read_attribute(object_id, attribute_id.raw())
+            .await
+            .expect("read_attribute FIDL")
+            .map_err(zx::Status::err_from_raw)
+    }
+
+    async fn sync(&self, object_id: u64) -> Result<(), zx::Status> {
+        self.proxy.sync(object_id).await.expect("sync FIDL").map_err(zx::Status::err_from_raw)
+    }
+
+    async fn write_file_bytes(&self, object_id: u64, data: &[u8]) {
+        let vmo =
+            self.get_vmo(object_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        stream_write(&vmo, 0, data).await;
+    }
+
+    async fn write_file_bytes_and_sync(&self, object_id: u64, data: &[u8]) {
+        self.write_file_bytes(object_id, data).await;
+        self.sync(object_id).await.unwrap();
+    }
+
+    async fn write_cmd_blocking(
+        writer: Arc<Mutex<FifoWriter<WireCommand>>>,
+        cmd: WireCommand,
+    ) -> Result<CommitResult, FifoError> {
+        loop {
+            let res = writer.lock().write_transaction(&cmd);
+            match res {
+                Ok(r) => return Ok(r),
+                Err(FifoError::Full) => {
+                    let w = writer.clone();
+                    fuchsia_async::unblock(move || FifoWriter::wait_for_room(&w)).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(crate) async fn make_create_encrypted_file_tx(
+        &self,
+        crypt: &dyn Crypt,
+        file_id: u64,
+        name: &str,
+    ) -> WireTransaction {
+        let (fxfs_key, _unwrapped) =
+            crypt.create_key(file_id, KeyPurpose::Data).await.expect("create_key failed");
+        let mut tx = self.make_create_file_tx(file_id, name);
+        tx.mutations.insert(
+            1,
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(file_id),
+                ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, EncryptionKey::Fxfs(fxfs_key))].into()),
+            ),
+        );
+        tx
+    }
+
+    fn make_create_file_tx(&self, file_id: u64, name: &str) -> WireTransaction {
+        wire_tx(vec![
+            Mutation::insert_object(
+                ObjectKey::object(file_id),
+                ObjectValue::Object {
+                    kind: ObjectKind::File { refs: 1 },
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
+                },
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(file_id, AttributeId::DATA, AttributeKey::Attribute),
+                ObjectValue::Attribute { size: 0, has_overwrite_extents: false },
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(self.root_dir_id, name, DirType::Normal),
+                ObjectValue::Child(ChildValue {
+                    object_id: file_id,
+                    object_descriptor: ObjectDescriptor::File,
+                }),
+            ),
+        ])
+    }
+
+    fn make_update_attributes_tx(&self, file_id: u64) -> WireTransaction {
+        borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(file_id),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes {
+                    creation_time: Timestamp::now(),
+                    modification_time: Timestamp::now(),
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        )])
+    }
+}
+
+async fn assert_lsm_invariants(store: &ObjectStore) {
+    let layer_set = store.tree().layer_set();
+    let mut merger = layer_set.merger();
+    let mut iter = merger.query(Query::FullScan).await.unwrap();
+    while let Some(item) = iter.get() {
+        let target_id = match (&item.key.data, item.value) {
+            (
+                ObjectKeyData::Child { .. }
+                | ObjectKeyData::CasefoldChild { .. }
+                | ObjectKeyData::EncryptedChild(_)
+                | ObjectKeyData::EncryptedCasefoldChild(_),
+                ObjectValue::Child(child),
+            ) => Some(child.object_id),
+            (ObjectKeyData::GraveyardEntry { object_id }, ObjectValue::Some) => Some(*object_id),
+            _ => None,
+        };
+        if let Some(target_id) = target_id {
+            let target_obj = store.tree().find(&ObjectKey::object(target_id)).await.unwrap();
+            assert!(
+                target_obj.is_some_and(|i| !matches!(i.value, ObjectValue::None)),
+                "LSM invariant violated: {:?} points to missing object {target_id}",
+                item.key
+            );
+        }
+        iter.advance().await.unwrap();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestVolumeMode {
+    Unencrypted,
+    Encrypted,
+}
+
+async fn attach_remote_volume(
+    store: Arc<ObjectStore>,
+    fifo: Option<(u32, u64)>,
+    crypt: Option<Arc<dyn Crypt>>,
+    start_consumer: bool,
+) -> (Arc<FxRemoteVolume>, RemoteVolumeClient) {
+    attach_remote_volume_with_unmount(store, None, fifo, crypt, start_consumer).await
+}
+
+async fn attach_remote_volume_with_unmount(
+    store: Arc<ObjectStore>,
+    unmount_fn: Option<UnmountFn>,
+    fifo: Option<(u32, u64)>,
+    crypt: Option<Arc<dyn Crypt>>,
+    start_consumer: bool,
+) -> (Arc<FxRemoteVolume>, RemoteVolumeClient) {
+    if let Some(crypt) = &crypt
+        && store.is_locked()
+    {
+        store.unlock(crypt.clone()).await.unwrap();
+    }
+    let remote_vol = match fifo {
+        Some((slots, credits)) => {
+            FxRemoteVolume::new_with_fifo(store.clone(), unmount_fn, slots, credits).unwrap()
+        }
+        None => FxRemoteVolume::new(store.clone(), unmount_fn).unwrap(),
+    };
+    let (client_proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+    if start_consumer {
+        remote_vol.serve(server_end.into_stream());
+    } else {
+        let rv = remote_vol.clone();
+        remote_vol.scope.spawn(async move {
+            rv.handle_requests(server_end.into_stream()).await;
+        });
+    }
+    let info = remote_vol.volume_info().unwrap();
+    let client = RemoteVolumeClient::from_volume_info(client_proxy, info);
+    (remote_vol, client)
+}
+
+struct TestEnv {
     fs: OpenFxFilesystem,
     store: Arc<ObjectStore>,
     root_dir: Directory<ObjectStore>,
     remote_vol: Arc<FxRemoteVolume>,
     proxy: ffxfs::RemoteVolumeProxy,
+    client: RemoteVolumeClient,
     crypt: Option<Arc<CryptBase>>,
 }
 
-impl StatelessTestEnv {
+impl TestEnv {
     async fn new() -> Self {
-        Self::create(None).await
+        Self::with_mode(TestVolumeMode::Unencrypted).await
     }
 
     async fn new_encrypted() -> Self {
-        Self::create(Some(Arc::new(new_insecure_crypt()))).await
+        Self::with_mode(TestVolumeMode::Encrypted).await
     }
 
-    async fn create(crypt: Option<Arc<CryptBase>>) -> Self {
-        let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    async fn with_fifo(capacity_slots: u32, initial_credits: u64) -> Self {
+        Self::with_config(
+            TestVolumeMode::Unencrypted,
+            32768,
+            Some((capacity_slots, initial_credits)),
+            true,
+        )
+        .await
+    }
+
+    async fn with_mode(mode: TestVolumeMode) -> Self {
+        Self::with_config(mode, 32768, Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)), true).await
+    }
+
+    async fn with_config(
+        mode: TestVolumeMode,
+        blocks: u64,
+        fifo: Option<(u32, u64)>,
+        start_consumer: bool,
+    ) -> Self {
+        let device = DeviceHolder::new(FakeDevice::new(blocks, 512));
         let fs = new_test_fs_builder().format(device).await.unwrap();
         let root_vol = root_volume(fs.clone()).await.unwrap();
-        let store_opts = match &crypt {
-            Some(crypt) => NewChildStoreOptions {
-                options: StoreOptions {
-                    crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+        let (crypt, store_opts) = match mode {
+            TestVolumeMode::Unencrypted => (None, NewChildStoreOptions::default()),
+            TestVolumeMode::Encrypted => {
+                let crypt = Arc::new(new_insecure_crypt());
+                let opts = NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            },
-            None => NewChildStoreOptions::default(),
+                };
+                (Some(crypt), opts)
+            }
         };
         let store = root_vol.new_volume("remote_test_vol", store_opts).await.unwrap();
-        Self::from_store(fs, store, crypt).await
+        Self::from_store_with_config(fs, store, crypt, fifo, start_consumer).await
     }
 
     async fn from_store(
@@ -781,11 +1098,26 @@ impl StatelessTestEnv {
         store: Arc<ObjectStore>,
         crypt: Option<Arc<CryptBase>>,
     ) -> Self {
+        Self::from_store_with_config(fs, store, crypt, None, true).await
+    }
+
+    async fn from_store_with_config(
+        fs: OpenFxFilesystem,
+        store: Arc<ObjectStore>,
+        crypt: Option<Arc<CryptBase>>,
+        fifo: Option<(u32, u64)>,
+        start_consumer: bool,
+    ) -> Self {
         let root_dir = Directory::open(&store, store.root_directory_object_id()).await.unwrap();
-        let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
-        let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
-        remote_vol.serve(server_end.into_stream());
-        Self { fs, store, root_dir, remote_vol, proxy, crypt }
+        let (remote_vol, client) = attach_remote_volume(
+            store.clone(),
+            fifo,
+            crypt.clone().map(|c| c as Arc<dyn Crypt>),
+            start_consumer,
+        )
+        .await;
+        let proxy = client.proxy.clone();
+        Self { fs, store, root_dir, remote_vol, proxy, client, crypt }
     }
 
     async fn root_txn(&self) -> fxfs::object_store::transaction::Transaction<'_> {
@@ -879,7 +1211,7 @@ impl StatelessTestEnv {
             let cipher = key_to_cipher(&key, &unwrapped).unwrap();
             txn.add(
                 store_id,
-                Mutation::insert_object(
+                Mutation::replace_or_insert_object(
                     ObjectKey::keys(oid),
                     ObjectValue::keys(vec![(FSCRYPT_KEY_ID, key)].into()),
                 ),
@@ -893,20 +1225,11 @@ impl StatelessTestEnv {
     }
 
     async fn get_vmo(&self, object_id: u64, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
-        self.proxy
-            .get_backing_memory(object_id, flags)
-            .await
-            .expect("get_backing_memory FIDL")
-            .map_err(zx::Status::err_from_raw)
+        self.client.get_vmo(object_id, flags).await
     }
 
     async fn write_xattr(&self, object_id: u64, value: &[u8]) -> Result<AttributeId, zx::Status> {
-        self.proxy
-            .write_attribute(object_id, ffxfs::AttributeTarget::NewExtendedAttribute, value)
-            .await
-            .expect("write_attribute FIDL")
-            .map(AttributeId)
-            .map_err(zx::Status::err_from_raw)
+        self.client.write_xattr(object_id, value).await
     }
 
     async fn write_symlink_data(
@@ -914,12 +1237,7 @@ impl StatelessTestEnv {
         object_id: u64,
         value: &[u8],
     ) -> Result<AttributeId, zx::Status> {
-        self.proxy
-            .write_attribute(object_id, ffxfs::AttributeTarget::Data, value)
-            .await
-            .expect("write_attribute FIDL")
-            .map(AttributeId)
-            .map_err(zx::Status::err_from_raw)
+        self.client.write_symlink_data(object_id, value).await
     }
 
     async fn read_attr(
@@ -927,31 +1245,57 @@ impl StatelessTestEnv {
         object_id: u64,
         attribute_id: AttributeId,
     ) -> Result<Vec<u8>, zx::Status> {
-        self.proxy
-            .read_attribute(object_id, attribute_id.raw())
-            .await
-            .expect("read_attribute FIDL")
-            .map_err(zx::Status::err_from_raw)
+        self.client.read_attr(object_id, attribute_id).await
     }
 
     async fn sync(&self, object_id: u64) -> Result<(), zx::Status> {
-        self.proxy.sync(object_id).await.expect("sync FIDL").map_err(zx::Status::err_from_raw)
+        self.client.sync(object_id).await
     }
 
     async fn write_file_bytes(&self, object_id: u64, data: &[u8]) {
-        let vmo =
-            self.get_vmo(object_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
-        stream_write(&vmo, 0, data).await;
+        self.client.write_file_bytes(object_id, data).await;
+    }
+
+    async fn write_file_bytes_and_sync(&self, object_id: u64, data: &[u8]) {
+        self.client.write_file_bytes_and_sync(object_id, data).await;
+    }
+
+    async fn wait_object_exists(&self, id: u64) {
+        wait_until(|| async {
+            self.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_some()
+        })
+        .await;
+    }
+
+    /// Submits `bad_tx`, verifies the FIFO closes and rejects further writes, then terminates
+    /// the closed `FxRemoteVolume` and attaches a fresh FIFO on `self.store`.
+    async fn reject_tx(&mut self, label: &str, bad_tx: WireTransaction) {
+        self.client.write_tx(&bad_tx).unwrap_or_else(|e| panic!("{label}: write_tx: {e:?}"));
+        self.client.wait_for_closed_signal().await;
+        assert!(self.remote_vol.is_closed(), "{label}: expected FIFO closed");
+        assert!(self.client.writer.lock().is_closed(), "{label}: expected writer closed");
+        assert_eq!(self.client.alloc_object_ids(1).await, Err(zx::Status::BAD_STATE), "{label}");
+        let after = self.client.make_create_file_tx(1, "after_close");
+        assert_eq!(self.client.write_tx(&after), Err(FifoError::BadState), "{label}");
+        self.remote_vol.terminate().await;
+        (self.remote_vol, self.client) = attach_remote_volume(
+            self.store.clone(),
+            Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+            self.crypt.clone().map(|c| c as Arc<dyn Crypt>),
+            true,
+        )
+        .await;
+        self.proxy = self.client.proxy.clone();
     }
 
     async fn close(self) {
-        let _ = self.proxy.close().await;
+        let _ = self.client.proxy.close().await;
         self.remote_vol.wait().await;
         let _ = self.fs.close().await;
     }
 
     async fn close_and_fsck(self) {
-        let _ = self.proxy.close().await;
+        let _ = self.client.proxy.close().await;
         self.remote_vol.wait().await;
         let opts = fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
         fsck::fsck_with_options(self.fs.clone(), &opts).await.expect("fsck failed");
@@ -970,8 +1314,8 @@ impl StatelessTestEnv {
         let store_id = self.store.store_object_id();
         self.proxy.close().await.unwrap().unwrap();
         self.remote_vol.wait().await;
-        let Self { fs, store, root_dir, remote_vol, proxy, crypt } = self;
-        drop((proxy, remote_vol, root_dir, store));
+        let Self { fs, store, root_dir, remote_vol, proxy, client, crypt } = self;
+        drop((client, proxy, remote_vol, root_dir, store));
         fs.close().await.unwrap();
         (fs.take_device().await, store_id, crypt.map(|c| c as Arc<dyn Crypt>))
     }
@@ -1074,7 +1418,7 @@ async fn test_attribute_rpcs_and_validation() {
     // (File, Directory, root_dir, Symlink, NonInlineSymlink) and NonInlineSymlink DATA +
     // input validation.
     {
-        let env = StatelessTestEnv::new().await;
+        let env = TestEnv::new().await;
         let file_id = env.create_file("xattr_file").await;
         let dir_id = env.create_dir("xattr_dir").await;
         let sym_id = env.create_symlink("xattr_sym", b"target").await;
@@ -1325,7 +1669,7 @@ async fn test_attribute_rpcs_and_validation() {
     // Part B: Encrypted volume - out-of-line xattr RPCs while DATA VMO is open, plus both
     // VOLUME_DATA_KEY_ID and FSCRYPT_KEY_ID NonInlineSymlink WriteAttribute/ReadAttribute.
     {
-        let env = StatelessTestEnv::new_encrypted().await;
+        let env = TestEnv::new_encrypted().await;
         let enc_file_id = env.create_file("enc_f").await;
         let root_dir_id = env.store.root_directory_object_id();
 
@@ -1429,7 +1773,7 @@ async fn test_attribute_rpcs_and_validation() {
 #[fuchsia::test(threads = 4)]
 async fn test_stateless_truncate_allocate_sync_and_dirty_vmo_retention() {
     let (device, store_id, file1_id, file2_id, file2_xattr_id) = {
-        let env = StatelessTestEnv::new().await;
+        let env = TestEnv::new().await;
         let (file1_id, file2_id) = (env.create_file("f1").await, env.create_file("f2").await);
 
         // 1. Write 8 KiB to `file1`, drop VMO without `Sync` -> retained dirty; `Truncate` +
@@ -1560,7 +1904,7 @@ async fn test_stateless_truncate_allocate_sync_and_dirty_vmo_retention() {
         let ro_root = root_volume(ro_fs.clone()).await.unwrap();
         ro_root.volume("remote_test_vol", StoreOptions::default()).await.unwrap()
     };
-    let ro_env = StatelessTestEnv::from_store(ro_fs, ro_store, None).await;
+    let ro_env = TestEnv::from_store(ro_fs, ro_store, None).await;
 
     assert_eq!(
         ro_env.get_vmo(file2_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await,
@@ -1614,7 +1958,7 @@ async fn test_stateless_truncate_allocate_sync_and_dirty_vmo_retention() {
 
 #[fuchsia::test(threads = 4)]
 async fn test_fsverity_verified_file_is_read_only_across_stateless_rpcs() {
-    let env = StatelessTestEnv::new().await;
+    let env = TestEnv::new().await;
     let file_id = env.create_file("verity_file").await;
 
     let expected_data = vec![0x5a_u8; 4096];
@@ -1666,7 +2010,7 @@ async fn test_fsverity_verified_file_is_read_only_across_stateless_rpcs() {
 
 #[fuchsia::test]
 async fn test_concurrent_fidl_requests_do_not_head_of_line_block() {
-    let env = StatelessTestEnv::new().await;
+    let env = TestEnv::new().await;
     let (slow_id, fast_id) =
         (env.create_file("slow_file").await, env.create_file("fast_file").await);
 
@@ -1696,7 +2040,7 @@ async fn test_close_and_terminate_drain_in_flight_rpcs() {
     // 1. `Close()` marks closing, stops admitting new RPCs, and waits for `request_scope` to
     // drain before triggering `unmount` / `terminate_storage`.
     {
-        let env = StatelessTestEnv::new().await;
+        let env = TestEnv::new().await;
         let file_id = env.create_file("close_drain").await;
         let placeholder = match env.remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
             NodeGetResult::Placeholder(p) => p,
@@ -1730,7 +2074,7 @@ async fn test_close_and_terminate_drain_in_flight_rpcs() {
     // 2. `terminate()` cancels the FIDL request stream (`scope`) and still awaits in-flight
     // `request_scope` RPCs before calling `terminate_storage`.
     {
-        let env = StatelessTestEnv::new().await;
+        let env = TestEnv::new().await;
         let file_id = env.create_file("terminate_drain").await;
         let placeholder = match env.remote_vol.node_cache.get_or_reserve(file_id).await.unwrap() {
             NodeGetResult::Placeholder(p) => p,
@@ -1772,7 +2116,7 @@ async fn test_close_and_terminate_drain_in_flight_rpcs() {
 
 #[fuchsia::test(threads = 4)]
 async fn test_failed_last_chance_flush_force_cleans_dirty_vmos() {
-    let mut fake_device = FakeDevice::new(32768, 512);
+    let mut fake_device = FakeDevice::new(65536, 512);
     let fail_writes = Arc::new(AtomicBool::new(false));
     let fail_writes_cb = fail_writes.clone();
     fake_device.set_op_callback(move |op| {
@@ -1787,7 +2131,7 @@ async fn test_failed_last_chance_flush_force_cleans_dirty_vmos() {
         let root_vol = root_volume(fs.clone()).await.unwrap();
         root_vol.new_volume("io_err_vol", Default::default()).await.unwrap()
     };
-    let env = StatelessTestEnv::from_store(fs, store, None).await;
+    let env = TestEnv::from_store(fs, store, None).await;
 
     let closed_oid = env.create_file("closed").await;
     let open_oid = env.create_file("open").await;
@@ -1817,7 +2161,10 @@ async fn test_failed_last_chance_flush_force_cleans_dirty_vmos() {
         .await
         .expect_err("sync must fail and terminate journal once device writes fail");
 
-    env.proxy.close().await.unwrap().unwrap();
+    assert_eq!(
+        env.proxy.close().await.unwrap().map_err(zx::Status::err_from_raw),
+        Err(zx::Status::BAD_STATE)
+    );
     env.remote_vol.wait().await;
     // `force_clean` removes cache entries so dropping a still-open handle cannot re-pin a
     // dirty strong reference cycle in `node_cache`.
@@ -1825,8 +2172,8 @@ async fn test_failed_last_chance_flush_force_cleans_dirty_vmos() {
     assert!(!env.remote_vol.node_cache.contains_key(open_oid));
     drop(open_vmo);
     assert!(!env.remote_vol.node_cache.contains_key(open_oid));
-    let StatelessTestEnv { fs, store, root_dir, remote_vol, proxy, .. } = env;
-    drop((proxy, remote_vol, root_dir, store));
+    let TestEnv { fs, store, root_dir, remote_vol, proxy, client, .. } = env;
+    drop((client, proxy, remote_vol, root_dir, store));
     let _ = fs.close().await;
 }
 
@@ -1879,7 +2226,7 @@ impl Crypt for CountingCrypt {
 async fn test_remote_xattr_preserves_keys_and_avoids_vmo_materialization() {
     let base_crypt = Arc::new(new_insecure_crypt());
     let crypt = Arc::new(CountingCrypt::new(base_crypt.clone()));
-    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    let device = DeviceHolder::new(FakeDevice::new(65536, 512));
     let fs = new_test_fs_builder().format(device).await.unwrap();
     let store = {
         let root_vol = root_volume(fs.clone()).await.unwrap();
@@ -1897,7 +2244,7 @@ async fn test_remote_xattr_preserves_keys_and_avoids_vmo_materialization() {
             .await
             .unwrap()
     };
-    let env = StatelessTestEnv::from_store(fs, store, Some(base_crypt)).await;
+    let env = TestEnv::from_store(fs, store, Some(base_crypt)).await;
 
     // 1. Open `RemoteVmo` on an encrypted file: `WriteAttribute` and `ReadAttribute` reuse its
     // cached handle without evicting `KeyManager` or triggering extra `unwrap_key` calls.
@@ -2020,7 +2367,7 @@ async fn test_remote_vmo_operations_preserve_timestamps() {
         }
     }
 
-    let env = StatelessTestEnv::new().await;
+    let env = TestEnv::new().await;
 
     let file_a = create_file_with_timestamps(
         &env.store,
@@ -2305,7 +2652,7 @@ async fn test_remote_volume_page_fault_and_refault_metrics() {
 async fn test_allocate_object_ids_fidl() {
     // 1. Unencrypted store: arg bounds, sequential batching, partial cap, NO_RESOURCES, and
     //    teardown release.
-    let env = StatelessTestEnv::new().await;
+    let env = TestEnv::new().await;
     assert_eq!(
         env.proxy.allocate_object_ids(0).await.unwrap(),
         Err(zx::Status::INVALID_ARGS.into_raw())
@@ -2339,8 +2686,8 @@ async fn test_allocate_object_ids_fidl() {
     env.remote_vol.wait().await;
     assert!(env.remote_vol.object_id_leases.lock().leased_object_ids.is_empty());
     assert_eq!(env.remote_vol.handle_allocate_object_ids(1).await, Err(zx::Status::BAD_STATE));
-    let StatelessTestEnv { fs, store, root_dir, remote_vol, proxy, .. } = env;
-    drop((proxy, remote_vol, root_dir, store));
+    let TestEnv { fs, store, root_dir, remote_vol, proxy, client, .. } = env;
+    drop((client, proxy, remote_vol, root_dir, store));
     fs.close().await.unwrap();
     let device = fs.take_device().await;
 
@@ -2351,7 +2698,7 @@ async fn test_allocate_object_ids_fidl() {
         let ro_root = root_volume(ro_fs.clone()).await.unwrap();
         ro_root.volume("remote_test_vol", StoreOptions::default()).await.unwrap()
     };
-    let ro_env = StatelessTestEnv::from_store(ro_fs, ro_store, None).await;
+    let ro_env = TestEnv::from_store(ro_fs, ro_store, None).await;
     assert_eq!(
         ro_env.proxy.allocate_object_ids(1).await.unwrap(),
         Err(zx::Status::ACCESS_DENIED.into_raw())
@@ -2359,7 +2706,7 @@ async fn test_allocate_object_ids_fidl() {
     ro_env.close().await;
 
     // 3. Encrypted store allocates distinct valid IDs.
-    let enc_env = StatelessTestEnv::new_encrypted().await;
+    let enc_env = TestEnv::new_encrypted().await;
     let enc_ids = enc_env.proxy.allocate_object_ids(4).await.unwrap().unwrap();
     assert_eq!(enc_ids.len(), 4);
     assert!(enc_ids.iter().all(|&oid| oid != INVALID_OBJECT_ID));
@@ -2377,7 +2724,7 @@ async fn test_allocate_object_ids_fidl() {
         )
         .await
         .unwrap();
-    let low32_env = StatelessTestEnv::from_store(low32_fs, low32_store, None).await;
+    let low32_env = TestEnv::from_store(low32_fs, low32_store, None).await;
     let low32_ids = low32_env.proxy.allocate_object_ids(4).await.unwrap().unwrap();
     assert_eq!(low32_ids.len(), 4);
     assert!(low32_ids.iter().all(|&oid| oid != INVALID_OBJECT_ID && oid <= u32::MAX as u64));
@@ -2398,4 +2745,964 @@ async fn test_allocate_object_ids_fidl() {
     assert_eq!(extra.len(), 1);
     drop(extra);
     low32_env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_fifo_vmo_rights_and_full_burst() {
+    let env = TestEnv::with_config(TestVolumeMode::Unencrypted, 65536, None, true).await;
+
+    // 1. FIFO VMO strips `SET_PROPERTY` and is non-resizable.
+    let basic_info = env.client.fifo_vmo.basic_info().expect("basic_info failed");
+    assert!(!basic_info.rights.contains(zx::Rights::SET_PROPERTY));
+    assert_eq!(env.client.fifo_vmo.set_size(0), Err(zx::Status::UNAVAILABLE));
+    assert_eq!(env.client.fifo_vmo.set_content_size(&0), Err(zx::Status::ACCESS_DENIED));
+    assert_eq!(
+        env.client.fifo_vmo.set_name(&zx::Name::new("tamper").unwrap()),
+        Err(zx::Status::ACCESS_DENIED)
+    );
+
+    // 2. Default credits support a full `DEFAULT_FIFO_CAPACITY_SLOTS` burst while consumer is
+    // paused; the next immediate write hits `Full` and `write_cmd_blocking` recovers once draining
+    // resumes.
+    let drain_guard = env.remote_vol.drain_state.lock().await;
+    let mut created_ids = Vec::with_capacity(DEFAULT_FIFO_CAPACITY_SLOTS as usize + 1);
+    for i in 0..DEFAULT_FIFO_CAPACITY_SLOTS {
+        let id = env.client.alloc_object_id().await;
+        created_ids.push(id);
+        env.client
+            .write_tx(&env.client.make_create_file_tx(id, &format!("burst_{i}")))
+            .expect("full FIFO burst must not fail with spurious NoSpace");
+    }
+    let extra_id = env.client.alloc_object_id().await;
+    let extra_tx = env.client.make_create_file_tx(extra_id, "overflow");
+    assert_eq!(env.client.write_tx(&extra_tx), Err(FifoError::Full));
+
+    let blocking_task = fasync::Task::spawn(RemoteVolumeClient::write_cmd_blocking(
+        env.client.writer.clone(),
+        WireCommand::Transaction(extra_tx),
+    ));
+    drop(drain_guard);
+
+    blocking_task.await.expect("blocking write after Full must recover");
+    created_ids.push(extra_id);
+    env.wait_object_exists(extra_id).await;
+
+    assert_lsm_invariants(&env.store).await;
+    for id in created_ids {
+        assert!(env.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_some());
+    }
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_pushback_metadata_credit_exhaustion_and_replenishment() {
+    let env = TestEnv::with_fifo(16, TRANSACTION_METADATA_MAX_AMOUNT).await;
+
+    let id1 = env.client.alloc_object_id().await;
+    let id2 = env.client.alloc_object_id().await;
+
+    // Exhaust allocator so consumed journal space cannot be replenished after tx1 commits.
+    let hold = env.fs.allocator().reserve_with(None, |limit| limit);
+
+    env.client.write_tx(&env.client.make_create_file_tx(id1, "file1")).expect("write tx1");
+    env.wait_object_exists(id1).await;
+
+    let tx2 = env.client.make_create_file_tx(id2, "file2");
+    assert_eq!(env.client.write_tx(&tx2), Err(FifoError::NoSpace));
+
+    // Borrowed transactions still succeed while credits are exhausted.
+    let update_tx = env.client.make_update_attributes_tx(id1);
+    env.client.write_tx(&update_tx).expect("borrowed transaction must succeed");
+    wait_until(|| async { env.remote_vol.state.lock().reader.pending_transactions_count() == 0 })
+        .await;
+
+    // Release allocator hold and wake consumer to replenish credits.
+    drop(hold);
+    env.client.write_tx(&update_tx).expect("borrowed transaction to trigger replenishment");
+    wait_until(|| async {
+        env.client.writer.lock().available_metadata_space() >= TRANSACTION_METADATA_MAX_AMOUNT
+    })
+    .await;
+
+    env.client.write_tx(&tx2).expect("tx2 succeeds after credit replenishment");
+    env.wait_object_exists(id2).await;
+
+    assert_lsm_invariants(&env.store).await;
+    env.close().await;
+}
+
+#[fuchsia::test]
+async fn test_close_and_terminate_drain_fifo_and_await_inflight_rpc() {
+    // 1. Clean `Close` drains all remaining queued FIFO transactions.
+    {
+        let env = TestEnv::with_fifo(16, 4 * TRANSACTION_METADATA_MAX_AMOUNT).await;
+        let ids = [
+            env.client.alloc_object_id().await,
+            env.client.alloc_object_id().await,
+            env.client.alloc_object_id().await,
+        ];
+        for (i, id) in ids.into_iter().enumerate() {
+            env.client.write_tx(&env.client.make_create_file_tx(id, &format!("f{i}"))).unwrap();
+        }
+        assert!(env.client.proxy.close().await.unwrap().is_ok());
+        for id in ids {
+            assert!(env.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_some());
+        }
+        assert_lsm_invariants(&env.store).await;
+        env.remote_vol.wait().await;
+        env.fs.close().await.unwrap();
+    }
+
+    // 2. `terminate()` awaits an in-flight `GetBackingMemory` waiting on a node-cache
+    // `Placeholder` and drains subsequent queued FIFO transactions.
+    {
+        let env = TestEnv::with_config(
+            TestVolumeMode::Unencrypted,
+            32768,
+            Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+            false,
+        )
+        .await;
+
+        let (file_a, file_b) =
+            (env.client.alloc_object_id().await, env.client.alloc_object_id().await);
+        env.client.write_tx(&env.client.make_create_file_tx(file_a, "file_a")).unwrap();
+        env.sync(file_a).await.unwrap();
+
+        // Hold a node-cache `Placeholder` on `file_a` so `GetBackingMemory(file_a)` blocks
+        // inside `request_scope`.
+        let placeholder = env.remote_vol.node_cache.get_or_reserve(file_a).await.unwrap();
+
+        let mut open_fut =
+            env.client.proxy.get_backing_memory(file_a, fio::VmoFlags::READ | fio::VmoFlags::WRITE);
+        while !env.remote_vol.node_cache.has_placeholder_waiter(file_a) {
+            let _ = futures::poll!(&mut open_fut);
+            fasync::Timer::new(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(1),
+            ))
+            .await;
+        }
+
+        env.client.write_tx(&env.client.make_create_file_tx(file_b, "file_b")).unwrap();
+        let term_vol = env.remote_vol.clone();
+        let mut terminate_fut = Box::pin(async move { term_vol.terminate().await });
+        assert!(futures::poll!(&mut terminate_fut).is_pending());
+
+        drop(placeholder);
+        let file_vmo = open_fut
+            .await
+            .expect("GetBackingMemory FIDL must not be aborted")
+            .expect("in-flight GetBackingMemory must succeed");
+        drop(file_vmo);
+
+        terminate_fut.await;
+        assert!(env.remote_vol.is_closed());
+        assert!(env.store.tree().find(&ObjectKey::object(file_a)).await.unwrap().is_some());
+        assert!(env.store.tree().find(&ObjectKey::object(file_b)).await.unwrap().is_some());
+
+        fsck::fsck(env.fs.clone()).await.expect("fsck failed");
+        fsck::fsck_volume(&env.fs, env.store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
+        env.fs.close().await.unwrap();
+    }
+
+    // 3. `Close()` propagates drain failure (`BAD_STATE` after prior FIFO error or
+    // `IO_DATA_INTEGRITY` when invalid tx is still queued on `Close`) while still unmounting.
+    for start_consumer in [true, false] {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.new_volume("close_err_vol", Default::default()).await.unwrap();
+        let unmounted = Arc::new(AtomicBool::new(false));
+        let unmounted_cb = unmounted.clone();
+        let unmount_fn: UnmountFn = Box::new(move || {
+            Box::pin(async move {
+                unmounted_cb.store(true, Ordering::Release);
+                Ok(())
+            })
+        });
+        let (remote_vol, client) = attach_remote_volume_with_unmount(
+            store.clone(),
+            Some(unmount_fn),
+            None,
+            None,
+            start_consumer,
+        )
+        .await;
+        client.write_tx(&wire_tx(vec![])).unwrap();
+        if start_consumer {
+            client.wait_for_closed_signal().await;
+        }
+        let expected =
+            if start_consumer { zx::Status::BAD_STATE } else { zx::Status::IO_DATA_INTEGRITY };
+        assert_eq!(
+            client.proxy.close().await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(expected),
+            "start_consumer={start_consumer}"
+        );
+        assert!(unmounted.load(Ordering::Acquire), "unmount must still run on Close error");
+        remote_vol.wait().await;
+        assert!(remote_vol.is_closed());
+        fs.close().await.unwrap();
+    }
+
+    // 4. `terminate()` completes promptly even if an adversarial peer clears VMO signals.
+    {
+        let env = TestEnv::with_fifo(16, 4 * TRANSACTION_METADATA_MAX_AMOUNT).await;
+        let stop_clearing = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_clearing.clone();
+        let peer_vmo = env.client.fifo_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let clear_task = fasync::Task::spawn(async move {
+            while !stop_flag.load(Ordering::Acquire) {
+                let _ = peer_vmo
+                    .signal(FIFO_READABLE_SIGNAL | FIFO_CLOSED_SIGNAL, zx::Signals::empty());
+                fasync::Timer::new(fasync::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+        });
+        // Let the consumer loop enter its idle select wait.
+        fasync::Timer::new(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(10)))
+            .await;
+        env.remote_vol.terminate().await;
+        stop_clearing.store(true, Ordering::Release);
+        clear_task.await;
+        env.fs.close().await.unwrap();
+    }
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_read_only_remote_volume_rejects_mutations_and_skips_sync() {
+    let (device, file_id) = {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.new_volume("ro_vol", Default::default()).await.unwrap();
+        let mut txn = store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+        let file = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+            .await
+            .unwrap();
+        let file_id = file.object_id();
+        txn.commit().await.unwrap();
+        drop((file, store, root_vol));
+        fs.close().await.unwrap();
+        (fs.take_device().await, file_id)
+    };
+
+    device.reopen(true);
+    let fs = new_test_fs_builder().read_only(true).open(device).await.unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.volume("ro_vol", StoreOptions::default()).await.unwrap();
+    let (remote_vol, client) = attach_remote_volume(store.clone(), None, None, true).await;
+
+    // Read-only `Sync` succeeds as a no-op; mutating RPCs fail with `ACCESS_DENIED`.
+    client.sync(file_id).await.expect("read-only Sync must succeed");
+    assert_eq!(client.alloc_object_ids(1).await, Err(zx::Status::ACCESS_DENIED));
+    assert_eq!(
+        client.get_vmo(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await,
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(client.write_xattr(file_id, b"ro_xattr").await, Err(zx::Status::ACCESS_DENIED));
+    assert_eq!(
+        client.write_symlink_data(file_id, b"ro_symlink").await,
+        Err(zx::Status::ACCESS_DENIED)
+    );
+    assert_eq!(
+        client.proxy.truncate(file_id, 0).await.unwrap(),
+        Err(zx::Status::ACCESS_DENIED.into_raw())
+    );
+    assert_eq!(
+        client.proxy.allocate(file_id, 0, 4096, fio::AllocateMode::empty()).await.unwrap(),
+        Err(zx::Status::ACCESS_DENIED.into_raw())
+    );
+    assert_eq!(
+        client.proxy.enable_verity(file_id, &fio::VerificationOptions::default()).await.unwrap(),
+        Err(zx::Status::ACCESS_DENIED.into_raw())
+    );
+
+    let before = store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value;
+    // `BORROW_METADATA` FIFO transaction closes FIFO without applying the mutation.
+    let update_tx = borrowed_tx(vec![Mutation::replace_or_insert_object(
+        ObjectKey::object(file_id),
+        ObjectValue::Object {
+            kind: ObjectKind::File { refs: 1 },
+            attributes: ObjectAttributes {
+                modification_time: Timestamp::from_nanos(123_456_789),
+                ..Default::default()
+            },
+            legacy_allocated_size: 0,
+        },
+    )]);
+    client.write_tx(&update_tx).unwrap();
+    client.wait_for_closed_signal().await;
+    assert!(remote_vol.is_closed());
+    assert_eq!(
+        store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value,
+        before
+    );
+
+    let _ = client.proxy.close().await;
+    remote_vol.wait().await;
+    fs.close().await.unwrap();
+}
+
+#[fuchsia::test]
+async fn test_fifo_allowlist_flags_and_lease_checks() {
+    let mut env = TestEnv::new().await;
+    let file_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(file_id, "f1")).unwrap();
+    env.client.sync(file_id).await.unwrap();
+    let fresh_id = env.client.alloc_object_id().await;
+
+    let mut bad_flags_tx = env.client.make_create_file_tx(fresh_id, "bad_flags");
+    bad_flags_tx.flags = WireTransactionFlags::from_bits_retain(1 << 7);
+
+    let mut dup_key_tx = env.client.make_create_file_tx(fresh_id, "dup_key");
+    dup_key_tx.mutations.push(dup_key_tx.mutations[0].clone());
+
+    let cases = vec![
+        ("empty_tx", wire_tx(vec![])),
+        ("unknown_flags", bad_flags_tx),
+        ("non_object_store_mutation", wire_tx(vec![Mutation::BeginFlush])),
+        (
+            "extent_mutation",
+            wire_tx(vec![Mutation::insert_object(
+                ObjectKey::extent(file_id, AttributeId::DATA, 0..4096),
+                ObjectValue::None,
+            )]),
+        ),
+        (
+            "graveyard_kind_insert",
+            wire_tx(vec![Mutation::insert_object(
+                ObjectKey::object(fresh_id),
+                ObjectValue::Object {
+                    kind: ObjectKind::Graveyard,
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
+                },
+            )]),
+        ),
+        ("duplicate_key", dup_key_tx),
+        (
+            "unleased_object_id_insert",
+            wire_tx(vec![Mutation::insert_object(
+                ObjectKey::object(888_888),
+                ObjectValue::Object {
+                    kind: ObjectKind::File { refs: 1 },
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
+                },
+            )]),
+        ),
+    ];
+    for (label, bad_tx) in cases {
+        env.reject_tx(label, bad_tx).await;
+    }
+    assert_lsm_invariants(&env.store).await;
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_fifo_quota_usage_merge_folding_and_validation() {
+    let mut env = TestEnv::new().await;
+    let root_dir_id = env.client.root_dir_id;
+    let user_key = ObjectKey::posix_owner_usage(root_dir_id, PosixOwner::User(1000));
+    let project_key = ObjectKey::project_usage(root_dir_id, ProjectId::new(7).unwrap());
+
+    // Multiple `Operation::Merge` mutations for the same quota usage key in a single
+    // `WireTransaction` bypass duplicate-key rejection and fold cleanly into `BytesAndNodes`.
+    env.client
+        .write_tx(&wire_tx(vec![
+            Mutation::merge_object(
+                user_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 100, nodes: 2 }),
+            ),
+            Mutation::merge_object(
+                user_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 50, nodes: 1 }),
+            ),
+            Mutation::merge_object(
+                project_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 200, nodes: 3 }),
+            ),
+            Mutation::merge_object(
+                project_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: -40, nodes: -1 }),
+            ),
+        ]))
+        .unwrap();
+    env.sync(root_dir_id).await.unwrap();
+
+    assert_eq!(
+        env.store.tree().find_value(&user_key).await.unwrap(),
+        Some(ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 150, nodes: 3 }))
+    );
+    assert_eq!(
+        env.store.tree().find_value(&project_key).await.unwrap(),
+        Some(ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 160, nodes: 2 }))
+    );
+
+    // Subtract back to zero so fsck project usage verification stays clean.
+    env.client
+        .write_tx(&wire_tx(vec![
+            Mutation::merge_object(
+                user_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: -150, nodes: -3 }),
+            ),
+            Mutation::merge_object(
+                project_key.clone(),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: -160, nodes: -2 }),
+            ),
+        ]))
+        .unwrap();
+    env.sync(root_dir_id).await.unwrap();
+    assert_eq!(env.store.tree().find_value(&user_key).await.unwrap(), None);
+    assert_eq!(env.store.tree().find_value(&project_key).await.unwrap(), None);
+
+    // Non-`BytesAndNodes` quota usage merges are rejected with `IO_DATA_INTEGRITY`.
+    env.reject_tx(
+        "posix_owner_non_bytes_and_nodes",
+        wire_tx(vec![Mutation::merge_object(user_key, ObjectValue::None)]),
+    )
+    .await;
+    env.reject_tx(
+        "project_usage_non_bytes_and_nodes",
+        wire_tx(vec![Mutation::merge_object(project_key, ObjectValue::Some)]),
+    )
+    .await;
+
+    // Verify `FifoError` status mapping.
+    assert_eq!(map_to_status(FifoError::InvalidState.into()), zx::Status::IO_DATA_INTEGRITY);
+    assert_eq!(
+        map_to_status(FifoError::InvalidConfiguration.into()),
+        zx::Status::IO_DATA_INTEGRITY
+    );
+    assert_eq!(map_to_status(FifoError::BadState.into()), zx::Status::BAD_STATE);
+    assert_eq!(map_to_status(FifoError::NoSpace.into()), zx::Status::NO_SPACE);
+    assert_eq!(map_to_status(FifoError::Full.into()), zx::Status::SHOULD_WAIT);
+    assert_eq!(map_to_status(FifoError::InvalidBatchState.into()), zx::Status::INTERNAL);
+
+    assert_lsm_invariants(&env.store).await;
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_fifo_ctime_only_update_not_clobbered_by_dirty_vmo_flush() {
+    let env = TestEnv::new().await;
+    let file_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(file_id, "ctime_race")).unwrap();
+
+    let crtime0 = Timestamp::from_nanos(1_000_000);
+    let mtime0 = Timestamp::from_nanos(2_000_000);
+    let ctime0 = Timestamp::from_nanos(3_000_000);
+    let ctime1 = Timestamp::from_nanos(4_000_000);
+    let ctime2 = Timestamp::from_nanos(5_000_000);
+
+    env.client
+        .write_tx(&borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(file_id),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes {
+                    creation_time: crtime0,
+                    modification_time: mtime0,
+                    change_time: ctime0,
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        )]))
+        .unwrap();
+    env.write_file_bytes_and_sync(file_id, &[0x11; 4096]).await;
+
+    let initial_allocated_size = {
+        match env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value {
+            ObjectValue::Object { attributes, legacy_allocated_size, .. } => {
+                assert_eq!(attributes.creation_time, crtime0);
+                assert_eq!(attributes.modification_time, mtime0);
+                assert_eq!(attributes.change_time, ctime0);
+                let allocated_size =
+                    env.store.get_allocated_size(file_id, legacy_allocated_size).await.unwrap();
+                assert!(allocated_size > 0);
+                allocated_size
+            }
+            other => panic!("unexpected value: {other:?}"),
+        }
+    };
+
+    // 1. Dirty the VMO (without Sync), push a `BORROW_METADATA` `ctime`-only `Object` update
+    //    through the FIFO, wait for FIFO drain, then Sync (flushing dirty blocks) and verify
+    //    neither `ctime` nor `allocated_size` is clobbered.
+    let vmo = env.get_vmo(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    stream_write(&vmo, 4096, &[0x22; 4096]).await;
+
+    env.client
+        .write_tx(&borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(file_id),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes {
+                    creation_time: crtime0,
+                    modification_time: mtime0,
+                    change_time: ctime1,
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        )]))
+        .unwrap();
+    wait_until(|| async {
+        matches!(
+            env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap(),
+            Some(Item {
+                value: ObjectValue::Object { attributes, .. },
+                ..
+            }) if attributes.change_time == ctime1
+        )
+    })
+    .await;
+
+    match env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value {
+        ObjectValue::Object { attributes, legacy_allocated_size, .. } => {
+            assert_eq!(attributes.creation_time, crtime0);
+            assert_eq!(attributes.modification_time, mtime0);
+            assert_eq!(attributes.change_time, ctime1);
+            assert_eq!(
+                env.store.get_allocated_size(file_id, legacy_allocated_size).await.unwrap(),
+                initial_allocated_size
+            );
+        }
+        other => panic!("unexpected value: {other:?}"),
+    }
+
+    drop(vmo);
+    env.sync(file_id).await.unwrap();
+
+    match env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value {
+        ObjectValue::Object { attributes, legacy_allocated_size, .. } => {
+            assert_eq!(attributes.creation_time, crtime0);
+            assert_eq!(attributes.modification_time, mtime0);
+            assert_eq!(attributes.change_time, ctime1);
+            let allocated_size =
+                env.store.get_allocated_size(file_id, legacy_allocated_size).await.unwrap();
+            assert!(allocated_size > initial_allocated_size);
+            assert_eq!(allocated_size, 8192);
+        }
+        other => panic!("unexpected value: {other:?}"),
+    }
+    {
+        let h =
+            ObjectStore::open_object(&env.store, file_id, HandleOptions::default()).await.unwrap();
+        assert_eq!(h.get_size(), 8192);
+        assert_eq!(&*h.read_bytes(0..4096).await.unwrap(), &[0x11; 4096][..]);
+        assert_eq!(&*h.read_bytes(4096..8192).await.unwrap(), &[0x22; 4096][..]);
+    }
+
+    // 2. Clean growing `Truncate` without Sync + non-borrowing `ctime`-only `Object` update
+    //    (`ctime2`), then Sync: verifies both updated size and `ctime2` persist cleanly.
+    env.proxy.truncate(file_id, 10000).await.unwrap().unwrap();
+    wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_id) }).await;
+
+    env.client
+        .write_tx(&wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(file_id),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes {
+                    creation_time: crtime0,
+                    modification_time: mtime0,
+                    change_time: ctime2,
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        )]))
+        .unwrap();
+    wait_until(|| async {
+        matches!(
+            env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap(),
+            Some(Item {
+                value: ObjectValue::Object { attributes, .. },
+                ..
+            }) if attributes.change_time == ctime2
+        )
+    })
+    .await;
+
+    env.sync(file_id).await.unwrap();
+    match env.store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap().value {
+        ObjectValue::Object { attributes, legacy_allocated_size, .. } => {
+            assert_eq!(attributes.creation_time, crtime0);
+            assert_eq!(attributes.modification_time, mtime0);
+            assert_eq!(attributes.change_time, ctime2);
+            assert_eq!(
+                env.store.get_allocated_size(file_id, legacy_allocated_size).await.unwrap(),
+                8192
+            );
+        }
+        other => panic!("unexpected value: {other:?}"),
+    }
+    {
+        let h =
+            ObjectStore::open_object(&env.store, file_id, HandleOptions::default()).await.unwrap();
+        assert_eq!(h.get_size(), 10000);
+    }
+
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_opaque_names_xattrs_symlinks_and_dangling_records_accepted() {
+    let env = TestEnv::new().await;
+
+    let (sym_empty_id, sym_id) =
+        (env.client.alloc_object_id().await, env.client.alloc_object_id().await);
+    let long_name = "x".repeat(fio::MAX_NAME_LENGTH as usize);
+
+    let tx = wire_tx(vec![
+        Mutation::insert_object(
+            ObjectKey::object(sym_empty_id),
+            ObjectValue::Object {
+                kind: ObjectKind::Symlink { refs: 1, link: vec![].into() },
+                attributes: ObjectAttributes::default(),
+                legacy_allocated_size: 0,
+            },
+        ),
+        Mutation::insert_object(
+            ObjectKey::object(sym_id),
+            ObjectValue::Object {
+                kind: ObjectKind::Symlink {
+                    refs: 1,
+                    link: vec![b'z'; MAX_INLINE_SYMLINK_SIZE].into(),
+                },
+                attributes: ObjectAttributes {
+                    project_id: ProjectId::new(7),
+                    ..Default::default()
+                },
+                legacy_allocated_size: 0,
+            },
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey::child(env.client.root_dir_id, "", DirType::Normal),
+            ObjectValue::Child(ChildValue {
+                object_id: sym_empty_id,
+                object_descriptor: ObjectDescriptor::Symlink,
+            }),
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey::child(env.client.root_dir_id, "..", DirType::Normal),
+            ObjectValue::Child(ChildValue {
+                object_id: 999_998,
+                object_descriptor: ObjectDescriptor::File,
+            }),
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey::child(env.client.root_dir_id, "a/b\0c", DirType::Normal),
+            ObjectValue::Child(ChildValue {
+                object_id: 999_999,
+                object_descriptor: ObjectDescriptor::Directory,
+            }),
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey::child(999_999, &long_name, DirType::Normal),
+            ObjectValue::Child(ChildValue {
+                object_id: sym_id,
+                object_descriptor: ObjectDescriptor::Symlink,
+            }),
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey {
+                object_id: env.client.root_dir_id,
+                data: ObjectKeyData::EncryptedCasefoldChild(EncryptedCasefoldChild {
+                    hash_code: 0,
+                    name: vec![],
+                }),
+            },
+            ObjectValue::Child(ChildValue {
+                object_id: sym_id,
+                object_descriptor: ObjectDescriptor::Symlink,
+            }),
+        ),
+        Mutation::replace_or_insert_object(
+            ObjectKey::extended_attribute(999_999, vec![]),
+            ObjectValue::inline_extended_attribute(vec![0xef; MAX_INLINE_XATTR_SIZE]),
+        ),
+    ]);
+    env.client.write_tx(&tx).unwrap();
+
+    env.client.proxy.close().await.unwrap().unwrap();
+    env.remote_vol.wait().await;
+    assert!(env.remote_vol.is_closed());
+
+    env.store.flush().await.expect("compacting opaque volume records must succeed");
+    assert!(
+        env.store
+            .tree()
+            .find(&ObjectKey::child(999_999, &long_name, DirType::Normal))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        env.store
+            .tree()
+            .find(&ObjectKey::extended_attribute(999_999, vec![]))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    fsck::fsck(env.fs.clone()).await.expect("filesystem fsck failed");
+    env.fs.close().await.unwrap();
+}
+
+#[fuchsia::test]
+async fn test_read_only_dirty_journal_does_not_hang() {
+    const RECLAIM_SIZE: u64 = 32_768;
+    let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
+    let fs = new_test_fs_builder()
+        .journal_options(JournalOptions { reclaim_size: RECLAIM_SIZE, ..Default::default() })
+        .format(device)
+        .await
+        .unwrap();
+    let (file_id, xattr_id, snapshot) = {
+        let store = {
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            root_vol.new_volume("dirty_ro_vol", Default::default()).await.unwrap()
+        };
+        let env = TestEnv::from_store(fs, store, None).await;
+        let file_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(file_id, "f")).unwrap();
+        env.write_file_bytes_and_sync(file_id, b"hello_ro_dirty").await;
+        let xattr_id = env.write_xattr(file_id, b"ro_xattr").await.unwrap();
+        let xattr_name = b"user.ro".to_vec();
+        env.client
+            .write_tx(&wire_tx(vec![
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(file_id, xattr_name),
+                    ObjectValue::extended_attribute(xattr_id),
+                ),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_attribute_entry(
+                        env.client.graveyard_dir_id,
+                        file_id,
+                        xattr_id,
+                    ),
+                    ObjectValue::None,
+                ),
+            ]))
+            .unwrap();
+        env.sync(file_id).await.unwrap();
+
+        // Pause compactions and commit > 2 * reclaim_size of journal mutations so any naive
+        // `check_journal_space()` call on a read-only mount would block indefinitely.
+        env.fs.journal().pause_compactions().await;
+        for i in 0..96u64 {
+            let mut txn = env
+                .store
+                .new_transaction(
+                    lock_keys![LockKey::object(env.store.store_object_id(), file_id)],
+                    Options { skip_journal_checks: true, ..Default::default() },
+                )
+                .await
+                .unwrap();
+            txn.add(
+                env.store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(file_id, format!("user.pad_{i}").into_bytes()),
+                    ObjectValue::inline_extended_attribute(vec![0xab; 1024]),
+                ),
+            );
+            txn.commit().await.unwrap();
+        }
+        env.fs.sync(SyncOptions::default()).await.unwrap();
+        let snapshot = env.fs.device().snapshot().unwrap();
+        env.fs.journal().resume_compactions();
+        env.close().await;
+        (file_id, xattr_id, snapshot)
+    };
+
+    snapshot.reopen(true);
+    let ro_fs = new_test_fs_builder()
+        .journal_options(JournalOptions { reclaim_size: RECLAIM_SIZE, ..Default::default() })
+        .read_only(true)
+        .open(snapshot)
+        .await
+        .unwrap();
+    let root_vol = root_volume(ro_fs.clone()).await.unwrap();
+    let store = root_vol.volume("dirty_ro_vol", StoreOptions::default()).await.unwrap();
+    let (remote_vol, client) = attach_remote_volume(store, None, None, true).await;
+
+    let vmo = client.get_vmo(file_id, fio::VmoFlags::READ).await.unwrap();
+    assert_eq!(stream_read(&vmo, 0, 14).await, b"hello_ro_dirty");
+    drop(vmo);
+    assert_eq!(client.read_attr(file_id, xattr_id).await.unwrap(), b"ro_xattr");
+    client.sync(file_id).await.unwrap();
+
+    let _ = client.proxy.close().await;
+    remote_vol.wait().await;
+    ro_fs.close().await.unwrap();
+}
+
+#[fuchsia::test]
+async fn test_pushback_metadata_credit_replenished_by_truncate_and_sync() {
+    let env = TestEnv::with_fifo(16, TRANSACTION_METADATA_MAX_AMOUNT).await;
+    let big_file = env.client.alloc_object_id().await;
+    let consumed_file = env.client.alloc_object_id().await;
+    let next_file = env.client.alloc_object_id().await;
+
+    env.client.write_tx(&env.client.make_create_file_tx(big_file, "big")).unwrap();
+    env.write_file_bytes_and_sync(big_file, &vec![0x5a; 256 * 1024]).await;
+
+    // Exhaust allocator headroom so consuming one credit leaves < 1 tx credit remaining.
+    let hold = env.fs.allocator().reserve_with(None, |limit| limit);
+    env.client.write_tx(&env.client.make_create_file_tx(consumed_file, "consumed")).unwrap();
+    env.wait_object_exists(consumed_file).await;
+    assert!(env.client.writer.lock().available_metadata_space() < TRANSACTION_METADATA_MAX_AMOUNT);
+    assert_eq!(
+        env.client.write_tx(&env.client.make_create_file_tx(next_file, "next")),
+        Err(FifoError::NoSpace)
+    );
+    drop(hold);
+
+    // Truncate + Sync runs `try_replenish_credits()` without any `BORROW_METADATA` FIFO tx.
+    env.proxy.truncate(big_file, 0).await.unwrap().expect("truncate failed");
+    env.sync(big_file).await.unwrap();
+    wait_until(|| async {
+        env.client.writer.lock().available_metadata_space() >= TRANSACTION_METADATA_MAX_AMOUNT
+    })
+    .await;
+
+    env.client
+        .write_tx(&env.client.make_create_file_tx(next_file, "next"))
+        .expect("funded tx must succeed after Truncate + Sync replenished credits");
+    env.wait_object_exists(next_file).await;
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_full_fifo_drain_all_and_close_concurrent_write() {
+    // 1. `drain_all_pending` drains a full `DEFAULT_FIFO_CAPACITY_SLOTS` FIFO in a single batch.
+    {
+        let env = TestEnv::with_config(TestVolumeMode::Unencrypted, 65536, None, false).await;
+        let mut ids = Vec::with_capacity(DEFAULT_FIFO_CAPACITY_SLOTS as usize);
+        for i in 0..DEFAULT_FIFO_CAPACITY_SLOTS {
+            let id = env.client.alloc_object_id().await;
+            ids.push(id);
+            env.client.write_tx(&env.client.make_create_file_tx(id, &format!("full_{i}"))).unwrap();
+        }
+        let target_id = *ids.last().unwrap();
+        let vmo = env.get_vmo(target_id, fio::VmoFlags::READ).await.unwrap();
+        drop(vmo);
+        assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), 0);
+        for id in ids {
+            assert!(env.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_some());
+        }
+        env.close_and_fsck().await;
+    }
+
+    // 2. Concurrent peer write during `DrainMode::Close` closes the FIFO with `BAD_STATE`.
+    {
+        let hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+        let hook_clone = hook.clone();
+        let device = DeviceHolder::new(FakeDevice::new(65536, 512));
+        let fs = new_test_fs_builder()
+            .post_commit_hook(move || {
+                if let Some(cb) = hook_clone.lock().take() {
+                    cb();
+                }
+                futures::future::ready(()).boxed()
+            })
+            .format(device)
+            .await
+            .unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("close_concurrent_write", Default::default()).await.unwrap();
+        let (remote_vol, client) = attach_remote_volume(
+            store.clone(),
+            Some((4, DEFAULT_INITIAL_METADATA_CREDITS)),
+            None,
+            false,
+        )
+        .await;
+
+        let id1 = client.alloc_object_id().await;
+        let id2 = client.alloc_object_id().await;
+        client.write_tx(&client.make_create_file_tx(id1, "first")).unwrap();
+        let tx2 = client.make_create_file_tx(id2, "concurrent_during_close");
+        let writer = client.writer.clone();
+        *hook.lock() = Some(Box::new(move || {
+            writer.lock().write_transaction(&WireCommand::Transaction(tx2)).unwrap();
+        }));
+
+        let res = client.proxy.close().await.unwrap();
+        assert_eq!(res, Err(zx::Status::BAD_STATE.into_raw()));
+        assert!(remote_vol.is_closed());
+        assert!(store.tree().find(&ObjectKey::object(id1)).await.unwrap().is_some());
+        assert!(store.tree().find(&ObjectKey::object(id2)).await.unwrap().is_none());
+        remote_vol.wait().await;
+        fs.close().await.unwrap();
+    }
+}
+
+#[fuchsia::test]
+async fn test_remote_volume_requires_minimum_version() {
+    struct OldVersionLayer(Arc<dyn Layer<ObjectKey, ObjectValue>>);
+
+    #[async_trait]
+    impl Layer<ObjectKey, ObjectValue> for OldVersionLayer {
+        fn handle(&self) -> Option<&dyn LayerObject> {
+            self.0.handle()
+        }
+        async fn seek(
+            &self,
+            bound: std::ops::Bound<&ObjectKey>,
+        ) -> Result<BoxedLayerIterator<'_, ObjectKey, ObjectValue>, Error> {
+            self.0.seek(bound).await
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        async fn key_exists(&self, key: &ObjectKey) -> Result<Existence, Error> {
+            self.0.key_exists(key).await
+        }
+        fn lock(&self) -> Option<Arc<DropEvent>> {
+            self.0.lock()
+        }
+        async fn close(&self) {
+            self.0.close().await
+        }
+        fn get_version(&self) -> Version {
+            Version { major: REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION.major - 1, minor: 0 }
+        }
+    }
+
+    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    let fs = new_test_fs_builder().format(device).await.unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("pre_v68_vol", Default::default()).await.unwrap();
+    store.flush().await.unwrap();
+
+    let orig_layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
+        store.tree().immutable_layer_set().layers.iter().map(|l| (**l).clone()).collect();
+    let old_layers = orig_layers
+        .iter()
+        .map(|l| Arc::new(OldVersionLayer(l.clone())) as Arc<dyn Layer<ObjectKey, ObjectValue>>)
+        .collect();
+    store.tree().set_layers(old_layers);
+    assert!(store.tree().get_earliest_version() < REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION);
+
+    let err = FxRemoteVolume::new(store.clone(), None).unwrap_err();
+    assert!(FxfsError::Unavailable.matches(&err), "expected Unavailable, got {err:?}");
+
+    store.flush_with_reason(FlushReason::UpgradeVersion).await.unwrap();
+    assert!(store.tree().get_earliest_version() >= REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION);
+
+    let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+    remote_vol.terminate().await;
+    drop(store);
+    drop(root_vol);
+    fs.close().await.unwrap();
 }

@@ -438,8 +438,14 @@ type VolumeInfo = resource struct {
     store_object_id uint64;
     /// Root directory object ID for the volume.
     root_directory_object_id uint64;
+    /// Graveyard directory object ID for the volume.
+    graveyard_directory_object_id uint64;
     /// Filesystem block size in bytes.
     block_size uint64;
+    /// Shared VMO handle for the transaction FIFO (`ZX_RIGHT_SET_PROPERTY` is stripped).
+    fifo zx.Handle:VMO;
+    /// Number of transaction slots in `fifo`.
+    fifo_capacity_slots uint32;
 };
 
 /// Maximum number of object IDs that can be requested in a single `RemoteVolume.AllocateObjectIds`
@@ -478,17 +484,21 @@ type AttributeTarget = strict enum {
 /// - Completing one-shot staged writes (`WriteAttribute` for `NonInlineSymlink` data or a new
 ///   extended attribute) before publishing the object or attribute to concurrent readers
 ///   (`ReadAttribute`).
+///
+/// Object RPCs (`GetBackingMemory`, `WriteAttribute`, `ReadAttribute`, `Truncate`, `Allocate`,
+/// `Sync`, `EnableVerity`) and `Close` return `ZX_ERR_BAD_STATE` once the transaction FIFO is
+/// closed or closing (except `QueryFilesystem`, which continues reporting volume metadata).
 closed protocol RemoteVolume {
     /// Allocates between `1` and `count` unused object IDs for the remote volume.
     ///
     /// Returned IDs are leased to this connection until consumed by an `Operation::Insert`
-    /// `ObjectKeyData::Object` FIFO mutation or released when the volume closes. Returns:
+    /// `ObjectKeyData::Object` FIFO mutation or released when the FIFO closes. Returns:
     /// - `ZX_ERR_INVALID_ARGS` if `count == 0` or `count > MAX_ALLOCATE_OBJECT_IDS`.
     /// - `ZX_ERR_ACCESS_DENIED` on read-only mounts.
     /// - `ZX_ERR_NO_RESOURCES` if the per-volume outstanding lease cap is full.
     /// - `ZX_ERR_NO_SPACE` if no object ID can be allocated (e.g. exhausted 32-bit space or
     ///   out of space rolling the encrypted object-ID cipher).
-    /// - `ZX_ERR_BAD_STATE` if the volume is closing/closed or the journal is terminated.
+    /// - `ZX_ERR_BAD_STATE` if the volume or FIFO is closing/closed or the journal is terminated.
     strict AllocateObjectIds(struct {
         count uint32;
     }) -> (struct {
@@ -501,6 +511,8 @@ closed protocol RemoteVolume {
     /// Returns either a `REFERENCE` child VMO or a `SNAPSHOT_AT_LEAST_ON_WRITE` clone (when
     /// `PRIVATE_CLONE` is set). Clients may create `zx.Stream` handles directly on a `REFERENCE`
     /// child VMO for read/write I/O.
+    ///
+    /// Drains any pending FIFO entries referencing `object_id` before opening.
     strict GetBackingMemory(struct {
         object_id uint64;
         flags fuchsia.io.VmoFlags;
@@ -515,6 +527,8 @@ closed protocol RemoteVolume {
     /// - `target = data`: writes `AttributeId::DATA` once on a graveyard-staged `NonInlineSymlink`
     ///   (up to `MAX_SYMLINK_LEN` = 4093 bytes, using `FSCRYPT_KEY_ID` raw ciphertext if present
     ///   else `VOLUME_DATA_KEY_ID`).
+    ///
+    /// Drains any pending FIFO entries referencing `object_id` before writing.
     strict WriteAttribute(struct {
         object_id uint64;
         target AttributeTarget;
@@ -527,6 +541,8 @@ closed protocol RemoteVolume {
     /// or `AttributeId::DATA` on a `NonInlineSymlink` (returning raw ciphertext when
     /// `FSCRYPT_KEY_ID` is present so the client decrypts or hashes locked symlinks identically
     /// to inline `EncryptedSymlink`).
+    ///
+    /// Drains any pending FIFO entries referencing `object_id` before reading.
     strict ReadAttribute(struct {
         object_id uint64;
         attribute_id uint64;
@@ -534,13 +550,15 @@ closed protocol RemoteVolume {
         value vector<uint8>:MAX_ATTRIBUTE_VALUE_SIZE;
     }) error zx.Status;
 
-    /// Resizes the primary data attribute of `object_id` to `length` bytes.
+    /// Resizes the primary data attribute of `object_id` to `length` bytes after draining any
+    /// pending FIFO entries referencing `object_id`.
     strict Truncate(struct {
         object_id uint64;
         length uint64;
     }) -> () error zx.Status;
 
-    /// Allocates disk space (e.g. `fallocate`) for the primary data attribute of `object_id`.
+    /// Allocates disk space (e.g. `fallocate`) for the primary data attribute of `object_id`
+    /// after draining any pending FIFO entries referencing `object_id`.
     strict Allocate(struct {
         object_id uint64;
         offset uint64;
@@ -549,12 +567,13 @@ closed protocol RemoteVolume {
     }) -> () error zx.Status;
 
     /// Flushes any dirty pager pages for `object_id` (if cached) and syncs the filesystem
-    /// journal.
+    /// journal after draining pending FIFO entries referencing `object_id`.
     strict Sync(struct {
         object_id uint64;
     }) -> () error zx.Status;
 
-    /// Enables fs-verity on the primary data attribute of `object_id`.
+    /// Enables fs-verity on the primary data attribute of `object_id` after draining any pending
+    /// FIFO entries referencing `object_id`.
     strict EnableVerity(struct {
         object_id uint64;
         options fuchsia.io.VerificationOptions;
@@ -568,7 +587,7 @@ closed protocol RemoteVolume {
         info fuchsia.io.FilesystemInfo;
     }) error zx.Status;
 
-    /// Shuts down the remote volume server and unmounts the volume in Fxfs
-    /// so that it can be safely remounted.
+    /// Drains remaining valid FIFO commands, shuts down the remote volume server, and unmounts
+    /// the volume in Fxfs so that it can be safely remounted.
     strict Close() -> () error zx.Status;
 };
