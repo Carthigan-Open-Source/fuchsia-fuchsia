@@ -34,6 +34,10 @@ from honeydew.affordances.android_package import (
 from honeydew.affordances.android_session import (
     android_session as android_session_affordance,
 )
+from honeydew.affordances.android_settings import (
+    android_settings as android_settings_affordance,
+)
+from honeydew.affordances.android_settings import errors as settings_errors
 from honeydew.affordances.input import input as input_affordance
 from honeydew.affordances.ui.user_input import types as ui_types
 from honeydew.affordances.ui_navigation import (
@@ -67,10 +71,6 @@ _BOOT_COMPLETED_GETPROP_TIMEOUT_SECS: float = 10.0
 _DEFAULT_WAIT_FOR_BOOT_COMPLETE_TIMEOUT_SECS: float = 300.0
 _DEFAULT_RESTART_SYSUI_TIMEOUT_SECS: float = 60.0
 _DEFAULT_BOOT_POLL_INTERVAL_SECS: float = 1.0
-
-# Bitmask for Settings.Global.STAY_ON_WHILE_PLUGGED_IN:
-# BATTERY_PLUGGED_AC (1) | BATTERY_PLUGGED_USB (2) | BATTERY_PLUGGED_WIRELESS (4).
-_STAY_ON_WHILE_PLUGGED_IN_ALL: str = "7"
 
 
 def _parse_bool_env(env_var: str) -> bool | None:
@@ -880,22 +880,20 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
         """Keeps the screen on while the device is plugged in.
 
         Best-effort helper: logs a warning and continues if the setting could
-        not be applied via ADB.
+        not be applied via ADB, including when the `android_settings`
+        affordance cannot be created (its `verify_supported()` check fails).
         """
         try:
-            self.adb.run(
-                [
-                    "shell",
-                    "settings",
-                    "put",
-                    "global",
-                    "stay_on_while_plugged_in",
-                    _STAY_ON_WHILE_PLUGGED_IN_ALL,
-                ],
+            self.android_settings.enable_stay_on_while_plugged_in(
                 timeout=_BOOT_SETUP_CMD_TIMEOUT_SECS,
                 attempts=1,
             )
-        except adb_errors.AdbError as err:
+        except (
+            settings_errors.AndroidSettingsError,
+            adb_errors.AdbConnectionError,
+            errors.NotSupportedError,
+            errors.NotEnabledError,
+        ) as err:
             _LOGGER.warning(
                 "Failed to set stay_on_while_plugged_in on %s: %s",
                 self.device_name,
@@ -1340,6 +1338,22 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             android_package.AndroidPackage object
         """
         return android_package_affordance.AndroidPackage(
+            device_name=self.device_name, adb=self.adb
+        )
+
+    @properties.Affordance
+    def android_settings(self) -> android_settings_affordance.AndroidSettings:
+        """Returns an Android settings affordance object.
+
+        Returns:
+            android_settings.AndroidSettings object
+
+        Raises:
+            errors.NotSupportedError: If AndroidSettings affordance is not
+                supported on the device.
+            errors.NotEnabledError: If ADB is not enabled on the device.
+        """
+        return android_settings_affordance.AndroidSettings(
             device_name=self.device_name, adb=self.adb
         )
 

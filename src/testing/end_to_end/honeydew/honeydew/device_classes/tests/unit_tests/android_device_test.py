@@ -27,6 +27,9 @@ from honeydew.affordances.android_package import (
 from honeydew.affordances.android_session import (
     android_session as android_session_affordance,
 )
+from honeydew.affordances.android_settings import (
+    android_settings as android_settings_affordance,
+)
 from honeydew.affordances.input import input as input_affordance
 from honeydew.affordances.ui.screenshot import (
     screenshot as screenshot_affordance,
@@ -2499,6 +2502,15 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIsNone(session_checker())
 
+    def test_android_settings_affordance(self) -> None:
+        """Verifies android_settings returns a cached AndroidSettings."""
+        settings = self.device.android_settings
+        self.assertIsInstance(
+            settings, android_settings_affordance.AndroidSettings
+        )
+        self.assertIs(self.device.android_settings, settings)
+        self.assertIs(settings._adb, self.mock_adb)
+
     def test_android_idle_affordance_and_config(self) -> None:
         """Verifies android_idle returns a cached AndroidIdle, registers close callback, and respects config."""
         with mock.patch.object(
@@ -2992,13 +3004,59 @@ class AndroidDeviceBaseCapabilitiesTest(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_enable_stay_on_while_plugged_in_ignores_adb_error(self) -> None:
-        """Verifies _enable_stay_on_while_plugged_in logs a warning and continues on AdbError."""
+        """Verifies _enable_stay_on_while_plugged_in logs a warning and continues on AndroidSettingsError or AdbConnectionError."""
         self.mock_adb.reset_mock()
-        self.mock_adb.run.side_effect = adb_errors.AdbCommandError(
-            "settings put failed"
+        for err in (
+            adb_errors.AdbCommandError("settings put failed"),
+            adb_errors.AdbConnectionError("offline"),
+        ):
+            with self.subTest(err=type(err).__name__):
+                self.mock_adb.run.side_effect = err
+                with self.assertLogs(android_device._LOGGER, level="WARNING"):
+                    self.device._enable_stay_on_while_plugged_in()
+
+    def test_enable_stay_on_while_plugged_in_ignores_unavailable_affordance(
+        self,
+    ) -> None:
+        """Verifies _enable_stay_on_while_plugged_in stays best effort when
+        the android_settings affordance is unsupported or ADB is disabled."""
+        cases = (
+            (
+                "NotSupportedError",
+                mock.patch.object(
+                    self.mock_adb,
+                    "verify_supported",
+                    side_effect=errors.NotSupportedError(
+                        "ADB transport is not supported"
+                    ),
+                ),
+            ),
+            (
+                "NotEnabledError",
+                mock.patch.object(
+                    android_device.AndroidDevice,
+                    "adb",
+                    new_callable=mock.PropertyMock,
+                    side_effect=errors.NotEnabledError(
+                        "ADB transport is not enabled"
+                    ),
+                ),
+            ),
         )
-        with self.assertLogs(android_device._LOGGER, level="WARNING"):
-            self.device._enable_stay_on_while_plugged_in()
+        for name, patcher in cases:
+            with (
+                self.subTest(err=name),
+                patcher,
+                self.assertLogs(android_device._LOGGER, level="WARNING"),
+            ):
+                self.device.__dict__.pop("android_settings", None)
+                self.mock_adb.reset_mock()
+                self.device._enable_stay_on_while_plugged_in()
+                self.mock_adb.run.assert_not_called()
+
+        # The failed creation is not cached, so a later call creates it.
+        self.device._enable_stay_on_while_plugged_in()
+        self.mock_adb.run.assert_called_once()
 
     def test_is_sysui_running(self) -> None:
         """Verifies _is_sysui_running checks pidof <sysui_package>."""
