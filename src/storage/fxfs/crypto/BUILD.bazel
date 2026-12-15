@@ -7,7 +7,11 @@ load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:if (!is_debug) { configs -= [ "//build/config:default_optimize" ] configs += [ "//build/config:optimize_speed", "//build/config/lto:lto-if-compatible" ] }
+# Do not add `//build/config/lto:lto-if-compatible` to this rlib: passing `-Clto=fat` with
+# `-Ccodegen-units=16` disables rustc's `thin-local` LTO in non-LTO builds (e.g. balanced),
+# preventing cross-CGU inlining inside the AES-XTS block loops. Rust rlibs embed LLVM bitcode by
+# default, so LTO-enabled binaries still optimize across this crate at link time.
+# @bazel2gn:raw_attribute:if (!is_debug) { configs -= [ "//build/config:default_optimize" ] configs += [ "//build/config:optimize_speed" ] }
 rustc_library(
     name = "crypto",
     srcs = [
