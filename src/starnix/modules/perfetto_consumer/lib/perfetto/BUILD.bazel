@@ -28,11 +28,11 @@ rustc_library(
 rust_proto_library(
     name = "perfetto_protos",
     srcs = [
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/consumer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/perfetto/ipc/consumer_port.proto
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/producer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/perfetto/ipc/producer_port.proto
-        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/wire_protocol.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/perfetto/ipc/wire_protocol.proto
+        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/consumer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/consumer_port.proto
+        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/producer_port.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/producer_port.proto
+        "@fuchsia_perfetto_protos//:protos/perfetto/ipc/wire_protocol.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/ipc/wire_protocol.proto
     ],
-    include_dirs = ["@fuchsia_perfetto_protos//"],  # @bazel2gn:raw_overwrite:[ "//third_party/perfetto" ]
+    include_dirs = ["@fuchsia_perfetto_protos//"],  # @bazel2gn:raw_overwrite:[ "//third_party/perfetto/src" ]
     packages = ["perfetto.protos"],
     proto_deps = ["@fuchsia_perfetto_protos//:all_protos"],
     visibility = [
@@ -51,12 +51,12 @@ rust_proto_library(
 # definition is unchanged.
 # TODO(https://fxbug.dev/533158938): Investigate other ways to handle extension fields in Rust.
 # @bazel2gn:raw_attribute:script = "merge_extension.py"
-# @bazel2gn:raw_attribute:args = [ "--input-proto", rebase_path("//third_party/perfetto/protos/perfetto/trace/perfetto_trace.proto", root_build_dir), "--input-extensions", rebase_path("//third_party/perfetto/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto", root_build_dir), "--output-proto", rebase_path(outputs[0], root_build_dir), "--merge-field-id", "76", "--merge-message-type", "FrameTimelineEvent", "--merge-field-name", "frame_timeline_event" ]
+# @bazel2gn:raw_attribute:args = [ "--input-proto", rebase_path("//third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto", root_build_dir), "--input-extensions", rebase_path("//third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto", root_build_dir), "--output-proto", rebase_path(outputs[0], root_build_dir), "--merge-field-id", "76", "--merge-message-type", "FrameTimelineEvent", "--merge-field-name", "frame_timeline_event" ]
 genrule(
     name = "merge_perfetto_trace_extensions",
     srcs = [
-        "@fuchsia_perfetto_protos//:protos/perfetto/trace/perfetto_trace.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/perfetto/trace/perfetto_trace.proto
-        "@fuchsia_perfetto_protos//:protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto
+        "@fuchsia_perfetto_protos//:protos/perfetto/trace/perfetto_trace.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto
+        "@fuchsia_perfetto_protos//:protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto
     ],
     outs = [
         "perfetto_trace_modified.proto",  # @bazel2gn:path_overwrite:$target_gen_dir/perfetto_trace_modified.proto

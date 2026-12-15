@@ -4,7 +4,7 @@
 
 """BUILD file for the @fuchsia_perfetto_protos repository.
 
-Rooted at //third_party/perfetto (see //build/bazel/toplevel.MODULE.bazel).
+Rooted at //third_party/perfetto/src (see //build/bazel/toplevel.MODULE.bazel).
 Only the .proto sources are exposed. Imports in these files are relative to
 the repository root (e.g. "protos/perfetto/common/trace_stats.proto").
 """
@@ -90,7 +90,7 @@ _PROTOS = [
 ]
 
 # @fuchsia_perfetto_protos is a workspace-level repository for
-# //third_party/perfetto shared across the tree.
+# //third_party/perfetto/src shared across the tree.
 exports_files(
     _PROTOS,
     visibility = ["@//:__subpackages__"],

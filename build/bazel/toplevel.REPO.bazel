@@ -49,6 +49,7 @@ ignore_directories([
     "third_party/icu/default/source/tools/gennorm2",
     "third_party/icu/latest/source/tools/gennorm2",
     "third_party/perfetto/python",
+    "third_party/perfetto/src/python",
     "third_party/re2/src/app",
     "third_party/re2/src/python",
 

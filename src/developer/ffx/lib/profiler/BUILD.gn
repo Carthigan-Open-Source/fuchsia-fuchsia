@@ -49,15 +49,17 @@ rustc_library("profiler") {
 }
 
 rust_proto_library("profile_rust_proto") {
-  sources = [ "//third_party/perfetto/protos/third_party/pprof/profile.proto" ]
+  sources =
+      [ "//third_party/perfetto/src/protos/third_party/pprof/profile.proto" ]
   packages = [ "perfetto.third_party.perftools.profiles" ]
 }
 
 rust_proto_library("perfetto_trace_rust_proto") {
-  sources =
-      [ "//third_party/perfetto/protos/perfetto/trace/perfetto_trace.proto" ]
+  sources = [
+    "//third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto",
+  ]
   packages = [ "perfetto.protos" ]
-  include_dirs = [ "//third_party/perfetto" ]
+  include_dirs = [ "//third_party/perfetto/src" ]
 }
 
 group("tests") {

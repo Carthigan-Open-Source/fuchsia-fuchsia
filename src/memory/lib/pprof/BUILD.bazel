@@ -16,8 +16,8 @@ package(default_applicable_licenses = ["//:license"])
 rust_proto_library(
     name = "pprof_proto",
     srcs = [
-        # @fuchsia_perfetto_protos exposes //third_party/perfetto as an external Bazel repo.
-        "@fuchsia_perfetto_protos//:protos/third_party/pprof/profile.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/protos/third_party/pprof/profile.proto
+        # @fuchsia_perfetto_protos exposes //third_party/perfetto/src as an external Bazel repo.
+        "@fuchsia_perfetto_protos//:protos/third_party/pprof/profile.proto",  # @bazel2gn:path_overwrite://third_party/perfetto/src/protos/third_party/pprof/profile.proto
     ],
     packages = ["perfetto.third_party.perftools.profiles"],
 )

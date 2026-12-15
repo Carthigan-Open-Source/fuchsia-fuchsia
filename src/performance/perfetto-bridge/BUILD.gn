@@ -15,10 +15,10 @@ source_set("perfetto_bridge_lib") {
   public_deps = [
     "//sdk/fidl/fuchsia.tracing.perfetto:fuchsia.tracing.perfetto_cpp",
     "//src/lib/fxl",
-    "//third_party/perfetto:libperfetto_client_experimental",
-    "//third_party/perfetto/include/perfetto/ext/ipc",
-    "//third_party/perfetto/include/perfetto/ext/tracing/core",
-    "//third_party/perfetto/include/perfetto/ext/tracing/ipc",
+    "//third_party/perfetto/src:libperfetto_client_experimental",
+    "//third_party/perfetto/src/include/perfetto/ext/ipc",
+    "//third_party/perfetto/src/include/perfetto/ext/tracing/core",
+    "//third_party/perfetto/src/include/perfetto/ext/tracing/ipc",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/trace-provider",
   ]

@@ -17,10 +17,6 @@
             "path_prefix": "build/bazel_sdk/tests/"
         },
         {
-            "path": "build/secondary/third_party/perfetto/protos/third_party/pprof/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path_prefix": "bundles/assembly/bazel_inputs/",
             "bug": "https://fxbug.dev/570203009",
             "comment": "Transitional BUILD.bazel files that wrap GN-built packages (@gn_targets//...) in prebuilt_package() targets so //bundles/assembly can depend on them before those packages are migrated to Bazel. These files contain no private helper targets and set default_visibility to [\"//bundles/assembly:__subpackages__\"]."

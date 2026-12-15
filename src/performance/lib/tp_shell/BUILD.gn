@@ -275,7 +275,7 @@ python_library("protobuf_py") {
 python_library("perfetto_py") {
   visibility = [ ":*" ]
   library_name = "perfetto"
-  source_root = "//third_party/perfetto/python/perfetto"
+  source_root = "//third_party/perfetto/src/python/perfetto"
   sources = [
     "__init__.py",
     "common/exceptions.py",
