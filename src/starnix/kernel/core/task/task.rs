@@ -1400,7 +1400,7 @@ impl Task {
     }
 
     /// Modify the scheduler state's nice and update the task's thread's role.
-    pub(crate) fn set_scheduler_nice(&self, nice: NormalPriority) -> Result<(), Errno> {
+    pub fn set_scheduler_nice(&self, nice: NormalPriority) -> Result<(), Errno> {
         self.update_scheduler_state_then_role(|scheduler_state| {
             scheduler_state.normal_priority = nice;
             Ok(())
@@ -1418,7 +1418,7 @@ impl Task {
     /// Locks the task's `scheduler_state`, runs `updater` to validate and mutate it in place, and
     /// commits the updated thread role while holding the lock. Restores the previous fields if
     /// `updater`, priority validation, or role commitment returns an error.
-    pub(crate) fn update_scheduler_state_then_role(
+    pub fn update_scheduler_state_then_role(
         &self,
         updater: impl FnOnce(&mut SchedulerState) -> Result<(), Errno>,
     ) -> Result<(), Errno> {

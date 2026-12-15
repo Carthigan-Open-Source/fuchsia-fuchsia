@@ -25,6 +25,7 @@ rustc_library(
         "misc.rs",
         "mm.rs",
         "reboot.rs",
+        "sched.rs",
         "signals.rs",
         "task.rs",
     ],
@@ -66,8 +67,13 @@ rustc_test(
     ],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/starnix/lib/role_overrides",
         "//src/starnix/lib/starnix_task_command",
+        "//third_party/rust_crates/vendor:futures",
     ] + select({
         "@platforms//cpu:arm64": ["//src/starnix/lib/extended_pstate:lib"],
         "//conditions:default": [],

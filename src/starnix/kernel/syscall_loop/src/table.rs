@@ -62,12 +62,7 @@ pub fn dispatch_syscall(
         sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
         sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
     };
-    use starnix_core::task::syscalls::{
-        sys_getpriority, sys_sched_get_priority_max, sys_sched_get_priority_min,
-        sys_sched_getaffinity, sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler,
-        sys_sched_setaffinity, sys_sched_setattr, sys_sched_setparam, sys_sched_setscheduler,
-        sys_setpriority, sys_syslog,
-    };
+    use starnix_core::task::syscalls::sys_syslog;
     use starnix_core::vfs::socket::syscalls::{
         sys_accept, sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname,
         sys_getsockopt, sys_listen, sys_recvfrom, sys_recvmmsg, sys_recvmsg, sys_sendmmsg,
@@ -109,6 +104,12 @@ pub fn dispatch_syscall(
         sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
     use starnix_modules_syscalls::reboot::sys_reboot;
+    use starnix_modules_syscalls::sched::{
+        sys_getpriority, sys_sched_get_priority_max, sys_sched_get_priority_min,
+        sys_sched_getaffinity, sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler,
+        sys_sched_setaffinity, sys_sched_setattr, sys_sched_setparam, sys_sched_setscheduler,
+        sys_setpriority,
+    };
     use starnix_modules_syscalls::signals::{
         sys_kill, sys_pidfd_send_signal, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
         sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend, sys_rt_sigtimedwait,
