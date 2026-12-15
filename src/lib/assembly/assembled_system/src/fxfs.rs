@@ -7,7 +7,7 @@ use crate::base_package::BasePackage;
 
 use anyhow::{Context, Result};
 use assembly_fxfs::{CompressionAlgorithm, FxfsBuilder};
-use assembly_images_config::{Fxfs, FxfsBlobFormat};
+use assembly_images_config::{FilesystemImageMode, Fxfs, FxfsBlobFormat};
 use camino::{Utf8Path, Utf8PathBuf};
 use image_assembly_config::ImageAssemblyConfig;
 use std::collections::HashMap;
@@ -33,10 +33,16 @@ pub async fn construct_fxfs(
         maximum_contents_size: fxfs_config.maximum_contents_size,
         ..Default::default()
     };
-    let blob_format = match fxfs_config.blob_format {
-        FxfsBlobFormat::Uncompressed => None,
-        FxfsBlobFormat::Zstd => Some(CompressionAlgorithm::Zstd),
-        FxfsBlobFormat::Lz4 => Some(CompressionAlgorithm::Lz4),
+    // Do not compress blobs in Fxfs ramdisks to avoid double compression, since the ZBI already
+    // compresses the ramdisk.
+    let blob_format = if matches!(image_config.image_mode, FilesystemImageMode::Ramdisk) {
+        None
+    } else {
+        match fxfs_config.blob_format {
+            FxfsBlobFormat::Uncompressed => None,
+            FxfsBlobFormat::Zstd => Some(CompressionAlgorithm::Zstd),
+            FxfsBlobFormat::Lz4 => Some(CompressionAlgorithm::Lz4),
+        }
     };
     let mut fxfs_builder = FxfsBuilder::new(blob_format);
     if let Some(size) = fxfs_config.size_bytes {
