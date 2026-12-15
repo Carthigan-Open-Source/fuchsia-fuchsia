@@ -7,8 +7,6 @@
 #include <lib/zircon-internal/thread_annotations.h>
 
 #include <gtest/gtest.h>
-#include <safemath/checked_math.h>
-#include <safemath/safe_conversions.h>
 
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/lib/vfs/cpp/shared_mutex.h"

@@ -30,7 +30,6 @@ test_deps = [
   "//src/storage/lib/buffer",
   "//src/storage/lib/fs_management",
   "//src/storage/lib/operation",
-  "//src/storage/volume_image/utils:lz4-decompress-reader",
   "//third_party/googletest:gmock",
   "//third_party/googletest:gtest",
   "//third_party/zstd",
