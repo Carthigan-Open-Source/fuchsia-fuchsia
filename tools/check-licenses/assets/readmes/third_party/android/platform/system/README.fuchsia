@@ -3,9 +3,8 @@ URL: https://android.googlesource.com/platform/system/core
 Revision: 57539814beaabb5def3e679fe6606bff2d6de1c0
 Security Critical: yes
 
-License: Apache-2.0, ISC
+License: Apache-2.0
 License File: SPARSE_FORMAT_LICENSE
-License File: connectivity/wificond/NOTICE
 License File: hardware/interfaces/NOTICE
 License File: libhidl/NOTICE
 License File: libhwbinder/NOTICE
@@ -13,5 +12,3 @@ License File: liburingutils/NOTICE
 License File: logging/liblog/NOTICE
 License File: tools/aidl/NOTICE
 License File: tools/hidl/NOTICE
-Generated Notice File: NOTICE.fuchsia
-Non-License File: connectivity/wificond/MODULE_LICENSE_APACHE2
