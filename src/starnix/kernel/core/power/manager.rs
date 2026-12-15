@@ -278,6 +278,13 @@ impl SuspendResumeManagerInner {
         self.active_wakeup_source_count == 0
     }
 
+    /// Returns the total number of completed wakeup events, or `None` if a wakeup source is
+    /// currently preventing suspension.
+    pub fn total_wakeup_events(&self) -> Option<u64> {
+        self.can_suspend()
+            .then_some(self.total_wakeup_source_event_count + self.suspend_stats.success_count)
+    }
+
     pub fn active_wake_locks(&self) -> Vec<WakeupSourceOrigin> {
         self.wakeup_sources
             .iter()
@@ -569,11 +576,6 @@ impl SuspendResumeManager {
     /// Gets the suspend statistics.
     pub fn suspend_stats(&self) -> SuspendStats {
         self.lock().suspend_stats.clone()
-    }
-
-    pub fn total_wakeup_events(&self) -> u64 {
-        let state = self.lock();
-        state.total_wakeup_source_event_count + state.suspend_stats.success_count
     }
 
     /// Get the contents of the power "sync_on_suspend" file in the power

@@ -50,8 +50,7 @@ impl FileOps for PowerWakeupCountFile {
     ) -> Result<usize, Errno> {
         let data = data.read_all()?;
         let expected_count: u64 = parse_unsigned_file(&data)?;
-        let real_count = self.suspend_resume_manager.total_wakeup_events();
-        if expected_count != real_count {
+        if self.suspend_resume_manager.lock().total_wakeup_events() != Some(expected_count) {
             return error!(EINVAL);
         }
         Ok(data.len())
@@ -65,10 +64,10 @@ impl FileOps for PowerWakeupCountFile {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         file.blocking_op(current_task, FdEvents::POLLIN | FdEvents::POLLHUP, None, || {
-            if !self.suspend_resume_manager.lock().can_suspend() {
+            let Some(wakeup_count) = self.suspend_resume_manager.lock().total_wakeup_events()
+            else {
                 return error!(EAGAIN);
-            }
-            let wakeup_count = self.suspend_resume_manager.total_wakeup_events();
+            };
             let content = serialize_for_file(wakeup_count);
             data.write_tail(&content, offset)
         })

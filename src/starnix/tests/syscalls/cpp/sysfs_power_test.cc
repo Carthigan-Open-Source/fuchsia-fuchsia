@@ -592,6 +592,10 @@ TEST_F(SysfsPowerTest, WakeupCountBehavior) {
   EXPECT_EQ(read(fd, &val, sizeof(val)), -1);
   EXPECT_EQ(errno, EAGAIN);
 
+  // Writing the current count should fail with EINVAL while a wakeup source is active.
+  EXPECT_FALSE(files::WriteFile("/sys/power/wakeup_count", std::to_string(initial_count)));
+  EXPECT_EQ(errno, EINVAL);
+
   // Release lock
   ASSERT_TRUE(files::WriteFile("/sys/power/wake_unlock", kLockName));
 
@@ -610,6 +614,11 @@ TEST_F(SysfsPowerTest, WakeupCountBehavior) {
 
   // Count should have incremented
   EXPECT_EQ(final_count, initial_count + 1);
+
+  // Writing the stale count should fail with EINVAL, while the updated count succeeds.
+  EXPECT_FALSE(files::WriteFile("/sys/power/wakeup_count", std::to_string(initial_count)));
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_TRUE(files::WriteFile("/sys/power/wakeup_count", std::to_string(final_count)));
 
   close(fd);
 }
