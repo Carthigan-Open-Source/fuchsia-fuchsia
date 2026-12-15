@@ -145,7 +145,10 @@ fx_package(
     name = "rust-test-runner",
     components = [":rust_test_runner"],
     package_repository_name = "fuchsia.com",
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//sdk/ctf/tests/examples/fidl/fuchsia.examples/rust:__pkg__",
+    ],
 )
 
 fx_package(
