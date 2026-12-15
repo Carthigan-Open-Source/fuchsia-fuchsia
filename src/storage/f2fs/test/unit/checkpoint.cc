@@ -452,11 +452,11 @@ TEST_F(CheckpointTest, PurgeOrphanInode) TA_NO_THREAD_SAFETY_ANALYSIS {
           }
           return ZX_OK;
         };
-        DeviceTester::SetHook(&fs(), hook);
+        env_.SetDeviceHook(hook);
         ASSERT_EQ(fs().PurgeOrphanInodes(), ZX_ERR_PEER_CLOSED);
         ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-        DeviceTester::SetHook(&fs(), nullptr);
+        env_.SetDeviceHook(nullptr);
         superblock_info.ClearCpFlags(CpFlag::kCpErrorFlag);
       }
       ASSERT_EQ(fs().PurgeOrphanInodes(), 0);
@@ -869,7 +869,7 @@ TEST_F(CheckpointTest, CpError) {
     }
     return ZX_OK;
   };
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   fs().SyncFs();
 
   ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
@@ -888,7 +888,7 @@ TEST_F(CheckpointTest, CpError) {
   fbl::RefPtr<fs::Vnode> vn;
   ASSERT_EQ(root()->Lookup("test", &vn), ZX_OK);
   ASSERT_EQ(strcmp(wbuf, rbuf), 0);
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
 
   vnode.Close();
 }
@@ -911,11 +911,11 @@ TEST_F(CheckpointTest, ValidateCheckpointFirstCpPackDiskFail) {
   {
     uint64_t cp1_version = 0;
     LockedPage cp_page;
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().ValidateCheckpoint(cp_start_blk_no, &cp1_version, &cp_page), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }
@@ -946,11 +946,11 @@ TEST_F(CheckpointTest, ValidateCheckpointSecondCpPackDiskFail) {
   {
     uint64_t cp1_version = 0;
     LockedPage cp_page;
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().ValidateCheckpoint(cp_start_blk_no, &cp1_version, &cp_page), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }
@@ -1022,11 +1022,11 @@ TEST_F(CheckpointTest, FlushNatEntriesDiskFail) {
 
   // Check disk peer closed exception case in FlushNatEntries()
   {
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().GetNodeManager().FlushNatEntries(), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }
@@ -1053,21 +1053,21 @@ TEST_F(CheckpointTest, FlushSitEntriesDiskFail) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Check disk peer closed exception case in FlushSitEntries()
   {
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().GetSegmentManager().FlushSitEntries(), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 
   // Check disk peer closed exception case in WriteCheckpoint()
   {
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().SyncFs(), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }
@@ -1087,11 +1087,11 @@ TEST_F(CheckpointTest, DoCheckpointDiskFail) {
   };
 
   // Check disk peer closed exception case in DoCheckpoint()
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   ASSERT_NE(fs().SyncFs(), ZX_OK);
   ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
   fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
 }
 
@@ -1111,11 +1111,11 @@ TEST_F(CheckpointTest, ReadCompactSummaryDiskFail) TA_NO_THREAD_SAFETY_ANALYSIS 
 
   // Check disk peer closed exception case in ReadCompactedSummaries()
   {
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(fs().GetSegmentManager().ReadCompactedSummaries(), ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }
@@ -1172,13 +1172,13 @@ TEST_F(CheckpointTest, ReadNormalSummaryDiskFail) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Check disk peer closed exception case in ReadNormalSummaries()
   {
-    DeviceTester::SetHook(&fs(), hook);
+    env_.SetDeviceHook(hook);
     ASSERT_EQ(
         fs().GetSegmentManager().ReadNormalSummaries(static_cast<int>(CursegType::kCursegWarmData)),
         ZX_ERR_PEER_CLOSED);
     ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-    DeviceTester::SetHook(&fs(), nullptr);
+    env_.SetDeviceHook(nullptr);
     fs().GetSuperblockInfo().ClearCpFlags(CpFlag::kCpErrorFlag);
   }
 }

@@ -628,10 +628,10 @@ TEST(SegmentManagerExceptionTest, BuildSitEntriesDiskFail) TA_NO_THREAD_SAFETY_A
   sit_page.reset();
 
   // Expect fail in BuildSitEntries()
-  DeviceTester::SetHook(fs.get(), hook);
+  F2fsTestEnv::SetDeviceHook(fs->GetBc(), hook);
   ASSERT_EQ(fs->GetSegmentManager().BuildSegmentManager(), ZX_ERR_PEER_CLOSED);
 
-  DeviceTester::SetHook(fs.get(), nullptr);
+  F2fsTestEnv::SetDeviceHook(fs->GetBc(), nullptr);
 
   fs->GetVCache().Reset();
   fs->Reset();

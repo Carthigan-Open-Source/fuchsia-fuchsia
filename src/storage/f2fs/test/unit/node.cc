@@ -33,6 +33,11 @@ void CreateFiles(const TestDir &dir, const std::string &prefix, std::vector<Test
   }
 }
 
+void CheckDnodePage(NodePage &page, nid_t exp_nid) {
+  ASSERT_EQ(page.NidOfNode(), exp_nid);
+  ASSERT_EQ(page.GetBlockAddr(1U), 0U);
+}
+
 class NodeManagerTest : public F2fsTest {
  protected:
   NodeManagerTest() : F2fsTest(TestEnvOptions{.fsck_on_exit = false}) {}
@@ -387,7 +392,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     LockedPage dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, direct_index, &dnode_page), ZX_OK);
-    MapTester::CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
+    CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
   }
 
   {
@@ -395,7 +400,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_TRUE(path_or.is_ok());
     auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
-    MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
+    CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt);
 
@@ -406,7 +411,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     LockedPage dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, indirect_index_lv1, &dnode_page), ZX_OK);
-    MapTester::CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
+    CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
   }
 
   {
@@ -414,7 +419,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_TRUE(path_or.is_ok());
     auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
-    MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
+    CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt -= 1);
 
@@ -426,7 +431,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     LockedPage dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, indirect_index_lv2, &dnode_page), ZX_OK);
-    MapTester::CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
+    CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
   }
 
   {
@@ -434,7 +439,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_TRUE(path_or.is_ok());
     auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
-    MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
+    CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt -= 2);
 
@@ -445,7 +450,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     LockedPage dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, indirect_index_lv2 + indirect_blks, &dnode_page), ZX_OK);
-    MapTester::CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
+    CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
   }
 
   {
@@ -453,7 +458,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_TRUE(path_or.is_ok());
     auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
-    MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
+    CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt -= 2);
 
@@ -464,7 +469,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   {
     LockedPage dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, indirect_index_lv3, &dnode_page), ZX_OK);
-    MapTester::CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
+    CheckDnodePage(dnode_page.GetPage<NodePage>(), node_nid);
   }
 
   {
@@ -472,7 +477,7 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
     ASSERT_TRUE(path_or.is_ok());
     auto dnode_page_or = fs().GetNodeManager().FindLockedDnodePage(*path_or);
     ASSERT_TRUE(dnode_page_or.is_ok());
-    MapTester::CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
+    CheckDnodePage((*dnode_page_or).GetPage<NodePage>(), node_nid);
   }
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt -= 3);
 
@@ -810,7 +815,7 @@ TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
     LockedPage locked_dnode_page;
     ASSERT_EQ(GetLockedDnodePage(*vnode, direct_index, &locked_dnode_page), ZX_OK);
     NodePage *dnode_page = &locked_dnode_page.GetPage<NodePage>();
-    MapTester::CheckDnodePage(*dnode_page, inode_nid);
+    CheckDnodePage(*dnode_page, inode_nid);
 
     LockedPage locked_page;
     fs().GetNodeVnode().GrabLockedPage(direct_index, &locked_page);

@@ -35,12 +35,8 @@ constexpr uint64_t kSectorCount100MiB = 204800;
 constexpr uint64_t kDefaultSectorCount = kSectorCount50MiB;
 class MapTester {
  public:
-  static void CheckNodeLevel(F2fs *fs, VnodeF2fs *vn, uint32_t level);
   static void CheckNidsFree(F2fs *fs, std::unordered_set<nid_t> &nids);
   static void CheckNidsInuse(F2fs *fs, std::unordered_set<nid_t> &nids);
-  static void CheckBlkaddrsFree(F2fs *fs, std::unordered_set<block_t> &blkaddrs);
-  static void CheckBlkaddrsInuse(F2fs *fs, std::unordered_set<block_t> &blkaddrs);
-  static void CheckDnodePage(NodePage &page, nid_t exp_nid);
   static void DoWriteNat(F2fs *fs, nid_t nid, block_t blkaddr, uint8_t version);
   static void DoWriteSit(F2fs *fs, CursegType type, uint32_t exp_segno, block_t *new_blkaddr);
   static void RemoveTruncatedNode(NodeManager &node_manager, std::vector<nid_t> &nids)
@@ -93,12 +89,6 @@ class GcTester {
   static zx_status_t GcDataSegment(SegmentManager &manager, const SummaryBlock &sum_blk,
                                    unsigned int segno, GcType gc_type)
       __TA_EXCLUDES(f2fs::GetGlobalLock());
-};
-
-class DeviceTester {
- public:
-  using Hook = std::function<zx_status_t(const BlockFifoRequest &request, const zx::vmo *vmo)>;
-  static void SetHook(F2fs *fs, Hook hook);
 };
 
 }  // namespace f2fs

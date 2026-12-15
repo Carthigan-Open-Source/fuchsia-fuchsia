@@ -8,6 +8,7 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -123,6 +124,9 @@ struct TestEnvOptions {
 // created. It unmounts f2fs and runs fsck when it goes out of scope with the device.
 class F2fsTestEnv {
  public:
+  using DeviceHook =
+      std::function<zx_status_t(const BlockFifoRequest &request, const zx::vmo *vmo)>;
+
   // It makes a fake device with |options|.
   static zx::result<std::unique_ptr<BcacheMapper>> CreateDevice(const TestEnvOptions &options = {});
   // It makes a fake device with |options|, and formats it.
@@ -157,6 +161,12 @@ class F2fsTestEnv {
 
   // It makes an open file that no directory has. The file does not have its inode block yet.
   TestFile CreateFileWithoutParent();
+
+  // It sets |hook| on the fake block devices of |device|. They call |hook| for every request, and
+  // fail the request with the status that |hook| returns. nullptr removes the hook.
+  static void SetDeviceHook(BcacheMapper &device, DeviceHook hook);
+  // It sets |hook| on the device of F2fsTestEnv.
+  void SetDeviceHook(DeviceHook hook);
 
   // It skips fsck when F2fsTestEnv goes out of scope.
   void DisableFsck() { options_.fsck_on_exit = false; }

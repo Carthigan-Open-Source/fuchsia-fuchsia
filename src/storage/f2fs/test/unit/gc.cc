@@ -168,13 +168,13 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGc) {
   auto files = MakeGcTriggerCondition(env_, 5, false);
 
   auto hook = [](const BlockFifoRequest &_req, const zx::vmo *_vmo) { return ZX_ERR_PEER_CLOSED; };
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   size_t to_secure = files.size() * kFileBlocks * kInvalidRatio / 100;
   ASSERT_EQ(StartGc(fs(), safemath::checked_cast<uint32_t>(to_secure)).error_value(),
             ZX_ERR_PEER_CLOSED);
   ASSERT_TRUE(fs().GetSuperblockInfo().TestCpFlags(CpFlag::kCpErrorFlag));
 
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
 }
 
 TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -188,10 +188,10 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   fs().GetSegmentManager().LocateDirtySegment(prefree_segno + 1, DirtyType::kPre);
 
-  DeviceTester::SetHook(&fs(), hook);
+  env_.SetDeviceHook(hook);
   ASSERT_EQ(StartGc(fs()).error_value(), ZX_ERR_PEER_CLOSED);
 
-  DeviceTester::SetHook(&fs(), nullptr);
+  env_.SetDeviceHook(nullptr);
 }
 
 TEST_F(GcTest, PageColdData) TA_NO_THREAD_SAFETY_ANALYSIS {
