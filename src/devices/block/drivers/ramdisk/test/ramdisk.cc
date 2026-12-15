@@ -1338,6 +1338,374 @@ TEST_F(RamdiskTestWithClient, RamdiskTestFifoSleepDeferred) {
   ASSERT_EQ(client_->Transaction(requests, 1), ZX_OK);
 }
 
+zx::result<ramdisk_block_write_counts_t> WaitForReceivedBlocks(const RamdiskTest& ramdisk,
+                                                               uint64_t expected_received) {
+  zx::time deadline = zx::deadline_after(zx::sec(10));
+  while (true) {
+    zx::result counts = ramdisk.ramdisk().GetBlockCounts();
+    if (counts.is_error()) {
+      return counts.take_error();
+    }
+    if (counts->received >= expected_received) {
+      return counts;
+    }
+    if (zx::clock::get_monotonic() >= deadline) {
+      return zx::error(ZX_ERR_TIMED_OUT);
+    }
+    zx::nanosleep(zx::deadline_after(zx::msec(5)));
+  }
+}
+
+TEST_F(RamdiskTestWithClient, RamdiskTestFifoClearResumeOnWakeFailsDeferred) {
+  const size_t page_size = zx_system_get_page_size();
+  const uint32_t resume_flag =
+      static_cast<uint32_t>(fuchsia_hardware_ramdisk::wire::RamdiskFlag::kResumeOnWake);
+  ASSERT_EQ(ramdisk_->SetFlags(resume_flag).status_value(), ZX_OK);
+  ASSERT_EQ(ramdisk_->SleepAfter(1).status_value(), ZX_OK);
+
+  zx_status_t status1 = ZX_ERR_INTERNAL;
+  zx_status_t status2 = ZX_ERR_INTERNAL;
+  std::thread t1([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 4,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    status1 = client_->Transaction(&req, 1);
+  });
+  std::thread t2;
+  auto cleanup = fit::defer([&] {
+    (void)ramdisk_->Wake();
+    if (t1.joinable()) {
+      t1.join();
+    }
+    if (t2.joinable()) {
+      t2.join();
+    }
+  });
+
+  // First write splits at budget 1: 1 block succeeds, 3 remain deferred.
+  zx::result counts = WaitForReceivedBlocks(*ramdisk_, 4);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->received, 4ul);
+  ASSERT_EQ(counts->successful, 1ul);
+  ASSERT_EQ(counts->failed, 0ul);
+
+  // Queue a second 2-block write completely deferred behind the split write.
+  t2 = std::thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 2,
+        .vmo_offset = 4,
+        .dev_offset = 4,
+    };
+    status2 = client_->Transaction(&req, 1);
+  });
+  counts = WaitForReceivedBlocks(*ramdisk_, 6);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->received, 6ul);
+  ASSERT_EQ(counts->successful, 1ul);
+  ASSERT_EQ(counts->failed, 0ul);
+
+  // Clearing RESUME_ON_WAKE fails queued requests immediately and counts only deferred blocks.
+  ASSERT_EQ(ramdisk_->SetFlags(0).status_value(), ZX_OK);
+  t1.join();
+  t2.join();
+  EXPECT_EQ(status1, ZX_ERR_UNAVAILABLE);
+  EXPECT_EQ(status2, ZX_ERR_UNAVAILABLE);
+
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->received, 6ul);
+  EXPECT_EQ(counts->successful, 1ul);
+  EXPECT_EQ(counts->failed, 5ul);
+
+  // Verify only the pre-sleep prefix block was written.
+  ASSERT_EQ(ramdisk_->Wake().status_value(), ZX_OK);
+  memset(mapping_.start(), 0xff, page_size * 6);
+  BlockFifoRequest read_req = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid_.id,
+      .length = 6,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_EQ(client_->Transaction(&read_req, 1), ZX_OK);
+  EXPECT_EQ(memcmp(mapping_.start(), buf_.get(), page_size), 0);
+  std::vector<uint8_t> zeros(page_size * 5, 0);
+  EXPECT_EQ(memcmp(static_cast<uint8_t*>(mapping_.start()) + page_size, zeros.data(), zeros.size()),
+            0);
+}
+
+TEST_F(RamdiskTestWithClient, RamdiskTestFifoSleepAfterRespectsBudgetForDeferred) {
+  const size_t page_size = zx_system_get_page_size();
+  const uint32_t resume_flag =
+      static_cast<uint32_t>(fuchsia_hardware_ramdisk::wire::RamdiskFlag::kResumeOnWake);
+  ASSERT_EQ(ramdisk_->SetFlags(resume_flag).status_value(), ZX_OK);
+  ASSERT_EQ(ramdisk_->SleepAfter(0).status_value(), ZX_OK);
+
+  // Park two 1-block writes in deterministic FIFO order.
+  zx_status_t status1 = ZX_ERR_INTERNAL;
+  zx_status_t status2 = ZX_ERR_INTERNAL;
+  sync_completion_t write2_done;
+  std::thread t1([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    status1 = client_->Transaction(&req, 1);
+  });
+  std::thread t2;
+  std::thread t3;
+  auto cleanup = fit::defer([&] {
+    (void)ramdisk_->Wake();
+    if (t1.joinable()) {
+      t1.join();
+    }
+    if (t2.joinable()) {
+      t2.join();
+    }
+    if (t3.joinable()) {
+      t3.join();
+    }
+  });
+
+  zx::result counts = WaitForReceivedBlocks(*ramdisk_, 1);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->successful, 0ul);
+
+  t2 = std::thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 1,
+        .vmo_offset = 1,
+        .dev_offset = 1,
+    };
+    status2 = client_->Transaction(&req, 1);
+    sync_completion_signal(&write2_done);
+  });
+  counts = WaitForReceivedBlocks(*ramdisk_, 2);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->successful, 0ul);
+
+  // SleepAfter(1) wakes only the first parked write; the second stays deferred.
+  ASSERT_EQ(ramdisk_->SleepAfter(1).status_value(), ZX_OK);
+  t1.join();
+  EXPECT_EQ(status1, ZX_OK);
+  EXPECT_FALSE(sync_completion_signaled(&write2_done));
+
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->successful, 1ul);
+  EXPECT_EQ(counts->failed, 0ul);
+
+  // Wake completes the remaining second write.
+  ASSERT_EQ(ramdisk_->Wake().status_value(), ZX_OK);
+  t2.join();
+  EXPECT_EQ(status2, ZX_OK);
+
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->successful, 1ul);
+
+  // Also verify a single deferred multi-block write splits across repeated SleepAfter budgets.
+  ASSERT_EQ(ramdisk_->SleepAfter(0).status_value(), ZX_OK);
+  zx_status_t status3 = ZX_ERR_INTERNAL;
+  sync_completion_t write3_done;
+  t3 = std::thread([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 4,
+        .vmo_offset = 2,
+        .dev_offset = 2,
+    };
+    status3 = client_->Transaction(&req, 1);
+    sync_completion_signal(&write3_done);
+  });
+  counts = WaitForReceivedBlocks(*ramdisk_, 4);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->successful, 0ul);
+
+  ASSERT_EQ(ramdisk_->SleepAfter(1).status_value(), ZX_OK);
+  EXPECT_FALSE(sync_completion_signaled(&write3_done));
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->successful, 1ul);
+
+  ASSERT_EQ(ramdisk_->SleepAfter(2).status_value(), ZX_OK);
+  EXPECT_FALSE(sync_completion_signaled(&write3_done));
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->successful, 2ul);
+
+  ASSERT_EQ(ramdisk_->Wake().status_value(), ZX_OK);
+  t3.join();
+  EXPECT_EQ(status3, ZX_OK);
+  counts = ramdisk_->ramdisk().GetBlockCounts();
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  EXPECT_EQ(counts->successful, 1ul);
+
+  memset(mapping_.start(), 0, page_size * 6);
+  BlockFifoRequest read_req = {
+      .command = {.opcode = BLOCK_OPCODE_READ, .flags = 0},
+      .vmoid = vmoid_.id,
+      .length = 6,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_EQ(client_->Transaction(&read_req, 1), ZX_OK);
+  EXPECT_EQ(memcmp(mapping_.start(), buf_.get(), page_size * 6), 0);
+}
+
+TEST_F(RamdiskTestWithClient, RamdiskTestFifoDestroyWithDeferredRequests) {
+  const uint32_t resume_flag =
+      static_cast<uint32_t>(fuchsia_hardware_ramdisk::wire::RamdiskFlag::kResumeOnWake);
+  ASSERT_EQ(ramdisk_->SetFlags(resume_flag).status_value(), ZX_OK);
+  ASSERT_EQ(ramdisk_->SleepAfter(0).status_value(), ZX_OK);
+
+  zx_status_t status = ZX_OK;
+  std::thread t([&] {
+    BlockFifoRequest req = {
+        .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+        .vmoid = vmoid_.id,
+        .length = 1,
+        .vmo_offset = 0,
+        .dev_offset = 0,
+    };
+    status = client_->Transaction(&req, 1);
+  });
+  auto cleanup = fit::defer([&] {
+    ramdisk_->Terminate();
+    if (t.joinable()) {
+      t.join();
+    }
+  });
+
+  zx::result counts = WaitForReceivedBlocks(*ramdisk_, 1);
+  ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+  ASSERT_EQ(counts->successful, 0ul);
+
+  // Destroying the ramdisk must fail/cancel queued requests and unblock the client.
+  ramdisk_->Terminate();
+  t.join();
+  EXPECT_TRUE(status == ZX_ERR_CANCELED || status == ZX_ERR_PEER_CLOSED)
+      << "Unexpected status: " << zx_status_get_string(status);
+}
+
+TEST_F(RamdiskTestWithClient, RamdiskTestFifoConcurrentSessionsSleepBudget) {
+  constexpr size_t kNumSessions = 4;
+  constexpr uint32_t kBlocksPerWrite = 3;
+  constexpr uint64_t kTotalBlocks = kNumSessions * kBlocksPerWrite;
+  constexpr uint64_t kBudget = 5;
+  const size_t page_size = zx_system_get_page_size();
+  const uint32_t resume_flag =
+      static_cast<uint32_t>(fuchsia_hardware_ramdisk::wire::RamdiskFlag::kResumeOnWake);
+
+  struct SessionState {
+    std::unique_ptr<block_client::Client> client;
+    zx::vmo vmo;
+    vmoid_t vmoid = BLOCK_VMOID_INVALID;
+  };
+  std::vector<SessionState> sessions(kNumSessions);
+  for (size_t i = 0; i < kNumSessions; ++i) {
+    fidl::ClientEnd block_interface = ramdisk_->block_interface();
+    zx::result client = CreateSession(block_interface);
+    ASSERT_TRUE(client.is_ok()) << client.status_string();
+    sessions[i].client = std::move(*client);
+    ASSERT_EQ(zx::vmo::create(page_size * kBlocksPerWrite, 0, &sessions[i].vmo), ZX_OK);
+    zx::result vmoid = sessions[i].client->RegisterVmo(sessions[i].vmo);
+    ASSERT_TRUE(vmoid.is_ok()) << vmoid.status_string();
+    sessions[i].vmoid = vmoid->TakeId();
+  }
+
+  // Test concurrent sessions failing immediately once the SleepAfter budget is exhausted.
+  ASSERT_EQ(ramdisk_->SetFlags(0).status_value(), ZX_OK);
+  for (int iter = 0; iter < 20; ++iter) {
+    ASSERT_EQ(ramdisk_->SleepAfter(kBudget).status_value(), ZX_OK);
+    sync_completion_t start;
+    std::vector<std::thread> threads;
+    threads.reserve(kNumSessions);
+    for (size_t i = 0; i < kNumSessions; ++i) {
+      threads.emplace_back([&, i] {
+        sync_completion_wait(&start, ZX_TIME_INFINITE);
+        BlockFifoRequest req = {
+            .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+            .vmoid = sessions[i].vmoid,
+            .length = kBlocksPerWrite,
+            .vmo_offset = 0,
+            .dev_offset = i * kBlocksPerWrite,
+        };
+        zx_status_t status = sessions[i].client->Transaction(&req, 1);
+        EXPECT_TRUE(status == ZX_OK || status == ZX_ERR_UNAVAILABLE)
+            << zx_status_get_string(status);
+      });
+    }
+    sync_completion_signal(&start);
+    for (auto& thread : threads) {
+      thread.join();
+    }
+
+    zx::result counts = ramdisk_->ramdisk().GetBlockCounts();
+    ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+    EXPECT_EQ(counts->received, kTotalBlocks);
+    EXPECT_EQ(counts->successful, kBudget);
+    EXPECT_EQ(counts->failed, kTotalBlocks - kBudget);
+  }
+
+  // Test concurrent sessions deferring excess blocks under RESUME_ON_WAKE.
+  ASSERT_EQ(ramdisk_->SetFlags(resume_flag).status_value(), ZX_OK);
+  for (int iter = 0; iter < 10; ++iter) {
+    ASSERT_EQ(ramdisk_->SleepAfter(kBudget).status_value(), ZX_OK);
+    sync_completion_t start;
+    std::vector<std::thread> threads;
+    threads.reserve(kNumSessions);
+    auto cleanup = fit::defer([&] {
+      (void)ramdisk_->Wake();
+      for (auto& thread : threads) {
+        if (thread.joinable()) {
+          thread.join();
+        }
+      }
+    });
+    for (size_t i = 0; i < kNumSessions; ++i) {
+      threads.emplace_back([&, i] {
+        sync_completion_wait(&start, ZX_TIME_INFINITE);
+        BlockFifoRequest req = {
+            .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = 0},
+            .vmoid = sessions[i].vmoid,
+            .length = kBlocksPerWrite,
+            .vmo_offset = 0,
+            .dev_offset = i * kBlocksPerWrite,
+        };
+        EXPECT_EQ(sessions[i].client->Transaction(&req, 1), ZX_OK);
+      });
+    }
+    sync_completion_signal(&start);
+
+    zx::result counts = WaitForReceivedBlocks(*ramdisk_, kTotalBlocks);
+    ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+    EXPECT_EQ(counts->received, kTotalBlocks);
+    EXPECT_EQ(counts->successful, kBudget);
+    EXPECT_EQ(counts->failed, 0ul);
+
+    ASSERT_EQ(ramdisk_->Wake().status_value(), ZX_OK);
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    counts = ramdisk_->ramdisk().GetBlockCounts();
+    ASSERT_TRUE(counts.is_ok()) << counts.status_string();
+    EXPECT_EQ(counts->successful, kTotalBlocks - kBudget);
+  }
+}
+
 TEST_F(RamdiskTests, RamdiskCreateAt) {
   zx::result<ramdevice_client::Ramdisk> ramdisk;
   std::string path;
