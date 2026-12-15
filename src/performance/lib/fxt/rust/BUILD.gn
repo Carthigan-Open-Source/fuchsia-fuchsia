@@ -8,7 +8,6 @@ group("tests") {
     ":fxt-layout_test($host_toolchain)",
     ":fxt_unittests",
     ":rust_test($host_toolchain)",
-    "tests",
   ]
 }
 
