@@ -67,10 +67,26 @@ def _lean_binary_audit_wiring_test_impl(ctx):
     audit_actions = [a for a in info.binary_actions if a.mnemonic == "LeanEnvAudit"]
     link_actions = [a for a in info.binary_actions if a.mnemonic == "LeanLink"]
     compile_actions = [a for a in info.binary_actions if a.mnemonic == "LeanCompile"]
+    c_compile_actions = [a for a in info.binary_actions if a.mnemonic == "LeanCCompile"]
 
     asserts.equals(env, 1, len(audit_actions), "Expected exactly one LeanEnvAudit action.")
     asserts.equals(env, 1, len(link_actions), "Expected exactly one LeanLink action.")
     asserts.equals(env, 1, len(compile_actions), "Expected exactly one LeanCompile action.")
+    asserts.equals(env, 1, len(c_compile_actions), "Expected exactly one LeanCCompile action.")
+
+    if c_compile_actions:
+        c_cmd = " ".join(c_compile_actions[0].argv)
+        for expected_flag in (
+            'export LEAN_SYSROOT="$lean_dir"',
+            "-ffile-compilation-dir=.",
+            "-no-canonical-prefixes",
+            "-ffile-prefix-map=$PWD/=",
+        ):
+            asserts.true(
+                env,
+                expected_flag in c_cmd,
+                "Expected LeanCCompile command to contain '{}'.".format(expected_flag),
+            )
 
     if audit_actions and link_actions:
         audit_outputs = audit_actions[0].outputs.to_list()

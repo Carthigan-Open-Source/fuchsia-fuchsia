@@ -64,7 +64,20 @@ if [ -n "$sysroot" ]; then
   esac
 fi
 
-exec "$lean_dir/bin/leanc" "${sysroot_flag[@]}" -B"$clang_dir" -O2 -c "$in_c" -o "$out_o"
+# Without `LEAN_SYSROOT`, `leanc` resolves `/proc/self/exe` (following Bazel's
+# sandbox symlinks outside `$PWD`) and injects `-I <abs_lean_dir>/include`,
+# which `lean/lean.h` embeds via `__FILE__`. Exporting `LEAN_SYSROOT="$lean_dir"`
+# makes `leanc` emit `-I $lean_dir/include` directly, while `prefix_flags` keeps
+# compilation dirs and `$PWD`-relative sysroot/toolchain headers reproducible
+# across local and RBE builds without putting host paths in Bazel's action argv.
+export LEAN_SYSROOT="$lean_dir"
+prefix_flags=(
+  "-ffile-compilation-dir=."
+  "-no-canonical-prefixes"
+  "-ffile-prefix-map=$PWD/="
+)
+
+exec "$lean_dir/bin/leanc" "${sysroot_flag[@]}" -B"$clang_dir" "${prefix_flags[@]}" -O2 -c "$in_c" -o "$out_o"
 """
 
 _LEANC_LINK_SH = """

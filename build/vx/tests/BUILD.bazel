@@ -5,6 +5,7 @@
 """Tests for VX Bazel build rules."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/vx:lean_binary.bzl", "lean_binary", "lean_test")
 load("//build/vx:lean_library.bzl", "lean_library")
@@ -204,4 +205,19 @@ host_test(
     name = "lean_binary_test_role_requires_audit_test",
     size = "small",
     binary = ":lean_binary_test_role_requires_audit_unit_test",
+)
+
+host_py_test(
+    name = "lean_binary_repro_test",
+    testonly = True,
+    srcs = ["lean_binary_repro_test.py"],
+    data = [":lean_binary_leaf_tool"],
+    main = "lean_binary_repro_test.py",
+    main_callable = "main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "--binary",
+        "$(rootpath :lean_binary_leaf_tool)",
+    ],
+    test_data = [":lean_binary_leaf_tool"],
 )
