@@ -339,7 +339,7 @@ class RsProfile:
         )
 
 
-def _has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
+def has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
     """Returns True if `environ` carries serialized profile variables.
 
     Recognizes either any internal FX_BUILD_INTERNAL_RS_* variable or the
@@ -359,7 +359,7 @@ def load(
     name: str | None = None,
 ) -> RsProfile:
     """Loads the active ResultStore profile, prioritizing env variables over on-disk files."""
-    if _has_serialized_profile_env(environ) and name is None:
+    if has_serialized_profile_env(environ) and name is None:
         return RsProfile.from_env_dict(environ)
 
     try:
@@ -377,7 +377,7 @@ def load_if_present(
     Still raises ValueError for malformed serialized environment variables,
     invalid profile JSON, or an unknown ENV_PROFILE_NAME override.
     """
-    if _has_serialized_profile_env(environ):
+    if has_serialized_profile_env(environ):
         return RsProfile.from_env_dict(environ)
 
     try:

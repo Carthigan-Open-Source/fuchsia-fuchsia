@@ -35,8 +35,8 @@ Each profile JSON file supports the following fields:
   TLS root CA certificate bundle for verifying self-signed or private-CA
   `grpcs://` ResultStore/BES endpoints. Supports absolute paths, `~` home
   expansion, and paths relative to the Fuchsia checkout root. Propagated to
-  `rsproxy` (`RS_tls_ca_cert`) and Bazel (`--tls_certificate`). Cannot be
-  combined with plaintext `grpc://` endpoints.
+  `rsproxy` (`RS_tls_ca_cert`), `besproxy` (`--tls_ca_cert`), and Bazel
+  (`--tls_certificate`). Cannot be combined with plaintext `grpc://` endpoints.
   *(Note: Bazel's `--tls_certificate` is a single global flag that replaces the
   default JVM/system trust store for all gRPC connections in the invocation; if
   combining with RBE, include all needed root CAs in one PEM bundle, since

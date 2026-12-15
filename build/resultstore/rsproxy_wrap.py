@@ -7,10 +7,12 @@
 
 import argparse
 import dataclasses
+import enum
 import os
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Literal
 
 from build.auth import auth_env
 from build.resultstore import related_invocations, rs_profile, rsclient
@@ -30,7 +32,6 @@ WARNING_LOG_NAME: str = "rsproxy.WARNING"
 _ENV_LOG_DIR = "RS_log_dir"
 _ENV_RS_INSTANCE = "RS_rs_instance"
 _ENV_CAS_INSTANCE = "RS_cas_instance"
-_ENV_RESULTS_URL = "RS_results_url"
 _ENV_RS_SERVICE = "RS_rs_service"
 _ENV_CAS_SERVICE = "RS_cas_service"
 _ENV_SERVICE_NO_AUTH = "RS_service_no_auth"
@@ -104,19 +105,138 @@ class _WrappedCommand:
     env: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
+@dataclasses.dataclass(frozen=True)
+class _CliProxyFlags:
+    """Summary of relevant CLI flags forwarded to rsproxy."""
+
+    rs_service: str | None = None
+    cas_service: str | None = None
+    rs_tls_server_name: str | None = None
+    cas_tls_server_name: str | None = None
+    tls_ca_cert: str | None = None
+    rs_instance: str | None = None
+    cas_instance: str | None = None
+    results_url: str | None = None
+
+
+def _build_proxy_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        add_help=False,
+        allow_abbrev=False,
+        exit_on_error=False,
+    )
+    for field in dataclasses.fields(_CliProxyFlags):
+        parser.add_argument(
+            f"--{field.name}", nargs="?", const="", default=None
+        )
+    return parser
+
+
+_PROXY_CLI_PARSER = _build_proxy_cli_parser()
+
+
+def _parse_proxy_cli_flags(opts: Sequence[str]) -> _CliProxyFlags:
+    """Parses forwarded rsproxy CLI flags via argparse.parse_known_args."""
+    parsed, _ = _PROXY_CLI_PARSER.parse_known_args(opts)
+    return _CliProxyFlags(
+        rs_service=parsed.rs_service,
+        cas_service=parsed.cas_service,
+        rs_tls_server_name=parsed.rs_tls_server_name,
+        cas_tls_server_name=parsed.cas_tls_server_name,
+        tls_ca_cert=parsed.tls_ca_cert,
+        rs_instance=parsed.rs_instance,
+        cas_instance=parsed.cas_instance,
+        results_url=parsed.results_url,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _EndpointOverrides:
+    """Resolved per-endpoint unix-socket and non-unix override state."""
+
+    rs_is_unix: bool = False
+    cas_is_unix: bool = False
+    rs_overridden: bool = False
+    cas_overridden: bool = False
+
+    @property
+    def any_overridden(self) -> bool:
+        return self.rs_overridden or self.cas_overridden
+
+
+def _resolve_single_endpoint_override(
+    *,
+    cli_value: str | None,
+    env_key: str,
+    profile_host_port: str | None,
+    env: Mapping[str, str],
+) -> tuple[bool, bool]:
+    """Returns `(is_unix_socket, is_non_unix_override)` for one endpoint."""
+    if cli_value is not None:
+        is_unix = cli_value.startswith("unix://")
+        return is_unix, not is_unix
+    if env_key not in env:
+        return False, False
+    effective = env[env_key]
+    is_unix = effective.startswith("unix://")
+    is_env_override = (
+        profile_host_port is not None
+        and not is_unix
+        and effective.lower() != profile_host_port
+    )
+    return is_unix, is_env_override
+
+
+def _resolve_endpoint_overrides(
+    profile: rs_profile.RsProfile | None,
+    env: Mapping[str, str],
+    cli_flags: _CliProxyFlags,
+) -> _EndpointOverrides:
+    """Computes unix-socket and non-unix override state for RS and CAS."""
+    rs_is_unix, rs_overridden = _resolve_single_endpoint_override(
+        cli_value=cli_flags.rs_service,
+        env_key=_ENV_RS_SERVICE,
+        profile_host_port=(
+            profile.rs_endpoint.host_port if profile is not None else None
+        ),
+        env=env,
+    )
+    cas_is_unix, cas_overridden = _resolve_single_endpoint_override(
+        cli_value=cli_flags.cas_service,
+        env_key=_ENV_CAS_SERVICE,
+        profile_host_port=(
+            profile.cas_endpoint.host_port if profile is not None else None
+        ),
+        env=env,
+    )
+    return _EndpointOverrides(
+        rs_is_unix=rs_is_unix,
+        cas_is_unix=cas_is_unix,
+        rs_overridden=rs_overridden,
+        cas_overridden=cas_overridden,
+    )
+
+
+class _UnsetType(enum.Enum):
+    TOKEN = enum.auto()
+
+
+_UNSET = _UnsetType.TOKEN
+
+
 def _resolve_auth_type(
     auth_type: auth_env.AuthType,
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
     *,
-    profile: rs_profile.RsProfile | None = None,
+    profile: rs_profile.RsProfile | None | Literal[_UnsetType.TOKEN] = _UNSET,
 ) -> auth_env.AuthType:
     """Resolves the effective auth type for rsproxy."""
     active_profile = (
-        profile
-        if profile is not None
-        else rs_profile.load_if_present(fuchsia_dir, env)
+        rs_profile.load_if_present(fuchsia_dir, env)
+        if profile is _UNSET
+        else profile
     )
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
@@ -130,37 +250,59 @@ def _resolve_auth_type(
     )
 
 
-def generate_rsproxy_prefix(
+def _is_service_no_security(
+    profile: rs_profile.RsProfile | None,
+    env: Mapping[str, str],
+    overrides: _EndpointOverrides = _EndpointOverrides(),
+) -> bool:
+    """Returns True if rsproxy should dial plaintext gRPC without TLS."""
+    if profile is not None:
+        if overrides.any_overridden:
+            return False
+        return profile.rs_endpoint.no_security
+    return env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
+
+
+def _generate_rsproxy_prefix(
     fuchsia_dir: Path,
     env: Mapping[str, str],
+    *,
+    resolved_auth: auth_env.AuthType,
+    profile: rs_profile.RsProfile | None,
     log_dir: Path | None = None,
-    auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
-    use_machine_credentials: bool = False,
     override_proxy_options: Sequence[str] = (),
+    cli_flags: _CliProxyFlags | None = None,
     pre_build_uploads: Sequence[Path | str] = (),
     post_build_uploads: Sequence[Path | str] = (),
     host_tag: str | None = None,
-    verbose: bool = False,
-    profile: rs_profile.RsProfile | None = None,
 ) -> Iterable[str]:
-    """Yields command tokens for the rsproxy wrapper prefix up to and including '--'."""
+    """Yields command tokens for the rsproxy wrapper prefix up to and including '--'.
+
+    Args:
+        fuchsia_dir: Root directory of the Fuchsia checkout.
+        env: Environment mapping inspected for proxy sockets, TLS security
+            fallback, and Buildminder parent lineage variables.
+        resolved_auth: Pre-resolved `AuthType` controlling `--cfg` and
+            `--credentials_helper` options.
+        profile: Active `RsProfile`, or `None` when none is configured.
+        log_dir: Optional directory passed via `--log-dir` for rsproxy logs.
+        override_proxy_options: Extra flags appended after generated
+            `--rsproxy_options` arguments.
+        cli_flags: Pre-parsed summary of `override_proxy_options` (computed
+            automatically when omitted).
+        pre_build_uploads: File paths forwarded via `--pre_build_uploads`.
+        post_build_uploads: File paths forwarded via `--post_build_uploads`.
+        host_tag: Optional host platform-arch tag (defaults to auto-detected
+            host tag).
+
+    Yields:
+        Command-line tokens starting with `rsproxy-wrap.sh` and ending with
+        `--`, ready to prepend to the wrapped command.
+    """
     tag = host_tag or _get_host_tag()
     bin_dir = rsclient.bin_dir(fuchsia_dir, tag)
     proxy_wrap = bin_dir / rsclient.RSPROXY_WRAP_SH
     rsproxy_bin = bin_dir / rsclient.RSPROXY_BIN
-
-    active_profile = (
-        profile
-        if profile is not None
-        else rs_profile.load_if_present(fuchsia_dir, env)
-    )
-    resolved_auth = _resolve_auth_type(
-        auth_type=auth_type,
-        use_machine_credentials=use_machine_credentials,
-        env=env,
-        fuchsia_dir=fuchsia_dir,
-        profile=active_profile,
-    )
 
     yield str(proxy_wrap)
     yield "--rsproxy"
@@ -183,34 +325,41 @@ def generate_rsproxy_prefix(
     elif resolved_auth == auth_env.AuthType.OAUTH:
         rsproxy_options.append(f"--cfg={_DEFAULT_CFG}")
 
-    service_no_security = (
-        active_profile.rs_endpoint.no_security
-        if active_profile is not None
-        else env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
+    effective_cli_flags = (
+        cli_flags
+        if cli_flags is not None
+        else _parse_proxy_cli_flags(override_proxy_options)
     )
-    if not service_no_security:
+    overrides = _resolve_endpoint_overrides(profile, env, effective_cli_flags)
+
+    if not _is_service_no_security(profile, env, overrides):
         # Pass explicit SNI overrides or target hostnames for unix:// proxies
-        # so certificate verification matches the remote service.
+        # so certificate verification matches the remote service, skipping any
+        # endpoint whose service address or SNI was explicitly overridden.
         sni_targets = (
             (
-                _ENV_RS_SERVICE,
+                overrides.rs_is_unix,
+                overrides.rs_overridden,
+                effective_cli_flags.rs_tls_server_name is not None,
                 "--rs_tls_server_name",
-                active_profile.rs_endpoint
-                if active_profile is not None
+                profile.rs_endpoint
+                if profile is not None
                 else rs_profile.DEFAULT_RS_ENDPOINT,
             ),
             (
-                _ENV_CAS_SERVICE,
+                overrides.cas_is_unix,
+                overrides.cas_overridden,
+                effective_cli_flags.cas_tls_server_name is not None,
                 "--cas_tls_server_name",
-                active_profile.cas_endpoint
-                if active_profile is not None
+                profile.cas_endpoint
+                if profile is not None
                 else rs_profile.DEFAULT_CAS_ENDPOINT,
             ),
         )
-        for env_key, flag, endpoint in sni_targets:
-            if endpoint.tls_server_name is not None or env.get(
-                env_key, ""
-            ).startswith("unix://"):
+        for is_unix, is_overridden, cli_sni_set, flag, endpoint in sni_targets:
+            if is_overridden or cli_sni_set:
+                continue
+            if endpoint.tls_server_name is not None or is_unix:
                 rsproxy_options.append(
                     f"{flag}={endpoint.effective_tls_server_name}"
                 )
@@ -230,25 +379,111 @@ def generate_rsproxy_prefix(
     yield "--"
 
 
+def _clear_serialized_endpoint_env(
+    env: dict[str, str],
+    profile: rs_profile.RsProfile,
+    *,
+    fuchsia_dir: Path | None,
+    cli_flags: _CliProxyFlags,
+) -> None:
+    """Clears endpoint RS_* vars that still match serialized profile values."""
+    profile_defaults: dict[str, str] = {}
+    if cli_flags.rs_service is not None:
+        profile_defaults[_ENV_RS_SERVICE] = profile.rs_endpoint.host_port
+    if cli_flags.cas_service is not None:
+        profile_defaults[_ENV_CAS_SERVICE] = profile.cas_endpoint.host_port
+    if fuchsia_dir is not None and _ENV_TLS_CA_CERT in env:
+        resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+        if resolved_ca_cert is not None:
+            profile_defaults[_ENV_TLS_CA_CERT] = str(resolved_ca_cert)
+
+    for env_var, profile_value in profile_defaults.items():
+        if env.get(env_var) == profile_value:
+            env.pop(env_var, None)
+
+
+def _apply_endpoint_env(
+    env: dict[str, str],
+    *,
+    base_env: Mapping[str, str],
+    profile: rs_profile.RsProfile | None,
+    fuchsia_dir: Path | None,
+    cli_flags: _CliProxyFlags,
+) -> None:
+    """Applies profile and override endpoint/TLS settings to `env`."""
+
+    def set_default(env_var: str, cli_value: str | None, value: str) -> None:
+        if cli_value is None:
+            env.setdefault(env_var, value)
+
+    overrides = _resolve_endpoint_overrides(profile, base_env, cli_flags)
+
+    if profile is not None:
+        set_default(
+            _ENV_RS_INSTANCE, cli_flags.rs_instance, profile.rs_instance
+        )
+        set_default(
+            _ENV_CAS_INSTANCE, cli_flags.cas_instance, profile.cas_instance
+        )
+        set_default(
+            related_invocations.ENV_RESULTS_URL,
+            cli_flags.results_url,
+            profile.results_url,
+        )
+        set_default(
+            _ENV_RS_SERVICE, cli_flags.rs_service, profile.rs_endpoint.host_port
+        )
+        set_default(
+            _ENV_CAS_SERVICE,
+            cli_flags.cas_service,
+            profile.cas_endpoint.host_port,
+        )
+
+        if overrides.any_overridden:
+            # Clear stale RS_service_no_security=true and matching serialized
+            # profile endpoint vars so active-profile settings do not bleed onto
+            # the overridden non-unix service.
+            env.pop(_ENV_SERVICE_NO_SECURITY, None)
+            if rs_profile.has_serialized_profile_env(base_env):
+                _clear_serialized_endpoint_env(
+                    env,
+                    profile,
+                    fuchsia_dir=fuchsia_dir,
+                    cli_flags=cli_flags,
+                )
+            return
+
+    if _is_service_no_security(profile, base_env, overrides):
+        env[_ENV_SERVICE_NO_SECURITY] = "true"
+        env.pop(_ENV_TLS_CA_CERT, None)
+        return
+
+    # Clear any stale RS_service_no_security=true from the caller's
+    # environment so a TLS-enabled profile enforces TLS.
+    env.pop(_ENV_SERVICE_NO_SECURITY, None)
+    if (
+        profile is not None
+        and fuchsia_dir is not None
+        and _ENV_TLS_CA_CERT not in env
+        and cli_flags.tls_ca_cert is None
+    ):
+        resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+        if resolved_ca_cert is not None:
+            env[_ENV_TLS_CA_CERT] = str(resolved_ca_cert)
+
+
 def _rsproxy_env(
     base_env: Mapping[str, str],
     log_dir: Path | None = None,
     auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
-    use_machine_credentials: bool = False,
     python_dir: Path | None = None,
     *,
     profile: rs_profile.RsProfile | None = None,
     fuchsia_dir: Path | None = None,
+    cli_flags: _CliProxyFlags = _CliProxyFlags(),
 ) -> dict[str, str]:
     """Curates environment variables needed for rsproxy execution."""
     env = dict(base_env)
-
-    if profile is not None:
-        env.setdefault(_ENV_RS_INSTANCE, profile.rs_instance)
-        env.setdefault(_ENV_CAS_INSTANCE, profile.cas_instance)
-        env.setdefault(_ENV_RESULTS_URL, profile.results_url)
-        env.setdefault(_ENV_RS_SERVICE, profile.rs_endpoint.host_port)
-        env.setdefault(_ENV_CAS_SERVICE, profile.cas_endpoint.host_port)
 
     if auth_type == auth_env.AuthType.NONE:
         # service_no_auth=true is required for TLS (grpcs://) backends with no
@@ -258,7 +493,7 @@ def _rsproxy_env(
         env[_ENV_USE_GCE_CREDENTIALS] = "false"
         env[_ENV_CREDENTIALS_HELPER] = ""
         env[_ENV_EXPERIMENTAL_CREDENTIALS_HELPER] = ""
-    elif use_machine_credentials or auth_type == auth_env.AuthType.MACHINE:
+    elif auth_type == auth_env.AuthType.MACHINE:
         env.pop(_ENV_SERVICE_NO_AUTH, None)
         env[_ENV_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
         env[_ENV_USE_GCE_CREDENTIALS] = "true"
@@ -271,26 +506,13 @@ def _rsproxy_env(
         env.pop(_ENV_CREDENTIALS_HELPER, None)
         env.pop(_ENV_EXPERIMENTAL_CREDENTIALS_HELPER, None)
 
-    service_no_security = (
-        profile.rs_endpoint.no_security
-        if profile is not None
-        else env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
+    _apply_endpoint_env(
+        env,
+        base_env=base_env,
+        profile=profile,
+        fuchsia_dir=fuchsia_dir,
+        cli_flags=cli_flags,
     )
-    if service_no_security:
-        env[_ENV_SERVICE_NO_SECURITY] = "true"
-        env.pop(_ENV_TLS_CA_CERT, None)
-    else:
-        # Clear any stale RS_service_no_security=true from the caller's
-        # environment so a TLS-enabled profile enforces TLS.
-        env.pop(_ENV_SERVICE_NO_SECURITY, None)
-        if (
-            profile is not None
-            and fuchsia_dir is not None
-            and _ENV_TLS_CA_CERT not in env
-        ):
-            resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
-            if resolved_ca_cert is not None:
-                env[_ENV_TLS_CA_CERT] = str(resolved_ca_cert)
 
     if log_dir is not None:
         env[_ENV_LOG_DIR] = str(log_dir)
@@ -323,11 +545,9 @@ def _compose_rsproxy_command(
     host_tag: str | None = None,
 ) -> _WrappedCommand:
     """Composes the rsproxy wrapper command line and environment."""
-    child_env = dict(env)
-
     # If ResultStore is disabled, run the original command directly without rsproxy.
     if not _is_resultstore_enabled(env):
-        return _WrappedCommand(command=list(command), env=child_env)
+        return _WrappedCommand(command=list(command), env=dict(env))
 
     profile = rs_profile.load_if_present(fuchsia_dir, env)
     resolved_auth = _resolve_auth_type(
@@ -337,6 +557,7 @@ def _compose_rsproxy_command(
         fuchsia_dir=fuchsia_dir,
         profile=profile,
     )
+    cli_flags = _parse_proxy_cli_flags(override_proxy_options)
 
     # Setup log dir and subbuild nesting if needed.
     subbuild_base = _extract_subbuild_base(command)
@@ -348,27 +569,27 @@ def _compose_rsproxy_command(
         effective_log_dir.mkdir(parents=True, exist_ok=True)
 
     prefix = list(
-        generate_rsproxy_prefix(
+        _generate_rsproxy_prefix(
             fuchsia_dir=fuchsia_dir,
+            env=env,
+            resolved_auth=resolved_auth,
+            profile=profile,
             log_dir=effective_log_dir,
-            auth_type=resolved_auth,
-            use_machine_credentials=use_machine_credentials,
             override_proxy_options=override_proxy_options,
+            cli_flags=cli_flags,
             pre_build_uploads=pre_build_uploads,
             post_build_uploads=post_build_uploads,
-            env=env,
             host_tag=host_tag,
-            profile=profile,
         )
     )
 
     curated_env = _rsproxy_env(
-        base_env=child_env,
+        base_env=env,
         log_dir=effective_log_dir,
         auth_type=resolved_auth,
-        use_machine_credentials=use_machine_credentials,
         profile=profile,
         fuchsia_dir=fuchsia_dir,
+        cli_flags=cli_flags,
     )
 
     return _WrappedCommand(command=prefix + list(command), env=curated_env)

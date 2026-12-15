@@ -54,6 +54,7 @@ py_library(
     deps = [
         ":related_invocations",
         ":rs_profile",
+        ":rsclient",
     ],
 )
 
