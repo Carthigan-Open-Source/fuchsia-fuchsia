@@ -6,13 +6,25 @@ import("//build/python/python_host_test.gni")
 
 assert(is_host, "fuchsia_base_test_test only supported on a host toolchain")
 
+_libraries = [
+  "//src/testing/end_to_end/honeydew",
+  "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+  "//third_party/mobly",
+]
+
 python_host_test("fuchsia_base_test_test") {
   main_source = "fuchsia_base_test_test.py"
-  libraries = [
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-    "//third_party/mobly",
-  ]
+  libraries = _libraries
+}
+
+python_host_test("fuchsia_base_test_requirements_test") {
+  main_source = "fuchsia_base_test_requirements_test.py"
+  libraries = _libraries
+}
+
+python_host_test("requirements_test") {
+  main_source = "requirements_test.py"
+  libraries = _libraries
 }
 
 python_host_test("fuchsia_base_test_android_diagnostics_test") {
@@ -28,6 +40,8 @@ group("tests") {
   testonly = true
   public_deps = [
     ":fuchsia_base_test_android_diagnostics_test",
+    ":fuchsia_base_test_requirements_test",
     ":fuchsia_base_test_test",
+    ":requirements_test",
   ]
 }

@@ -27,7 +27,10 @@ alias(
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "fuchsia_base_test_no_testonly",
-    srcs = ["__init__.py"],
+    srcs = [
+        "__init__.py",
+        "requirements.py",
+    ],
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
