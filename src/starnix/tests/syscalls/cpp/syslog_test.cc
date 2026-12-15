@@ -673,36 +673,136 @@ TEST_F(SyslogTest, DevKmsgEpollAcrossSeek) {
         drain_until_epoll_armed(std::chrono::steady_clock::now() + kLogWaitTimeout));
     ASSERT_THAT(lseek(fd.get(), 0, whence), SyscallSucceedsWithValue(0));
     const auto deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
-    bool saw_replay = false;
-    struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
-    while (!saw_replay && std::chrono::steady_clock::now() < deadline) {
-      int ready = poll(&pfd, 1, RemainingTimeoutMs(deadline));
-      if (ready < 0 && errno == EINTR) {
-        continue;
-      }
-      ASSERT_THAT(ready, SyscallSucceedsWithValue(::testing::Gt(0)));
-      ASSERT_NO_FATAL_FAILURE(
-          DrainDevKmsgNonBlocking(fd.get(), deadline, [&](std::string_view record) {
-            if (cpp23::contains(record, replay_marker)) {
-              saw_replay = true;
-              return false;
-            }
-            return true;
-          }));
-    }
-    ASSERT_TRUE(saw_replay);
+    struct pollfd pfd = {.fd = fd.get(), .events = POLLIN, .revents = 0};
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
+    EXPECT_NE(pfd.revents & POLLIN, 0);
+    EXPECT_EQ(pfd.revents & POLLHUP, 0);
+    bool saw_replayed = false;
+    ASSERT_NO_FATAL_FAILURE(
+        DrainDevKmsgNonBlocking(fd.get(), deadline, [&](std::string_view record) {
+          if (cpp23::contains(record, replay_marker)) {
+            saw_replayed = true;
+            return false;
+          }
+          return true;
+        }));
+    ASSERT_TRUE(saw_replayed);
     ASSERT_NO_FATAL_FAILURE(drain_until_epoll_armed(deadline));
     ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + std::string(new_marker) + "\n"));
     ASSERT_NO_FATAL_FAILURE(wait_epoll_for_marker(new_marker, deadline));
   };
 
-  // (2) Rewinding with `lseek(SEEK_SET, 0)` replays buffered records and keeps epoll armed.
+  // (2) Rewinding with `lseek(SEEK_SET, 0)` makes buffered records immediately readable via
+  // `poll()`, and epoll remains armed for subsequent writes.
   const std::string after_set = MakeUniqueTag("DevKmsgEpollSet");
   ASSERT_NO_FATAL_FAILURE(verify_rewind_and_epoll(SEEK_SET, after_end, after_set));
 
-  // (3) Rewinding with `lseek(SEEK_DATA, 0)` replays buffered records and keeps epoll armed.
+  // (3) Rewinding with `lseek(SEEK_DATA, 0)` replays buffered records immediately and keeps epoll
+  // armed.
   const std::string after_data = MakeUniqueTag("DevKmsgEpollData");
   ASSERT_NO_FATAL_FAILURE(verify_rewind_and_epoll(SEEK_DATA, after_set, after_data));
+}
+
+TEST_F(SyslogTest, DevKmsgNonBlockingSnapshotAndPoll) {
+  const std::string tag = MakeUniqueTag("DevKmsgSnapshotPoll");
+  const std::string snap_token = tag + ": snap";
+  {
+    fbl::unique_fd wr_fd(open("/dev/kmsg", O_WRONLY));
+    ASSERT_TRUE(wr_fd.is_valid()) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(WriteKmsg(wr_fd.get(), "<5>" + snap_token + "\n"));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(WaitForSyslogReadAll(
+      std::chrono::steady_clock::now() + kLogWaitTimeout,
+      [&](std::string_view snapshot) { return cpp23::contains(snapshot, snap_token); }));
+
+  fbl::unique_fd fd(open("/dev/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct pollfd pfd = {
+      .fd = fd.get(),
+      .events = POLLIN,
+      .revents = 0,
+  };
+  // Opening with O_NONBLOCK makes existing snapshot records immediately readable without waiting
+  // for a background wakeup.
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
+  EXPECT_NE(pfd.revents & POLLIN, 0);
+  EXPECT_EQ(pfd.revents & POLLHUP, 0);
+
+  int marker_count = 0;
+  const auto drain_deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  ASSERT_NO_FATAL_FAILURE(
+      DrainDevKmsgNonBlocking(fd.get(), drain_deadline, [&](std::string_view record) {
+        if (cpp23::contains(record, snap_token)) {
+          marker_count++;
+        }
+        return true;
+      }));
+  EXPECT_EQ(marker_count, 1);
+
+  // Once the snapshot backlog and any concurrent live logs are drained, `poll(..., 0)` reports 0.
+  char read_buf[8192];
+  bool drained_poll_zero = false;
+  const auto poll_deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  while (std::chrono::steady_clock::now() < poll_deadline) {
+    pfd.revents = 0;
+    int pr = HANDLE_EINTR(poll(&pfd, 1, 0));
+    ASSERT_THAT(pr, SyscallSucceedsWithValue(::testing::Ge(0)));
+    if (pr > 0) {
+      ASSERT_EQ(pr, 1);
+      EXPECT_NE(pfd.revents & POLLIN, 0);
+      EXPECT_EQ(pfd.revents & POLLHUP, 0);
+    }
+    ssize_t r = HANDLE_EINTR(read(fd.get(), read_buf, sizeof(read_buf)));
+    if (r < 0) {
+      const int read_errno = errno;
+      if (read_errno == EPIPE) {
+        continue;
+      }
+      ASSERT_EQ(pr, 0) << "poll() reported POLLIN but read() failed: " << strerror(read_errno);
+      ASSERT_EQ(read_errno, EAGAIN) << strerror(read_errno);
+      drained_poll_zero = true;
+      break;
+    }
+    ASSERT_GT(r, 0);
+    EXPECT_FALSE(cpp23::contains(std::string_view(read_buf, static_cast<size_t>(r)), snap_token));
+    if (pr == 0) {
+      // Concurrent background logs can arrive between poll() == 0 and read(); keep draining.
+      usleep(1000);
+    }
+  }
+  ASSERT_TRUE(drained_poll_zero);
+
+  // Verify live Subscribe arrivals after snapshot exhaustion wake poll() on the same fd.
+  const std::string live_token = tag + ": live";
+  {
+    fbl::unique_fd wr_fd(open("/dev/kmsg", O_WRONLY));
+    ASSERT_TRUE(wr_fd.is_valid()) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(WriteKmsg(wr_fd.get(), "<5>" + live_token + "\n"));
+  }
+
+  bool saw_live = false;
+  const auto live_deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  while (!saw_live && std::chrono::steady_clock::now() < live_deadline) {
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, RemainingTimeoutMs(live_deadline));
+    if (pr < 0 && errno == EINTR) {
+      continue;
+    }
+    ASSERT_THAT(pr, SyscallSucceedsWithValue(1));
+    EXPECT_NE(pfd.revents & POLLIN, 0);
+    EXPECT_EQ(pfd.revents & POLLHUP, 0);
+    ASSERT_NO_FATAL_FAILURE(
+        DrainDevKmsgNonBlocking(fd.get(), live_deadline, [&](std::string_view record) {
+          if (cpp23::contains(record, live_token)) {
+            saw_live = true;
+            return false;
+          }
+          return true;
+        }));
+  }
+  EXPECT_TRUE(saw_live);
 }
 
 class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, bool, bool, bool>> {
