@@ -590,7 +590,7 @@ pub fn sys_setresgid(
 }
 
 pub fn sys_exit(current_task: &CurrentTask, code: i32) -> Result<(), Errno> {
-    current_task.write().set_exiting(ExitStatus::Exit(code as u8));
+    current_task.thread_group().mark_task_exiting(current_task, ExitStatus::Exit(code as u8));
     Ok(())
 }
 

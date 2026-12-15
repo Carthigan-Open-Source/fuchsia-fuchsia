@@ -616,15 +616,18 @@ impl SeccompState {
             SeccompAction::Allow => None,
             SeccompAction::Errno(code) => Some(Err(errno_from_code!(code as i16))),
             SeccompAction::KillThread => {
-                let is_last_thread = current_task.thread_group().read().tasks_count() == 1;
-                let mut task_state = current_task.write();
-
-                if is_last_thread {
-                    task_state.set_exiting(ExitStatus::CoreDump(SIGSYS));
-                    task_state.core_dump_signal = Some(SignalInfo::kernel(SIGSYS));
-                } else {
-                    task_state.set_exiting(ExitStatus::Kill(SIGSYS));
+                let mut tg_state = current_task.thread_group().write();
+                let is_last_thread = !tg_state.has_other_running_tasks(current_task);
+                {
+                    let mut task_state = current_task.write();
+                    if is_last_thread {
+                        task_state.set_exiting(ExitStatus::CoreDump(SIGSYS));
+                        task_state.core_dump_signal = Some(SignalInfo::kernel(SIGSYS));
+                    } else {
+                        task_state.set_exiting(ExitStatus::Kill(SIGSYS));
+                    }
                 }
+                tg_state.set_exiting_if_no_running_tasks(current_task);
                 Some(Err(errno_from_code!(0)))
             }
             SeccompAction::KillProcess => {

@@ -339,6 +339,13 @@ impl CurrentTask {
         // so both must happen here on the exiting thread before the pre-detach
         // `trigger_delayed_releaser()`.
 
+        // Transition the thread group to `Exiting` before releasing files/FDs if no other
+        // threads are still running, so a concurrent `SIGKILL` triggered by pipe/FD EOF cannot
+        // overwrite this task's exit status.
+        if self.thread_group().is_running() {
+            self.thread_group().write().set_exiting_if_no_running_tasks(&self);
+        }
+
         self.release_running_state();
         self.write().set_exited();
 
