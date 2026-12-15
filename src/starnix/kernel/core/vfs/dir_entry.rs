@@ -406,6 +406,42 @@ impl DirEntry {
         self.local_name.read(scope)
     }
 
+    /// Prepends this entry's path components relative to its filesystem root onto `path`.
+    pub fn prepend_fs_relative_path(&self, path: &mut PathBuilder) {
+        if self.parent.is_none() {
+            return;
+        }
+        self.prepend_path_components(path, false);
+    }
+
+    fn prepend_path_components(&self, path: &mut PathBuilder, include_root_name: bool) {
+        // Defer dropping intermediate `DirEntryHandle`s until after `RcuReadScope` exits, since
+        // `DirEntry::drop` acquires `parent.children.write()`.
+        let mut deferred = SmallVec::<[DirEntryHandle; 8]>::new();
+        {
+            let scope = RcuReadScope::new();
+            loop {
+                let current: &DirEntry = deferred.last().map_or(self, |e| e.as_ref());
+                match current.parent() {
+                    Some(parent) => {
+                        path.prepend_element(current.local_name(&scope));
+                        deferred.push(parent);
+                    }
+                    None => {
+                        if include_root_name {
+                            // Root and unnamed unrooted entries have an empty `local_name`.
+                            let name = current.local_name(&scope);
+                            if !name.is_empty() {
+                                path.prepend_element(name);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether the given name has special semantics as a directory entry.
     ///
     /// Specifically, whether the name is empty (which means "self"), dot
@@ -1722,17 +1758,21 @@ impl DirEntry {
         self.notify_watchers(event_mask, false);
     }
 
-    fn notify_watchers(&self, event_mask: InotifyMask, is_dead: bool) {
-        let mode = self.node.cached_file_mode();
-        {
-            let scope = RcuReadScope::new();
-            if let Some(parent) = self.parent() {
-                if parent.node.has_inotify_watchers() {
-                    let local_name = self.local_name.read(&scope);
-                    parent.node.notify(event_mask, 0, local_name, mode, is_dead);
-                }
+    fn notify_parent(&self, event_mask: InotifyMask, mode: FileMode, is_dead: bool) {
+        if let Some(parent) = self.parent() {
+            if parent.node.has_inotify_watchers() {
+                let local_name = {
+                    let scope = RcuReadScope::new();
+                    self.local_name.read(&scope).to_owned()
+                };
+                parent.node.notify(event_mask, 0, local_name.as_ref(), mode, is_dead);
             }
         }
+    }
+
+    fn notify_watchers(&self, event_mask: InotifyMask, is_dead: bool) {
+        let mode = self.node.cached_file_mode();
+        self.notify_parent(event_mask, mode, is_dead);
         if self.node.has_inotify_watchers() {
             self.node.notify(event_mask, 0, Default::default(), mode, is_dead);
         }
@@ -1745,11 +1785,7 @@ impl DirEntry {
             // Notify about link change only if there is already a hardlink.
             self.node.notify(InotifyMask::ATTRIB, 0, Default::default(), mode, false);
         }
-        let scope = RcuReadScope::new();
-        if let Some(parent) = self.parent() {
-            let local_name = self.local_name.read(&scope);
-            parent.node.notify(InotifyMask::CREATE, 0, local_name, mode, false);
-        }
+        self.notify_parent(InotifyMask::CREATE, mode, false);
     }
 
     /// Notifies watchers on the current node about deletion if this is the
@@ -1768,11 +1804,7 @@ impl DirEntry {
             self.node.notify(InotifyMask::DELETE_SELF, 0, Default::default(), mode, false);
         }
 
-        let scope = RcuReadScope::new();
-        if let Some(parent) = self.parent() {
-            let local_name = self.local_name.read(&scope);
-            parent.node.notify(InotifyMask::DELETE, 0, local_name, mode, false);
-        }
+        self.notify_parent(InotifyMask::DELETE, mode, false);
     }
 
     /// Returns true if this entry has mounts.
@@ -2280,22 +2312,8 @@ impl<'a> DirEntryLockedChildren<'a> {
 
 impl fmt::Debug for DirEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scope = RcuReadScope::new();
         let mut path = PathBuilder::new();
-        let mut parent_holder;
-        let mut current = self;
-        loop {
-            // Root and unnamed unrooted entries have an empty `local_name`.
-            let name = current.local_name(&scope);
-            if !name.is_empty() {
-                path.prepend_element(name);
-            }
-            let Some(parent) = current.parent() else {
-                break;
-            };
-            parent_holder = parent;
-            current = &parent_holder;
-        }
+        self.prepend_path_components(&mut path, true);
         f.debug_struct("DirEntry")
             .field("fs", &self.node.fs().name())
             .field("path", &path.build_absolute())

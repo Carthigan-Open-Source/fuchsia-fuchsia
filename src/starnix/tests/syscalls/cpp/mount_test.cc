@@ -7,6 +7,7 @@
 #include <ftw.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
+#include <limits.h>
 #include <mntent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <latch>
+#include <string_view>
 #include <thread>
 
 #include <fbl/unique_fd.h>
@@ -2508,6 +2510,40 @@ TEST_F(DetachedMountTest, NoPropagationToDetachedMount) {
   EXPECT_THAT(mount((detached_sub_path + "/dir").c_str(), TestPath("target").c_str(), nullptr,
                     MS_BIND, nullptr),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(DetachedMountTest, BindMountSubdirReadlink) {
+  ASSERT_SUCCESS(MakeDir("src"));
+  ASSERT_SUCCESS(MakeDir("src/sub"));
+  ASSERT_SUCCESS(MakeDir("src/sub/leaf"));
+  ASSERT_SUCCESS(MakeDir("bind_root"));
+  std::string bind_root = TestPath("bind_root");
+  ASSERT_THAT(mount(TestPath("src/sub").c_str(), bind_root.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(bind_root.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd root_fd(open(bind_root.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(root_fd.get(), SyscallSucceeds());
+  fbl::unique_fd leaf_fd(openat(root_fd.get(), "leaf", O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(leaf_fd.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("bind_root", MNT_DETACH));
+  cleanup.cancel();
+
+  const struct {
+    int fd;
+    const char *expected;
+  } kCases[] = {
+      {.fd = root_fd.get(), .expected = "/"},
+      {.fd = leaf_fd.get(), .expected = "/leaf"},
+  };
+  for (const auto &test_case : kCases) {
+    char buf[PATH_MAX];
+    std::string proc_path = "/proc/self/fd/" + std::to_string(test_case.fd);
+    ssize_t len = readlink(proc_path.c_str(), buf, sizeof(buf));
+    ASSERT_THAT(len, SyscallSucceeds()) << proc_path;
+    EXPECT_EQ(std::string_view(buf, static_cast<size_t>(len)), test_case.expected);
+  }
 }
 
 TEST_F(MountTest, RemotefsNamespaceExclusiveLease) {

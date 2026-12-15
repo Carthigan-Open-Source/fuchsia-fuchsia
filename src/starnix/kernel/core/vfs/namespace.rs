@@ -475,6 +475,10 @@ impl MountRelations {
         self.submount_lookup.get(scope, key).and_then(|weak| weak.upgrade())
     }
 
+    fn has_submount(&self, scope: &starnix_rcu::RcuReadScope, key: &PtrKey<DirEntry>) -> bool {
+        self.submount_lookup.get(scope, key).is_some_and(|weak| weak.strong_count() > 0)
+    }
+
     fn insert_submount(
         &self,
         _guard: &MountsWriteToken,
@@ -536,6 +540,14 @@ impl MountRelations {
             }
             current
         })
+    }
+
+    fn clone_submounts(&self, _guard: &MountsWriteToken) -> Vec<(DirEntryHandle, MountHandle)> {
+        self.submounts
+            .lock()
+            .values()
+            .map(|submount| (Arc::clone(&submount.dir), Arc::clone(&submount.mount)))
+            .collect()
     }
 
     fn submounts_len(&self) -> usize {
@@ -774,23 +786,10 @@ impl Mount {
         // a bind mount.
         let clone = Self::new_with_root(Arc::clone(new_root), self.mount_flags());
 
-        if flags.contains(MountFlags::REC) {
-            let submounts: Vec<_> = {
-                let scope = RcuReadScope::new();
-                self.relations
-                    .iter_submounts(&scope)
-                    .filter_map(|(dir, submount)| {
-                        let dir = dir.0.upgrade()?;
-                        if !dir.is_descendant_of(new_root) {
-                            return None;
-                        }
-                        Some((dir, submount.upgrade()?))
-                    })
-                    .collect()
-            };
-            if !submounts.is_empty() {
-                let submounts = mounts_guard.defer_drop(submounts);
-                for (dir, submount) in &*submounts {
+        if flags.contains(MountFlags::REC) && self.relations.submounts_len() != 0 {
+            let submounts = mounts_guard.defer_drop(self.relations.clone_submounts(mounts_guard));
+            for (dir, submount) in &*submounts {
+                if dir.is_descendant_of(new_root) {
                     let submount = submount.clone_mount_recursive(mounts_guard);
                     clone.add_submount_internal_unchecked(mounts_guard, dir, submount);
                 }
@@ -953,7 +952,7 @@ impl Mount {
     /// Returns true if there is a submount on top of `dir_entry`.
     pub fn has_submount(&self, dir_entry: &DirEntryHandle) -> bool {
         let scope = RcuReadScope::new();
-        self.relations.get_submount(&scope, &PtrKey::from(dir_entry)).is_some()
+        self.relations.has_submount(&scope, &PtrKey::from(dir_entry))
     }
 
     /// Whether this [`Mount`] has been unmounted from the mount table.
@@ -1370,18 +1369,13 @@ impl DynamicFileSource for ProcMountinfoFile {
         sink: &mut DynamicFileBuf,
     ) -> Result<(), Errno> {
         // Returns path to the `dir` from the root of the file system.
-        fn path_from_fs_root(dir: &DirEntryHandle) -> FsString {
+        fn path_from_fs_root(dir: &DirEntry) -> FsString {
             let mut path = PathBuilder::new();
             if dir.is_dead() {
                 // Return `/foo/dir//deleted` if the dir was deleted.
                 path.prepend_element("/deleted".into());
             }
-            let scope = RcuReadScope::new();
-            let mut current = dir.clone();
-            while let Some(parent) = current.parent() {
-                path.prepend_element(current.local_name(&scope));
-                current = parent;
-            }
+            dir.prepend_fs_relative_path(&mut path);
             path.build_absolute()
         }
 
@@ -1437,8 +1431,17 @@ fn for_each_mount<E>(
     callback: &mut impl FnMut(&MountHandle) -> Result<(), E>,
 ) -> Result<(), E> {
     callback(mount)?;
-    for (_, s) in mount.relations.iter_submounts(&RcuReadScope::new()) {
-        if let Some(submount) = s.upgrade() {
+    if mount.relations.submounts_len() == 0 {
+        return Ok(());
+    }
+    // Snapshot submounts under a short-lived `RcuReadScope` so `callback` and any `MountHandle`
+    // drops run outside any RCU read lock.
+    let submounts: Vec<Weak<Mount>> = {
+        let scope = RcuReadScope::new();
+        mount.relations.iter_submounts(&scope).map(|(_, s)| s.clone()).collect()
+    };
+    for submount in submounts {
+        if let Some(submount) = submount.upgrade() {
             for_each_mount(&submount, callback)?;
         }
     }
@@ -1553,6 +1556,7 @@ impl Default for LookupContext {
 }
 
 /// Whether the path is reachable from the given root.
+#[derive(Debug, PartialEq, Eq)]
 pub enum PathWithReachability {
     /// The path is reachable from the given root.
     Reachable(FsString),
@@ -2181,54 +2185,64 @@ impl NamespaceNode {
 
         let mut path = PathBuilder::new();
         let mut current = self.escape_mount();
-        if let Some(root) = root {
-            let scope = RcuReadScope::new();
-            // The current node is expected to intersect with the custom root as we travel up the tree.
-            let root = root.escape_mount();
-            while current != root {
-                if let Some(parent) = current.parent() {
+        let root = root.map(NamespaceNode::escape_mount);
+        let mut reachable = true;
+        // Defer dropping intermediate `DirEntryHandle`s until after `RcuReadScope` exits, and
+        // exit the scope only when crossing a mount root so `escape_mount()` runs outside RCU.
+        let mut deferred = SmallVec::<[DirEntryHandle; 8]>::new();
+        'outer: while root.as_ref().is_none_or(|r| current != *r) {
+            if current.mount_if_root().is_ok() {
+                reachable = root.is_none();
+                break;
+            }
+            {
+                let scope = RcuReadScope::new();
+                loop {
+                    let Some(parent) = current.entry.parent() else {
+                        reachable = root.is_none();
+                        break 'outer;
+                    };
                     path.prepend_element(current.entry.local_name(&scope));
-                    current = parent.escape_mount();
-                } else {
-                    // This node hasn't intersected with the custom root and has reached the namespace root.
-                    let mut absolute_path = path.build_absolute();
-                    if self.entry.is_dead() {
-                        absolute_path.extend_from_slice(b" (deleted)");
+                    deferred.push(std::mem::replace(&mut current.entry, parent));
+                    if root.as_ref().is_some_and(|r| current == *r) {
+                        break 'outer;
                     }
-
-                    return PathWithReachability::Unreachable(absolute_path);
+                    if current.mount_if_root().is_ok() {
+                        break;
+                    }
                 }
             }
-        } else {
-            // No custom root, so travel up the tree to the namespace root.
-            let scope = RcuReadScope::new();
-            while let Some(parent) = current.parent() {
-                path.prepend_element(current.entry.local_name(&scope));
-                current = parent.escape_mount();
-            }
+            current = current.escape_mount();
         }
+        drop(deferred);
 
         let mut absolute_path = path.build_absolute();
         if self.entry.is_dead() {
             absolute_path.extend_from_slice(b" (deleted)");
         }
 
-        PathWithReachability::Reachable(absolute_path)
+        if reachable {
+            PathWithReachability::Reachable(absolute_path)
+        } else {
+            PathWithReachability::Unreachable(absolute_path)
+        }
     }
 
     fn unrooted_path(&self) -> PathWithReachability {
-        let scope = RcuReadScope::new();
-        let mode = self.entry.node.info().mode;
-        let local_name = self.entry.local_name(&scope);
-        let path = if !local_name.is_empty() {
-            format!("anon_inode:{}", local_name)
-        } else if mode.is_sock() {
-            format!("socket:[{}]", self.entry.node.ino)
-        } else if mode.is_fifo() {
-            format!("pipe:[{}]", self.entry.node.ino)
-        } else {
-            format!("file:[{}]", self.entry.node.ino)
+        let anon_path = {
+            let scope = RcuReadScope::new();
+            let local_name = self.entry.local_name(&scope);
+            (!local_name.is_empty()).then(|| format!("anon_inode:{}", local_name))
         };
+        let path = anon_path.unwrap_or_else(|| {
+            if self.entry.node.is_sock() {
+                format!("socket:[{}]", self.entry.node.ino)
+            } else if self.entry.node.is_fifo() {
+                format!("pipe:[{}]", self.entry.node.ino)
+            } else {
+                format!("file:[{}]", self.entry.node.ino)
+            }
+        });
         PathWithReachability::Reachable(path.into())
     }
 
@@ -2731,19 +2745,21 @@ impl Drop for Mount {
 
 impl fmt::Debug for Mount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scope = RcuReadScope::new();
+        // Snapshot the mountpoint and submount handles under a short-lived `RcuReadScope` so
+        // formatting `self.root` / child mounts and dropping upgraded `MountHandle`s run outside
+        // any RCU read lock.
+        let (mountpoint, submounts) = {
+            let scope = RcuReadScope::new();
+            let mountpoint = self.relations.mountpoint(&scope).clone();
+            let submounts: Vec<_> =
+                self.relations.iter_submounts(&scope).filter_map(|(_, m)| m.upgrade()).collect();
+            (mountpoint, submounts)
+        };
         f.debug_struct("Mount")
             .field("id", &(self as *const Mount))
             .field("root", &self.root)
-            .field("mountpoint", &self.relations.mountpoint(&scope))
-            .field(
-                "submounts",
-                &self
-                    .relations
-                    .iter_submounts(&scope)
-                    .filter_map(|(_, m)| m.upgrade())
-                    .collect::<Vec<_>>(),
-            )
+            .field("mountpoint", &mountpoint)
+            .field("submounts", &submounts)
             .finish()
     }
 }
@@ -2774,9 +2790,9 @@ mod test {
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
         FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, LookupContext,
-        MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags, SymlinkMode,
-        SymlinkTarget, UnlinkKind, WeakFileHandle, WhatToMount, fileops_impl_noop_sync,
-        fs_node_impl_dir_readonly, new_memfd,
+        MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, PathWithReachability,
+        RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle, WhatToMount,
+        fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
     };
     use futures::TryStreamExt as _;
     use starnix_sync::Mutex;
@@ -2791,6 +2807,33 @@ mod test {
     use starnix_uapi::{errno, error, mode, statfs};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Weak};
+
+    fn lookup(current_task: &CurrentTask, parent: &NamespaceNode, path: &str) -> NamespaceNode {
+        let components: Vec<&FsStr> = path.split('/').map(Into::into).collect();
+        parent
+            .lookup_children(current_task, &mut LookupContext::default(), &components)
+            .unwrap_or_else(|e| panic!("lookup {path}: {e:?}"))
+    }
+
+    fn mount_at(
+        current_task: &CurrentTask,
+        parent: &NamespaceNode,
+        path: &str,
+        what: WhatToMount,
+    ) -> NamespaceNode {
+        lookup(current_task, parent, path)
+            .mount(what, MountpointFlags::empty())
+            .unwrap_or_else(|e| panic!("mount {path}: {e:?}"));
+        lookup(current_task, parent, path)
+    }
+
+    fn mount_tmpfs(
+        current_task: &CurrentTask,
+        parent: &NamespaceNode,
+        path: &str,
+    ) -> NamespaceNode {
+        mount_at(current_task, parent, path, WhatToMount::Fs(TmpFs::new_fs(current_task.kernel())))
+    }
 
     #[::fuchsia::test]
     async fn test_namespace() {
@@ -2908,6 +2951,96 @@ mod test {
             assert_eq!("/", ns.root().path_escaping_chroot());
             assert_eq!("/dev", dev.path_escaping_chroot());
             assert_eq!("/dev/pts", pts.path_escaping_chroot());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_path_from_root() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let root_entry = Arc::clone(root_fs.root());
+            for name in ["dev", "outside", "bind_inner"] {
+                root_entry.create_dir(&current_task, name.into()).expect("mkdir");
+            }
+            let sub = root_entry.create_dir(&current_task, "sub".into()).expect("mkdir sub");
+            let inner = sub.create_dir(&current_task, "inner".into()).expect("mkdir inner");
+            inner.create_dir(&current_task, "leaf".into()).expect("mkdir leaf");
+
+            let ns = Namespace::new(root_fs);
+            let dev = mount_tmpfs(&current_task, &ns.root(), "dev");
+            dev.entry.create_dir(&current_task, "pts".into()).expect("mkdir pts");
+            let pts = lookup(&current_task, &dev, "pts");
+            let outside = lookup(&current_task, &ns.root(), "outside");
+
+            // Custom root across a mount boundary and at a mountpoint: reachable vs. unreachable.
+            assert_eq!(
+                pts.path_from_root(Some(&ns.root())),
+                PathWithReachability::Reachable("/dev/pts".into())
+            );
+            assert_eq!(dev.path_from_root(Some(&dev)), PathWithReachability::Reachable("/".into()));
+            assert_eq!(
+                pts.path_from_root(Some(&dev)),
+                PathWithReachability::Reachable("/pts".into())
+            );
+            assert_eq!(
+                outside.path_from_root(Some(&dev)),
+                PathWithReachability::Unreachable("/outside".into())
+            );
+            assert_eq!(
+                pts.path_from_root(Some(&outside)),
+                PathWithReachability::Unreachable("/dev/pts".into())
+            );
+
+            // Subdirectory bind mount whose `mount.root` has a parent: walking past `mount.root`
+            // must escape the bind mount rather than ascending into `/sub`.
+            let src_inner = lookup(&current_task, &ns.root(), "sub/inner");
+            let bind_inner =
+                mount_at(&current_task, &ns.root(), "bind_inner", WhatToMount::Bind(src_inner));
+            let bind_leaf = lookup(&current_task, &bind_inner, "leaf");
+            assert_eq!("/bind_inner/leaf", bind_leaf.path_escaping_chroot());
+            assert_eq!(
+                bind_leaf.path_from_root(Some(&bind_inner)),
+                PathWithReachability::Reachable("/leaf".into())
+            );
+
+            // Detaching the subdirectory bind mount stops `path_from_root` at `mount.root`
+            // instead of ascending into `/sub/inner`.
+            bind_inner.unmount(UnmountFlags::DETACH).expect("detach bind_inner");
+            assert_eq!("/leaf", bind_leaf.path_escaping_chroot());
+            assert_eq!(
+                bind_leaf.path_from_root(Some(&ns.root())),
+                PathWithReachability::Unreachable("/leaf".into())
+            );
+            assert_eq!(
+                bind_inner.path_from_root(Some(&ns.root())),
+                PathWithReachability::Unreachable("/".into())
+            );
+            assert_eq!(
+                bind_leaf.path_from_root(Some(&bind_inner)),
+                PathWithReachability::Reachable("/leaf".into())
+            );
+
+            // Deleted entry appends " (deleted)" for both reachable and unreachable paths.
+            let doomed = pts
+                .create_node(&current_task, "doomed".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create doomed");
+            pts.unlink(
+                &current_task,
+                "doomed".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink doomed");
+            assert_eq!(
+                doomed.path_from_root(Some(&dev)),
+                PathWithReachability::Reachable("/pts/doomed (deleted)".into())
+            );
+            assert_eq!(
+                doomed.path_from_root(Some(&outside)),
+                PathWithReachability::Unreachable("/dev/pts/doomed (deleted)".into())
+            );
         })
         .await;
     }
@@ -4206,6 +4339,34 @@ mod test {
                 .entry
                 .open_anonymous(&current_task, OpenFlags::RDWR | OpenFlags::NONBLOCK)
                 .expect("open_anonymous FIFO");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_for_each_mount_runs_callback_outside_rcu_scope() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            root_fs.root().create_dir(&current_task, "sub".into()).expect("mkdir sub");
+
+            let ns = Namespace::new(root_fs);
+            let _ = mount_tmpfs(&current_task, &ns.root(), "sub");
+
+            let mut visited = 0;
+            super::for_each_mount(&ns.root_mount, &mut |_mount| {
+                visited += 1;
+                let mut nesting_level = usize::MAX;
+                fuchsia_rcu::with_thread_block_counters(|nesting_ptr, _| {
+                    // SAFETY: `nesting_ptr` points to the current thread's `RcuThreadBlock`
+                    // counter, which remains valid for the duration of this closure.
+                    nesting_level = unsafe { (*nesting_ptr).load(Ordering::Relaxed) };
+                });
+                assert_eq!(nesting_level, 0);
+                Ok::<(), Errno>(())
+            })
+            .expect("for_each_mount");
+            assert_eq!(visited, 2);
         })
         .await;
     }

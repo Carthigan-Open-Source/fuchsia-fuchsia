@@ -42,15 +42,7 @@ const SECURITY_SELINUX_XATTR_VALUE_MAX_SIZE: usize = 4096;
 /// Returns the relative path from the root of the file system containing this `DirEntry`.
 fn get_fs_relative_path(dir_entry: &DirEntry) -> FsString {
     let mut path_builder = PathBuilder::new();
-
-    let scope = RcuReadScope::new();
-    let mut parent_holder;
-    let mut current_dir = dir_entry;
-    while let Some(parent) = current_dir.parent() {
-        path_builder.prepend_element(current_dir.local_name(&scope));
-        parent_holder = parent;
-        current_dir = &parent_holder;
-    }
+    dir_entry.prepend_fs_relative_path(&mut path_builder);
     path_builder.build_absolute()
 }
 
