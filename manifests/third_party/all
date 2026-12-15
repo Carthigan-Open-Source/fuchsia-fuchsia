@@ -6,7 +6,6 @@
     <localimport file="goldfish-opengl"/>
     <localimport file="icu"/>
     <localimport file="pylibs/pylibs"/>
-    <localimport file="vulkan-cereal"/>
     <localimport file="gfxstream"/>
   </imports>
   <projects>
@@ -73,10 +72,6 @@
              path="third_party/android/platform/system/core"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core"
              revision="a3b721a32242006b59cb12bd62c9133632af3a2d"/>
-    <project name="third_party/android/platform/system/bt"
-             path="third_party/android/platform/system/bt"
-             remote="https://fuchsia.googlesource.com/third_party/android/platform/system/bt"
-             revision="15415cb58f78e37dbf4c4007c11c160aa9f63278"/>
     <project name="third_party/android.googlesource.com/platform/system/libbase"
              path="third_party/android/platform/system/libbase"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/libbase"
