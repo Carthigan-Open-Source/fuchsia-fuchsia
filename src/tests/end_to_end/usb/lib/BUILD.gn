@@ -12,6 +12,7 @@ python_library("usb_lib") {
   sources = [
     "__init__.py",
     "dmc_virtual_usb_hub.py",
+    "driver_restart_hooks.py",
     "dwc3_irq_metrics.py",
     "fastboot_utils.py",
     "irq_storm.py",
@@ -47,6 +48,16 @@ if (is_host) {
     libraries = [
       ":usb_lib",
       "//src/testing/end_to_end/honeydew",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
+  python_host_test("driver_restart_hooks_test") {
+    main_source = "driver_restart_hooks_test.py"
+    libraries = [
+      ":usb_lib",
+      "//third_party/mobly",
     ]
     main_callable = "unittest.main"
     extra_args = [ "-v" ]
@@ -119,6 +130,7 @@ group("tests") {
   testonly = true
   public_deps = [
     ":dmc_virtual_usb_hub_test($host_toolchain)",
+    ":driver_restart_hooks_test($host_toolchain)",
     ":dwc3_irq_metrics_test($host_toolchain)",
     ":fastboot_utils_test($host_toolchain)",
     ":irq_storm_test($host_toolchain)",
