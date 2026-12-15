@@ -191,6 +191,14 @@ def verify_atom_is_in_allowlist(
     if label_str.startswith("//build/bazel/bazel_idk/tests:") and testonly:
         return
 
+    # Vendor IDK FIDL libraries do not appear in the public allowlists.
+    # They must be unstable partner libraries (also enforced in `fidl_library.bzl`).
+    if (type == "fidl_library" and
+        category == "partner" and
+        not stable and
+        label_str.startswith("//vendor/")):
+        return
+
     # TODO(https://fxbug.dev/496597510): Consider optimizing performance by
     # making the lists sets or doing a binary search through the sorted lists.
     if label_str not in allowed_targets:
