@@ -17,6 +17,5 @@ group("tests") {
   deps = [
     "camera-gym:tests",
     "device:tests",
-    "usb_device:tests",
   ]
 }

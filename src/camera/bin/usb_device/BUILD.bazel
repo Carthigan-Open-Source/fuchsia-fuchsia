@@ -1,0 +1,191 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "build_info_product")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "device_impl.cc",
+        "device_impl_client.cc",
+        "messages.h",
+        "size_util.cc",
+        "stream_impl.cc",
+        "stream_impl_client.cc",
+        "sysmem_allocator.cc",
+        "uvc_hack.cc",
+    ],
+    hdrs = [
+        "device_impl.h",
+        "frame_waiter.h",
+        "size_util.h",
+        "stream_impl.h",
+        "sysmem_allocator.h",
+        "util_config.h",
+        "util_fidl.h",
+        "uvc_hack.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_hlcpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
+    ],
+    local_defines = ["CAMERA_QUIRK_ADD_CONFIG_CHANGE_DELAY=1"] if build_info_product == "terminal" else [],
+    deps = [
+        "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
+        "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/camera/lib/actor:actor_base",
+        "//src/camera/lib/cobalt_logger",
+        "//src/camera/lib/hanging_get_helper",
+        "//src/lib/fsl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "usb_camera_device_bin",
+    srcs = ["main.cc"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/public",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "usb_camera_device_packaged_bin",
+    binary = ":usb_camera_device_bin",
+    binary_name = "usb_camera_device_bin",
+)
+
+fx_component_manifest(
+    name = "usb_camera_device_manifest",
+    component_name = "usb_camera_device",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/usb_camera_device.cml",
+)
+
+fx_component(
+    name = "usb_camera_device_component",
+    compiled_manifest = ":usb_camera_device_manifest",
+    deps = [":usb_camera_device_packaged_bin"],
+)
+
+fx_package(
+    name = "usb_camera_device",
+    components = [":usb_camera_device_component"],
+)
+
+fx_cc_test_binary(
+    name = "usb_camera_device_unittest_bin",
+    srcs = [
+        "device_impl_unittest.cc",
+        "util.h",
+        "util_unittest.cc",
+    ],
+    linkopts = ["-Wl,-z,stack-size=0x100000"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
+        "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+        "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/camera/lib/fake_controller",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "usb_camera_device_unittest_packaged_bin",
+    testonly = True,
+    binary = ":usb_camera_device_unittest_bin",
+    binary_name = "usb_camera_device_unittest_bin",
+)
+
+fx_component_manifest(
+    name = "usb_camera_device_unittest_manifest",
+    testonly = True,
+    component_name = "usb_camera_device_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/usb_camera_device_unittest.cml",
+)
+
+fx_test_component(
+    name = "usb_camera_device_unittest_component",
+    compiled_manifest = ":usb_camera_device_unittest_manifest",
+    deps = [":usb_camera_device_unittest_packaged_bin"],
+)
+
+fx_package(
+    name = "usb_camera_device_unittest",
+    test_components = [":usb_camera_device_unittest_component"],
+)
+
+fx_test(
+    name = "usb_camera_device_unittest_test",
+    package = ":usb_camera_device_unittest",
+    test_type = "system",
+)
