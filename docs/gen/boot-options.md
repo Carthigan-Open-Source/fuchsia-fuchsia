@@ -978,6 +978,15 @@ When enabled, platforms with energy models register initial boot performance lim
 (e.g. locking to maximum rate or setting boot performance OPPs) to ensure responsive
 performance during system boot until userspace updates limits.
 
+### kernel.power.opp-down-hysteresis-us=\<u64>
+
+**Default:** `0x1f4`
+
+Minimum duration, in microseconds, that a power domain's clamped demand must remain
+below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
+explicit rate limit changes still take effect immediately. Set to 0 to disable down-scale
+hysteresis. Values above 100000 (100 ms) are clamped to 100000.
+
 ### kernel.power.rppm=\<bool>
 
 **Default:** `false`
