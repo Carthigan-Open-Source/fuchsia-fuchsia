@@ -196,10 +196,18 @@ class F2fsFileTest : public F2fsTest {
  protected:
   static constexpr std::string_view kFileName = "file";
 
-  explicit F2fsFileTest(TestEnvOptions options = {})
-      : F2fsTest(std::move(options)), file_(root().CreateFile(kFileName)) {}
+  explicit F2fsFileTest(TestEnvOptions options = {}) : F2fsTest(std::move(options)) {}
 
-  File &file() { return *file_; }
+  // It creates the file here, so that the test stops when the file is not created.
+  void SetUp() override {
+    file_ = root().CreateFile(kFileName);
+    ASSERT_TRUE(file_);
+  }
+
+  File &file() {
+    ZX_ASSERT(file_);
+    return *file_;
+  }
 
   LockedPage GetLockedPage(pgoff_t index) {
     LockedPage page;
