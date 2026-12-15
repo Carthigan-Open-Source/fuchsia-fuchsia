@@ -26,7 +26,6 @@ exports_files(
         "remote_volume.rs",
         "sync_file.rs",
         "syslog.rs",
-        "timer.rs",
         "zxio.rs",
     ],
     visibility = ["//src/starnix/kernel/core:__pkg__"],

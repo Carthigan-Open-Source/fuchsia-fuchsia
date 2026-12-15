@@ -11,7 +11,6 @@ use crate::time::utc::{estimate_boot_deadline_from_utc, utc_now};
 use crate::time::{
     GenericDuration, HrTimer, HrTimerHandle, TargetTime, Timeline, TimerId, TimerWakeup,
 };
-use crate::vfs::timer::TimerOps;
 use assert_matches::assert_matches;
 use fuchsia_runtime::UtcInstant;
 use futures::channel::mpsc;

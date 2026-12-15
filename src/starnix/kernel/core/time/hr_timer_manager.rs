@@ -9,7 +9,6 @@ use crate::power::{
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
 use crate::time::TargetTime;
-use crate::vfs::timer::{TimelineChangeObserver, TimerOps};
 use anyhow::{Context, Result};
 use fidl_fuchsia_time_alarms as fta;
 use fuchsia_async as fasync;
@@ -1272,9 +1271,75 @@ impl HrTimer {
     }
 }
 
-impl TimerOps for HrTimerHandle {
-    fn start(
-        &self,
+/// Used to observe timeline changes from within timers.
+#[derive(Debug)]
+pub struct TimelineChangeObserver {
+    // Stores the number of timeline changes observed since initial watch, or
+    // timeline reset.
+    timeline_change_counter: zx::Counter,
+    // Used to indicate timeline change interest.
+    timeline_change_registration: mpsc::UnboundedSender<bool>,
+}
+
+impl Drop for TimelineChangeObserver {
+    // Ensure that a lingering registration does not get retained.
+    fn drop(&mut self) {
+        self.set_timeline_change_interest(false);
+    }
+}
+
+impl TimelineChangeObserver {
+    pub fn new(
+        timeline_change_counter: zx::Counter,
+        timeline_change_registration: mpsc::UnboundedSender<bool>,
+    ) -> Self {
+        Self { timeline_change_counter, timeline_change_registration }
+    }
+
+    /// Resets the change counter, and returns the observed value.
+    ///
+    /// The reset is done in such a way that any "sets" that come while "reset" is running does not
+    /// lose a "set".
+    ///
+    /// What is expected here is that at the end either (1) COUNTER_POSITIVE is cleared, or (2) if
+    /// it happens not to be cleared due to a race, that Starnix has a way to probe the
+    /// COUNTER_POSITIVE and react *again* if it remains asserted (without being strobed to zero)
+    /// after this call returns.
+    ///
+    /// (2) happens to be true today due to how file ops work, and will likely continue to be so.
+    /// But it's a tad bit disconcerting that the correct operation of this counter depends on two
+    /// bits of code that are somewhat far away from each other. A safer alternative would be
+    /// a "counter swap" operation that would write a value *and* return the old value atomically,
+    /// but that does not exist today.
+    pub fn reset_timeline_change_counter(&self) -> i64 {
+        let counter = &self.timeline_change_counter;
+        let value = counter.read().expect("it is possible to read the counter");
+        if value != 0 {
+            // We do not write a zero here, but write a number that neutralizes the effect of
+            // `value`. Writing a zero would lose a concurrent "add" from the producer side if
+            // the add came between the `read` and `write zero`.
+            //
+            // This approach will, for the same reason, not necessarily strobe the
+            // COUNTER_POSITIVE signal, but the way Starnix handles async waits will ensure
+            // that the signal value will not be missed.
+            counter.add(-value).expect("it is possible to set the counter to zero");
+        }
+        return value;
+    }
+
+    pub fn get_timeline_change_counter_ref(&self) -> &zx::Counter {
+        &self.timeline_change_counter
+    }
+
+    pub fn set_timeline_change_interest(&mut self, is_interested: bool) {
+        // Unbounded send on an async channel is OK.
+        self.timeline_change_registration.unbounded_send(is_interested).expect("can send");
+    }
+}
+
+impl HrTimer {
+    pub fn start(
+        self: &Arc<Self>,
         current_task: &CurrentTask,
         source: Option<Weak<dyn OnWakeOps>>,
         deadline: TargetTime,
@@ -1290,19 +1355,19 @@ impl TimerOps for HrTimerHandle {
         Ok(())
     }
 
-    fn stop(&self, kernel: &Arc<Kernel>) -> Result<(), Errno> {
+    pub fn stop(self: &Arc<Self>, kernel: &Arc<Kernel>) -> Result<(), Errno> {
         // Clear the signal when removing the hrtimer.
         signal_event(&self.event, zx::Signals::TIMER_SIGNALED, zx::Signals::NONE)
             .map_err(|status| from_status_like_fdio!(status))?;
         Ok(kernel.hrtimer_manager.remove_timer(self)?)
     }
 
-    fn as_handle_ref(&self) -> HandleRef<'_> {
+    pub fn as_handle_ref(&self) -> HandleRef<'_> {
         self.event.as_handle_ref()
     }
 
-    fn get_timeline_change_observer(
-        &self,
+    pub fn get_timeline_change_observer(
+        self: &Arc<Self>,
         current_task: &CurrentTask,
     ) -> Option<TimelineChangeObserver> {
         // Should this return errno instead?

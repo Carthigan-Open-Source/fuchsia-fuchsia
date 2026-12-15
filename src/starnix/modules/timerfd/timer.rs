@@ -2,18 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fs::fuchsia::{BootZxTimer, MonotonicZxTimer};
-use crate::power::OnWakeOps;
-use crate::task::{
+use crate::zx_timer::{BootZxTimer, MonotonicZxTimer};
+use starnix_core::power::OnWakeOps;
+use starnix_core::task::{
     CurrentTask, EventHandler, Kernel, SignalHandler, SignalHandlerInner, WaitCanceler, Waiter,
 };
-use crate::time::{GenericDuration, HrTimer, TargetTime, Timeline, TimerWakeup};
-use crate::vfs::buffers::{InputBuffer, OutputBuffer};
-use crate::vfs::{
+use starnix_core::time::{
+    GenericDuration, HrTimer, HrTimerHandle, TargetTime, Timeline, TimelineChangeObserver,
+    TimerWakeup,
+};
+use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::{
     Anon, FileHandle, FileObject, FileObjectState, FileOps, fileops_impl_nonseekable,
     fileops_impl_noop_sync,
 };
-use futures::channel::mpsc;
 use starnix_logging::{log_debug, log_warn};
 use starnix_sync::{LockDepMutex, TimerFileInfoLock};
 use starnix_types::time::{duration_from_timespec, timespec_from_duration, timespec_is_zero};
@@ -56,69 +58,29 @@ pub trait TimerOps: Send + Sync + 'static {
     ) -> Option<TimelineChangeObserver>;
 }
 
-/// Used to observe timeline changes from within TimerOps.
-#[derive(Debug)]
-pub struct TimelineChangeObserver {
-    // Stores the number of timeline changes observed since initial watch, or
-    // timeline reset.
-    timeline_change_counter: zx::Counter,
-    // Used to indicate timeline change interest.
-    timeline_change_registration: mpsc::UnboundedSender<bool>,
-}
-
-impl Drop for TimelineChangeObserver {
-    // Ensure that a lingering registration does not get retained.
-    fn drop(&mut self) {
-        self.set_timeline_change_interest(false);
-    }
-}
-
-impl TimelineChangeObserver {
-    pub fn new(
-        timeline_change_counter: zx::Counter,
-        timeline_change_registration: mpsc::UnboundedSender<bool>,
-    ) -> Self {
-        Self { timeline_change_counter, timeline_change_registration }
+impl TimerOps for HrTimerHandle {
+    fn start(
+        &self,
+        current_task: &CurrentTask,
+        source: Option<Weak<dyn OnWakeOps>>,
+        deadline: TargetTime,
+    ) -> Result<(), Errno> {
+        HrTimer::start(self, current_task, source, deadline)
     }
 
-    /// Resets the change counter, and returns the observed value.
-    ///
-    /// The reset is done in such a way that any "sets" that come while "reset" is running does not
-    /// lose a "set".
-    ///
-    /// What is expected here is that at the end either (1) COUNTER_POSITIVE is cleared, or (2) if
-    /// it happens not to be cleared due to a race, that Starnix has a way to probe the
-    /// COUNTER_POSITIVE and react *again* if it remains asserted (without being strobed to zero)
-    /// after this call returns.
-    ///
-    /// (2) happens to be true today due to how file ops work, and will likely continue to be so.
-    /// But it's a tad bit disconcerting that the correct operation of this counter depends on two
-    /// bits of code that are somewhat far away from each other. A safer alternative would be
-    /// a "counter swap" operation that would write a value *and* return the old value atomically,
-    /// but that does not exist today.
-    pub fn reset_timeline_change_counter(&self) -> i64 {
-        let counter = &self.timeline_change_counter;
-        let value = counter.read().expect("it is possible to read the counter");
-        if value != 0 {
-            // We do not write a zero here, but write a number that neutralizes the effect of
-            // `value`. Writing a zero would lose a concurrent "add" from the producer side if
-            // the add came between the `read` and `write zero`.
-            //
-            // This approach will, for the same reason, not necessarily strobe the
-            // COUNTER_POSITIVE signal, but the way Starnix handles async waits will ensure
-            // that the signal value will not be missed.
-            counter.add(-value).expect("it is possible to set the counter to zero");
-        }
-        return value;
+    fn stop(&self, kernel: &Arc<Kernel>) -> Result<(), Errno> {
+        HrTimer::stop(self, kernel)
     }
 
-    pub fn get_timeline_change_counter_ref(&self) -> &zx::Counter {
-        &self.timeline_change_counter
+    fn as_handle_ref(&self) -> HandleRef<'_> {
+        HrTimer::as_handle_ref(self)
     }
 
-    pub fn set_timeline_change_interest(&mut self, is_interested: bool) {
-        // Unbounded send on an async channel is OK.
-        self.timeline_change_registration.unbounded_send(is_interested).expect("can send");
+    fn get_timeline_change_observer(
+        &self,
+        current_task: &CurrentTask,
+    ) -> Option<TimelineChangeObserver> {
+        HrTimer::get_timeline_change_observer(self, current_task)
     }
 }
 
@@ -653,9 +615,9 @@ impl FileOps for TimerFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::buffers::VecOutputBuffer;
-    use crate::vfs::epoll::EpollFileObject;
+    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::vfs::EpollFileObject;
+    use starnix_core::vfs::buffers::VecOutputBuffer;
     use starnix_uapi::timespec;
     use starnix_uapi::vfs::EpollEvent;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -8,13 +8,12 @@ use crate::task::{
     CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace,
     confirm_fs_syscall_trace_if,
 };
-use crate::time::{ITimerSpecPtr, TimeSpecPtr, TimeValPtr, Timeline, TimerWakeup};
+use crate::time::{TimeSpecPtr, TimeValPtr};
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
 use crate::vfs::eventfd::{EventFdType, new_eventfd};
 use crate::vfs::pidfd::new_pidfd;
 use crate::vfs::pipe::{PipeFileObject, new_pipe};
-use crate::vfs::timer::TimerFile;
 use crate::vfs::{
     AccessCheck, DirectoryMode, DirentSink64, EpollFileObject, FallocMode, FdFlags, FdNumber,
     FileAsyncOwner, FileHandle, FileSystemOptions, FlockOperation, FsContext, FsStr, FsString,
@@ -33,8 +32,8 @@ use starnix_types::time::{
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::arc_key::PtrKey;
 use starnix_uapi::auth::{
-    CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, CAP_SYS_ADMIN, CAP_WAKE_ALARM, Capabilities,
-    Credentials, PTRACE_MODE_ATTACH_REALCREDS, SecureBits,
+    CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, CAP_SYS_ADMIN, Capabilities, Credentials,
+    PTRACE_MODE_ATTACH_REALCREDS, SecureBits,
 };
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{
@@ -55,8 +54,7 @@ use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
 use starnix_uapi::{
     __kernel_fd_set, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
-    AT_SYMLINK_NOFOLLOW, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME,
-    CLOCK_REALTIME_ALARM, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EFD_CLOEXEC, EFD_NONBLOCK,
+    AT_SYMLINK_NOFOLLOW, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EFD_CLOEXEC, EFD_NONBLOCK,
     EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, F_ADD_SEALS,
     F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL, F_GETLEASE, F_GETLK, F_GETLK64,
     F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETFD, F_SETFL, F_SETLEASE,
@@ -65,10 +63,9 @@ use starnix_uapi::{
     MFD_NOEXEC_SEAL, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_NOTIFICATION_PIPE, O_PATH, O_TMPFILE,
     PIDFD_NONBLOCK, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
     POLLWRNORM, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL, POSIX_FADV_RANDOM,
-    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, RWF_SUPPORTED, TFD_CLOEXEC, TFD_NONBLOCK,
-    TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET, XATTR_CREATE, XATTR_NAME_MAX, XATTR_REPLACE,
-    XATTR_SIZE_MAX, aio_context_t, errno, error, io_event, iocb, off_t, pid_t, pollfd,
-    pselect6_sigmask, sigset_t, statx, timespec, uapi, uid_t,
+    POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, RWF_SUPPORTED, XATTR_CREATE, XATTR_NAME_MAX,
+    XATTR_REPLACE, XATTR_SIZE_MAX, aio_context_t, errno, error, io_event, iocb, off_t, pid_t,
+    pollfd, pselect6_sigmask, sigset_t, statx, timespec, uapi, uid_t,
 };
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -1975,98 +1972,6 @@ pub fn sys_pidfd_getfd(
     let target_file = task.files()?.get(targetfd)?;
     security::file_receive(current_task, &target_file)?;
     current_task.add_file(target_file, FdFlags::CLOEXEC)
-}
-
-pub fn sys_timerfd_create(
-    current_task: &CurrentTask,
-    clock_id: u32,
-    flags: u32,
-) -> Result<FdNumber, Errno> {
-    let timeline = match clock_id {
-        CLOCK_MONOTONIC => Timeline::Monotonic,
-        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Timeline::BootInstant,
-        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Timeline::RealTime,
-        _ => return error!(EINVAL),
-    };
-    let timer_type = match clock_id {
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_REALTIME => TimerWakeup::Regular,
-        CLOCK_BOOTTIME_ALARM | CLOCK_REALTIME_ALARM => {
-            security::check_task_capable(current_task, CAP_WAKE_ALARM)?;
-            TimerWakeup::Alarm
-        }
-        _ => return error!(EINVAL),
-    };
-    if flags & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 {
-        track_stub!(TODO("https://fxbug.dev/322875488"), "timerfd_create unknown flags", flags);
-        return error!(EINVAL);
-    }
-    log_trace!("timerfd_create(clock_id={:?}, flags={:#x})", clock_id, flags);
-
-    let mut open_flags = OpenFlags::RDWR;
-    if flags & TFD_NONBLOCK != 0 {
-        open_flags |= OpenFlags::NONBLOCK;
-    }
-
-    let mut fd_flags = FdFlags::empty();
-    if flags & TFD_CLOEXEC != 0 {
-        fd_flags |= FdFlags::CLOEXEC;
-    };
-
-    let timer = TimerFile::new_file(current_task, timer_type, timeline, open_flags)?;
-    let fd = current_task.add_file(timer, fd_flags)?;
-    Ok(fd)
-}
-
-pub fn sys_timerfd_gettime(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    user_current_value: ITimerSpecPtr,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    let timer_file = file.downcast_file::<TimerFile>().ok_or_else(|| errno!(EINVAL))?;
-    let timer_info = timer_file.current_timer_spec();
-    log_trace!("timerfd_gettime(fd={:?}, current_value={:?})", fd, timer_info);
-    current_task.write_object(user_current_value, &timer_info)?;
-    Ok(())
-}
-
-pub fn sys_timerfd_settime(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    flags: u32,
-    user_new_value: ITimerSpecPtr,
-    user_old_value: ITimerSpecPtr,
-) -> Result<(), Errno> {
-    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
-        track_stub!(TODO("https://fxbug.dev/322874722"), "timerfd_settime unknown flags", flags);
-        return error!(EINVAL);
-    }
-
-    let file = current_task.get_file(fd)?;
-    let timer_file = file.downcast_file::<TimerFile>().ok_or_else(|| errno!(EINVAL))?;
-
-    if timer_file.wakeup_type() == TimerWakeup::Alarm {
-        security::check_task_capable(current_task, CAP_WAKE_ALARM)?;
-    }
-
-    let new_timer_spec = current_task.read_object(user_new_value)?;
-    let old_timer_spec = if user_old_value.is_null() {
-        timer_file.set_timer_spec(current_task, &file, new_timer_spec, flags)?;
-        None
-    } else {
-        Some(timer_file.replace_timer_spec(current_task, &file, new_timer_spec, flags)?)
-    };
-    log_trace!(
-        "timerfd_settime(fd={:?}, flags={:#x}, new_value={:?}, current_value={:?})",
-        fd,
-        flags,
-        new_timer_spec,
-        old_timer_spec
-    );
-    if let Some(old_timer_spec) = old_timer_spec {
-        current_task.write_object(user_old_value, &old_timer_spec)?;
-    }
-    Ok(())
 }
 
 fn deadline_after_timespec(

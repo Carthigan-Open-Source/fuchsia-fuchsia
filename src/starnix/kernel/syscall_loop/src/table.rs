@@ -76,9 +76,8 @@ pub fn dispatch_syscall(
         sys_pread64, sys_preadv, sys_preadv2, sys_pselect6, sys_pwrite64, sys_pwritev,
         sys_pwritev2, sys_read, sys_readahead, sys_readlinkat, sys_readv, sys_removexattr,
         sys_renameat2, sys_sendfile, sys_setxattr, sys_splice, sys_statfs, sys_statx,
-        sys_symlinkat, sys_sync, sys_sync_file_range, sys_syncfs, sys_tee, sys_timerfd_create,
-        sys_timerfd_gettime, sys_timerfd_settime, sys_truncate, sys_umask, sys_umount2,
-        sys_unlinkat, sys_utimensat, sys_vmsplice, sys_write, sys_writev,
+        sys_symlinkat, sys_sync, sys_sync_file_range, sys_syncfs, sys_tee, sys_truncate, sys_umask,
+        sys_umount2, sys_unlinkat, sys_utimensat, sys_vmsplice, sys_write, sys_writev,
     };
     use starnix_modules_inotify::syscalls::{
         sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch,
@@ -124,6 +123,9 @@ pub fn dispatch_syscall(
         sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
         sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
         sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_times,
+    };
+    use starnix_modules_timerfd::syscalls::{
+        sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime,
     };
     use starnix_modules_userfaultfd::syscalls::sys_userfaultfd;
 

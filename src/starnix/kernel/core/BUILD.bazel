@@ -234,7 +234,6 @@ rustc_library(
         "vfs/splice.rs",
         "vfs/symlink_node.rs",
         "vfs/syscalls.rs",
-        "vfs/timer.rs",
         "vfs/wd_number.rs",
         "vfs/xattr.rs",
         "//src/starnix/kernel/core/fs/fuchsia:mod.rs",
@@ -244,7 +243,6 @@ rustc_library(
         "//src/starnix/kernel/core/fs/fuchsia:remote_volume.rs",
         "//src/starnix/kernel/core/fs/fuchsia:sync_file.rs",
         "//src/starnix/kernel/core/fs/fuchsia:syslog.rs",
-        "//src/starnix/kernel/core/fs/fuchsia:timer.rs",
         "//src/starnix/kernel/core/fs/fuchsia:zxio.rs",
     ] + select({
         "@platforms//cpu:arm64": [

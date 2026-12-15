@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::power::OnWakeOps;
-use crate::task::{CurrentTask, Kernel};
-use crate::time::TargetTime;
-use crate::time::utc::estimate_boot_deadline_from_utc;
-use crate::vfs::timer::{TimelineChangeObserver, TimerOps};
+use crate::timer::TimerOps;
+use starnix_core::power::OnWakeOps;
+use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::time::utc::estimate_boot_deadline_from_utc;
+use starnix_core::time::{TargetTime, TimelineChangeObserver};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{error, from_status_like_fdio};
 use std::sync::{Arc, Weak};

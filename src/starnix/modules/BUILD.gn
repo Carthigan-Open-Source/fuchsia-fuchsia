@@ -42,6 +42,7 @@ group("tests") {
     "syscalls:tests",
     "system_mode:tests",
     "thermal:tests",
+    "timerfd:tests",
     "tracefs:tests",
     "usbfs:tests",
     "wakeup_test:tests",
