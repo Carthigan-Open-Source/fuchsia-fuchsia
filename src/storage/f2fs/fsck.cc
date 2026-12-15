@@ -1486,14 +1486,14 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
 
   curseg = segment_manager_->CURSEG_I(CursegType::kCursegHotData);
   memcpy(&curseg->sum_blk->n_nats, fs_block.get<uint8_t>(), kSumJournalSize);
-  if (NatsInCursum(*curseg->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+  if (!curseg->sum_blk->HasValidNatJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
   curseg = segment_manager_->CURSEG_I(CursegType::kCursegColdData);
   memcpy(&curseg->sum_blk->n_sits,
          fs_block.bytes().subspan<kSumJournalSize, kSumJournalSize>().data(), kSumJournalSize);
-  if (SitsInCursum(*curseg->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+  if (!curseg->sum_blk->HasValidSitJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -1599,12 +1599,10 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   CursegInfo *curseg = segment_manager_->CURSEG_I(type);
   memcpy(curseg->sum_blk.get(), summary_block.get(), kBlockSize);
 
-  if (type == CursegType::kCursegHotData &&
-      NatsInCursum(*curseg->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+  if (type == CursegType::kCursegHotData && !curseg->sum_blk->HasValidNatJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
-  if (type == CursegType::kCursegColdData &&
-      SitsInCursum(*curseg->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+  if (type == CursegType::kCursegColdData && !curseg->sum_blk->HasValidSitJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
@@ -1663,24 +1661,10 @@ std::unique_ptr<BlockBuffer<SitBlock>> FsckWorker::GetCurrentSitPage(uint32_t se
 }
 
 void FsckWorker::CheckBlockCount(uint32_t segno, const SitEntry &raw_sit) {
-  int valid_blocks = 0;
-
-  // check segment usage
-  ZX_ASSERT(GetSitVblocks(raw_sit) <= superblock_info_->GetBlocksPerSeg());
-
-  // check segment type
-  ZX_ASSERT(SegmentManager::IsValidSegmentType(GetSitType(raw_sit)));
+  ZX_ASSERT(raw_sit.IsValid(superblock_info_->GetBlocksPerSeg()));
 
   // check boundary of a given segment number
   ZX_ASSERT(segment_manager_->IsValidSegmentNumber(segno));
-
-  // check bitmap with valid block count
-  for (uint64_t i = 0; i < superblock_info_->GetBlocksPerSeg(); ++i) {
-    if (TestBit(raw_sit.valid_map, ToMsbFirst(i), kSitVBlockMapSizeInBit)) {
-      ++valid_blocks;
-    }
-  }
-  ZX_ASSERT(GetSitVblocks(raw_sit) == valid_blocks);
 }
 
 void FsckWorker::SegmentInfoFromRawSit(SegmentEntry &segment_entry, const SitEntry &raw_sit) {

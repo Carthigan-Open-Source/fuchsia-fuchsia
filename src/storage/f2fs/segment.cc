@@ -334,25 +334,11 @@ bool SegmentManager::NeedInplaceUpdate(bool is_dir) {
 }
 
 // Summary block is always treated as invalid block
-void SegmentManager::CheckBlockCount(uint32_t segno, SitEntry &raw_sit) {
-  int valid_blocks = 0;
-
-  // check segment usage
-  ZX_ASSERT(!(GetSitVblocks(raw_sit) > superblock_info_.GetBlocksPerSeg()));
-
-  // check segment type
-  ZX_ASSERT(IsValidSegmentType(GetSitType(raw_sit)));
+void SegmentManager::CheckBlockCount(uint32_t segno, const SitEntry &raw_sit) {
+  ZX_ASSERT(raw_sit.IsValid(superblock_info_.GetBlocksPerSeg()));
 
   // check boundary of a given segment number
   ZX_ASSERT(IsValidSegmentNumber(segno));
-
-  // check bitmap with valid block count
-  PageBitmap bits(raw_sit.valid_map, kSitVBlockMapSizeInBit);
-  for (uint32_t i = 0; i < superblock_info_.GetBlocksPerSeg(); ++i) {
-    if (bits.Test(ToMsbFirst(i)))
-      ++valid_blocks;
-  }
-  ZX_ASSERT(GetSitVblocks(raw_sit) == valid_blocks);
 }
 
 pgoff_t SegmentManager::CurrentSitAddr(uint32_t start) {
@@ -1043,14 +1029,14 @@ zx_status_t SegmentManager::ReadCompactedSummaries() {
   // Step 1: restore nat cache
   CursegInfo *seg_i = CURSEG_I(CursegType::kCursegHotData);
   page->Read(&seg_i->sum_blk->n_nats, 0, kSumJournalSize);
-  if (NatsInCursum(*seg_i->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+  if (!seg_i->sum_blk->HasValidNatJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
 
   // Step 2: restore sit cache
   seg_i = CURSEG_I(CursegType::kCursegColdData);
   page->Read(&seg_i->sum_blk->n_sits, kSumJournalSize, kSumJournalSize);
-  if (SitsInCursum(*seg_i->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+  if (!seg_i->sum_blk->HasValidSitJournal()) {
     return ZX_ERR_OUT_OF_RANGE;
   }
   offset = 2 * kSumJournalSize;
@@ -1151,11 +1137,11 @@ zx_status_t SegmentManager::ReadNormalSummaries(int type) {
     new_page->Read(curseg->sum_blk.get());
 
     if (type == static_cast<int>(CursegType::kCursegHotData) &&
-        NatsInCursum(*curseg->sum_blk) > static_cast<int>(kNatJournalEntries)) {
+        !curseg->sum_blk->HasValidNatJournal()) {
       return ZX_ERR_OUT_OF_RANGE;
     }
     if (type == static_cast<int>(CursegType::kCursegColdData) &&
-        SitsInCursum(*curseg->sum_blk) > static_cast<int>(kSitJournalEntries)) {
+        !curseg->sum_blk->HasValidSitJournal()) {
       return ZX_ERR_OUT_OF_RANGE;
     }
 

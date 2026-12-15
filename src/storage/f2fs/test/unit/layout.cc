@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include "src/storage/f2fs/common.h"
+
 namespace f2fs {
 namespace {
 
@@ -57,6 +59,55 @@ TEST(LittleEndianTest, CompoundAssignment) {
 
   const uint8_t bytes[] = {0xf0, 0x01};
   ASSERT_EQ(std::memcmp(&value, bytes, sizeof(bytes)), 0);
+}
+
+TEST(SitEntryTest, IsValid) {
+  constexpr uint32_t kBlocks = kDefaultBlocksPerSegment;
+
+  // A segment that has no valid blocks.
+  SitEntry entry = {};
+  entry.vblocks = ToSitVblocks(CursegType::kCursegHotData, 0);
+  ASSERT_TRUE(entry.IsValid(kBlocks));
+
+  // |valid_map| should have as many bits as the number of valid blocks. It has the bits of the
+  // first block and the last one here.
+  entry.valid_map[0] = 0x80;
+  entry.valid_map[kSitVBlockMapSize - 1] = 0x01;
+  ASSERT_FALSE(entry.IsValid(kBlocks));
+  entry.vblocks = ToSitVblocks(CursegType::kCursegHotData, 2);
+  ASSERT_TRUE(entry.IsValid(kBlocks));
+  // The bit of the last block is not that of a segment with less blocks.
+  ASSERT_FALSE(entry.IsValid(kBlocks - 1));
+
+  // A segment whose blocks are all valid.
+  std::memset(entry.valid_map, 0xff, sizeof(entry.valid_map));
+  entry.vblocks = ToSitVblocks(CursegType::kCursegColdNode, kBlocks);
+  ASSERT_TRUE(entry.IsValid(kBlocks));
+  // It does not have more valid blocks than a segment has.
+  entry.vblocks = ToSitVblocks(CursegType::kCursegColdNode, kBlocks + 1);
+  ASSERT_FALSE(entry.IsValid(kBlocks));
+  // |valid_map| does not have the bits for more blocks.
+  entry.vblocks = ToSitVblocks(CursegType::kCursegColdNode, kBlocks);
+  ASSERT_FALSE(entry.IsValid(kBlocks + 1));
+
+  // The type should be one of the current segments.
+  entry = {};
+  entry.vblocks = static_cast<uint16_t>(uint32_t{kNrCursegType} << kSitVblocksShift);
+  ASSERT_FALSE(entry.IsValid(kBlocks));
+}
+
+TEST(SummaryBlockTest, JournalEntryCount) {
+  BlockBuffer<SummaryBlock> block;
+
+  block->n_nats = safemath::checked_cast<uint16_t>(kNatJournalEntries);
+  ASSERT_TRUE(block->HasValidNatJournal());
+  block->n_nats = safemath::checked_cast<uint16_t>(kNatJournalEntries + 1);
+  ASSERT_FALSE(block->HasValidNatJournal());
+
+  block->n_sits = safemath::checked_cast<uint16_t>(kSitJournalEntries);
+  ASSERT_TRUE(block->HasValidSitJournal());
+  block->n_sits = safemath::checked_cast<uint16_t>(kSitJournalEntries + 1);
+  ASSERT_FALSE(block->HasValidSitJournal());
 }
 
 }  // namespace

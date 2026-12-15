@@ -168,7 +168,7 @@ class SegmentManager {
   static constexpr bool IsValidSegmentType(CursegType type) {
     return static_cast<uint32_t>(type) < kNrCursegType;
   }
-  void CheckBlockCount(uint32_t segno, SitEntry &raw_sit);
+  void CheckBlockCount(uint32_t segno, const SitEntry &raw_sit);
   pgoff_t CurrentSitAddr(uint32_t start) __TA_REQUIRES_SHARED(sentry_lock_);
   pgoff_t NextSitAddr(pgoff_t block_addr) __TA_REQUIRES_SHARED(sentry_lock_);
   void SetToNextSit(uint32_t start) __TA_REQUIRES(sentry_lock_);

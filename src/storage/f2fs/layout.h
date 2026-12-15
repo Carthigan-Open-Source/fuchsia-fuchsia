@@ -394,6 +394,10 @@ struct SitEntry {
   Le16 vblocks = 0;                      // reference above
   uint8_t valid_map[kSitVBlockMapSize];  // bitmap for valid blocks
   Le64 mtime = 0;                        // segment age for cleaning
+
+  // It checks that the segment type is one of the current segments, and that |valid_map| has as
+  // many bits as the number of valid blocks for a segment of |blocks_per_segment| blocks.
+  bool IsValid(uint32_t blocks_per_segment) const;
 } __attribute__((packed));
 
 constexpr uint32_t kSitEntryPerBlock = kBlockSize / sizeof(SitEntry);
@@ -408,6 +412,19 @@ inline uint16_t GetSitVblocks(const SitEntry &raw_sit) { return raw_sit.vblocks 
 inline uint8_t GetSitType(const SitEntry &raw_sit) {
   return static_cast<uint8_t>((uint32_t{raw_sit.vblocks} & ~uint32_t{kSitVblocksMask}) >>
                               kSitVblocksShift);
+}
+inline bool SitEntry::IsValid(uint32_t blocks_per_segment) const {
+  if (blocks_per_segment > kSitVBlockMapSizeInBit || GetSitType(*this) >= kNrCursegType) {
+    return false;
+  }
+  // |valid_map| keeps the bit of a block from the most significant bit of each byte.
+  uint32_t valid_bits = 0;
+  for (uint32_t i = 0; i < blocks_per_segment; ++i) {
+    if (valid_map[i / kBitsPerByte] & (0x80U >> (i % kBitsPerByte))) {
+      ++valid_bits;
+    }
+  }
+  return valid_bits == GetSitVblocks(*this);
 }
 // It gives |vblocks| of a SitEntry for a segment of |type| that has |valid_blocks| valid blocks.
 constexpr uint16_t ToSitVblocks(CursegType type, uint32_t valid_blocks) {
@@ -506,6 +523,12 @@ struct SummaryBlock {
     SitJournal sit_j;
   };
   SummaryFooter footer;
+
+  // They check that the journal has room for the number of its entries. The journal keeps NAT
+  // entries in the summary block of the hot data segment, and SIT entries in that of the cold data
+  // segment.
+  bool HasValidNatJournal() const { return n_nats <= kNatJournalEntries; }
+  bool HasValidSitJournal() const { return n_sits <= kSitJournalEntries; }
 } __attribute__((packed));
 
 // For directory operations
