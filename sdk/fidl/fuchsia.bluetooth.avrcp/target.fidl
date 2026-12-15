@@ -24,7 +24,7 @@ closed protocol TargetHandler {
     }) error TargetAvcError;
 
     /// Send an AV\C passthrough key command.
-    /// If `key_pressed`, then the AV\C passthrough command shall be interpreted as a key
+    /// If `pressed`, then the AV\C passthrough command shall be interpreted as a key
     /// press down event. Otherwise, the command shall be interpreted as a key release event.
     strict SendCommand(struct {
         command AvcPanelCommand;
@@ -66,11 +66,17 @@ closed protocol TargetHandler {
         current_value Notification;
     }) error TargetAvcError;
 
-    /// Returns the changed value of the notification specified by 'event_id'.
-    /// A changed value refers to any value that is different than the input parameter
-    /// `current` Notification value.
-    /// `WatchNotification` will not respond until the Notification value associated
-    /// with `event_id` has changed from the `current` Notification.
+    /// Returns the changed value of the notification specified by `event_id`.
+    /// A changed value refers to any value that is different than the input
+    /// parameter `current` Notification value.
+    /// `WatchNotification` will not respond until the Notification value
+    /// associated with `event_id` has changed from the `current` Notification.
+    ///
+    /// `pos_change_interval` specifies the playback position change
+    /// notification interval in seconds (per AVRCP 1.6.2 Section 6.7.2). It
+    /// applies only when `event_id` is `TRACK_POS_CHANGED`, where it must be
+    /// greater than 0 (passing 0 returns `REJECTED_INVALID_PARAMETER`), and is
+    /// ignored for all other events.
     strict WatchNotification(struct {
         event_id NotificationEvent;
         current Notification;

@@ -11,27 +11,40 @@ using zx;
 closed protocol PeerManager {
     /// Returns a browse controller client to a remote target (TG) service at
     /// the peer specified by `peer_id`.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the peer does not support browsing, or
+    /// `ZX_ERR_TIMED_OUT` if a browse connection cannot be established before
+    /// timing out. On failure, `client` is dropped and closed with no epitaph.
     strict GetBrowseControllerForTarget(resource struct {
         peer_id bt.PeerId;
         client server_end:BrowseController;
     }) -> () error zx.Status;
 
-    /// Returns a controller client to a remote target (TG) service at the peer specified by
-    /// `peer_id`.
+    /// Returns a controller client to a remote target (TG) service at the peer
+    /// specified by `peer_id`.
+    ///
+    /// Returns `ZX_ERR_TIMED_OUT` if a control connection cannot be established
+    /// before timing out. On failure, `client` is dropped and closed with no
+    /// epitaph.
     strict GetControllerForTarget(resource struct {
         peer_id bt.PeerId;
         client server_end:Controller;
     }) -> () error zx.Status;
 
-    /// Set the absolute volume handler.  Only one handler may be set  at at time.
-    /// If a second handler is registered it will be dropped and an error will
-    /// be returned.
+    /// Sets the absolute volume handler. Only one handler may be set at a time.
+    ///
+    /// If a handler is already registered, the new `handler` channel is dropped
+    /// and closed, and `ZX_ERR_ALREADY_BOUND` is returned.
     strict SetAbsoluteVolumeHandler(resource struct {
         handler client_end:AbsoluteVolumeHandler;
     }) -> () error zx.Status;
 
-    /// Sets an implementation of target handler that will vend delegates for each incoming
-    /// remote TG -> local CT connections to handle the commands being sent by the remote TG.
+    /// Registers a [`TargetHandler`] for incoming remote controller (CT) ->
+    /// local target (TG) connections to handle commands sent by the remote CT.
+    /// Only one handler may be registered at a time.
+    ///
+    /// If a handler is already registered, the new `handler` channel is dropped
+    /// and closed, and `ZX_ERR_ALREADY_BOUND` is returned.
     strict RegisterTargetHandler(resource struct {
         handler client_end:TargetHandler;
     }) -> () error zx.Status;

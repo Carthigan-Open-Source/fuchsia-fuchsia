@@ -111,40 +111,47 @@ type Notifications = strict bits : uint32 {
     CONNECTION = 0x10000;
 };
 
-/// Event data from incoming target notifications.
-/// Defined by AVRCP 1.6.2 Sec 6.7.2.
+/// Event data from target notifications.
+/// Defined by AVRCP 1.6.2 Section 6.7.2.
+///
+/// All fields are optional. Single-event notifications
+/// ([`TargetHandler.GetNotification`], [`TargetHandler.WatchNotification`], and
+/// individual live [`Controller.OnNotification`] events) populate only the
+/// field for the reported event. Combined or cached
+/// [`Controller.OnNotification`] updates may populate multiple fields.
 type Notification = table {
-    /// `EVENT_PLAYBACK_STATUS_CHANGED` event data
+    /// `EVENT_PLAYBACK_STATUS_CHANGED` event data.
     1: status PlaybackStatus;
 
-    /// `EVENT_TRACK_CHANGED` event data
+    /// `EVENT_TRACK_CHANGED` event data.
     2: track_id uint64;
 
-    /// `EVENT_TRACK_POS_CHANGED` event data
+    /// `EVENT_TRACK_POS_CHANGED` event data.
     3: pos uint32;
 
-    /// `EVENT_BATT_STATUS_CHANGED` event data
+    /// `EVENT_BATT_STATUS_CHANGED` event data.
     4: battery_status BatteryStatus;
 
-    /// `EVENT_SYSTEM_STATUS_CHANGED` event data
+    /// `EVENT_SYSTEM_STATUS_CHANGED` event data.
     5: system_status SystemStatus;
 
-    /// `EVENT_PLAYER_APPLICATION_SETTINGS_CHANGED` event data
+    /// `EVENT_PLAYER_APPLICATION_SETTINGS_CHANGED` event data.
     6: application_settings PlayerApplicationSettings;
 
-    /// `EVENT_ADDRESSED_PLAYER_CHANGED` event data
+    /// `EVENT_ADDRESSED_PLAYER_CHANGED` event data used by [`TargetHandler`].
     7: player_id uint16;
 
-    /// `EVENT_VOLUME_CHANGED` event data
+    /// `EVENT_VOLUME_CHANGED` event data.
     8: volume uint8;
 
-    /// `CONNECTION_CHANGE` event data
+    /// `CONNECTION_CHANGE` event data.
     9: device_connected bool;
 
-    /// `AVAILABLE_PLAYERS_CHANGED` event data
+    /// `AVAILABLE_PLAYERS_CHANGED` event data.
     10: available_players_changed bool;
 
-    /// `ADDRESSED_PLAYER_CHANGED` event data
+    /// `EVENT_ADDRESSED_PLAYER_CHANGED` event data used by
+    /// [`Controller.OnNotification`].
     11: addressed_player uint16;
 };
 
@@ -234,24 +241,37 @@ type CustomAttributeValue = struct {
     value uint8;
 };
 
-/// Specification allowed player application settings.
-/// Defined by AVRCP 1.6.2 Appendix F (player application settings).
+/// Custom player application setting defined by a target.
+/// Defined by AVRCP 1.6.2 Section 6.5 and Appendix F.
 type CustomPlayerApplicationSetting = table {
-    /// The attribute id for the custom setting. Must be between 0x80-0xFF, as
-    /// defined in AVRCP 1.6.2 Appendix F.
+    /// Custom attribute ID in `0x80-0xFF`, per AVRCP 1.6.2 Appendix F.
+    /// Mandatory.
     1: attribute_id uint8;
 
-    /// The string descriptor of the custom attribute.
+    /// Displayable name of the custom attribute.
+    /// Optional. Per AVRCP 1.6.2 Table 4.5, a TG that supports custom
+    /// attributes must support attribute text; omitted when setting values or
+    /// when unavailable.
     2: attribute_name string:255;
 
-    /// The possible values the custom attribute can take.
+    /// Possible values and descriptions for the custom attribute.
+    /// Optional. Omitted when only setting or reporting the current value.
     3: possible_values vector<CustomAttributeValue>:MAX_ATTRIBUTE_VALUES;
 
-    /// The current value that the custom setting is set to.
+    /// Current value of the custom setting, or the requested value when
+    /// setting it.
+    /// Optional; mandatory when getting, setting, or reporting a custom
+    /// setting value.
     4: current_value uint8;
 };
 
-/// Defined by AVRCP 1.6.2 Appendix F (player application settings).
+/// Player application settings defined by AVRCP 1.6.2 Appendix F.
+///
+/// All fields are optional. In `GetPlayerApplicationSettings` responses and
+/// [`Notification`], only settings supported and returned by the TG are
+/// populated. In `SetPlayerApplicationSettings`, clients populate only the
+/// settings to modify, and the response includes only the settings accepted by
+/// the TG.
 type PlayerApplicationSettings = table {
     /// The equalizer status of the remote target.
     1: equalizer Equalizer;
@@ -273,7 +293,15 @@ type PlayerApplicationSettings = table {
 /// Defined by AVRCP 1.6.2 Sec 6.6.1.
 const MAX_ATTRIBUTE_VALUE_LENGTH uint64 = 65535;
 
+/// Metadata attributes describing a media item.
 /// Defined by AVRCP 1.6.2 Appendix E (media attributes).
+///
+/// All fields are optional; a TG may omit attributes that are unavailable or
+/// unrequested. Per AVRCP 1.6.2 Appendix E, a TG must support `title` (with an
+/// empty string allowed if unavailable), so `GetElementAttributes` includes it
+/// when requested or when all attributes are requested (`NumAttributes == 0`),
+/// while `GetItemAttributes` permits omitting unavailable requested attributes
+/// and this table treats all fields as optional.
 type MediaAttributes = table {
     /// The title, song name, or content description.
     1: title string:MAX_ATTRIBUTE_VALUE_LENGTH;
@@ -285,7 +313,7 @@ type MediaAttributes = table {
     4: track_number string:MAX_ATTRIBUTE_VALUE_LENGTH;
     /// The total number of tracks in the media.
     5: total_number_of_tracks string:MAX_ATTRIBUTE_VALUE_LENGTH;
-    /// The category of composition of the media,
+    /// The category of composition of the media.
     6: genre string:MAX_ATTRIBUTE_VALUE_LENGTH;
     /// The length of the media in milliseconds (ms).
     7: playing_time string:MAX_ATTRIBUTE_VALUE_LENGTH;
