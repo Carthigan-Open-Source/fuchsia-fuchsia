@@ -268,7 +268,13 @@ closed protocol Central {
     });
 
     /// Disconnects this Central's connection to the peripheral with the given identifier.
-    @deprecated
+    ///
+    /// # Deprecation
+    ///
+    /// Only applies to connections created with `ConnectPeripheral`. Use
+    /// [`fuchsia.bluetooth.le/Central.Connect`] and close the
+    /// [`fuchsia.bluetooth.le/Connection`] handle to disconnect.
+    @available(removed=NEXT, note="Use Connect and close the Connection instead")
     strict DisconnectPeripheral(struct {
         identifier bt.PeerIdString;
     }) -> (struct {
@@ -291,7 +297,13 @@ closed protocol Central {
     });
 
     /// Called when this Central's connection to a peripheral with the given identifier is terminated.
-    @deprecated
+    ///
+    /// # Deprecation
+    ///
+    /// Only sent for connections created with `ConnectPeripheral`. Use
+    /// [`fuchsia.bluetooth.le/Central.Connect`] and watch for the
+    /// [`fuchsia.bluetooth.le/Connection`] handle to close instead.
+    @available(deprecated=NEXT, note="Use Connect and wait for the Connection to close instead")
     strict -> OnPeripheralDisconnected(struct {
         identifier bt.PeerIdString;
     });

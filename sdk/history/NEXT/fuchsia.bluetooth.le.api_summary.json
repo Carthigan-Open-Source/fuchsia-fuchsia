@@ -316,15 +316,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.le/Central.DisconnectPeripheral",
-        "strictness": "strict",
-        "ordinal": "762287950220452605",
-        "direction": "two_way",
-        "request": "fuchsia.bluetooth.le/CentralDisconnectPeripheralRequest",
-        "response": "fuchsia.bluetooth.le/CentralDisconnectPeripheralResponse"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.bluetooth.le/Central.GetPeripheral",
         "strictness": "strict",
         "ordinal": "684364827058770906",
@@ -458,26 +449,6 @@
         "kind": "table",
         "name": "fuchsia.bluetooth.le/CentralCreateConnectedIsochronousGroupRequest",
         "resourceness": "resource"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralDisconnectPeripheralRequest.identifier",
-        "ordinal": "1",
-        "type": "string:16"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.bluetooth.le/CentralDisconnectPeripheralRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.bluetooth.le/CentralDisconnectPeripheralResponse.status",
-        "ordinal": "1",
-        "type": "fuchsia.bluetooth/Status"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.bluetooth.le/CentralDisconnectPeripheralResponse"
     },
     {
         "kind": "enum/member",
@@ -1986,15 +1957,6 @@
         "request": "fuchsia.bluetooth.le/CentralCreateConnectedIsochronousGroupRequest",
         "response": "fuchsia.bluetooth.le/Central_CreateConnectedIsochronousGroup_Response",
         "error": "fuchsia.bluetooth.le/CreateCigError"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.bluetooth.le/PrivilegedCentral.DisconnectPeripheral",
-        "strictness": "strict",
-        "ordinal": "762287950220452605",
-        "direction": "two_way",
-        "request": "fuchsia.bluetooth.le/CentralDisconnectPeripheralRequest",
-        "response": "fuchsia.bluetooth.le/CentralDisconnectPeripheralResponse"
     },
     {
         "kind": "protocol/member",
