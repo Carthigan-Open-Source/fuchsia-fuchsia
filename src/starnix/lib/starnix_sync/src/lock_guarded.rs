@@ -28,15 +28,12 @@ use std::sync::{Arc, Weak};
 /// obtain a [`LockGuardedWrite`] handle that exposes the underlying mutation API on `T`.
 ///
 /// Readers call the read methods exposed directly on `LockGuarded` without acquiring the lock.
+#[derive(RcuDroppable)]
 #[repr(transparent)]
 pub struct LockGuarded<T, S> {
     pub(crate) inner: T,
     _state: PhantomData<fn(&mut S)>,
 }
-
-// SAFETY: `LockGuarded<T, S>` only contains `T` and `PhantomData<fn(&mut S)>`, so dropping it
-// only drops `T`.
-unsafe impl<T: RcuDroppable, S: 'static> RcuDroppable for LockGuarded<T, S> {}
 
 /// A write handle to the value inside a [`LockGuarded`], obtained by presenting a write guard for
 /// `S` to [`LockGuarded::write`].

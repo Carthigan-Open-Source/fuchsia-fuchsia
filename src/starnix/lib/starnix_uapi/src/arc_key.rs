@@ -54,6 +54,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for ArcKey<T> {
 }
 
 /// A wrapper around Weak with Hash implemented based on Weak::as_ptr.
+#[derive(RcuDroppable)]
 pub struct WeakKey<T>(pub Weak<T>, PtrKey<T>);
 impl<T> WeakKey<T> {
     pub fn from(arc: &Arc<T>) -> Self {
@@ -62,7 +63,7 @@ impl<T> WeakKey<T> {
 }
 impl<T> Clone for WeakKey<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone(), self.1.clone())
+        Self(self.0.clone(), self.1)
     }
 }
 impl<T> PartialEq<Weak<T>> for WeakKey<T> {
@@ -103,6 +104,8 @@ impl<T: std::fmt::Debug> std::fmt::Debug for WeakKey<T> {
     }
 }
 
+#[derive(RcuDroppable)]
+#[rcu_droppable(copy)]
 pub struct PtrKey<T>(*const T);
 impl<T> From<*const T> for PtrKey<T> {
     fn from(ptr: *const T) -> Self {
@@ -124,9 +127,10 @@ impl<T> From<&ArcKey<T>> for PtrKey<T> {
         Self(Arc::as_ptr(&arc_key.0))
     }
 }
+impl<T> Copy for PtrKey<T> {}
 impl<T> Clone for PtrKey<T> {
     fn clone(&self) -> Self {
-        Self(self.0)
+        *self
     }
 }
 impl<T> PartialEq for PtrKey<T> {
@@ -151,7 +155,15 @@ impl<T: std::fmt::Debug> std::fmt::Debug for PtrKey<T> {
     }
 }
 
-// SAFETY: WeakKey wraps Weak<T>, which only decrements the weak refcount on drop without dropping T.
-unsafe impl<T: Send + Sync + 'static> RcuDroppable for WeakKey<T> {}
-// SAFETY: PtrKey contains a raw pointer and has no drop side effects.
-unsafe impl<T: 'static> RcuDroppable for PtrKey<T> {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_arc_key_types_are_rcu_droppable() {
+        fn assert_rcu_droppable<T: RcuDroppable>() {}
+        assert_rcu_droppable::<WeakKey<u32>>();
+        assert_rcu_droppable::<PtrKey<u32>>();
+        assert_rcu_droppable::<PtrKey<std::cell::Cell<u32>>>();
+    }
+}

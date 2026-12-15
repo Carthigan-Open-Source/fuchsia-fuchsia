@@ -17,7 +17,8 @@ bitflags! {
     /// Handles only known and valid Linux capabilities (bits `0` through
     /// [`CAP_LAST_CAP`]). Any undefined capability bits in raw masks from user space
     /// are truncated during ABI conversion using [`Self::from_bits_truncate`].
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, RcuDroppable)]
+    #[rcu_droppable(copy)]
     pub struct Capabilities: u64 {
         // keep-sorted start
         const AUDIT_CONTROL = 1 << uapi::CAP_AUDIT_CONTROL;
@@ -64,9 +65,6 @@ bitflags! {
         // keep-sorted end
     }
 }
-
-// SAFETY: Capabilities is a u64 bitflags.
-unsafe impl RcuDroppable for Capabilities {}
 
 impl Capabilities {
     pub const fn as_abi_v1(self) -> u32 {
@@ -307,7 +305,8 @@ pub struct Credentials {
 }
 
 bitflags! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, RcuDroppable)]
+    #[rcu_droppable(copy)]
     pub struct SecureBits: u32 {
         const KEEP_CAPS = 1 << uapi::SECURE_KEEP_CAPS;
         const KEEP_CAPS_LOCKED = 1 <<  uapi::SECURE_KEEP_CAPS_LOCKED;
@@ -319,9 +318,6 @@ bitflags! {
         const NO_CAP_AMBIENT_RAISE_LOCKED = 1 << uapi::SECURE_NO_CAP_AMBIENT_RAISE_LOCKED;
     }
 }
-
-// SAFETY: SecureBits is a u32 bitflags.
-unsafe impl RcuDroppable for SecureBits {}
 
 static ROOT_CREDENTIALS: LazyLock<Arc<Credentials>> =
     LazyLock::new(|| Arc::new(Credentials::with_ids(0, 0)));

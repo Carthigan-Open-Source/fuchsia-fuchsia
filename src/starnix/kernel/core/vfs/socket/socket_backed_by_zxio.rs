@@ -973,7 +973,7 @@ mod tokens_store {
     }
 
     // Collection of tokens associated with a UID.
-    #[derive(Debug)]
+    #[derive(Debug, RcuDroppable)]
     struct TokenCollection {
         // Sharing domain token. Allocated lazily on first use.
         sharing_domain_token: OnceLock<zx::Event>,
@@ -1020,7 +1020,7 @@ mod tokens_store {
 
     // Information stored for each UID in `SocketTokensStore`. Each entry is kept
     // only as long as there may be sockets associated with this UID.
-    #[derive(Derivative)]
+    #[derive(Derivative, RcuDroppable)]
     #[derivative(Clone(bound = ""))]
     struct UidEntry<H: SocketTokenStoreHost> {
         tokens: Arc<TokenCollection>,
@@ -1031,9 +1031,6 @@ mod tokens_store {
         // Whether the cleanup task is running.
         cleanup_task_running: bool,
     }
-
-    // SAFETY: UidEntry does not have Drop side effects.
-    unsafe impl<H: SocketTokenStoreHost> RcuDroppable for UidEntry<H> {}
 
     impl<H: SocketTokenStoreHost> UidEntry<H> {
         fn new() -> Self {

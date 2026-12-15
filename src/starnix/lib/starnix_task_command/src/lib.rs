@@ -14,14 +14,11 @@ use std::ops::Range;
 ///
 /// Linux task commands are limited to 15 bytes, but Fuchsia allows longer names in places. It's
 /// useful to store longer names diagnostics and debugging information.
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq, RcuDroppable)]
 pub struct TaskCommand {
     name: FlyByteStr,
     linux_name_range: Option<Range<usize>>,
 }
-
-// SAFETY: TaskCommand contains FlyByteStr (interned string without drop side effects) and Option<Range<usize>>.
-unsafe impl RcuDroppable for TaskCommand {}
 
 impl TaskCommand {
     fn truncate_at_nul(bytes: &[u8]) -> &[u8] {
@@ -214,5 +211,11 @@ mod tests {
         let unrelated = TaskCommand::new(b"custom_name").with_argv0(b"/bin/my_long_command_name");
         assert_eq!(unrelated.as_bytes(), b"custom_name");
         assert_eq!(unrelated.comm_name(), b"custom_name");
+    }
+
+    #[test]
+    fn test_task_command_is_rcu_droppable() {
+        fn assert_rcu_droppable<T: RcuDroppable>() {}
+        assert_rcu_droppable::<TaskCommand>();
     }
 }
