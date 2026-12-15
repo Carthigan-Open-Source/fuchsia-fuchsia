@@ -47,6 +47,7 @@ type testsharderFlags struct {
 	buildDir                             string
 	checkoutDir                          string
 	outputFile                           string
+	statsOutputFile                      string
 	modifiersPath                        string
 	affectedTestsPath                    string
 	affectedTestsMaxAttempts             int
@@ -70,6 +71,7 @@ func parseFlags() testsharderFlags {
 	flag.StringVar(&flags.buildDir, "build-dir", "", "path to the fuchsia build directory root (required)")
 	flag.StringVar(&flags.checkoutDir, "checkout-dir", "", "path to the fuchsia checkout directory root")
 	flag.StringVar(&flags.outputFile, "output-file", "", "path to a file which will contain the shards as JSON, default is stdout")
+	flag.StringVar(&flags.statsOutputFile, "stats-output-file", "", "path to an output file to which to write some statistics about sharding in JSON format")
 	flag.StringVar(&flags.modifiersPath, "modifiers", "", "path to the json manifest containing tests to modify")
 	flag.StringVar(&flags.affectedTestsPath, "affected-tests", "", "path to a file containing names of tests affected by the change being tested. One test name per line.")
 	flag.IntVar(&flags.affectedTestsMaxAttempts, "affected-tests-max-attempts", 2, "maximum attempts for each affected test. Only applied to tests that are not multiplied")
@@ -164,6 +166,81 @@ type buildModules interface {
 // for testability
 var getHostPlatform = func() (string, error) {
 	return hostplatform.Name()
+}
+
+// This is a portion of the sharding logic that we run twice, with
+// randomization of partitioning enabled and disabled, to provide some stats
+// for comparing between those two cases.
+//
+// This covers partitioning of tests into shards based on target durations and
+// puts multiplied tests in separate shards.
+//
+// Note: This may modify the shard slices passed to it (and their Tests slices)
+// via WithTargetDuration and SplitOutMultipliers. Callers that need to reuse
+// the inputs should clone them first.
+func partitionAndMultiplyShards(
+	ctx context.Context,
+	shards []*testsharder.Shard,
+	multipliedShards []*testsharder.Shard,
+	multipliedAffectedShards []*testsharder.Shard,
+	targetDuration time.Duration,
+	params *proto.Params,
+	flags testsharderFlags,
+	testDurations testsharder.TestDurationsMap,
+	partitionSeed uint64,
+) ([]*testsharder.Shard, time.Duration) {
+	maxShardsPerEnv := int(params.MaxShardsPerEnv)
+	if flags.preserveTestOrder {
+		// With preserveTestOrder, all tests for a given environment
+		// should run in the same shard.
+		maxShardsPerEnv = 1
+	}
+	partitionedShards, newTargetDuration := testsharder.WithTargetDuration(
+		shards,
+		targetDuration,
+		int(params.TargetTestCount),
+		int(params.MaxShardSize),
+		maxShardsPerEnv,
+		testDurations,
+		partitionSeed,
+		flags.randomShardPartitioningJitterPercent,
+	)
+
+	// Add the multiplied shards back into the list of shards to run.
+	if newTargetDuration > targetDuration {
+		targetDuration = newTargetDuration
+	}
+	targetTestCount := int(params.TargetTestCount)
+	if flags.preserveTestOrder {
+		// Set the target duration and target test count to 0 to force
+		// SplitOutMultipliers() to keep all multiplied tests in one
+		// shard.
+		targetDuration = 0
+		targetTestCount = 0
+	}
+	multipliedShards = testsharder.SplitOutMultipliers(
+		ctx,
+		multipliedShards,
+		testDurations,
+		targetDuration,
+		targetTestCount,
+		testsharder.MaxMultipliedRunsPerShard,
+		testsharder.MultipliedShardPrefix,
+		flags.ignoreMultiplyIsolatedLimit,
+	)
+	multipliedAffectedShards = testsharder.SplitOutMultipliers(
+		ctx,
+		multipliedAffectedShards,
+		testDurations,
+		targetDuration,
+		targetTestCount,
+		testsharder.MaxMultipliedRunsPerShard,
+		testsharder.AffectedShardPrefix,
+		flags.ignoreMultiplyIsolatedLimit,
+	)
+	allShards := append(multipliedAffectedShards, partitionedShards...)
+	allShards = append(allShards, multipliedShards...)
+	return allShards, testsharder.LongestShardDuration(allShards, testDurations)
 }
 
 func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, m buildModules) error {
@@ -378,28 +455,43 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		shards = append(shards, nonhermeticShards...)
 	}
 
-	maxShardsPerEnv := int(params.MaxShardsPerEnv)
-	if flags.preserveTestOrder {
-		// With preserveTestOrder, all tests for a given environment should run in the same shard.
-		maxShardsPerEnv = 1
+	stats := &testsharder.ShardStats{}
+	// If randomization of partitioning is enabled, calculate what the
+	// longest shard duration would be with that randomization *disabled*
+	// so that we can report it for comparison.
+	if flags.randomShardPartitioningSeed != 0 {
+		// Clone inputs before calling because
+		// partitionAndMultiplyShards may modify the shard slices and
+		// their Tests slices in place.
+		_, longestShardDurationUnrandomized := partitionAndMultiplyShards(
+			ctx,
+			testsharder.CloneShards(shards),
+			testsharder.CloneShards(multipliedShards),
+			testsharder.CloneShards(multipliedAffectedShards),
+			targetDuration,
+			params,
+			flags,
+			testDurations,
+			0,
+		)
+		longestShardDurationUnrandomizedSecs := longestShardDurationUnrandomized.Seconds()
+		stats.LongestShardDurationUnrandomizedSecs = &longestShardDurationUnrandomizedSecs
+		stats.RandomShardPartitioningJitterPercent = &flags.randomShardPartitioningJitterPercent
 	}
-	var newTargetDuration time.Duration
-	shards, newTargetDuration = testsharder.WithTargetDuration(shards, targetDuration, int(params.TargetTestCount), int(params.MaxShardSize), maxShardsPerEnv, testDurations, flags.randomShardPartitioningSeed, flags.randomShardPartitioningJitterPercent)
 
-	// Add the multiplied shards back into the list of shards to run.
-	if newTargetDuration > targetDuration {
-		targetDuration = newTargetDuration
-	}
-	if flags.preserveTestOrder {
-		// Set the target duration and target test count to 0 to force
-		// SplitOutMultipliers() to keep all multiplied tests in one shard.
-		targetDuration = 0
-		params.TargetTestCount = 0
-	}
-	multipliedShards = testsharder.SplitOutMultipliers(ctx, multipliedShards, testDurations, targetDuration, int(params.TargetTestCount), testsharder.MaxMultipliedRunsPerShard, testsharder.MultipliedShardPrefix, flags.ignoreMultiplyIsolatedLimit)
-	multipliedAffectedShards = testsharder.SplitOutMultipliers(ctx, multipliedAffectedShards, testDurations, targetDuration, int(params.TargetTestCount), testsharder.MaxMultipliedRunsPerShard, testsharder.AffectedShardPrefix, flags.ignoreMultiplyIsolatedLimit)
-	shards = append(multipliedAffectedShards, shards...)
-	shards = append(shards, multipliedShards...)
+	shards, longestShardDuration := partitionAndMultiplyShards(
+		ctx,
+		shards,
+		multipliedShards,
+		multipliedAffectedShards,
+		targetDuration,
+		params,
+		flags,
+		testDurations,
+		flags.randomShardPartitioningSeed,
+	)
+	stats.LongestShardDurationSecs = longestShardDuration.Seconds()
+
 	if flags.randomOrderInShardsSeed != 0 {
 		testsharder.RandomizeTestOrder(shards, uint32(flags.randomOrderInShardsSeed))
 	}
@@ -576,6 +668,16 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		}
 		if err := testsharder.WriteCASPathsJSONFile(allDeps, flags.buildDir, flags.checkoutDir, flags.depsFile); err != nil {
 			return err
+		}
+	}
+
+	if flags.statsOutputFile != "" {
+		raw, err := json.MarshalIndent(stats, "", "    ")
+		if err != nil {
+			return fmt.Errorf("failed to encode stats: %v", err)
+		}
+		if err := os.WriteFile(flags.statsOutputFile, append(raw, '\n'), 0o600); err != nil {
+			return fmt.Errorf("unable to create %s: %v", flags.statsOutputFile, err)
 		}
 	}
 
