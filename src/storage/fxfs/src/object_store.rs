@@ -36,8 +36,8 @@ pub use object_record::{
     ObjectDescriptor, PosixAttributes, Timestamp,
 };
 pub use store_object_handle::{
-    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode,
-    StoreObjectHandle, enable_watchdog_backtrace,
+    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE, MAX_XATTR_VALUE_SIZE,
+    SetExtendedAttributeMode, StoreObjectHandle, enable_watchdog_backtrace,
 };
 
 use crate::errors::FxfsError;
