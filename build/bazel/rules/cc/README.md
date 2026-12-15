@@ -51,6 +51,9 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
 * [`private/fx_cc_binary.bzl`](./private/fx_cc_binary.bzl): Defines
   `fx_cc_binary()`, Fuchsia's wrapper macro for `@rules_cc`'s `cc_binary()`
   (re-exported by [`fx_cc_binary.bzl`](./fx_cc_binary.bzl)).
+* [`private/fx_cc_library.bzl`](./private/fx_cc_library.bzl): Defines
+  `fx_cc_library()`, Fuchsia's wrapper macro for `@rules_cc`'s `cc_library()`
+  (re-exported by [`fx_cc_library.bzl`](./fx_cc_library.bzl)).
 * [`private/fx_cc_shared_library.bzl`](./private/fx_cc_shared_library.bzl):
   Defines `fx_cc_shared_library()` (a complete C++ shared library that can be
   referenced in the `deps` and `link_deps` of other targets, plus optional
@@ -80,6 +83,7 @@ The C++ macros support unified build flags and variant transitions:
 - `disable_instrumentation`: Boolean shorthand equivalent to `exclude_toolchain_tags = ["instrumented"]`.
 - `TransitionedBinaryInfo`: Packaged output provider when a binary is wrapped in a
   transition, consumed by `fx_package` and packaging rules to extract the transitioned ELF.
+
 ## Adding a New Wrapper Macro or Rule
 
 When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
@@ -88,8 +92,10 @@ When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
 
 1. **Follow Fuchsia naming and style guidelines**:
    * See [Wrapping built-in and common rules, macros, and functions](/docs/development/languages/bazel/style/rules_macros.md#wrapping-built-in-and-common-rules-macros-and-functions).
-   * Prefix the wrapper name with `fx_` (never `fuchsia_`) and define it in
-     `//build/bazel/rules/cc/<wrapper_name>.bzl`.
+   * Prefix the wrapper name with `fx_` (never `fuchsia_`), define its
+     implementation in `//build/bazel/rules/cc/private/<wrapper_name>.bzl` (so
+     it is covered by the `bazel_fuchsia_wrappers` policy exemption), and
+     re-export it from `//build/bazel/rules/cc/<wrapper_name>.bzl`.
 2. **Register the wrapper in the `bazel_fuchsia_wrappers` SHAC check**:
    * Add an entry to `_WRAPPED_RULES` in
      [`//scripts/shac/bazel_lint/checks/fuchsia_wrappers.py`](/scripts/shac/bazel_lint/checks/fuchsia_wrappers.py)

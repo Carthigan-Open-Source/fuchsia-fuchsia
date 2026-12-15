@@ -1008,7 +1008,7 @@ cc_library(
 
 def test_policy_exempt_directories():
     res = _run_fuchsia_wrappers_test({
-        "build/bazel/rules/cc/fx_cc_library.bzl": _VIOLATION_CALL,
+        "build/bazel/rules/cc/private/fx_cc_library.bzl": _VIOLATION_CALL,
         "build/bazel/rules/host_tests/host_go_test.bzl": (
             'load("@io_bazel_rules_go//go:def.bzl", "go_test")\n' +
             "def host_go_test(name):\n    go_test(name = name)\n"
@@ -1023,6 +1023,55 @@ def test_policy_exempt_directories():
         "build/bazel_sdk/tests/foo/BUILD.bazel": _VIOLATION_CALL,
     })
     asserts.eq(res.findings, ())
+
+def test_non_exempt_rules_cc_paths_flagged():
+    res = _run_fuchsia_wrappers_test({
+        "build/bazel/rules/cc/fx_cc_library.bzl": _VIOLATION_CALL,
+        "build/bazel/rules/cc/private/BUILD.bazel": _VIOLATION_CALL,
+        "build/bazel/rules/cc/private/nested/helper.bzl": _VIOLATION_CALL,
+        "build/bazel/rules/cc/tests/BUILD.bazel": _VIOLATION_CALL,
+    })
+    expected_msg = _call_msg(
+        "cc_library",
+        "fx_cc_library",
+        "//build/bazel/rules/cc:fx_cc_library.bzl",
+        alt_wrapper = "fx_cc_{source,static}_library_zx",
+        alt_module = "//build/bazel/rules/cc:fx_cc_{source,static}_library_zx.bzl",
+    )
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = expected_msg,
+            filepath = "build/bazel/rules/cc/fx_cc_library.bzl",
+            line = 1,
+            col = 1,
+            end_col = 38,
+        ),
+        testing.finding(
+            level = "error",
+            message = expected_msg,
+            filepath = "build/bazel/rules/cc/private/BUILD.bazel",
+            line = 1,
+            col = 1,
+            end_col = 38,
+        ),
+        testing.finding(
+            level = "error",
+            message = expected_msg,
+            filepath = "build/bazel/rules/cc/private/nested/helper.bzl",
+            line = 1,
+            col = 1,
+            end_col = 38,
+        ),
+        testing.finding(
+            level = "error",
+            message = expected_msg,
+            filepath = "build/bazel/rules/cc/tests/BUILD.bazel",
+            line = 1,
+            col = 1,
+            end_col = 38,
+        ),
+    ))
 
 def test_ignored_file_types():
     res = _run_fuchsia_wrappers_test({

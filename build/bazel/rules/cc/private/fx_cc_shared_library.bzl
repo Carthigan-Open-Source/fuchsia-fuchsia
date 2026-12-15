@@ -9,7 +9,6 @@ load(
     "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
     "TRANSITIVE_FEATURES_ATTRS",
 )
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "shared_library_gn_outputs",
@@ -18,6 +17,7 @@ load(
     ":built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
 )
+load(":fx_cc_library.bzl", "fx_cc_library")
 load(":fx_cc_shared_library_only.bzl", "fx_cc_shared_library_only")
 load(":shared_library_name.bzl", "get_shared_library_name_and_soname")
 

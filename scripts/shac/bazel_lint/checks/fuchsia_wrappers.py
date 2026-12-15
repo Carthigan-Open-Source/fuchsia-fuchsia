@@ -296,9 +296,9 @@ class FuchsiaWrappersCheck(BazelCheck):
         # third-party Rust crates and cannot depend on platform wrappers under
         # //build/bazel/rules/.
         "build/bazel/update-rustc-third-party/**",
-        # The Fuchsia C/C++, Rust, and host test wrapper rules themselves load
-        # and invoke the underlying upstream rules.
-        "build/bazel/rules/cc/**",
+        # The Fuchsia C/C++, Rust, and host test wrapper macro implementations
+        # themselves load and invoke the underlying upstream macros/rules.
+        "build/bazel/rules/cc/private/*.bzl",
         "build/bazel/rules/host_tests/*.bzl",
         "build/bazel/rules/rust/**",
         # The Fuchsia Bazel SDK rules and tests cannot depend on platform
