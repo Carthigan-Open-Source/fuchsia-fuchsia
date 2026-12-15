@@ -60,6 +60,15 @@ mod tests {
         clock: zx::Clock<zx::BootTimeline, zx::MonotonicTimeline>,
     }
 
+    #[derive(Copy, Clone)]
+    struct ForeignCopy(u32);
+
+    #[derive(Copy, Clone, RcuDroppable)]
+    #[rcu_droppable(copy)]
+    struct CopyContainer {
+        _inner: ForeignCopy,
+    }
+
     mod qualified_path_test {
         // Verify deriving via the fully qualified macro path works without `RcuDroppable` in scope.
         #[derive(fuchsia_rcu::RcuDroppable)]
@@ -77,6 +86,7 @@ mod tests {
         assert_rcu_droppable::<NamedStruct<u32>>();
         assert_rcu_droppable::<TestEnum<u64>>();
         assert_rcu_droppable::<ComplexStruct>();
+        assert_rcu_droppable::<CopyContainer>();
         assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
         assert_rcu_droppable::<fuchsia_sync::Completion>();
         assert_rcu_droppable::<fuchsia_sync::Condvar>();

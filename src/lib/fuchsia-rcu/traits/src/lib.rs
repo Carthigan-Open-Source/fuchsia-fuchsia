@@ -229,6 +229,9 @@ mod tests {
 
     fn assert_rcu_droppable<T: RcuDroppable>() {}
 
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct ForeignCopy(u32);
+
     struct NotRcuDroppable;
 
     #[derive(RcuDroppable)]
@@ -265,6 +268,25 @@ mod tests {
         _tail: T,
     }
 
+    #[derive(Copy, Clone, RcuDroppable)]
+    #[rcu_droppable(copy)]
+    struct CopyStruct {
+        _raw: ForeignCopy,
+    }
+
+    #[derive(RcuDroppable)]
+    #[rcu_droppable(copy)]
+    struct GenericCopyHolder<T> {
+        _raw: ForeignCopy,
+        _marker: PhantomData<fn(T)>,
+    }
+    impl<T> Clone for GenericCopyHolder<T> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T> Copy for GenericCopyHolder<T> {}
+
     mod qualified_path_test {
         // Verify deriving via the fully qualified macro path works without `RcuDroppable` in scope.
         #[derive(fuchsia_rcu_traits::RcuDroppable)]
@@ -289,6 +311,8 @@ mod tests {
         assert_rcu_droppable::<WeakGeneric<NotRcuDroppable>>();
         assert_rcu_droppable::<AssocGeneric<NotRcuWithAssoc>>();
         assert_rcu_droppable::<alloc::boxed::Box<UnsizedTail<[u8]>>>();
+        assert_rcu_droppable::<CopyStruct>();
+        assert_rcu_droppable::<GenericCopyHolder<NotRcuDroppable>>();
         assert_rcu_droppable::<qualified_path_test::QualifiedStruct>();
     }
 }
