@@ -1,0 +1,145 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+load("//src/storage/fshost/testing:defs.bzl", "TEST_FSHOST_COMPONENTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ddk-fallback-test-dml",
+    dml = "meta/ddk-fallback-test.dml",
+    driver_name = "ddk-fallback-test",
+)
+
+dml_outputs(
+    name = "ddk-not-fallback-test-dml",
+    disable_autobind = True,
+    dml = "meta/ddk-not-fallback-test.dml",
+    driver_name = "ddk-not-fallback-test",
+)
+
+driver_bind_bytecode(
+    name = "ddk-fallback-test-bind",
+    dml = ":ddk-fallback-test-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "ddk-fallback-test-driver",
+    srcs = ["test-fallback-driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ddk-fallback-test",
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/files",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "ddk-fallback-test",
+    component_name = "ddk-fallback-test",
+    dml = ":ddk-fallback-test-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":ddk-fallback-test-bind",
+        ":ddk-fallback-test-driver",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "ddk-not-fallback-test-driver",
+    srcs = ["test-not-fallback-driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ddk-not-fallback-test",
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/files",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "ddk-not-fallback-test",
+    component_name = "ddk-not-fallback-test",
+    dml = ":ddk-not-fallback-test-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":ddk-fallback-test-bind",
+        ":ddk-not-fallback-test-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ddk-fallback",
+    srcs = ["test.cc"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/testing/driver-integration-test-shim",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "ddk-fallback-component",
+    binary = ":ddk-fallback",
+    component_name = "ddk-fallback-test-test",
+)
+
+# bazel2gn cannot expand DRIVER_TEST_REALM_COMPONENTS / TEST_FSHOST_COMPONENTS /
+# DRIVER_TEST_REALM_RESOURCES; keep the GN test package copy above the sentinel.
+# @bazel2gn:skip
+fx_package(
+    name = "ddk-fallback-test-package",
+    package_name = "ddk-fallback-test-test",
+    components = [
+        ":ddk-fallback-test",
+        ":ddk-not-fallback-test",
+        "//src/devices/board/drivers/integration-test",
+        "//src/devices/bus/drivers/platform",
+    ] + DRIVER_TEST_REALM_COMPONENTS + TEST_FSHOST_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":ddk-fallback-component"],
+)
+
+fx_test(
+    name = "ddk-fallback-test-test",
+    package = ":ddk-fallback-test-package",
+)
