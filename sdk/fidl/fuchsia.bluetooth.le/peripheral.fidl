@@ -88,7 +88,11 @@ type AdvertisingParameters = table {
     /// If present and true then the controller will broadcast connectable advertisements which
     /// allows remote LE centrals to initiate a connection to the Peripheral. If false or otherwise
     /// not present then the advertisements will be non-connectable.
-    @deprecated("Prefer to use the connection_options field for new code.")
+    ///
+    /// # Deprecation
+    ///
+    /// Prefer to use `connection_options` for new code.
+    @available(deprecated=NEXT, note="Prefer to use the connection_options field for new code.")
     4: connectable bool;
 
     /// If present, the controller will broadcast connectable advertisements
