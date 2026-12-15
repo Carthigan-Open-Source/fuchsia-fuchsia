@@ -29,6 +29,7 @@ py_library(
     name = "fuchsia_base_test_no_testonly",
     srcs = [
         "__init__.py",
+        "android_requirements.py",
         "requirements.py",
     ],
     imports = [".."],

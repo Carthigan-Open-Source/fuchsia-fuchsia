@@ -40,33 +40,59 @@ class AndroidPackage(affordance.Affordance):
         """
         self._adb.verify_supported()
 
-    def force_stop(self, package: str) -> None:
+    def force_stop(
+        self,
+        package: str,
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> None:
         """Force stops an Android package.
 
         Args:
             package: Name of the package.
+            timeout: Timeout in seconds of each ADB command attempt. Defaults
+                to no timeout.
+            attempts: Number of ADB command attempts. Defaults to the ADB
+                transport's default.
 
         Raises:
             AndroidPackageError: If stopping the package fails.
         """
         try:
-            self._adb.run(["shell", "am", "force-stop", package])
+            self._adb.run(
+                ["shell", "am", "force-stop", package],
+                timeout=timeout,
+                attempts=attempts,
+            )
         except errors.HoneydewError as e:
             raise package_errors.AndroidPackageError(
                 f"Failed to force-stop {package} on {self._device_name}."
             ) from e
 
-    def clear_package_data(self, package: str) -> None:
+    def clear_package_data(
+        self,
+        package: str,
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> None:
         """Clears user data for an Android package.
 
         Args:
             package: Name of the package.
+            timeout: Timeout in seconds of each ADB command attempt. Defaults
+                to no timeout.
+            attempts: Number of ADB command attempts. Defaults to the ADB
+                transport's default.
 
         Raises:
             AndroidPackageError: If clearing package data fails.
         """
         try:
-            self._adb.run(["shell", "pm", "clear", package])
+            self._adb.run(
+                ["shell", "pm", "clear", package],
+                timeout=timeout,
+                attempts=attempts,
+            )
         except errors.HoneydewError as e:
             raise package_errors.AndroidPackageError(
                 f"Failed to clear package data for {package} on "
@@ -141,19 +167,30 @@ class AndroidPackage(affordance.Affordance):
                 f"Failed to install {apk_path} on {self._device_name}: {output}"
             )
 
-    def uninstall_package(self, package: str) -> None:
+    def uninstall_package(
+        self,
+        package: str,
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> None:
         """Uninstalls a package from the device, best-effort.
 
         A failure (e.g. the package is not installed) is logged.
 
         Args:
             package: Name of the package.
+            timeout: Timeout in seconds of each ADB command attempt. Defaults
+                to no timeout.
+            attempts: Number of ADB command attempts. Defaults to the ADB
+                transport's default.
 
         Raises:
             AndroidPackageError: If an unexpected transport error occurs.
         """
         try:
-            self._adb.run(["uninstall", package])
+            self._adb.run(
+                ["uninstall", package], timeout=timeout, attempts=attempts
+            )
         except adb_errors.AdbCommandError as e:
             _LOGGER.warning(
                 "Package %s was not installed or uninstall failed on %s: %s",

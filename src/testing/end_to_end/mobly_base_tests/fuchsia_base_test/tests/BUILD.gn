@@ -12,6 +12,11 @@ _libraries = [
   "//third_party/mobly",
 ]
 
+python_host_test("android_requirements_test") {
+  main_source = "android_requirements_test.py"
+  libraries = _libraries
+}
+
 python_host_test("fuchsia_base_test_test") {
   main_source = "fuchsia_base_test_test.py"
   libraries = _libraries
@@ -39,6 +44,7 @@ python_host_test("fuchsia_base_test_android_diagnostics_test") {
 group("tests") {
   testonly = true
   public_deps = [
+    ":android_requirements_test",
     ":fuchsia_base_test_android_diagnostics_test",
     ":fuchsia_base_test_requirements_test",
     ":fuchsia_base_test_test",
