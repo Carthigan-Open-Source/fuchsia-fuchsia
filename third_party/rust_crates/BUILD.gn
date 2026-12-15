@@ -2291,11 +2291,11 @@ group("sha2-0.10.9") {
 }
 
 group("sha2") {
-  public_deps = [ ":sha2-v0_11_1" ]
+  public_deps = [ ":sha2-v0_11_3" ]
 }
 
-group("sha2-0.11.1") {
-  public_deps = [ ":sha2-v0_11_1" ]
+group("sha2-0.11.3") {
+  public_deps = [ ":sha2-v0_11_3" ]
 }
 
 if (!(current_os == "fuchsia")) {
@@ -13683,7 +13683,7 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   deps += [ ":p256-v0_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
@@ -13740,7 +13740,7 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   deps += [ ":p256-v0_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
@@ -13797,7 +13797,7 @@ rustc_library("mock-omaha-server-v0_5_0") {
   deps += [ ":p256-v0_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
@@ -13858,7 +13858,7 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   deps += [ ":p256-v0_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
@@ -14876,7 +14876,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":serde_repr-v0_1_21($host_toolchain)" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":signature-v3_0_0" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":typed-builder-v0_23_2" ]
@@ -15184,7 +15184,7 @@ rustc_library("p256-v0_14_0") {
   deps += [ ":primefield-v0_14_0" ]
   deps += [ ":primeorder-v0_14_0" ]
   deps += [ ":serdect-v0_4_3" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
 
   rustenv = []
 
@@ -18660,7 +18660,7 @@ rustc_library("rsa-v0_10_0") {
   deps += [ ":digest-v0_11_3" ]
   deps += [ ":hmac-v0_13_0" ]
   deps += [ ":rand_core-v0_10_1" ]
-  deps += [ ":sha2-v0_11_1" ]
+  deps += [ ":sha2-v0_11_3" ]
   deps += [ ":signature-v3_0_0" ]
 
   rustenv = []
@@ -21086,18 +21086,18 @@ rustc_library("sha2-v0_10_9") {
   applicable_licenses = [ ":sha2-v0_10_9.license" ]
 }
 
-license("sha2-v0_11_1.license") {
+license("sha2-v0_11_3.license") {
   public_package_name = "sha2"
   license_files = [
-    "//third_party/rust_crates/vendor/sha2-0.11.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/sha2-0.11.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/sha2-0.11.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/sha2-0.11.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("sha2-v0_11_1") {
+rustc_library("sha2-v0_11_3") {
   crate_name = "sha2"
-  source_root = "//third_party/rust_crates/vendor/sha2-0.11.1/src/lib.rs"
-  output_name = "sha2-dfc038d08296ba47"
+  source_root = "//third_party/rust_crates/vendor/sha2-0.11.3/src/lib.rs"
+  output_name = "sha2-f04cea6dc5dbf715"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -21114,8 +21114,8 @@ rustc_library("sha2-v0_11_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=dfc038d08296ba47",
-    "-Cextra-filename=-dfc038d08296ba47",
+    "-Cmetadata=f04cea6dc5dbf715",
+    "-Cextra-filename=-f04cea6dc5dbf715",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"oid\"",
@@ -21124,7 +21124,7 @@ rustc_library("sha2-v0_11_1") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":sha2-v0_11_1.license" ]
+  applicable_licenses = [ ":sha2-v0_11_3.license" ]
 }
 
 license("sharded-slab-v0_1_7.license") {
