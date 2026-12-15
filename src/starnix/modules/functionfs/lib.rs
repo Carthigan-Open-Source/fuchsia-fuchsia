@@ -594,7 +594,7 @@ impl SessionChannels {
 }
 
 #[derive(Default)]
-struct FunctionFsState {
+pub(crate) struct FunctionFsState {
     // Keeps track of the number of open FileObjects across FunctionFS endpoints (ep0, ep1, ep2).
     // When all FileObjects are closed, the filesystem resets to its initial state (`ffs->opened`).
     // See https://docs.kernel.org/usb/functionfs.html.
@@ -602,14 +602,14 @@ struct FunctionFsState {
 
     // Monotonically increasing session ID to prevent stale async event streams from
     // injecting FUNCTIONFS_UNBIND/DISABLE into a newly opened control session.
-    session_id: u64,
+    pub(crate) session_id: u64,
 
     // Whether the FunctionFS has input/output endpoints, which are /ep2 and /ep1
     // respectively. /ep0 is the control endpoint and is always available.
-    has_input_output_endpoints: bool,
+    pub(crate) has_input_output_endpoints: bool,
 
     // Whether the FunctionFS is currently online (host connected).
-    is_online: bool,
+    pub(crate) is_online: bool,
 
     // Number of times all control endpoints have closed and reset the filesystem.
     control_resets: u64,
@@ -629,13 +629,13 @@ struct FunctionFsState {
 
     // FunctionFs events that indicate the connection state, to be read through
     // the control endpoint.
-    event_queue: VecDeque<usb_functionfs_event>,
+    pub(crate) event_queue: VecDeque<usb_functionfs_event>,
 
-    waiters: WaitQueue,
+    pub(crate) waiters: WaitQueue,
 }
 
 impl FunctionFsState {
-    fn record_event(&mut self, event: impl Into<Cow<'static, str>>) {
+    pub(crate) fn record_event(&mut self, event: impl Into<Cow<'static, str>>) {
         if self.event_history.len() == MAX_INSPECT_EVENTS {
             self.event_history.pop_front();
         }
@@ -646,6 +646,52 @@ impl FunctionFsState {
             timestamp: zx::BootInstant::get(),
             event: event.into(),
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_names(&self) -> Vec<String> {
+        self.event_history.iter().map(|r| r.event.to_string()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_active_session(&mut self) -> async_channel::Receiver<Infallible> {
+        let (read_tx, _read_rx) = async_channel::unbounded();
+        let (write_tx, _write_rx) = async_channel::unbounded();
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
+        self.active_session = Some(SessionChannels { read_tx, write_tx, closed_tx });
+        closed_rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.active_session.is_some()
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn teardown_session_state(
+    state: &Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    session_id: u64,
+) {
+    let old_session = {
+        let mut state_locked = state.lock();
+        if state_locked.session_id != session_id {
+            return;
+        }
+        state_locked.is_online = false;
+        state_locked.has_input_output_endpoints = false;
+        let old_session = state_locked.active_session.take();
+        state_locked.event_queue.push_back(usb_functionfs_event {
+            type_: usb_functionfs_event_type_FUNCTIONFS_UNBIND as u8,
+            ..Default::default()
+        });
+        state_locked.record_event("UNBIND");
+        state_locked.waiters.notify_fd_events(FdEvents::POLLIN);
+        state_locked.waiters.notify_all();
+        old_session
+    };
+    if let Some(session) = old_session {
+        session.close();
     }
 }
 

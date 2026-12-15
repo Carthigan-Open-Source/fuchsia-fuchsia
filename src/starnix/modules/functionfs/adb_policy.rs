@@ -869,4 +869,128 @@ pub(crate) mod tests {
         assert_eq!(w1.take_or_cancel(Ok(())), Ok(11));
         assert_eq!(stats.ep2_dropped_stale_tx.load(Ordering::Relaxed), 0);
     }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_adb_policy_records_events_and_drops_undrained_write_rx() {
+        use crate::FunctionFsState;
+        use crate::endpoint_actor::tests::clone_vmo_id_request;
+        use crate::endpoint_actor::{ActorHandle, run_endpoint_actor};
+        use fidl::endpoints::RequestStream;
+        use fidl_fuchsia_hardware_adb as fadb;
+        use fidl_fuchsia_hardware_usb_endpoint as fendpoint;
+        use fuchsia_async as fasync;
+        use futures::FutureExt as _;
+        use futures::future::Fuse;
+        use starnix_sync::LockDepMutex;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+        let (adb_proxy, adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                None,
+                bulk_out_proxy,
+                None,
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                Some(AdbSessionPolicy::new()),
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let rx_slots = match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected initial RX batch"),
+        };
+
+        // Establish initial host session (RX CNXN + TX CNXN reply).
+        let cnxn = make_adb_cnxn_header(0x01000001, 0);
+        let (r0, r0_res, _) = make_pending_read(128);
+        handle.read_tx.send_blocking(r0).expect("send r0");
+        bulk_out_ep.write_request_data(&rx_slots[0], &cnxn);
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[0]), Ok(()), cnxn.len() as u64);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(r0_res.take_or_cancel(Ok(())), Ok(cnxn.to_vec()));
+
+        let (w0_req, w0, _) = make_pending_write(&cnxn);
+        handle.write_tx.send_blocking(w0_req).expect("send w0");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let tx_batch = match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected tx batch"),
+        };
+        bulk_in_ep.complete(clone_vmo_id_request(&tx_batch[0]), Ok(()), cnxn.len() as u64);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(w0.take_or_cancel(Ok(())), Ok(cnxn.len()));
+
+        // Send an idle CNXN on bulk OUT and verify in-place event is recorded without exiting.
+        let (r1, r1_res, _) = make_pending_read(128);
+        handle.read_tx.send_blocking(r1).expect("send r1");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        bulk_out_ep.write_request_data(&rx_slots[1], &cnxn);
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[1]), Ok(()), cnxn.len() as u64);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(r1_res.take_or_cancel(Ok(())), Ok(cnxn.to_vec()));
+
+        // A stale WRTE queued before answering CNXN is dropped and increments dropped_stale_tx.
+        let stale_wrte = make_adb_header(ADB_COMMAND_WRTE, 1, 0);
+        let (stale_req, stale_res, _) = make_pending_write(&stale_wrte);
+        handle.write_tx.send_blocking(stale_req).expect("send stale wrte");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(stale_res.take_or_cancel(Ok(())), Ok(stale_wrte.len()));
+        assert_eq!(stats.ep2_dropped_stale_tx.load(Ordering::Relaxed), 1);
+
+        // A second CNXN before the client answers triggers tx-busy reset and UNBIND.
+        bulk_out_ep.write_request_data(&rx_slots[2], &cnxn);
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[2]), Ok(()), cnxn.len() as u64);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+
+        let events = state.lock().event_names();
+        assert!(events.contains(&EVENT_HOST_RECONNECTED_CNXN_IN_PLACE.to_string()));
+        assert!(events.contains(&EVENT_HOST_RECONNECTED_CNXN_TX_BUSY.to_string()));
+        assert!(events.contains(&"UNBIND".to_string()));
+    }
 }

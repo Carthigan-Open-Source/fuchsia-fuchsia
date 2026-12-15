@@ -4,20 +4,30 @@
 
 #![allow(dead_code)]
 
-use crate::FunctionFsStats;
 use crate::adb_policy::{AdbSessionPolicy, EndpointActivity, RxPolicyAction};
 use crate::slot_pool::{
     BULK_PIPELINE_DEPTH, RxSlotPool, TxSlotPool, completion_slot_id, is_shutdown_status,
 };
+use crate::{ADB_INTERACTION_TIMEOUT, FunctionFsState, FunctionFsStats, teardown_session_state};
+use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_usb_endpoint as fendpoint;
 use fidl_fuchsia_hardware_usb_request as frequest;
+use fuchsia_async as fasync;
+use futures::future::{Either, Fuse};
+use futures::{FutureExt, StreamExt, pin_mut};
+use starnix_core::power::{mark_all_proxy_messages_handled, mark_proxy_message_handled};
 use starnix_core::task::{WaitQueue, Waiter};
 use starnix_core::vfs::{AsyncReadCompleter, AsyncWriteCompleter};
 use starnix_logging::{log_info, log_warn};
 use starnix_sync::{FunctionFsStateLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
-use starnix_uapi::{errno, error};
+use starnix_uapi::vfs::FdEvents;
+use starnix_uapi::{
+    errno, error, usb_functionfs_event, usb_functionfs_event_type_FUNCTIONFS_DISABLE,
+    usb_functionfs_event_type_FUNCTIONFS_ENABLE,
+};
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1081,6 +1091,513 @@ impl EndpointActor {
     }
 }
 
+impl Drop for EndpointActor {
+    fn drop(&mut self) {
+        self.abort_all_pending();
+    }
+}
+
+/// RAII wrapper around a Starnix wake-events `zx::Counter` that zeroes any remaining unhandled
+/// message count on drop.
+///
+/// Bind `WakeCounter` values before the FIDL proxies that feed them so Rust's reverse drop order
+/// closes the proxies (and any derived streams) before zeroing the counters.
+pub(crate) struct WakeCounter(zx::Counter);
+
+impl WakeCounter {
+    pub(crate) fn new(counter: zx::Counter) -> Self {
+        Self(counter)
+    }
+
+    pub(crate) fn as_counter(&self) -> &zx::Counter {
+        &self.0
+    }
+
+    pub(crate) fn mark_handled(&self) {
+        mark_proxy_message_handled(&self.0);
+    }
+}
+
+impl Drop for WakeCounter {
+    fn drop(&mut self) {
+        mark_all_proxy_messages_handled(&self.0);
+    }
+}
+
+pub(crate) fn drain_closed_receivers(receivers: &ActorReceivers) {
+    receivers.read_rx.close();
+    receivers.write_rx.close();
+    receivers.cancel_wake_rx.close();
+    receivers.closed_rx.close();
+    receivers.tx_budget.close();
+    while let Ok(reader) = receivers.read_rx.try_recv() {
+        let _ = reader.fail(errno!(ESHUTDOWN));
+    }
+    while let Ok(req) = receivers.write_rx.try_recv() {
+        let _ = req.complete(error!(ESHUTDOWN));
+    }
+}
+
+struct EarlyReadersGuard(VecDeque<ReadRequest>);
+
+impl Drop for EarlyReadersGuard {
+    fn drop(&mut self) {
+        for reader in self.0.drain(..) {
+            let _ = reader.fail(errno!(ESHUTDOWN));
+        }
+    }
+}
+
+/// RAII guard ensuring `run_endpoint_actor` drains closed channels, zeroes wake counters (via
+/// `WakeCounter` drops), and tears down `FunctionFsState` (when `teardown_session` is true) on
+/// both normal return and mid-await future cancellation.
+///
+/// Declare this guard before rebinding the FIDL proxies so Rust's reverse drop order closes the
+/// proxies (and any derived event streams or `EndpointActor` clones) before zeroing wake counters.
+struct ActorTeardownGuard<'a> {
+    adb_counter: Option<WakeCounter>,
+    out_counter: Option<WakeCounter>,
+    receivers: &'a ActorReceivers,
+    state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    session_id: u64,
+    teardown_session: bool,
+}
+
+impl Drop for ActorTeardownGuard<'_> {
+    fn drop(&mut self) {
+        drain_closed_receivers(self.receivers);
+        if self.teardown_session {
+            teardown_session_state(&self.state, self.session_id);
+        }
+    }
+}
+
+/// Transitions `actor` into farewell TX drain mode, returning `true` if no online bulk IN
+/// transfers remain and the event loop can exit immediately.
+fn begin_farewell_drain(
+    actor: &mut EndpointActor,
+    receivers: &ActorReceivers,
+    idle_timer: &mut Pin<Box<Fuse<fasync::Timer>>>,
+    draining: &mut bool,
+    teardown_session: &mut bool,
+) -> bool {
+    *teardown_session = false;
+    receivers.read_rx.close();
+    receivers.write_rx.close();
+    receivers.cancel_wake_rx.close();
+    receivers.tx_budget.close();
+    while let Ok(req) = receivers.write_rx.try_recv() {
+        actor.push_write(req);
+    }
+    while let Ok(reader) = receivers.read_rx.try_recv() {
+        let _ = reader.fail(errno!(ESHUTDOWN));
+    }
+    actor.fail_all_waiting_readers_shutdown();
+    actor.pump_tx();
+    *draining = true;
+    if !actor.is_online() || !actor.has_pending_tx() || actor.is_tx_stopped() {
+        return true;
+    }
+    idle_timer
+        .set(fasync::Timer::new(fasync::MonotonicInstant::after(ADB_INTERACTION_TIMEOUT)).fuse());
+    false
+}
+
+/// Runs the single-owner event loop multiplexing FunctionFS read/write/cancel channels, USB bulk
+/// OUT/IN completion streams, `UsbAdbImpl.OnStatusChanged` events, and wake-lease / farewell drain
+/// timers.
+///
+/// `next_session_fut` must be a readiness signal that does not consume the successor session
+/// payload, so the caller can dequeue the successor session after this function returns.
+pub(crate) async fn run_endpoint_actor<F>(
+    adb_proxy: fadb::UsbAdbImpl_Proxy,
+    adb_counter: Option<WakeCounter>,
+    bulk_out_proxy: fendpoint::EndpointProxy,
+    out_counter: Option<WakeCounter>,
+    bulk_in_proxy: fendpoint::EndpointProxy,
+    receivers: &ActorReceivers,
+    next_session_fut: &mut F,
+    state: Arc<LockDepMutex<FunctionFsState, FunctionFsStateLock>>,
+    stats: Arc<FunctionFsStats>,
+    session_id: u64,
+    policy: Option<AdbSessionPolicy>,
+) where
+    F: futures::future::FusedFuture<Output = ()> + Unpin,
+{
+    let mut teardown = ActorTeardownGuard {
+        adb_counter,
+        out_counter,
+        receivers,
+        state,
+        session_id,
+        teardown_session: true,
+    };
+    // Rebind proxies after `teardown` so they (and any derived event streams or `EndpointActor`
+    // clones) are always dropped before `ActorTeardownGuard` zeroes the wake counters.
+    let (adb_proxy, bulk_out_proxy, bulk_in_proxy) = (adb_proxy, bulk_out_proxy, bulk_in_proxy);
+
+    if receivers.closed_rx.is_closed()
+        || receivers.read_rx.is_closed()
+        || receivers.write_rx.is_closed()
+    {
+        teardown.teardown_session = false;
+        return;
+    }
+
+    let mut early_readers = EarlyReadersGuard(VecDeque::new());
+    let init_res = {
+        let init_fut = futures::future::try_join(
+            RxSlotPool::new(&bulk_out_proxy, teardown.out_counter.as_ref().map(|c| c.as_counter())),
+            TxSlotPool::new(&bulk_in_proxy, None),
+        )
+        .fuse();
+        pin_mut!(init_fut);
+        loop {
+            let read_fut = receivers.read_rx.recv().fuse();
+            let closed_fut = receivers.closed_rx.recv().fuse();
+            pin_mut!(read_fut, closed_fut);
+            futures::select_biased! {
+                _ = &mut *next_session_fut => break None,
+                res = init_fut => break Some(res),
+                msg = read_fut => match msg {
+                    Ok(reader) => {
+                        if !reader.is_cancelled() {
+                            early_readers.0.push_back(reader);
+                        }
+                    }
+                    Err(_) => break None,
+                },
+                _ = closed_fut => break None,
+            }
+        }
+    };
+
+    let (rx_pool, tx_pool) = match init_res {
+        Some(Ok(pools)) => pools,
+        Some(Err(status)) => {
+            log_warn!("Failed to initialize USB endpoint slot pools: {status}");
+            return;
+        }
+        None => {
+            teardown.teardown_session = false;
+            return;
+        }
+    };
+
+    let mut actor = EndpointActor::new(
+        rx_pool,
+        tx_pool,
+        bulk_out_proxy.clone(),
+        bulk_in_proxy.clone(),
+        Arc::clone(&stats),
+        std::mem::take(&mut early_readers.0),
+        policy,
+    );
+
+    while let Ok(req) = receivers.write_rx.try_recv() {
+        actor.push_write(req);
+    }
+    actor.sweep_cancelled();
+
+    let mut adb_events = adb_proxy.take_event_stream();
+    let mut bulk_out_events = bulk_out_proxy.take_event_stream();
+    let mut bulk_in_events = bulk_in_proxy.take_event_stream();
+
+    let mut idle_timer: Pin<Box<Fuse<fasync::Timer>>> = Box::pin(Fuse::terminated());
+    let mut holding_wake_lease = false;
+    let mut last_activity: Option<fasync::MonotonicInstant> = None;
+    let mut draining = false;
+    let mut cancel_wake_closed = false;
+
+    loop {
+        let read_fut = if draining { Fuse::terminated() } else { receivers.read_rx.recv().fuse() };
+        let write_fut =
+            if draining { Fuse::terminated() } else { receivers.write_rx.recv().fuse() };
+        let cancel_wake_fut = if draining || cancel_wake_closed {
+            Fuse::terminated()
+        } else {
+            receivers.cancel_wake_rx.recv().fuse()
+        };
+        // While draining farewell TX writes, disable successor-session preemption so a fast
+        // daemon respawn cannot cut off an in-flight farewell packet. Drain exits immediately on
+        // wire TX completion, OFFLINE, or endpoint error, and is bounded by
+        // `ADB_INTERACTION_TIMEOUT` if the host stops polling bulk IN.
+        let mut next_session_guard = if draining {
+            Either::Left(Fuse::<futures::future::Pending<()>>::terminated())
+        } else {
+            Either::Right(&mut *next_session_fut)
+        };
+        pin_mut!(read_fut, write_fut, cancel_wake_fut);
+
+        futures::select_biased! {
+            adb_ev = adb_events.next() => {
+                match adb_ev {
+                    Some(Ok(fadb::UsbAdbImpl_Event::OnStatusChanged { status })) => {
+                        let new_online = status.contains(fadb::StatusFlags::ONLINE);
+                        if draining {
+                            if let Some(counter) = teardown.adb_counter.as_ref() {
+                                counter.mark_handled();
+                            }
+                            if !new_online {
+                                break;
+                            }
+                            continue;
+                        }
+                        let stale_session = {
+                            let mut state_locked = teardown.state.lock();
+                            if state_locked.session_id != session_id {
+                                true
+                            } else {
+                                state_locked.is_online = new_online;
+                                state_locked.event_queue.push_back(usb_functionfs_event {
+                                    type_: if new_online {
+                                        usb_functionfs_event_type_FUNCTIONFS_ENABLE
+                                    } else {
+                                        usb_functionfs_event_type_FUNCTIONFS_DISABLE
+                                    } as u8,
+                                    ..Default::default()
+                                });
+                                state_locked
+                                    .record_event(if new_online { "ENABLE" } else { "DISABLE" });
+                                state_locked.waiters.notify_fd_events(FdEvents::POLLIN);
+                                state_locked.waiters.notify_all();
+                                false
+                            }
+                        };
+                        if let Some(counter) = teardown.adb_counter.as_ref() {
+                            counter.mark_handled();
+                        }
+                        if stale_session {
+                            teardown.teardown_session = false;
+                            if !new_online
+                                || begin_farewell_drain(
+                                    &mut actor,
+                                    receivers,
+                                    &mut idle_timer,
+                                    &mut draining,
+                                    &mut teardown.teardown_session,
+                                )
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        actor.on_status_changed(new_online);
+                    }
+                    Some(Err(err)) => {
+                        if !err.is_closed() {
+                            log_warn!("Failed to receive on UsbAdbImpl event stream: {err}");
+                        }
+                        break;
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+            in_ev = bulk_in_events.next() => {
+                if !draining {
+                    while let Ok(req) = receivers.write_rx.try_recv() {
+                        actor.push_write(req);
+                    }
+                }
+                match in_ev {
+                    Some(Ok(fendpoint::EndpointEvent::OnCompletion { completion })) => {
+                        let drain_abort = draining
+                            && completion.iter().any(|c| {
+                                zx::Status::ok(c.status.unwrap_or(zx::sys::ZX_ERR_INTERNAL))
+                                    .is_err()
+                            });
+                        if !draining && holding_wake_lease {
+                            last_activity = Some(fasync::MonotonicInstant::now());
+                        }
+                        actor.on_tx_completions(completion);
+                        if draining
+                            && (drain_abort || !actor.has_pending_tx() || actor.is_tx_stopped())
+                        {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        if !err.is_closed() {
+                            log_warn!("Failed to receive on bulk IN endpoint: {err}");
+                            stats.ep2_write_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+            _ = next_session_guard => {
+                if begin_farewell_drain(
+                    &mut actor,
+                    receivers,
+                    &mut idle_timer,
+                    &mut draining,
+                    &mut teardown.teardown_session,
+                ) {
+                    break;
+                }
+            }
+            read_msg = read_fut => {
+                match read_msg {
+                    Ok(reader) => {
+                        actor.on_read_request(reader);
+                        while let Ok(more) = receivers.read_rx.try_recv() {
+                            actor.on_read_request(more);
+                        }
+                        actor.maybe_refill_rx();
+                    }
+                    Err(_) => {
+                        if begin_farewell_drain(
+                            &mut actor,
+                            receivers,
+                            &mut idle_timer,
+                            &mut draining,
+                            &mut teardown.teardown_session,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            write_msg = write_fut => {
+                match write_msg {
+                    Ok(req) => {
+                        actor.push_write(req);
+                        while let Ok(more) = receivers.write_rx.try_recv() {
+                            actor.push_write(more);
+                        }
+                        if holding_wake_lease {
+                            last_activity = Some(fasync::MonotonicInstant::now());
+                        }
+                        actor.pump_tx();
+                    }
+                    Err(_) => {
+                        if begin_farewell_drain(
+                            &mut actor,
+                            receivers,
+                            &mut idle_timer,
+                            &mut draining,
+                            &mut teardown.teardown_session,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            cancel_msg = cancel_wake_fut => {
+                match cancel_msg {
+                    Ok(()) => {
+                        while let Ok(reader) = receivers.read_rx.try_recv() {
+                            actor.on_read_request(reader);
+                        }
+                        while let Ok(req) = receivers.write_rx.try_recv() {
+                            actor.push_write(req);
+                        }
+                        actor.sweep_cancelled();
+                        actor.maybe_refill_rx();
+                        actor.pump_tx();
+                    }
+                    Err(_) => {
+                        cancel_wake_closed = true;
+                    }
+                }
+            }
+            out_ev = bulk_out_events.next() => {
+                if !draining {
+                    while let Ok(reader) = receivers.read_rx.try_recv() {
+                        actor.on_read_request(reader);
+                    }
+                }
+                match out_ev {
+                    Some(Ok(fendpoint::EndpointEvent::OnCompletion { completion })) => {
+                        if draining {
+                            if let Some(counter) = teardown.out_counter.as_ref() {
+                                counter.mark_handled();
+                            }
+                            for mut comp in completion {
+                                actor.complete_rx_slot_during_drain(&mut comp);
+                            }
+                            continue;
+                        }
+                        let all_shutdown = completion.is_empty()
+                            || completion.iter().all(|c| {
+                                match zx::Status::ok(
+                                    c.status.unwrap_or(zx::sys::ZX_ERR_INTERNAL),
+                                ) {
+                                    Ok(()) => false,
+                                    Err(status) => is_shutdown_status(status),
+                                }
+                            });
+                        let outcome = actor.on_rx_completions(completion);
+                        if !outcome.events.is_empty() {
+                            let mut state_locked = teardown.state.lock();
+                            if state_locked.session_id == session_id {
+                                for event in outcome.events {
+                                    state_locked.record_event(event);
+                                }
+                            }
+                        }
+                        if all_shutdown {
+                            if let Some(counter) = teardown.out_counter.as_ref() {
+                                counter.mark_handled();
+                            }
+                        } else {
+                            let now = fasync::MonotonicInstant::now();
+                            last_activity = Some(now);
+                            if holding_wake_lease {
+                                if let Some(counter) = teardown.out_counter.as_ref() {
+                                    counter.mark_handled();
+                                }
+                            } else {
+                                holding_wake_lease = true;
+                                idle_timer
+                                    .set(fasync::Timer::new(now + ADB_INTERACTION_TIMEOUT).fuse());
+                            }
+                        }
+                        if outcome.reset_session {
+                            break;
+                        }
+                        actor.maybe_refill_rx();
+                    }
+                    Some(Err(err)) => {
+                        if !err.is_closed() {
+                            log_warn!("Failed to receive on bulk OUT endpoint: {err}");
+                            stats.ep1_read_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+            _ = idle_timer => {
+                if draining {
+                    break;
+                }
+                if holding_wake_lease {
+                    let now = fasync::MonotonicInstant::now();
+                    if let Some(last) = last_activity
+                        && now < last + ADB_INTERACTION_TIMEOUT
+                    {
+                        idle_timer.set(fasync::Timer::new(last + ADB_INTERACTION_TIMEOUT).fuse());
+                    } else {
+                        holding_wake_lease = false;
+                        last_activity = None;
+                        if let Some(counter) = teardown.out_counter.as_ref() {
+                            counter.mark_handled();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1089,7 +1606,7 @@ pub(crate) mod tests {
     use crate::slot_pool::{BULK_NON_SG_SLOT_SIZE, BULK_RX_SG_SLOT_SIZE, BULK_TX_SG_SLOT_SIZE};
     use starnix_core::vfs::VecOutputBuffer;
 
-    fn clone_vmo_id_request(req: &frequest::Request) -> frequest::Request {
+    pub(crate) fn clone_vmo_id_request(req: &frequest::Request) -> frequest::Request {
         let data = req.data.as_ref().map(|regions| {
             regions
                 .iter()
@@ -1942,5 +2459,789 @@ pub(crate) mod tests {
         budget.close();
         assert_eq!(budget.try_acquire(1).err(), Some(AcquirePermitError::Closed));
         drop(p_hold);
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_wake_lease_coalesces_and_rearms_lazily() {
+        use fidl::endpoints::RequestStream;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (adb_proxy, adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+
+        let out_counter = zx::Counter::create();
+        out_counter.add(2).expect("seed init replies");
+
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                None,
+                bulk_out_proxy,
+                Some(WakeCounter::new(
+                    out_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup counter"),
+                )),
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                None,
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("read counter"), 0);
+
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let rx_slots = {
+            let mut batch_fut = Box::pin(bulk_out_ep.next_queued_batch());
+            match exec.run_until_stalled(&mut batch_fut) {
+                std::task::Poll::Ready(b) => b,
+                std::task::Poll::Pending => panic!("expected initial RX batch"),
+            }
+        };
+
+        // 1. Shutdown-only RX completion decrements out_counter immediately without holding lease.
+        out_counter.add(1).expect("add counter");
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[0]), Err(zx::Status::CANCELED), 0);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("read counter"), 0);
+
+        // Bounce offline -> online and drain 3 more stale slots so a fresh epoch refill is queued.
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::empty())
+            .expect("send offline");
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send online");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        for req in &rx_slots[1..4] {
+            out_counter.add(1).expect("stale cancel counter");
+            bulk_out_ep.complete(clone_vmo_id_request(req), Err(zx::Status::CANCELED), 0);
+        }
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("stale cancels decremented"), 0);
+        let epoch3_slots =
+            match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch())) {
+                std::task::Poll::Ready(b) => b,
+                std::task::Poll::Pending => panic!("expected fresh epoch RX refill batch"),
+            };
+
+        // 2. First active RX completion holds +1 wake lease on out_counter.
+        out_counter.add(1).expect("rx1 counter");
+        bulk_out_ep.write_request_data(&epoch3_slots[0], &[0x11; 4]);
+        bulk_out_ep.complete(clone_vmo_id_request(&epoch3_slots[0]), Ok(()), 4);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("wake lease held"), 1);
+
+        // 3. Second RX completion 1s later coalesces onto the same +1 lease and updates last_activity.
+        exec.set_fake_time(exec.now() + zx::Duration::from_seconds(1));
+        out_counter.add(1).expect("rx2 counter");
+        bulk_out_ep.write_request_data(&epoch3_slots[1], &[0x22; 4]);
+        bulk_out_ep.complete(clone_vmo_id_request(&epoch3_slots[1]), Ok(()), 4);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("coalesced wake lease"), 1);
+
+        // 4. At t + 2s (when initial timer fires), lazy re-arm sees activity at t + 1s and keeps lease.
+        exec.set_fake_time(exec.now() + zx::Duration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("lazily extended wake lease"), 1);
+
+        // 5. At t + 3s (2s after second RX), wake lease is released back to 0.
+        exec.set_fake_time(exec.now() + zx::Duration::from_seconds(1));
+        assert!(exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("wake lease released"), 0);
+
+        handle.close();
+        assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_farewell_tx_drain_and_next_session_preempt() {
+        use fidl::endpoints::RequestStream;
+
+        // Part A: Farewell TX write queued right before ActorHandle::close() drains to completion
+        // and exits immediately without waiting on any timer.
+        {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+            let mut test_fut = Box::pin(async {
+                let (adb_proxy, adb_stream) =
+                    fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+                let (bulk_out_proxy, bulk_out_stream) =
+                    fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+                let (bulk_in_proxy, bulk_in_stream) =
+                    fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+                let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+                let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+                let (handle, receivers) = ActorHandle::new_pair();
+                let state = Arc::new(LockDepMutex::new(FunctionFsState {
+                    session_id: 1,
+                    has_input_output_endpoints: true,
+                    ..Default::default()
+                }));
+                let stats = Arc::new(FunctionFsStats::default());
+
+                let (farewell_req, farewell_done, _) = make_pending_write(b"CLSE_FAREWELL");
+                let driver_fut = async move {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                    adb_stream
+                        .control_handle()
+                        .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                        .expect("send ONLINE");
+                    let _ = bulk_out_ep.next_queued_batch().await;
+
+                    handle.write_tx.send_blocking(farewell_req).expect("queue farewell write");
+                    handle.close();
+
+                    let tx_batch = bulk_in_ep.next_queued_batch().await;
+                    assert_eq!(tx_batch.len(), 1);
+                    assert_eq!(bulk_in_ep.read_request_data(&tx_batch[0]), b"CLSE_FAREWELL");
+                    bulk_in_ep.complete(clone_vmo_id_request(&tx_batch[0]), Ok(()), 13);
+                    (adb_stream, bulk_out_ep, bulk_in_ep)
+                };
+
+                let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+                let actor_fut = run_endpoint_actor(
+                    adb_proxy,
+                    None,
+                    bulk_out_proxy,
+                    None,
+                    bulk_in_proxy,
+                    &receivers,
+                    &mut next_session,
+                    state,
+                    stats,
+                    1,
+                    None,
+                );
+                let ((), _keep_alive) = futures::join!(actor_fut, driver_fut);
+                assert_eq!(farewell_done.take_or_cancel(Ok(())), Ok(13));
+            });
+            assert!(exec.run_until_stalled(&mut test_fut).is_ready());
+        }
+
+        // Part B: If a successor session arrives via next_session_fut while a farewell TX is
+        // draining, drain continues until wire completion instead of dropping the farewell packet.
+        {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+            let (adb_proxy, adb_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+            let (bulk_out_proxy, bulk_out_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let (bulk_in_proxy, bulk_in_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+            let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+            let (handle, receivers) = ActorHandle::new_pair();
+            let (next_tx, next_rx) = async_channel::unbounded::<()>();
+            let state = Arc::new(LockDepMutex::new(FunctionFsState {
+                session_id: 1,
+                has_input_output_endpoints: true,
+                ..Default::default()
+            }));
+            let stats = Arc::new(FunctionFsStats::default());
+            let mut next_session = Box::pin(next_rx.recv().map(|_| ()).fuse());
+
+            let mut actor_fut = Box::pin(
+                run_endpoint_actor(
+                    adb_proxy,
+                    None,
+                    bulk_out_proxy,
+                    None,
+                    bulk_in_proxy,
+                    &receivers,
+                    &mut next_session,
+                    Arc::clone(&state),
+                    Arc::clone(&stats),
+                    1,
+                    None,
+                )
+                .fuse(),
+            );
+
+            {
+                let mut init_driver = Box::pin(
+                    async {
+                        futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                    }
+                    .fuse(),
+                );
+                let mut combined = Box::pin(async {
+                    futures::select! {
+                        _ = actor_fut => panic!("actor exited during init"),
+                        _ = init_driver => {}
+                    }
+                });
+                assert!(exec.run_until_stalled(&mut combined).is_ready());
+            }
+
+            adb_stream
+                .control_handle()
+                .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                .expect("send ONLINE");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let (farewell_req, farewell_res, _) = make_pending_write(b"FAST_RESPAWN_CLSE");
+            handle.write_tx.send_blocking(farewell_req).expect("queue farewell write");
+            handle.close();
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let tx_batch =
+                match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+                    std::task::Poll::Ready(b) => b,
+                    std::task::Poll::Pending => panic!("expected queued farewell TX"),
+                };
+            assert_eq!(tx_batch.len(), 1);
+            assert_eq!(bulk_in_ep.read_request_data(&tx_batch[0]), b"FAST_RESPAWN_CLSE");
+
+            // Successor session arrives while farewell TX is still in flight: drain must NOT abort.
+            next_tx.send_blocking(()).expect("signal successor session");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+            assert!(farewell_res.is_waiting());
+
+            // Wire completion finishes farewell drain immediately with Ok(len).
+            bulk_in_ep.complete(clone_vmo_id_request(&tx_batch[0]), Ok(()), 17);
+            assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+            assert_eq!(farewell_res.take_or_cancel(Ok(())), Ok(17));
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_wedged_drain_bounded_by_interaction_timeout_and_offline() {
+        use fidl::endpoints::RequestStream;
+
+        // Part A: Wedged farewell TX drain stays pending before ADB_INTERACTION_TIMEOUT even with
+        // a successor session ready, then terminates cleanly at the timeout.
+        {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+            let (adb_proxy, adb_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+            let (bulk_out_proxy, bulk_out_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let (bulk_in_proxy, bulk_in_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+            let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+            let (handle, receivers) = ActorHandle::new_pair();
+            let (next_tx, next_rx) = async_channel::unbounded::<()>();
+            let state = Arc::new(LockDepMutex::new(FunctionFsState {
+                session_id: 1,
+                has_input_output_endpoints: true,
+                ..Default::default()
+            }));
+            let stats = Arc::new(FunctionFsStats::default());
+            let mut next_session = Box::pin(next_rx.recv().map(|_| ()).fuse());
+
+            let mut actor_fut = Box::pin(
+                run_endpoint_actor(
+                    adb_proxy,
+                    None,
+                    bulk_out_proxy,
+                    None,
+                    bulk_in_proxy,
+                    &receivers,
+                    &mut next_session,
+                    Arc::clone(&state),
+                    Arc::clone(&stats),
+                    1,
+                    None,
+                )
+                .fuse(),
+            );
+
+            {
+                let mut init_driver = Box::pin(
+                    async {
+                        futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                    }
+                    .fuse(),
+                );
+                let mut combined = Box::pin(async {
+                    futures::select! {
+                        _ = actor_fut => panic!("actor exited during init"),
+                        _ = init_driver => {}
+                    }
+                });
+                assert!(exec.run_until_stalled(&mut combined).is_ready());
+            }
+
+            adb_stream
+                .control_handle()
+                .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                .expect("send ONLINE");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let (wedged_req, wedged_res, _) = make_pending_write(b"WEDGED");
+            handle.write_tx.send_blocking(wedged_req).expect("send wedged");
+            handle.close();
+            next_tx.send_blocking(()).expect("signal successor session");
+
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            // Advancing less than ADB_INTERACTION_TIMEOUT keeps drain pending even with successor
+            // ready.
+            exec.set_fake_time(exec.now() + zx::Duration::from_seconds(1));
+            assert!(!exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            // Advancing across ADB_INTERACTION_TIMEOUT terminates wedged drain cleanly.
+            exec.set_fake_time(exec.now() + zx::Duration::from_seconds(1));
+            assert!(exec.wake_expired_timers());
+            assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+            assert_eq!(wedged_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        }
+
+        // Part B: OFFLINE status exits an active farewell drain immediately, while an active wake
+        // lease stays held during drain and is released on exit.
+        {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+            let (adb_proxy, adb_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+            let (bulk_out_proxy, bulk_out_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let (bulk_in_proxy, bulk_in_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+            let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+            let out_counter = zx::Counter::create();
+            out_counter.add(2).expect("seed init replies");
+            let (handle, receivers) = ActorHandle::new_pair();
+            let state = Arc::new(LockDepMutex::new(FunctionFsState {
+                session_id: 1,
+                has_input_output_endpoints: true,
+                ..Default::default()
+            }));
+            let stats = Arc::new(FunctionFsStats::default());
+            let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+            let mut actor_fut = Box::pin(
+                run_endpoint_actor(
+                    adb_proxy,
+                    None,
+                    bulk_out_proxy,
+                    Some(WakeCounter::new(
+                        out_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup"),
+                    )),
+                    bulk_in_proxy,
+                    &receivers,
+                    &mut next_session,
+                    Arc::clone(&state),
+                    Arc::clone(&stats),
+                    1,
+                    None,
+                )
+                .fuse(),
+            );
+
+            {
+                let mut init_driver = Box::pin(
+                    async {
+                        futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                    }
+                    .fuse(),
+                );
+                let mut combined = Box::pin(async {
+                    futures::select! {
+                        _ = actor_fut => panic!("actor exited during init"),
+                        _ = init_driver => {}
+                    }
+                });
+                assert!(exec.run_until_stalled(&mut combined).is_ready());
+            }
+
+            adb_stream
+                .control_handle()
+                .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                .expect("send ONLINE");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+            let rx_slots =
+                match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch())) {
+                    std::task::Poll::Ready(b) => b,
+                    std::task::Poll::Pending => panic!("expected initial RX batch"),
+                };
+
+            // Active RX completion acquires the +1 wake lease.
+            out_counter.add(1).expect("rx counter");
+            bulk_out_ep.write_request_data(&rx_slots[0], &[0xaa; 4]);
+            bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[0]), Ok(()), 4);
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+            assert_eq!(out_counter.read().expect("wake lease held"), 1);
+
+            let (farewell_req, farewell_res, _) = make_pending_write(b"DRAIN_OFFLINE");
+            handle.write_tx.send_blocking(farewell_req).expect("send farewell");
+            handle.close();
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let tx_batch =
+                match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+                    std::task::Poll::Ready(b) => b,
+                    std::task::Poll::Pending => panic!("expected queued farewell TX"),
+                };
+            assert_eq!(tx_batch.len(), 1);
+            // Wake lease stays held while farewell TX is draining.
+            assert_eq!(out_counter.read().expect("wake lease held during drain"), 1);
+
+            // OFFLINE terminates the active drain immediately without waiting for timeout.
+            adb_stream
+                .control_handle()
+                .send_on_status_changed(fadb::StatusFlags::empty())
+                .expect("send OFFLINE");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+            assert_eq!(out_counter.read().expect("wake lease released on exit"), 0);
+            assert_eq!(farewell_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        }
+
+        // Part C: A bulk IN TX error aborts an active farewell drain immediately even when
+        // additional farewell writes remain in flight.
+        {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+            let (adb_proxy, adb_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+            let (bulk_out_proxy, bulk_out_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let (bulk_in_proxy, bulk_in_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+            let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+            let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+            let (handle, receivers) = ActorHandle::new_pair();
+            let state = Arc::new(LockDepMutex::new(FunctionFsState {
+                session_id: 1,
+                has_input_output_endpoints: true,
+                ..Default::default()
+            }));
+            let stats = Arc::new(FunctionFsStats::default());
+            let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+            let mut actor_fut = Box::pin(
+                run_endpoint_actor(
+                    adb_proxy,
+                    None,
+                    bulk_out_proxy,
+                    None,
+                    bulk_in_proxy,
+                    &receivers,
+                    &mut next_session,
+                    Arc::clone(&state),
+                    Arc::clone(&stats),
+                    1,
+                    None,
+                )
+                .fuse(),
+            );
+
+            {
+                let mut init_driver = Box::pin(
+                    async {
+                        futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                    }
+                    .fuse(),
+                );
+                let mut combined = Box::pin(async {
+                    futures::select! {
+                        _ = actor_fut => panic!("actor exited during init"),
+                        _ = init_driver => {}
+                    }
+                });
+                assert!(exec.run_until_stalled(&mut combined).is_ready());
+            }
+
+            adb_stream
+                .control_handle()
+                .send_on_status_changed(fadb::StatusFlags::ONLINE)
+                .expect("send ONLINE");
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let (req1, res1, _) = make_pending_write(b"TX_ERR_1");
+            let (req2, res2, _) = make_pending_write(b"TX_ERR_2");
+            handle.write_tx.send_blocking(req1).expect("send tx1");
+            handle.write_tx.send_blocking(req2).expect("send tx2");
+            handle.close();
+            assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+            let tx_batch =
+                match exec.run_until_stalled(&mut Box::pin(bulk_in_ep.next_queued_batch())) {
+                    std::task::Poll::Ready(b) => b,
+                    std::task::Poll::Pending => panic!("expected queued TX batch"),
+                };
+            assert_eq!(tx_batch.len(), 2);
+
+            // Complete only the first request with an error; drain exits immediately without
+            // waiting for the second request or timeout.
+            bulk_in_ep.complete(
+                clone_vmo_id_request(&tx_batch[0]),
+                Err(zx::Status::IO_NOT_PRESENT),
+                0,
+            );
+            assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
+            assert_eq!(res1.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert_eq!(res2.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_cancel_runs_raii_teardown() {
+        use fidl::endpoints::RequestStream;
+        use starnix_uapi::usb_functionfs_event_type_FUNCTIONFS_UNBIND;
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (adb_proxy, mut adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+
+        let adb_counter = zx::Counter::create();
+        let out_counter = zx::Counter::create();
+        out_counter.add(2).expect("seed init replies");
+
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let active_closed_rx = state.lock().set_test_active_session();
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                Some(WakeCounter::new(
+                    adb_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup adb"),
+                )),
+                bulk_out_proxy,
+                Some(WakeCounter::new(
+                    out_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup out"),
+                )),
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                None,
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+
+        adb_counter.add(1).expect("seed online event counter");
+        adb_stream
+            .control_handle()
+            .send_on_status_changed(fadb::StatusFlags::ONLINE)
+            .expect("send ONLINE");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        let rx_slots = match exec.run_until_stalled(&mut Box::pin(bulk_out_ep.next_queued_batch()))
+        {
+            std::task::Poll::Ready(b) => b,
+            std::task::Poll::Pending => panic!("expected initial RX batch"),
+        };
+
+        // Hold an active wake lease on out_counter and an unhandled count on adb_counter.
+        out_counter.add(1).expect("rx counter");
+        bulk_out_ep.write_request_data(&rx_slots[0], &[0x55; 4]);
+        bulk_out_ep.complete(clone_vmo_id_request(&rx_slots[0]), Ok(()), 4);
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(out_counter.read().expect("wake lease held"), 1);
+        adb_counter.add(1).expect("unhandled adb counter");
+
+        // Queue both a waiting reader (after draining the ready 4 bytes) and an in-flight TX write.
+        let (drain_req, drain_res, _) = make_pending_read(64);
+        handle.read_tx.send_blocking(drain_req).expect("send drain read");
+        let (wait_req, wait_res, _) = make_pending_read(64);
+        handle.read_tx.send_blocking(wait_req).expect("send waiting read");
+        let (tx_req, tx_res, _) = make_pending_write(b"IN_FLIGHT_CANCEL");
+        handle.write_tx.send_blocking(tx_req).expect("send tx");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(drain_res.take_or_cancel(Ok(())), Ok(vec![0x55; 4]));
+        assert!(wait_res.is_waiting());
+        assert!(tx_res.is_waiting());
+
+        // Drop the in-flight future mid-await: RAII teardown must close proxies, zero both
+        // counters, fail pending reads/writes with ESHUTDOWN, and tear down FunctionFsState.
+        drop(actor_fut);
+
+        assert_eq!(adb_counter.read().expect("adb counter zeroed"), 0);
+        assert_eq!(out_counter.read().expect("out counter zeroed"), 0);
+        assert_eq!(wait_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert_eq!(tx_res.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+        assert!(receivers.read_rx.is_closed());
+        assert!(receivers.write_rx.is_closed());
+        assert!(active_closed_rx.is_closed());
+        assert!(matches!(
+            exec.run_until_stalled(&mut Box::pin(adb_stream.next())),
+            std::task::Poll::Ready(None)
+        ));
+
+        let state_locked = state.lock();
+        assert!(!state_locked.is_online);
+        assert!(!state_locked.has_input_output_endpoints);
+        assert!(!state_locked.has_active_session());
+        assert_eq!(
+            state_locked.event_queue.back().map(|e| e.type_),
+            Some(usb_functionfs_event_type_FUNCTIONFS_UNBIND as u8)
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_run_endpoint_actor_cancel_wake_sweeps_idle_and_offline_requests() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (adb_proxy, _adb_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fadb::UsbAdbImpl_Marker>();
+        let (bulk_out_proxy, bulk_out_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let (bulk_in_proxy, bulk_in_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fendpoint::EndpointMarker>();
+        let mut bulk_out_ep = TestEndpoint::new(bulk_out_stream);
+        let mut bulk_in_ep = TestEndpoint::new(bulk_in_stream);
+        let (handle, receivers) = ActorHandle::new_pair();
+        let state = Arc::new(LockDepMutex::new(FunctionFsState {
+            session_id: 1,
+            has_input_output_endpoints: true,
+            ..Default::default()
+        }));
+        let stats = Arc::new(FunctionFsStats::default());
+        let mut next_session: Fuse<futures::future::Pending<()>> = Fuse::terminated();
+
+        let mut actor_fut = Box::pin(
+            run_endpoint_actor(
+                adb_proxy,
+                None,
+                bulk_out_proxy,
+                None,
+                bulk_in_proxy,
+                &receivers,
+                &mut next_session,
+                Arc::clone(&state),
+                Arc::clone(&stats),
+                1,
+                None,
+            )
+            .fuse(),
+        );
+
+        {
+            let mut init_driver = Box::pin(
+                async {
+                    futures::join!(bulk_out_ep.handle_init(), bulk_in_ep.handle_init());
+                }
+                .fuse(),
+            );
+            let mut combined = Box::pin(async {
+                futures::select! {
+                    _ = actor_fut => panic!("actor exited during init"),
+                    _ = init_driver => {}
+                }
+            });
+            assert!(exec.run_until_stalled(&mut combined).is_ready());
+        }
+
+        // Queue a read and a full-budget write while offline.
+        let (read_req, read_res, read_cancel) = make_pending_read(64);
+        handle.read_tx.send_blocking(read_req).expect("send read");
+
+        let permit =
+            handle.tx_budget.try_acquire(MAX_PENDING_TX_BYTES).expect("acquire full tx budget");
+        let write_res = Arc::<PendingResult<usize>>::default();
+        let write_res_clone = Arc::clone(&write_res);
+        let (write_req, write_cancel) = WriteRequest::new(
+            vec![0xabu8; 64],
+            AsyncWriteCompleter::new(move |res| {
+                let _ = write_res_clone.try_deliver(res);
+            }),
+            Some(permit),
+        );
+        handle.write_tx.send_blocking(write_req).expect("send write");
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+        assert_eq!(handle.tx_budget.try_acquire(1).err(), Some(AcquirePermitError::Full));
+
+        // Flip cancel flags and wake the offline actor: completers are disarmed and the TX budget
+        // permit is released immediately without going online.
+        read_cancel.store(true, Ordering::Release);
+        write_cancel.store(true, Ordering::Release);
+        handle.notify_cancel();
+        assert!(exec.run_until_stalled(&mut actor_fut).is_pending());
+
+        let reacquired = handle.tx_budget.try_acquire(1).expect("budget released after cancel");
+        drop(reacquired);
+        assert!(read_res.is_waiting());
+        assert!(write_res.is_waiting());
+
+        handle.close();
+        assert!(exec.run_until_stalled(&mut actor_fut).is_ready());
     }
 }
