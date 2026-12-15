@@ -32,12 +32,9 @@ mod test;
 use crate::cpu_manager::CpuManager;
 use anyhow::Error;
 
-#[fuchsia::main]
+#[fuchsia::main(tracing = true)]
 async fn main() -> Result<(), Error> {
     log::info!("started");
-
-    // Setup tracing
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     // Set up the CpuManager
     let mut cm = CpuManager::new();

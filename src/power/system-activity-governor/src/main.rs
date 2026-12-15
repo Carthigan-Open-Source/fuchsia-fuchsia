@@ -181,15 +181,13 @@ async fn register_terminal_state_watcher(
     is_shutting_down
 }
 
-#[fuchsia::main]
+#[fuchsia::main(tracing = true)]
 async fn main() -> Result<()> {
     log::info!("started");
 
     if let Err(e) = fuchsia_scheduler::set_role_for_root_vmar(ROLE_NAME) {
         log::warn!(e:%; "failed to set vmar role");
     }
-
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     let inspect_vmo_size = (2.5f32 * DEFAULT_INSPECT_VMO as f32) as usize;
     let inspector = fuchsia_inspect::component::init_inspector_with_size(inspect_vmo_size);

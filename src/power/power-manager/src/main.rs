@@ -53,12 +53,9 @@ async fn run_stop_watcher(mut stream: flifecycle::LifecycleRequestStream) {
     }
 }
 
-#[fuchsia::main]
+#[fuchsia::main(tracing = true)]
 async fn main() -> Result<(), Error> {
     log::info!("started");
-
-    // Setup tracing
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     // Set up the PowerManager
     let mut pm = PowerManager::new();

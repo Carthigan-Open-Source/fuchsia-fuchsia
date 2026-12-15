@@ -1055,13 +1055,11 @@ impl StatusChannelHandler {
     }
 }
 
-#[fuchsia::main(logging = true)]
+#[fuchsia::main(logging = true, tracing = true)]
 async fn main() -> Result<(), anyhow::Error> {
     let config = broker_config::Config::take_from_startup_handle();
 
     let mut service_fs = ServiceFs::new_local();
-
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     // Initialize inspect
     let _inspect_server = inspect_runtime::publish(
