@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "gigaboot_tcp_tests",
+    srcs = [
+        "inet6.h",
+        "tcp.c",
+        "tcp.h",
+        "tcp_test.cc",
+        "tcp_test.h",
+    ],
+    deps = [
+        "//src/firmware/gigaboot/lib:shared",
+        "//src/firmware/lib/efi/testing",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/kernel/lib/efi",
+    ],
+)
+
+host_test(
+    name = "gigaboot_tcp_tests_host_test",
+    binary = ":gigaboot_tcp_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
