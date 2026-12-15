@@ -335,6 +335,21 @@
         "instance_id": "0DB2KkRL60dyNj8HS5PwA0QDILX_KApknBqlICDq0_MC"
     },
     {
+        "package": "fuchsia/third_party/3pp/python/wheels/pathspec-py3",
+        "version": "version:2@1.0.4",
+        "instance_id": "DbfMIXtEV_sVDOOrOmqEts1idE8_-29v_-nug8_tlxIC"
+    },
+    {
+        "package": "fuchsia/third_party/3pp/python/wheels/protobuf-py3",
+        "version": "version:2@7.36.2",
+        "instance_id": "9N9vP1HbDY9qAjZCjpTxaLlL-vlaQfQOXjgxe4BwURIC"
+    },
+    {
+        "package": "fuchsia/third_party/3pp/python/wheels/pydantic_core-cp314/linux-amd64",
+        "version": "version:2@2.46.5",
+        "instance_id": "9gEDEzR48n9wjGkzGjtxvipu_b4OMk0ORSwnFcRaa3sC"
+    },
+    {
         "package": "fuchsia/third_party/3pp/ruff/linux-amd64",
         "version": "version:2@0.17.6.2",
         "instance_id": "UyZ_n9qAkAZjkt81iHlzrVFbPwIVUw-rK1xa8LLANEwC"
@@ -868,21 +883,6 @@
         "package": "infra/3pp/tools/go/linux-arm64",
         "version": "version:3@1.27.5",
         "instance_id": "2LmngvmlY74H5KMOx3JjuG-CsWmTelVCjh_tMq1WFkIC"
-    },
-    {
-        "package": "infra/python/wheels/pathspec-py3",
-        "version": "version:1.0.4",
-        "instance_id": "GSmbFh4OwINV0rd8jIk6V-Y0y9dX04LK_VpSTAuIU7IC"
-    },
-    {
-        "package": "infra/python/wheels/protobuf-py3",
-        "version": "version:7.35.1",
-        "instance_id": "Ni3231lbGtpbKJY224H0VbnC8qXdC9hvBcesyZ4Tsv8C"
-    },
-    {
-        "package": "infra/python/wheels/pydantic_core/linux-amd64_cp314_cp314",
-        "version": "version:2.46.5",
-        "instance_id": "HfXwPrCa8QXzTbi6M3wYe7D0UAmilaF5I1uKWTjYpGgC"
     },
     {
         "package": "infra/rbe/client/linux-amd64",
