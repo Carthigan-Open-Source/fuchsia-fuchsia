@@ -5,41 +5,6 @@
 import("//build/config/sanitizers/sanitizer_default_options.gni")
 import("//build/zircon/migrated_targets.gni")
 
-zx_library("trivial-allocator") {
-  sdk = "source"
-  sdk_headers = [
-    "lib/trivial-allocator/basic-leaky-allocator.h",
-    "lib/trivial-allocator/basic-owning-allocator.h",
-    "lib/trivial-allocator/new.h",
-    "lib/trivial-allocator/page-allocator.h",
-    "lib/trivial-allocator/posix.h",
-    "lib/trivial-allocator/sealed-page-allocator.h",
-    "lib/trivial-allocator/single-heap-allocator.h",
-    "lib/trivial-allocator/zircon.h",
-  ]
-
-  public_deps = [
-    # <lib/trivial-allocator/new.h> has #include <fbl/alloc_checker.h>.
-    "//zircon/system/ulib/fbl",
-  ]
-  if (is_fuchsia && !is_kernel) {
-    public_deps += [
-      # <lib/trivial-allocator/zircon.h> has #include <lib/zx/vmar.h>.
-      "//zircon/system/ulib/zx",
-    ]
-  }
-
-  sources = []
-  deps = []
-
-  if (is_kernel) {
-    deps += [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-  }
-}
-
 # This provides no-op `operator delete` and `operator delete[]` functions with
 # the signatures that are usually provided by the standard C++ library to call
 # the libc allocator or the like.  If instead the only allocators available are
@@ -57,6 +22,7 @@ zx_library("trivial-allocator") {
 # This library has no associated header since <new> already declares all the
 # `operator delete` functions; even without that `delete` is always available.
 # It's only provided to satisfy any link-time references with the no-op calls.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
 static_library("stub-delete") {
   sources = [ "stub-delete.cc" ]
   public_deps = [ ":suppress-lsan-for-stub-delete" ]
@@ -77,48 +43,26 @@ sanitizer_extra_options("suppress-lsan-for-stub-delete") {
   tags = [ "lsan" ]
 }
 
-# This is very similar, but instead of no-ops that leak memory when called,
-# each entry point will panic (via ZX_PANIC) if it's ever called at runtime.
-static_library("panic-delete") {
-  sources = [ "panic-delete.cc" ]
-
-  if (is_kernel) {
-    deps = [
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/libc",
-    ]
-  }
-}
-
 if (!is_kernel) {
   import("//build/components.gni")
   import("//build/cpp/cpp_fuzzer.gni")
   import("//build/test.gni")
+  import("//build/testing/host_test.gni")
   import("//sdk/lib/c/experimental.gni")
 
-  test("trivial-allocator-unittests") {
-    sources = [
-      "basic-leaky-allocator-tests.cc",
-      "basic-owning-allocator-tests.cc",
-      "new-tests.cc",
-      "page-allocator-tests.cc",
-      "sealed-page-allocator-tests.cc",
-      "single-heap-allocator-tests.cc",
-    ]
-    deps = [
-      ":trivial-allocator",
-      "//src/lib/fxl/test:gtest_main",
-    ]
-  }
-
-  fuchsia_unittest_package("trivial-allocator-tests") {
-    deps = [ ":trivial-allocator-unittests" ]
-    manifest = "meta/trivial-allocator-tests.cml"
+  if (is_host) {
+    host_test("trivial-allocator-unittests_host_test") {
+      binary_path = "$root_out_dir/trivial-allocator-unittests"
+      deps = [ ":trivial-allocator-unittests" ]
+      target =
+          get_label_info(":trivial-allocator-unittests", "label_with_toolchain")
+    }
   }
 
   # This test is isolated since it no-op's out the `delete` usage done by the
   # test harness itself.  For the same reason it's not really possible to have a
   # test for panic-delete.
+  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:stub-delete, //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
   test("stub-delete-unittests") {
     deps = [
              ":trivial-allocator",
@@ -133,6 +77,7 @@ if (!is_kernel) {
     }
   }
 
+  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/lib/trivial-allocator:stub-delete, //src/lib/trivial-allocator:stub-delete-unittests, //src/lib/trivial-allocator:suppress-lsan-for-stub-delete migrate
   fuchsia_unittest_package("stub-delete-tests") {
     forward_variables_from(experimental_libc_package_args, "*")
     deps = [ ":stub-delete-unittests" ]
@@ -144,8 +89,119 @@ if (!is_kernel) {
     deps = [
       ":stub-delete-tests",
       ":stub-delete-unittests($host_toolchain)",
-      ":trivial-allocator-tests",
-      ":trivial-allocator-unittests($host_toolchain)",
+      ":trivial-allocator-tests-package",
+      ":trivial-allocator-unittests_host_test($host_toolchain)",
     ]
   }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+zx_library("trivial-allocator") {
+  public = [
+    "include/lib/trivial-allocator/basic-leaky-allocator.h",
+    "include/lib/trivial-allocator/basic-owning-allocator.h",
+    "include/lib/trivial-allocator/new.h",
+    "include/lib/trivial-allocator/page-allocator.h",
+    "include/lib/trivial-allocator/posix.h",
+    "include/lib/trivial-allocator/sealed-page-allocator.h",
+    "include/lib/trivial-allocator/single-heap-allocator.h",
+    "include/lib/trivial-allocator/zircon.h",
+  ]
+  visibility = [
+    ":*",
+    "//sdk/lib/ld:*",
+    "//src/lib/elfldltl/test:*",
+    "//zircon/kernel/phys/*",
+  ]
+  public_deps = [ "//zircon/system/ulib/fbl" ]
+  sdk = "source"
+  if (is_fuchsia && !is_kernel) {
+    public_deps += [ "//zircon/system/ulib/zx" ]
+  }
+  if (is_kernel) {
+    deps = [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
+}
+
+static_library("panic-delete") {
+  sources = [ "panic-delete.cc" ]
+  visibility = [
+    ":*",
+    "//zircon/kernel/phys:*",
+  ]
+  if (is_kernel) {
+    deps = [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
+}
+
+cc_test_executable("trivial-allocator-unittests") {
+  sources = [
+    "basic-leaky-allocator-tests.cc",
+    "basic-owning-allocator-tests.cc",
+    "new-tests.cc",
+    "page-allocator-tests.cc",
+    "sealed-page-allocator-tests.cc",
+    "single-heap-allocator-tests.cc",
+  ]
+  deps = [
+    ":trivial-allocator",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+if (is_fuchsia) {
+  renamed_binary("trivial-allocator-unittests-bin") {
+    testonly = true
+    source = "$root_out_dir/trivial-allocator-unittests"
+    source_deps = [ ":trivial-allocator-unittests" ]
+    dest = "test/trivial-allocator-unittests"
+  }
+}
+if (is_fuchsia) {
+  fuchsia_component_manifest("trivial-allocator-tests-manifest") {
+    testonly = true
+    component_name = "trivial-allocator-tests"
+    manifest = "meta/trivial-allocator-tests.cml"
+  }
+}
+
+fuchsia_test_component("trivial-allocator-tests-component") {
+  cm_label = ":trivial-allocator-tests-manifest"
+  deps = [ ":trivial-allocator-unittests-bin" ]
+}
+
+fuchsia_test_package("trivial-allocator-tests-package") {
+  package_name = "trivial-allocator-tests-gn"
+  test_components = [ ":trivial-allocator-tests-component" ]
 }
