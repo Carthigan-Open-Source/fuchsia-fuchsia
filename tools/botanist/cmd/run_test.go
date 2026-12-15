@@ -1116,6 +1116,52 @@ func TestLogBotanistFailure(t *testing.T) {
 	}
 }
 
+func newBotanistLoggerCtx(t *testing.T) (context.Context, *syncBuffer) {
+	t.Helper()
+	logBuf := &syncBuffer{}
+	logCtx := logger.WithLogger(
+		t.Context(),
+		logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), logBuf, logBuf, "botanist "),
+	)
+	return logCtx, logBuf
+}
+
+func TestExecuteSkipSetup(t *testing.T) {
+	logCtx, _ := newBotanistLoggerCtx(t)
+
+	cmd := &RunCommand{
+		skipSetup: true,
+	}
+
+	// When skipSetup is true, execute bypasses target setup and runs testrunner directly.
+	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
+	if err := cmd.execute(logCtx, []string{testsPath}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cmd.execute(logCtx, %q) = %v, want os.ErrNotExist from testrunner", testsPath, err)
+	}
+}
+
+func TestDispatchTestsBootTest(t *testing.T) {
+	logCtx, _ := newBotanistLoggerCtx(t)
+
+	target := newFFXTarget(t, t.TempDir(), "#!/bin/sh\nexit 0\n", ffxutil.UseFFXStrict)
+	cmd := &RunCommand{
+		isBootTest:        true,
+		expectsSSH:        false,
+		productBundles:    "test-bundles",
+		productBundleName: "test-bundle-name",
+	}
+
+	ctx, cancel := context.WithCancel(logCtx)
+	defer cancel()
+	eg, egCtx := errgroup.WithContext(ctx)
+
+	testsPath := filepath.Join(t.TempDir(), "nonexistent-tests.json")
+	cmd.dispatchTests(egCtx, cancel, eg, []targets.Base{target}, []targets.FuchsiaTarget{target}, target, nil, testsPath, make(botanist.Experiments))
+	if err := eg.Wait(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cmd.dispatchTests(...) = %v, want os.ErrNotExist from testrunner", err)
+	}
+}
+
 func TestRunCommandPropagatesTargetWaitCrash(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1169,6 +1215,51 @@ func TestRunCommandPropagatesTargetWaitCrash(t *testing.T) {
 		t.Fatalf("expected target crash error %v, got %v", waitErr, rs.egErr)
 	} else if !strings.Contains(rs.egErr.Error(), "target target-1 failed") {
 		t.Fatalf("expected error to mention target-1, got %v", rs.egErr)
+	}
+}
+
+func TestRunCommandPropagatesTargetWaitCrashOverSymptomError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	waitErr := errors.New("qemu terminated unexpectedly")
+	symptomErr := errors.New("signal: killed")
+	triggerCrash := make(chan struct{})
+	target := &MockTarget{
+		waitFunc: func(ctx context.Context) error {
+			<-triggerCrash
+			return waitErr
+		},
+	}
+
+	rs := &runSession{
+		session:        botanist.NewSession(),
+		cancel:         cancel,
+		fuchsiaTargets: []targets.FuchsiaTarget{target},
+	}
+
+	cmd := &RunCommand{}
+	err := func() error {
+		stageCtx, stageCancel := context.WithCancel(ctx)
+		defer func() {
+			stageCancel()
+			rs.session.Teardown()
+		}()
+		if err := cmd.startTargetWatchers(stageCtx, rs); err != nil {
+			return err
+		}
+		close(triggerCrash)
+		<-stageCtx.Done()
+		return symptomErr
+	}()
+	if rs.egErr != nil {
+		err = rs.egErr
+	}
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("RunCommand error = %v, want %v", err, waitErr)
+	}
+	if errors.Is(err, symptomErr) {
+		t.Errorf("RunCommand error = %v, want symptom error %v superseded", err, symptomErr)
 	}
 }
 
