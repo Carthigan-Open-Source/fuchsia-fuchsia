@@ -784,7 +784,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
 mod tests {
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
-    use crate::fsck::fsck;
+    use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::Hooks;
     use crate::object_handle::{ObjectHandle, ReadObjectHandle, WriteObjectHandle};
     use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
@@ -793,11 +793,14 @@ mod tests {
     use crate::object_store::transaction::{Mutation, Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        AttributeId, AttributeKey, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore,
-        StoreOptions,
+        AttributeId, AttributeKey, Directory, HandleOptions, LockKey, NewChildStoreOptions,
+        ObjectStore, StoreOptions,
     };
     use fidl_fuchsia_io as fio;
-    use fsverity_merkle::{FsVerityDescriptor, FsVerityDescriptorRaw};
+    use fsverity_merkle::{
+        FsVerityDescriptor, FsVerityDescriptorRaw, FsVerityHasher, FsVerityHasherOptions,
+        MerkleTree,
+    };
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
     use storage_device::DeviceHolder;
@@ -1564,11 +1567,12 @@ mod tests {
             enc_obj.object_id()
         };
 
+        // Clearing `key_manager` before opening confirms `open_object()` does not populate it.
+        enc_store.key_manager.clear();
         let enc_reopened = ObjectStore::open_object(&enc_store, enc_id, HandleOptions::default())
             .await
             .expect("open_object failed");
         assert!(enc_reopened.is_verified_file());
-        enc_store.key_manager.clear();
         assert!(enc_store.key_manager.get(enc_id).await.unwrap().is_none());
         let enc_info = enc_reopened
             .fsverity_driver_info()
@@ -2013,6 +2017,384 @@ mod tests {
         drop(handle1);
         drop(handle2);
         fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_lazy_fsverity_internal_metadata() {
+        let fs: OpenFxFilesystem = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .new_volume(
+                "enc_internal_verity",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        const USER_WRAPPING_KEY_ID: [u8; 16] = [11; 16];
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x33; 32].into()).expect("add key failed");
+
+        let block_size = fs.block_size().get() as usize;
+        let payload: Vec<u8> = (0..(2 * block_size + 100)).map(|i| (i % 251) as u8).collect();
+        let salt = vec![3, 1, 4, 1];
+        let verity_options = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(salt.clone()),
+            ..Default::default()
+        };
+
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        store.root_directory_object_id(),
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            root_dir.set_wrapping_key(&mut transaction, USER_WRAPPING_KEY_ID).await.unwrap();
+            transaction.commit().await.unwrap();
+        }
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("reopen root_dir failed");
+
+        let (object_id, expected_descriptor) = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        store.root_directory_object_id(),
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let object = root_dir
+                .create_child_file(&mut transaction, "internal_verity")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.unwrap();
+
+            let mut buf = object.allocate_buffer(payload.len()).await;
+            buf.copy_from_slice(&payload);
+            object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+            drop(buf);
+
+            // Populate legacy `FsverityMetadata::Internal` directly via `write_new_attr` so
+            // `AttributeId::FSVERITY_MERKLE` is encrypted with `FSCRYPT_KEY_ID`.
+            let tree = MerkleTree::from_data(
+                &payload,
+                FsVerityHasher::Sha256(FsVerityHasherOptions::new(salt.clone(), block_size)),
+            );
+            let root_hash: [u8; 32] = tree.root().try_into().unwrap();
+            let leaves = &tree.levels()[0];
+            let object_id = object.object_id();
+            let transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object_attribute(
+                            store.store_object_id(),
+                            object_id,
+                            AttributeId::DATA,
+                        ),
+                        LockKey::object_attribute(
+                            store.store_object_id(),
+                            object_id,
+                            AttributeId::FSVERITY_MERKLE,
+                        ),
+                        LockKey::object(store.store_object_id(), object_id),
+                    ],
+                    object.default_transaction_options(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let mut transaction = object
+                .handle
+                .write_new_attr(transaction, AttributeId::FSVERITY_MERKLE, leaves)
+                .await
+                .expect("write_new_attr leaves failed");
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::attribute(object_id, AttributeId::DATA, AttributeKey::Attribute),
+                    ObjectValue::verified_attribute(
+                        payload.len() as u64,
+                        FsverityMetadata::Internal(super::RootDigest::Sha256(root_hash), salt),
+                    ),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+            (object_id, (verity_options, root_hash.to_vec()))
+        };
+
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let locked_handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object while locked must succeed");
+        let locked_handle_for_descriptor =
+            ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                .await
+                .expect("second open_object while locked must succeed");
+        assert!(locked_handle.is_verified_file());
+        let mut aligned_buf = locked_handle.allocate_buffer(3 * block_size).await;
+        let err = locked_handle
+            .read_aligned(0, aligned_buf.as_mut())
+            .await
+            .expect_err("read_aligned while locked must fail");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected read error: {err:?}");
+        let err = locked_handle
+            .get_descriptor()
+            .await
+            .expect_err("get_descriptor while locked must fail");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected descriptor error: {err:?}");
+
+        // Unlock without reopening and verify both read-first and descriptor-first paths succeed.
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x33; 32].into()).expect("re-add key");
+        let read = locked_handle
+            .read_aligned(0, aligned_buf.as_mut())
+            .await
+            .expect("read_aligned after unlock failed");
+        assert_eq!(read, payload.len());
+        let mut actual = vec![0u8; payload.len()];
+        aligned_buf.subslice(0..payload.len()).copy_to_slice(&mut actual);
+        assert_eq!(actual, payload);
+        assert_eq!(
+            locked_handle.get_descriptor().await.expect("get_descriptor").unwrap(),
+            expected_descriptor
+        );
+
+        assert_eq!(
+            locked_handle_for_descriptor
+                .get_descriptor()
+                .await
+                .expect("get_descriptor transitions VerityUnloaded")
+                .unwrap(),
+            expected_descriptor
+        );
+        assert_eq!(
+            &*locked_handle_for_descriptor
+                .read_bytes(0..payload.len() as u64)
+                .await
+                .expect("read_bytes after get_descriptor"),
+            payload.as_slice()
+        );
+        drop(aligned_buf);
+        drop(locked_handle);
+        drop(locked_handle_for_descriptor);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fsck_volume(fs.as_ref(), store.store_object_id(), Some(crypt.clone()))
+            .await
+            .expect("fsck_volume failed");
+
+        // Corrupt `FSVERITY_MERKLE` using `multi_write` so it remains encrypted under
+        // `FSCRYPT_KEY_ID`, then confirm locked open succeeds and unlock loading fails closed.
+        {
+            let unlocked = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                .await
+                .expect("open_object unlocked");
+            let mut merkle =
+                unlocked.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().expect("merkle");
+            merkle[0] = merkle[0].wrapping_add(1);
+            let mut transaction = unlocked
+                .handle
+                .new_transaction(AttributeId::FSVERITY_MERKLE)
+                .await
+                .expect("new_transaction failed");
+            let aligned_len = fs.block_size().align_up(merkle.len() as u64).unwrap();
+            let mut buf = unlocked.allocate_buffer(aligned_len as usize).await;
+            let mut slice = buf.as_mut_ptr_slice();
+            slice.subslice_mut(0..merkle.len()).copy_from_slice(&merkle);
+            slice.subslice_mut(merkle.len()..slice.len()).fill(0);
+            unlocked
+                .multi_write(
+                    &mut transaction,
+                    AttributeId::FSVERITY_MERKLE,
+                    &[0..aligned_len],
+                    buf.as_mut(),
+                )
+                .await
+                .expect("corrupt multi_write failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let corrupt_handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object corrupt locked Internal must succeed");
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x33; 32].into()).expect("re-add key");
+        assert!(corrupt_handle.is_verified_file());
+        let mut corrupt_buf = corrupt_handle.allocate_buffer(3 * block_size).await;
+        let err = corrupt_handle
+            .read_aligned(0, corrupt_buf.as_mut())
+            .await
+            .expect_err("read_aligned on corrupt Internal must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected read error: {err:?}");
+        let err = corrupt_handle
+            .get_descriptor()
+            .await
+            .expect_err("get_descriptor on corrupt Internal must fail");
+        assert!(FxfsError::IntegrityError.matches(&err), "unexpected descriptor error: {err:?}");
+        drop(corrupt_buf);
+        drop(corrupt_handle);
+        fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_lazy_fsverity_empty_file_no_key_and_corrupt_merkle() {
+        let fs: OpenFxFilesystem = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .new_volume(
+                "enc_empty_verity",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+
+        const USER_WRAPPING_KEY_ID: [u8; 16] = [13; 16];
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x55; 32].into()).expect("add key failed");
+
+        let block_size = fs.block_size().get() as usize;
+        let (object_id, expected_descriptor) = {
+            let mut transaction = store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let object = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                Some(USER_WRAPPING_KEY_ID.into()),
+            )
+            .await
+            .expect("create_object failed");
+            transaction.commit().await.unwrap();
+            object
+                .enable_verity(fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![]),
+                    ..Default::default()
+                })
+                .await
+                .expect("enable_verity failed");
+            let expected_descriptor = object.get_descriptor().await.unwrap().unwrap();
+            (object.object_id(), expected_descriptor)
+        };
+
+        crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+        store.key_manager().clear();
+
+        let locked_handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+            .await
+            .expect("open_object on 0-byte locked verity file must succeed");
+        assert!(locked_handle.is_verified_file());
+        assert_eq!(locked_handle.get_size(), 0);
+        let mut buf = locked_handle.allocate_buffer(block_size).await;
+        let err = locked_handle.read_aligned(0, buf.as_mut()).await.expect_err("read_aligned");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected read_aligned error: {err:?}");
+        let err = locked_handle.read_bytes(0..1).await.expect_err("read_bytes");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected read_bytes error: {err:?}");
+        let err = locked_handle.get_descriptor().await.expect_err("get_descriptor");
+        assert!(FxfsError::NoKey.matches(&err), "unexpected get_descriptor error: {err:?}");
+
+        // Unlock without reopening and confirm 0-byte read and descriptor paths recover.
+        crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x55; 32].into()).expect("re-add key");
+        assert_eq!(locked_handle.read_aligned(0, buf.as_mut()).await.expect("read_aligned"), 0);
+        assert!(locked_handle.read_bytes(0..1).await.expect("read_bytes").is_empty());
+        assert_eq!(
+            locked_handle.get_descriptor().await.expect("get_descriptor").unwrap(),
+            expected_descriptor
+        );
+        drop(buf);
+        drop(locked_handle);
+
+        // Corrupt the descriptor's `root_digest` field (offset 16 in `FsVerityDescriptorRaw`:
+        // version(1) + algorithm(1) + block_size_log2(1) + salt_size(1) + reserved(4) +
+        // file_size(8)) so descriptor parsing succeeds and verification fails on root mismatch.
+        const ROOT_DIGEST_OFFSET: usize = 16;
+        let corrupt_at = |offset: usize| {
+            let store = &store;
+            async move {
+                let unlocked = ObjectStore::open_object(store, object_id, HandleOptions::default())
+                    .await
+                    .expect("open_object unlocked");
+                let mut merkle = unlocked
+                    .read_attr(AttributeId::FSVERITY_MERKLE)
+                    .await
+                    .unwrap()
+                    .expect("merkle");
+                merkle[offset] = merkle[offset].wrapping_add(1);
+                if offset == ROOT_DIGEST_OFFSET {
+                    assert!(
+                        FsVerityDescriptor::new(&merkle[..], block_size).is_ok(),
+                        "corrupting root_digest must keep descriptor header valid"
+                    );
+                }
+                let mut transaction =
+                    unlocked.new_transaction().await.expect("new_transaction failed");
+                let mut buf = unlocked.allocate_buffer(merkle.len()).await;
+                buf.copy_from_slice(&merkle);
+                unlocked
+                    .multi_write(
+                        &mut transaction,
+                        AttributeId::FSVERITY_MERKLE,
+                        &[0..merkle.len() as u64],
+                        buf.as_mut(),
+                    )
+                    .await
+                    .expect("corrupt multi_write failed");
+                transaction.commit().await.expect("commit failed");
+            }
+        };
+
+        for offset in [ROOT_DIGEST_OFFSET, 0] {
+            corrupt_at(offset).await;
+            crypt.forget_wrapping_key(&USER_WRAPPING_KEY_ID).expect("forget key failed");
+            store.key_manager().clear();
+
+            let handle = ObjectStore::open_object(&store, object_id, HandleOptions::default())
+                .await
+                .expect("open_object on 0-byte corrupt verity file must succeed");
+            crypt.add_wrapping_key(USER_WRAPPING_KEY_ID, [0x55; 32].into()).expect("re-add key");
+            assert!(handle.is_verified_file());
+            assert_eq!(handle.get_size(), 0);
+            let mut buf = handle.allocate_buffer(block_size).await;
+            let err =
+                handle.read_aligned(0, buf.as_mut()).await.expect_err("read_aligned must fail");
+            assert!(FxfsError::IntegrityError.matches(&err), "unexpected read error: {err:?}");
+            let err = handle.read_bytes(0..1).await.expect_err("read_bytes must fail");
+            assert!(
+                FxfsError::IntegrityError.matches(&err),
+                "unexpected read_bytes error: {err:?}"
+            );
+            let err = handle.get_descriptor().await.expect_err("get_descriptor must fail");
+            assert!(
+                FxfsError::IntegrityError.matches(&err),
+                "unexpected descriptor error: {err:?}"
+            );
+            drop(buf);
+            drop(handle);
+        }
         fs.close().await.expect("Close failed");
     }
 }
