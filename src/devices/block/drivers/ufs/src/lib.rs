@@ -1376,7 +1376,7 @@ impl UfsDriver {
             if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
         Self::configure_post_bring_up(power, processor, &units).await?;
         let inline_crypto_proxy =
-            Self::enable_inline_crypto(processor.controller(), inline_crypto_proxy, quirks);
+            Self::enable_inline_crypto(processor.controller(), inline_crypto_proxy, quirks).await;
         if !quirks.qemu {
             let _ = power.configure_auto_hibernate(ah8_timer_us);
         }
@@ -1474,9 +1474,14 @@ impl UfsDriver {
         service.connect_to_inline_crypto().ok()
     }
 
-    /// Enables UFSHCI inline encryption once when an inline crypto backend proxy is present on
-    /// non-QEMU hardware, returning the proxy only while `controller.is_crypto_enabled()` is true.
-    fn enable_inline_crypto<M: Mmio>(
+    /// Queries `Controller::GetProperties()` and enables UFSHCI inline encryption once on non-QEMU
+    /// hardware when the backend advertises `supports_restore_keys == Some(true)`.
+    ///
+    /// Drops the proxy without setting `HCE.CGEN` (so no `Device` service is exported) if
+    /// `GetProperties()` returns `Some(false)`, `None`, or any FIDL error, because Rust FIDL
+    /// latches transport and decode errors on the client and backends without key restoration
+    /// cannot preserve active keys across `PowerDown` resets.
+    async fn enable_inline_crypto<M: Mmio>(
         controller: &UfsController<M>,
         inline_crypto_proxy: Option<finlineencryption::ControllerProxy>,
         quirks: HostQuirks,
@@ -1484,6 +1489,23 @@ impl UfsDriver {
         let proxy = inline_crypto_proxy?;
         if quirks.qemu {
             return None;
+        }
+        match proxy.get_properties().await {
+            Ok(props) if props.supports_restore_keys == Some(true) => {}
+            Ok(props) => {
+                warn!(
+                    supports_restore_keys:? = props.supports_restore_keys;
+                    "Inline encryption backend does not support RestoreKeys; disabling crypto"
+                );
+                return None;
+            }
+            Err(err) => {
+                warn!(
+                    err:%;
+                    "Failed to query inline encryption properties; disabling inline crypto"
+                );
+                return None;
+            }
         }
         if controller.enable_inline_crypto() == 0 {
             warn!("Inline encryption unavailable on UFSHCI controller");
@@ -2945,6 +2967,16 @@ mod tests {
                                     crypto_connects.fetch_add(1, Ordering::AcqRel);
                                     while let Some(Ok(req)) = stream.next().await {
                                         match req {
+                                            finlineencryption::ControllerRequest::GetProperties {
+                                                responder,
+                                            } => {
+                                                let props =
+                                                    finlineencryption::ControllerProperties {
+                                                        supports_restore_keys: Some(true),
+                                                        ..Default::default()
+                                                    };
+                                                let _ = responder.send(&props);
+                                            }
                                             finlineencryption::ControllerRequest::ProgramKeySlot {
                                                 responder,
                                                 ..
@@ -2977,7 +3009,7 @@ mod tests {
             let probed =
                 UfsDriver::connect_phy_inline_crypto(&incoming, phy_service.as_ref()).await;
             let active_proxy =
-                UfsDriver::enable_inline_crypto(controller, probed, HostQuirks::for_pdev());
+                UfsDriver::enable_inline_crypto(controller, probed, HostQuirks::for_pdev()).await;
 
             let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
             let block_server = UfsBlockDevice::new(
@@ -3047,10 +3079,143 @@ mod tests {
         crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
         let (open_proxy, _server_end) = create_proxy::<finlineencryption::ControllerMarker>();
         let qemu_quirks = HostQuirks { qemu: true, ..Default::default() };
-        assert!(
-            UfsDriver::enable_inline_crypto(controller, Some(open_proxy), qemu_quirks).is_none()
-        );
+        let qemu_proxy =
+            UfsDriver::enable_inline_crypto(controller, Some(open_proxy), qemu_quirks).await;
+        assert!(qemu_proxy.is_none());
         assert!(!controller.is_crypto_enabled());
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_inline_crypto_requires_supports_restore_keys() {
+        // 1. A backend that closes on `GetProperties` leaves `HCE.CGEN = 0` and exports no
+        //    `Device` service (`NOT_FOUND`).
+        {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            let power = Arc::new(crate::testing::test_power(&processor));
+            power.lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+            let backend = fasync::Task::local(async move {
+                if let Some(Ok(finlineencryption::ControllerRequest::GetProperties { responder })) =
+                    stream.next().await
+                {
+                    drop(responder);
+                }
+            });
+
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            backend.await;
+            assert!(active_proxy.is_none());
+            assert!(!controller.is_crypto_enabled());
+            assert!(
+                !controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable())
+            );
+
+            let unit = UnitDescriptor { logical_block_count: U64::new(16), ..Default::default() };
+            let block_server = UfsBlockDevice::new(
+                0,
+                4096,
+                &unit,
+                fblock::DeviceFlag::empty(),
+                Arc::clone(&processor),
+            )
+            .into_server();
+            let inline_crypto = active_proxy.map(|proxy| {
+                Arc::new(UfsInlineCryptoServer::new(0, block_server, proxy, Arc::clone(&power)))
+            });
+            let (dev_proxy, dev_stream) =
+                create_proxy_and_stream::<finlineencryption::DeviceMarker>();
+            let serve_task = fasync::Task::local(async move {
+                serve_inline_encryption_request(inline_crypto.as_ref(), dev_stream).await;
+            });
+            let err = dev_proxy.program_key(&[0x42u8; 64], 4096).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    fidl::Error::ClientChannelClosed { ref epitaph, .. }
+                        if Result::<(), zx::Status>::from(epitaph).err()
+                            == Some(zx::Status::NOT_FOUND)
+                ),
+                "expected NOT_FOUND when backend closes on GetProperties, got {err:?}"
+            );
+            drop(dev_proxy);
+            serve_task.await;
+        }
+
+        // 2. A malformed FIDL reply on `GetProperties` (even without closing the channel) poisons
+        //    the Rust FIDL client, so the driver drops the proxy and leaves `HCE.CGEN = 0`.
+        {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, server_end) = create_proxy::<finlineencryption::ControllerMarker>();
+            let channel = server_end.into_channel();
+            let backend = fasync::Task::local(async move {
+                fasync::OnSignals::new(&channel, zx::Signals::CHANNEL_READABLE).await.unwrap();
+                let mut buf = zx::MessageBuf::new();
+                channel.read(&mut buf).unwrap();
+                let req = buf.bytes();
+                assert!(req.len() >= 16);
+                // Reply with the same txid and an invalid FIDL magic byte without closing.
+                let mut bad_reply = [0u8; 16];
+                bad_reply[..4].copy_from_slice(&req[..4]);
+                bad_reply[7] = 0xFF;
+                channel.write(&bad_reply, &mut []).unwrap();
+                channel
+            });
+
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            let _channel = backend.await;
+            assert!(active_proxy.is_none());
+            assert!(!controller.is_crypto_enabled());
+            assert!(
+                !controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable())
+            );
+        }
+
+        // 3. `GetProperties` enables `HCE.CGEN = 1` only when `supports_restore_keys == Some(true)`
+        //    and leaves inline crypto disabled for `Some(false)` and `None`.
+        for supports_restore_keys in [None, Some(false), Some(true)] {
+            let (_mmio_vmo, processor) = create_test_processor();
+            let controller = processor.controller();
+            crate::testing::test_power(&processor).lock().await.reset_and_enable().await.unwrap();
+
+            let (proxy, mut stream) =
+                create_proxy_and_stream::<finlineencryption::ControllerMarker>();
+            let server = fasync::Task::local(async move {
+                if let Some(Ok(finlineencryption::ControllerRequest::GetProperties { responder })) =
+                    stream.next().await
+                {
+                    let props = finlineencryption::ControllerProperties {
+                        supports_restore_keys,
+                        ..Default::default()
+                    };
+                    responder.send(&props).unwrap();
+                }
+            });
+            let active_proxy =
+                UfsDriver::enable_inline_crypto(controller, Some(proxy), HostQuirks::for_pdev())
+                    .await;
+            let expected_enabled = supports_restore_keys == Some(true);
+            assert_eq!(active_proxy.is_some(), expected_enabled);
+            assert_eq!(controller.is_crypto_enabled(), expected_enabled);
+            assert_eq!(
+                controller
+                    .with_mmio(|mmio| HostControllerEnableReg::read(mmio).crypto_general_enable()),
+                expected_enabled
+            );
+            drop(active_proxy);
+            server.await;
+        }
     }
 
     #[fuchsia::test]

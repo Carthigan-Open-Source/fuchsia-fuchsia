@@ -1292,9 +1292,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     if !self.controller.is_crypto_enabled() {
                         return Err(UfsError::NotSupported);
                     }
-                    if usize::from(crypto.slot) >= self.controller.crypto_slot_count()
-                        || !self.controller.is_crypto_slot_configured(crypto.slot)
-                    {
+                    // Check only the slot index range here; `schedule_slot_locked` checks
+                    // `is_crypto_slot_configured` after admission reopens because `PowerDown`
+                    // clears active slots until resume restores them.
+                    if usize::from(crypto.slot) >= self.controller.crypto_slot_count() {
                         return Err(UfsError::InvalidParameter);
                     }
                 }

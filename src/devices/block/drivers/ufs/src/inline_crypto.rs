@@ -18,8 +18,8 @@
 //!    before returning.
 //! 2. **Encrypted IO**: Each LUN's `block_server` authorizes raw hardware keyslots per session
 //!    under `Epoch::global().guard()`. `UfsBlockDevice` validates 64-bit Data Unit Number (DUN)
-//!    wrap, and `TransferRequestProcessor` verifies slot bounds and the active bit before
-//!    scheduling.
+//!    wrap, and `TransferRequestProcessor` bounds-checks the slot before admission and checks the
+//!    active bit under the request-list lock.
 //! 3. **Connection close**: Closing `Device` calls `block_server.revoke_key_slots(&slots).await`
 //!    without holding [`PowerControl`], synchronously revoking tokens and session authorizations
 //!    and waiting for every request decoded before revocation to finish. It then acquires
@@ -27,10 +27,14 @@
 //!    clears `CRYPTOCFG` via [`PowerGuard::clear_crypto_cfg`], and calls
 //!    `Controller::EvictKeySlot` (dropping from `crypto_slots` and skipping eviction if waking
 //!    fails).
-//! 4. **Suspend and reset**: While any hardware keyslot is active, [`PowerGuard::suspend`] stays
-//!    in [`crate::power::PowerState::SystemSleep`] because `PowerDown` wipes volatile `CRYPTOCFG`,
-//!    and `PowerGuard::reset_hardware_for_resume` refuses a reset with live keyslots so `resume`
-//!    panics and reboots rather than silently losing keys.
+//! 4. **Suspend, reset, and restore**: Inline encryption is only enabled when the backend
+//!    advertises `supports_restore_keys == Some(true)`, so [`PowerGuard::suspend`] may enter
+//!    [`crate::power::PowerState::PowerDown`] (clearing `active_crypto_slots`) while keys are
+//!    active. `PowerGuard::reset_hardware` calls [`PowerGuard::restore_keys`] and
+//!    [`PowerGuard::write_crypto_cfg`] for every entry in `crypto_slots` before client IO
+//!    reopens; a slot whose connection closed during suspend is restored and then evicted once
+//!    its eviction acquires `Active`. On failure, the controller stops (`HCE = 0`) with
+//!    `needs_reset`.
 //! 5. **Driver stop**: `UfsDriver::finalize_crypto_on_stop` drops `ControllerProxy` after
 //!    `quiesce()` confirms `HCE == 0`, or leaks the channel on failure so eviction cannot race DMA.
 
@@ -76,6 +80,31 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
             }
             Err(err) => {
                 error!(slot, err:?; "Inline encryption EvictKeySlot FIDL call failed");
+                Err(UfsError::IoError)
+            }
+        }
+    }
+
+    /// Calls `Controller::RestoreKeys` to restore active keys after a hardware reset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::IoError`] if no `Controller` proxy is present or the FIDL call
+    /// fails.
+    pub async fn restore_keys(&self) -> Result<(), UfsError> {
+        let Some(proxy) = self.inline_crypto.as_ref() else {
+            error!("Cannot restore inline encryption keys without Controller proxy");
+            return Err(UfsError::IoError);
+        };
+        match self.run_power_step(PowerStep::RestoreKeys, proxy.restore_keys()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(raw)) => {
+                let status = zx::Status::err_from_raw(raw);
+                error!(status:%; "Inline encryption RestoreKeys returned error");
+                Err(UfsError::IoError)
+            }
+            Err(err) => {
+                error!(err:?; "Inline encryption RestoreKeys FIDL call failed");
                 Err(UfsError::IoError)
             }
         }
@@ -283,25 +312,30 @@ mod tests {
     };
     use crate::descriptors::UnitDescriptor;
     use crate::device_manager::DeviceManager;
-    use crate::power::{POWER_STEP_IDLE, PowerState};
+    use crate::power::{DevicePowerState, POWER_STEP_IDLE, PowerState};
     use crate::power_worker::{PowerWorker, PowerWorkerParams};
     use crate::quirks::HostQuirks;
     use crate::registers::{
         AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
         PowerModeStatus, UicCommandReg, UtrListRunStopReg,
     };
-    use crate::scsi::StartStopPowerCondition;
+    use crate::request_list::InlineCryptoConfig;
+    use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
     use crate::testing::fake_ufs::{
-        CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, hcs_power_mode_status, uic_hardware,
+        CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, hcs_power_mode_status, map_vmo,
+        uic_hardware, wait_until,
     };
     use crate::testing::{
-        MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_runtime_sleep_entry,
-        answer_sleep_resume, answer_system_suspend, create_test_processor, fake_utp, scsi_response,
-        wait_async, wait_for_any_doorbell,
+        MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_reinit_through_tur,
+        answer_runtime_sleep_entry, answer_sleep_resume, answer_system_suspend,
+        complete_power_down_reinit, create_test_processor, fake_phy, fake_utp, io_callback,
+        scsi_response, wait_async, wait_for_any_doorbell,
     };
+    use crate::transfer_request_processor::DataTransfer;
     use crate::{Bus, PlatformPower};
     use block_protocol::{BlockFifoCommand, BlockFifoRequest, BlockFifoResponse};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
     use fidl_fuchsia_storage_block as fblock;
     use fidl_fuchsia_storage_block::DeviceFlag;
     use fuchsia_async as fasync;
@@ -312,6 +346,7 @@ mod tests {
     use mmio::{ReadableRegister, Register, WritableRegister};
     use std::collections::BTreeSet;
     use std::pin::pin;
+    use std::sync::Barrier;
     use std::sync::atomic::Ordering;
     use std::task::Poll;
     use std::thread;
@@ -327,6 +362,9 @@ mod tests {
         evicted_slots: Vec<u8>,
         power_steps: Vec<String>,
         fail_evict: bool,
+        restore_calls: usize,
+        fail_restore_attempts: usize,
+        restored_slots: Vec<Vec<u8>>,
     }
 
     fn spawn_fake_inline_crypto(
@@ -339,7 +377,10 @@ mod tests {
                 match req {
                     finlineencryption::ControllerRequest::GetProperties { responder } => {
                         responder
-                            .send(&finlineencryption::ControllerProperties::default())
+                            .send(&finlineencryption::ControllerProperties {
+                                supports_restore_keys: Some(true),
+                                ..Default::default()
+                            })
                             .unwrap();
                     }
                     finlineencryption::ControllerRequest::ProgramKeySlot {
@@ -386,7 +427,18 @@ mod tests {
                         }
                     }
                     finlineencryption::ControllerRequest::RestoreKeys { responder } => {
-                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw())).unwrap();
+                        let step = read_power_step(&inspector).await;
+                        let mut st = state.lock();
+                        st.power_steps.push(step);
+                        st.restore_calls += 1;
+                        if st.fail_restore_attempts > 0 {
+                            st.fail_restore_attempts -= 1;
+                            responder.send(Err(zx::Status::IO.into_raw())).unwrap();
+                        } else {
+                            let snapshot = st.active_slots.iter().copied().collect();
+                            st.restored_slots.push(snapshot);
+                            responder.send(Ok(())).unwrap();
+                        }
                     }
                 }
             }
@@ -466,7 +518,6 @@ mod tests {
         mmio_vmo: zx::Vmo,
         processor: Arc<TestProcessor>,
         backend_state: Arc<Mutex<FakeControllerBackend>>,
-        ctrl_proxy: finlineencryption::ControllerProxy,
         ctrl_task: fasync::Task<()>,
         scope: fasync::Scope,
         power: Arc<PowerControl<FakeMmio, PlatformPower<FakeMmio>>>,
@@ -476,6 +527,10 @@ mod tests {
 
     impl CryptoTestHarness {
         fn new(next_slot: u8) -> Self {
+            Self::with_phy(next_slot, None)
+        }
+
+        fn with_phy(next_slot: u8, phy_proxy: Option<fufs_phy::UfsPhyProxy>) -> Self {
             let (mmio_vmo, processor) = create_test_processor();
             assert_eq!(processor.controller().enable_inline_crypto(), 64);
             let backend_state =
@@ -491,23 +546,22 @@ mod tests {
             let hooks = PlatformPower::new(
                 Arc::clone(processor.controller()),
                 Bus::Pdev { interconnect_path: None },
-                None,
+                phy_proxy.clone(),
                 scope.to_handle(),
             );
             mgr.inline_crypto = Some(ctrl_proxy.clone());
-            let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, hooks));
+            let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), phy_proxy, hooks));
             let lun0_server = make_lun_server(0, &processor);
             let server = Arc::new(UfsInlineCryptoServer::new(
                 0,
                 Arc::clone(&lun0_server),
-                ctrl_proxy.clone(),
+                ctrl_proxy,
                 Arc::clone(&power),
             ));
             Self {
                 mmio_vmo,
                 processor,
                 backend_state,
-                ctrl_proxy,
                 ctrl_task,
                 scope,
                 power,
@@ -523,11 +577,10 @@ mod tests {
         }
 
         async fn shutdown(self) {
-            let Self { scope, server, power, ctrl_proxy, ctrl_task, .. } = self;
+            let Self { scope, server, power, ctrl_task, .. } = self;
             drop(server);
             drop(power);
             scope.cancel().await;
-            drop(ctrl_proxy);
             ctrl_task.await;
         }
     }
@@ -921,5 +974,321 @@ mod tests {
         assert_eq!(slots, vec![4]);
         assert!(processor.controller().is_crypto_slot_configured(4));
         assert_eq!(power_step_inspect(&mut exec, &inspector), POWER_STEP_IDLE);
+    }
+
+    #[fuchsia::test]
+    async fn test_power_down_restore_crypto_keys_and_retry_resume_until_active() {
+        let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let h = CryptoTestHarness::with_phy(4, Some(phy_proxy.clone()));
+        h.processor.set_io_completer(Arc::new(BlockServerCompleter::new([(0u8, &h.lun0_server)])));
+        let phy_mmio = h.mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let phy_task = fasync::Task::local(async move {
+            while let Some(req) = phy_stream.try_next().await.unwrap() {
+                match req {
+                    fufs_phy::UfsPhyRequest::SetPowerState { responder, .. } => {
+                        responder.send(Ok(())).unwrap();
+                    }
+                    fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                        // Simulate `UfsPhy::Init` power-cycling the controller domain and leaving
+                        // `HCE = 1, CGEN = 0`.
+                        map_vmo(&phy_mmio, MMIO_SIZE).store32(HostControllerEnableReg::OFFSET, 1);
+                        responder.send(Ok(())).unwrap();
+                    }
+                    fufs_phy::UfsPhyRequest::PrePowerModeChange { responder } => {
+                        responder.send(Ok(())).unwrap();
+                    }
+                    other => panic!("Unexpected UfsPhy request: {other:?}"),
+                }
+            }
+        });
+        h.processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 0x3);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        let mut utp = fake_utp(&h.mmio_vmo, &h.processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&h.mmio_vmo, hcs);
+
+        h.power.lock().await.power_down_supported = true;
+
+        let (dev1_proxy, serve1) = h.connect();
+        let (dev2_proxy, serve2) = h.connect();
+
+        let token1 = dev1_proxy.program_key(&[0x11u8; 64], 4096).await.unwrap().unwrap();
+        let token2 = dev2_proxy.program_key(&[0x22u8; 64], 4096).await.unwrap().unwrap();
+        let token2_watch = token2.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+
+        let session = BlockSessionHandle::open(&h.lun0_server).await;
+        assert_eq!(session.session.register_key(token1).await.unwrap(), Ok(4));
+        assert_eq!(session.session.register_key(token2).await.unwrap(), Ok(5));
+
+        let mmio_for_hw = h.mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let hardware = thread::spawn(move || {
+            let mut hw_regs = FakeMmio::new(&mmio_for_hw, MMIO_SIZE);
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            // Simulate cold UFSHCI SRAM loss across `PowerDown`: zero `CRYPTOCFG[4]` & `[5]`.
+            for s in [4usize, 5usize] {
+                hw_regs.store32(
+                    DEFAULT_CRYPTO_CFG_OFFSET + s * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET,
+                    0,
+                );
+            }
+            // Fail the first resume attempt at `RestoreKeys` (which runs after `TUR`), then
+            // succeed completely on the second resume attempt.
+            answer_reinit_through_tur(&mut utp, &mut uic_regs);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+
+            // Answer the gated encrypted block WRITE once `PowerState::Active` is restored.
+            let slot = wait_for_any_doorbell(&utp);
+            let utrd = utp.utrd(slot);
+            assert!(utrd.crypto_enabled());
+            assert_eq!(utrd.crypto_config_index(), 4);
+            assert_eq!(utrd.data_unit_number(), 0x77);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        });
+
+        {
+            let mut guard = h.power.lock().await;
+            assert_eq!(guard.suspend().await, Ok(()));
+            assert_eq!(guard.power().mode, PowerState::PowerDown);
+        }
+
+        // Close connection 2 while powered down: `block_server` revokes slot 5 immediately while
+        // eviction stays parked on `acquire_active()`, leaving slot 5 in `crypto_slots` until
+        // after resume restores it.
+        drop(dev2_proxy);
+        fasync::OnSignals::new(&token2_watch, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+        session.send_encrypted_write(1, 5, 0x55);
+        let denied = session.recv_response().await;
+        assert_eq!((denied.reqid, denied.status), (1, zx::Status::ACCESS_DENIED.into_raw()));
+        assert!(wait_async(|| h.processor.requests().blocked_on_admission() == 1).await);
+        assert!(h.power.lock().await.crypto_slots.contains_key(&5));
+
+        // Fail the first `RestoreKeys` call to test retry recovery, and queue an encrypted write
+        // on slot 4 while powered down.
+        h.backend_state.lock().fail_restore_attempts = 1;
+        session.send_encrypted_write(2, 4, 0x77);
+        assert!(wait_async(|| h.processor.requests().blocked_on_admission() == 2).await);
+
+        {
+            let mut guard = h.power.lock().await;
+            guard.resume().await;
+            assert_eq!(guard.power(), DevicePowerState::ACTIVE);
+            // While `guard` is still held, connection 2's parked eviction cannot acquire
+            // `PowerControl` yet: both slots 4 and 5 are restored before slot 5 is evicted.
+            let check_regs = FakeMmio::new(&h.mmio_vmo, MMIO_SIZE);
+            for s in [4usize, 5usize] {
+                assert!(h.processor.controller().is_crypto_slot_configured(s as u8));
+                assert_eq!(
+                    check_regs.load32(
+                        DEFAULT_CRYPTO_CFG_OFFSET + s * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET
+                    ),
+                    0x8000_0008
+                );
+            }
+            assert!(h.backend_state.lock().evicted_slots.is_empty());
+        }
+
+        let ok_resp = session.recv_response().await;
+        assert_eq!((ok_resp.reqid, ok_resp.status), (2, zx::sys::ZX_OK));
+        serve2.await;
+        hardware.join().unwrap();
+
+        let regs = FakeMmio::new(&h.mmio_vmo, MMIO_SIZE);
+        let hce = HostControllerEnableReg::read(&regs);
+        assert!(hce.host_controller_enable());
+        assert!(hce.crypto_general_enable());
+        assert_eq!(
+            regs.load32(DEFAULT_CRYPTO_CFG_OFFSET + 4 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET),
+            0x8000_0008
+        );
+        assert!(!h.processor.controller().is_crypto_slot_configured(5));
+        assert_eq!(
+            regs.load32(DEFAULT_CRYPTO_CFG_OFFSET + 5 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET),
+            0
+        );
+        assert!(!h.power.lock().await.crypto_slots.contains_key(&5));
+        {
+            let st = h.backend_state.lock();
+            assert_eq!(st.evicted_slots, vec![5]);
+            assert_eq!(st.restore_calls, 2);
+            assert_eq!(st.restored_slots, vec![vec![4, 5]]);
+            assert_eq!(
+                st.power_steps,
+                vec![
+                    "program_key_slot",
+                    "program_key_slot",
+                    "restore_keys",
+                    "restore_keys",
+                    "evict_key_slot",
+                ]
+            );
+        }
+
+        session.close().await;
+        drop(dev1_proxy);
+        serve1.await;
+        {
+            let mut guard = h.power.lock().await;
+            let _ = guard.quiesce().await;
+        }
+        h.shutdown().await;
+        drop(phy_proxy);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_encrypted_io_queues_while_cryptocfg_cleared_across_power_down() {
+        let (mmio_vmo, processor) = create_test_processor();
+        assert_eq!(processor.controller().enable_inline_crypto(), 64);
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+        assert_eq!(guard.restore_keys().await, Err(UfsError::IoError));
+        guard.write_crypto_cfg(4, 4096).unwrap();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // Simulate `PowerDown`: park client IO and power off the controller (`active_crypto_slots`
+        // cleared).
+        guard.set_state(PowerState::PowerDown, false);
+        guard.power_off_after(|mmio| {
+            HostControllerEnableReg::from_raw(0).write(mmio);
+        });
+        assert!(!processor.controller().is_crypto_slot_configured(4));
+
+        let vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (completion, rx) = io_callback();
+        let submitter = {
+            let processor = Arc::clone(&processor);
+            thread::spawn(move || {
+                processor.submit_io(
+                    0,
+                    ScsiOpcode::build_write_10_cdb(0, 1),
+                    Some(
+                        DataTransfer::write(vmo, 0, PAGE_SIZE as u32)
+                            .with_crypto(InlineCryptoConfig { slot: 4, dun: 0x1234_5678_9ABC }),
+                    ),
+                    completion,
+                );
+            })
+        };
+        let mut fut = pin!(rx);
+        assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+        assert!(poll!(&mut fut).is_pending());
+
+        // Bring controller back up and restore `CRYPTOCFG[4]` before lifting client IO.
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let vmo_hw = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let hw = thread::spawn(move || {
+            let regs = FakeMmio::new(&vmo_hw, MMIO_SIZE);
+            ready_hw.wait();
+            assert!(wait_until(|| HostControllerEnableReg::read(&regs).0 != 0));
+            let slot = wait_for_any_doorbell(&utp);
+            let utrd = utp.utrd(slot);
+            assert!(utrd.crypto_enabled());
+            assert_eq!(utrd.crypto_config_index(), 4);
+            assert_eq!(utrd.data_unit_number(), 0x1234_5678_9ABC);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        });
+        ready.wait();
+        guard.reset_and_enable().await.unwrap();
+        guard.reinit_after_power_down().unwrap();
+        guard.write_crypto_cfg(4, 4096).unwrap();
+        guard.set_state(PowerState::Active, false);
+        assert_eq!(guard.power(), DevicePowerState::ACTIVE);
+
+        assert_eq!(fut.await.unwrap().io_status(), Ok(()));
+        submitter.join().unwrap();
+        hw.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_reprogrammed_keyslot_after_power_down_rejects_revoked_session() {
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+        let h = CryptoTestHarness::with_phy(4, Some(phy_proxy.clone()));
+        h.processor.set_io_completer(Arc::new(BlockServerCompleter::new([(0u8, &h.lun0_server)])));
+        h.processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 0x3);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        let mut utp = fake_utp(&h.mmio_vmo, &h.processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&h.mmio_vmo, hcs);
+
+        h.power.lock().await.power_down_supported = true;
+
+        let (dev1_proxy, serve1) = h.connect();
+        let token1 = dev1_proxy.program_key(&[0x11u8; 64], 4096).await.unwrap().unwrap();
+        let session1 = BlockSessionHandle::open(&h.lun0_server).await;
+        assert_eq!(session1.session.register_key(token1).await.unwrap(), Ok(4));
+
+        let mmio_for_hw = h.mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let hardware = thread::spawn(move || {
+            let mut hw_regs = FakeMmio::new(&mmio_for_hw, MMIO_SIZE);
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            hw_regs.store32(
+                DEFAULT_CRYPTO_CFG_OFFSET + 4 * CRYPTO_CFG_STRIDE + CRYPTO_CFG_DW16_OFFSET,
+                0,
+            );
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+
+            // Only the re-authorized session's write should ring the doorbell.
+            let slot = wait_for_any_doorbell(&utp);
+            let utrd = utp.utrd(slot);
+            assert!(utrd.crypto_enabled());
+            assert_eq!(utrd.crypto_config_index(), 4);
+            assert_eq!(utrd.data_unit_number(), 0x55);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        });
+
+        // Suspend to PowerDown and resume, restoring hardware slot 4.
+        {
+            let mut guard = h.power.lock().await;
+            assert_eq!(guard.suspend().await, Ok(()));
+            assert_eq!(guard.power().mode, PowerState::PowerDown);
+            guard.resume().await;
+            assert_eq!(guard.power(), DevicePowerState::ACTIVE);
+        }
+        assert!(h.processor.controller().is_crypto_slot_configured(4));
+
+        // Evict hardware slot 4, then reprogram the same hardware slot 4 on a new `Device`.
+        drop(dev1_proxy);
+        serve1.await;
+        assert_eq!(h.backend_state.lock().evicted_slots, vec![4]);
+        h.backend_state.lock().next_slot = 4;
+
+        let (dev2_proxy, serve2) = h.connect();
+        let token2 = dev2_proxy.program_key(&[0x22u8; 64], 4096).await.unwrap().unwrap();
+        assert!(h.processor.controller().is_crypto_slot_configured(4));
+
+        // `session1`'s revoked authorization on recycled slot 4 fails with `ACCESS_DENIED`.
+        session1.send_encrypted_write(1, 4, 0x44);
+        let stale = session1.recv_response().await;
+        assert_eq!((stale.reqid, stale.status), (1, zx::Status::ACCESS_DENIED.into_raw()));
+
+        // A session registered with the new token succeeds on slot 4.
+        let session2 = BlockSessionHandle::open(&h.lun0_server).await;
+        assert_eq!(session2.session.register_key(token2).await.unwrap(), Ok(4));
+        session2.send_encrypted_write(2, 4, 0x55);
+        let ok = session2.recv_response().await;
+        assert_eq!((ok.reqid, ok.status), (2, zx::sys::ZX_OK));
+        hardware.join().unwrap();
+
+        session1.close().await;
+        session2.close().await;
+        drop(dev2_proxy);
+        serve2.await;
+        {
+            let mut guard = h.power.lock().await;
+            let _ = guard.quiesce().await;
+        }
+        h.shutdown().await;
+        drop(phy_proxy);
+        phy_task.await;
     }
 }

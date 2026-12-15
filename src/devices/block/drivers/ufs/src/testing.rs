@@ -506,21 +506,11 @@ pub fn answer_sleep_resume(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
     answer_admin_query(utp, QueryOpcode::SetFlag, Flag::BackgroundOpsEn as u8);
 }
 
-/// Completes one full `PowerDown` controller, link, and device re-initialization sequence.
-pub fn complete_power_down_reinit(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+/// Answers a `PowerDown` controller, link, and device re-initialization sequence up through
+/// `clear_unit_attentions` (`TEST UNIT READY`), before inline encryption key restoration and
+/// `SetFlag(BackgroundOpsEn)`.
+pub fn answer_reinit_through_tur(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
     answer_link_startup_and_nop_out(utp, uic_regs);
-    complete_reinit_after_nop_out(utp, uic_regs);
-}
-
-/// Answers the `DME_LINKSTARTUP` and `NOP OUT` that open a re-initialization sequence.
-pub fn answer_link_startup_and_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
-    answer_uic(uic_regs, UicCommandOpcode::DmeLinkStartup, |_| {});
-    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "NOP OUT not issued");
-    utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
-}
-
-/// Answers the rest of a re-initialization sequence after [`answer_link_startup_and_nop_out`].
-pub fn complete_reinit_after_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
     answer_admin_query(utp, QueryOpcode::SetFlag, Flag::DeviceInit as u8);
     answer_admin_query(utp, QueryOpcode::ReadFlag, Flag::DeviceInit as u8);
     answer_start_stop_unit(utp, StartStopPowerCondition::Active);
@@ -554,5 +544,17 @@ pub fn complete_reinit_after_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmi
     }
     answer_admin_query(utp, QueryOpcode::WriteAttribute, Attribute::ActiveIccLevel as u8);
     answer_tur(utp, UFS_DEVICE_WLUN);
+}
+
+/// Completes one full `PowerDown` controller, link, and device re-initialization sequence.
+pub fn complete_power_down_reinit(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_reinit_through_tur(utp, uic_regs);
     answer_admin_query(utp, QueryOpcode::SetFlag, Flag::BackgroundOpsEn as u8);
+}
+
+/// Answers the `DME_LINKSTARTUP` and `NOP OUT` that open a re-initialization sequence.
+pub fn answer_link_startup_and_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_uic(uic_regs, UicCommandOpcode::DmeLinkStartup, |_| {});
+    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "NOP OUT not issued");
+    utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
 }

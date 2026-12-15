@@ -174,7 +174,8 @@ pub struct DeviceManager {
     pub bound_luns: Vec<u8>,
     /// Programmed inline encryption hardware keyslots mapped to their `data_unit_size` in bytes.
     pub crypto_slots: BTreeMap<u8, u32>,
-    /// Active inline encryption backend proxy, retained for teardown once hardware crypto is on.
+    /// Inline encryption backend proxy used by `PowerGuard::restore_keys` across `PowerDown`
+    /// and taken once by `UfsDriver::stop`.
     pub inline_crypto: Option<finlineencryption::ControllerProxy>,
     /// True after the first high-speed switch succeeds; logs that switch at `INFO` and later
     /// ones at `DEBUG`.

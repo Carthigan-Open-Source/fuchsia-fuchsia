@@ -196,9 +196,8 @@ controller:
   WriteBooster flush or urgent background operations). Incoming IO wakes the
   device on demand.
 * `SystemSleep`: System-suspend fallback when the PHY does not support
-  power-down or inline encryption keys are programmed, where the device enters
-  sleep, the link hibernates, and interconnect bandwidth votes drop to zero
-  while parking client IO.
+  power-down, where the device enters sleep, the link hibernates, and
+  interconnect bandwidth votes drop to zero while parking client IO.
 * `PowerDown`: Deep system suspend where the device enters power-down, the link
   hibernates, and the controller is disabled, parking client IO.
 
@@ -209,7 +208,8 @@ device churn.
 
 Because `PowerDown` clears volatile controller state, waking resets and
 re-enables the controller, re-initializes the PHY, UniPro link, and pre-pinned
-transfer ring, and clears logical unit attention before reopening client IO.
+transfer ring, clears logical unit attention, and restores active inline
+encryption keyslots before reopening client IO.
 
 If a suspend step fails, the driver does not undo earlier steps. It keeps client
 IO parked and resets the hardware on the next demand wake. If that reset fails,
@@ -217,8 +217,8 @@ the driver tries the full hardware reset again, up to three attempts in total,
 and then panics rather than hanging client IO.
 
 The driver does not reset the hardware while a logical unit may hold unflushed
-cached writes or while inline encryption keys are programmed, because a reset
-can discard them. It panics instead so that the system reboots.
+cached writes, because a reset can discard them. It panics instead so that the
+system reboots.
 
 Before `RuntimeSleep` and system suspend, the driver sends `SYNCHRONIZE CACHE`
 to each logical unit that may hold unflushed writes. On `RuntimeSleep`, a flush
