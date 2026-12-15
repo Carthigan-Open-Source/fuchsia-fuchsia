@@ -30,6 +30,9 @@
         { service: "fuchsia.hardware.serialimpl.Service" },
         { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
     ],
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
     expose: [
         {
             service: "fuchsia.hardware.i2cimpl.Service",
