@@ -180,12 +180,17 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext>
             .ok_or_else(|_| debug_err!(ParseError::Format, "too few bytes for header"))?;
         let body = raw.body.ok_or_else(|_| debug_err!(ParseError::Format, "incomplete body"))?;
 
+        // A 0 checksum indicates that the checksum wasn't computed. In IPv6,
+        // the checksum is mandatory, so reject it unconditionally even when
+        // checksum verification is skipped (e.g. hardware offload).
+        if header.checksum == [0, 0] && A::Version::VERSION.is_v6() {
+            return debug_err!(Err(ParseError::Format), "missing checksum");
+        }
+
         context.verify_checksum_if_needed(|| {
-            let checksum = header.checksum;
-            // A 0 checksum indicates that the checksum wasn't computed. In
-            // IPv4, this means that it shouldn't be validated. In IPv6, the
-            // checksum is mandatory, so this is an error.
-            if checksum != [0, 0] {
+            // In IPv4, a 0 checksum indicates that the checksum wasn't
+            // computed and shouldn't be validated.
+            if header.checksum != [0, 0] {
                 let parts = [Ref::bytes(&header), body.deref().as_ref()];
                 let checksum = compute_transport_checksum_parts(
                     src_ip,
@@ -210,8 +215,6 @@ impl<B: SplitByteSlice, A: IpAddress, C: UdpParseContext>
                         header.checksum,
                     );
                 }
-            } else if A::Version::VERSION.is_v6() {
-                return debug_err!(Err(ParseError::Format), "missing checksum");
             }
 
             Ok(())
@@ -1113,6 +1116,33 @@ mod tests {
         } else {
             assert_matches!(res, Err(ParseError::Checksum));
         }
+    }
+
+    #[test_case(true; "skip")]
+    #[test_case(false; "validate")]
+    fn test_parse_ipv6_missing_checksum_always_rejected(skip: bool) {
+        let mut buf = UdpPacketBuilder::new(
+            TEST_SRC_IPV6,
+            TEST_DST_IPV6,
+            NonZeroU16::new(1),
+            NonZeroU16::new(2).unwrap(),
+        )
+        .wrap_body(EmptyBuf)
+        .serialize_vec_outer(&mut NoOpSerializationContext)
+        .unwrap()
+        .as_ref()
+        .to_vec();
+
+        buf[CHECKSUM_OFFSET] = 0;
+        buf[CHECKSUM_OFFSET + 1] = 0;
+
+        let mut bv = &buf[..];
+        let res = bv.parse_with::<_, UdpPacket<_>>(UdpParseArgs::with_context(
+            TEST_SRC_IPV6,
+            TEST_DST_IPV6,
+            ForceSkipChecksumValidation(skip),
+        ));
+        assert_matches!(res, Err(ParseError::Format));
     }
 
     #[test]
