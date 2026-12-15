@@ -84,6 +84,7 @@ host_go_test(
         "fx_component_test.go",
         "fx_test_package_test.go",
         "genrule_test.go",
+        "golden_go_proto_test.go",
         "gzip_test.go",
         "ifs_shared_library_test.go",
         "linux_resource_test.go",

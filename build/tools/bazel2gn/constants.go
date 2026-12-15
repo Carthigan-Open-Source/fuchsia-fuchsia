@@ -73,9 +73,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"alias": "group",
 
 	// Go
-	"go_binary":  "go_binary",
-	"go_library": "go_library",
-	"go_test":    "go_test",
+	"go_binary":       "go_binary",
+	"go_library":      "go_library",
+	"go_test":         "go_test",
+	"golden_go_proto": "golden_go_proto",
 
 	// Python
 	"py_library":         "python_library",

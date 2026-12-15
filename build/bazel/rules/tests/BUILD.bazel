@@ -99,6 +99,8 @@ filegroup(
         "//build/bazel/rules/rust/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
+        # Tests `golden_go_proto()`.
+        "//build/bazel/rules/go/tests:build_only_tests",
         # Tests `power_config()`.
         "//tools/power_config/build/tests:build_only_tests",
         # Not yet built elsewhere.
@@ -325,6 +327,7 @@ test_suite(
         "//build/bazel/rules/fidl/tests:analysis_tests",
         "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
+        "//build/bazel/rules/go/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],

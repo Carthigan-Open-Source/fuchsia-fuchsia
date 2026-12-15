@@ -1018,6 +1018,15 @@ same-file target (for example a `genrule()`, or a `compiled_action()` with
 multiple `outs`), since `bazel2gn` can't tell which file to use as
 `value_file`; use `# @bazel2gn:skip` and write the GN copy by hand instead.
 
+#### `golden_go_proto()`
+
+`golden_go_proto()` converts directly to the GN `golden_go_proto()` template in
+`//build/go/golden_go_proto.gni`:
+
+* `srcs` is converted to `sources`.
+* `generate_descriptor_set` and `import_protobuf_full` are forwarded
+  unchanged.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while
