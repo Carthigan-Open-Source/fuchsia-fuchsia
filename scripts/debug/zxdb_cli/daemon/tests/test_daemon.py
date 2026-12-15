@@ -18,13 +18,21 @@ import tempfile
 import threading
 import types
 import unittest
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import Any, Callable
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock, Mock, patch
 
 import build_dir
 import daemon.daemon as daemon_mod
+import daemon.debug_agent_bridge as bridge_mod
+import daemon.host_env as host_env
 import daemon.socket_utils as socket_utils
 import daemon.target_repo as target_repo_mod
 from async_utils.command import AsyncCommand, AsyncCommandError, CommandOutput
@@ -1185,8 +1193,10 @@ class TestDaemonCore(DaemonTestCase):
             with self.subTest(case=case_name):
                 killed = asyncio.Event()
 
-                async def exit_on_kill() -> CommandOutput:
-                    await killed.wait()
+                async def exit_on_kill(
+                    killed_event: asyncio.Event = killed,
+                ) -> CommandOutput:
+                    await killed_event.wait()
                     return CommandOutput("", "", -9, 0.1, None)
 
                 mock_dap_proc = _make_mock_dap_proc()
@@ -1732,9 +1742,7 @@ class TestDaemonCore(DaemonTestCase):
         with self.subTest(case="normal_response_disconnect"):
             daemon = Daemon(port=15678)
             mock_reader, mock_writer = _make_uds_streams(
-                f'{{"command": "hello", "version": {PROTOCOL_VERSION}}}\n'.encode(
-                    "utf-8"
-                )
+                f'{{"command": "hello", "version": {PROTOCOL_VERSION}}}\n'.encode()
             )
             mock_writer.drain.side_effect = BrokenPipeError("broken pipe")
 
@@ -2741,9 +2749,44 @@ def _intercept_sigusr1_handlers(
 class TestStartDapServer(DaemonTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.mock_ffx_cmd = self.enterContext(
+        self.zxdb_path = pathlib.Path("/out/default/host_x64/zxdb")
+        self.agent_socket_path = pathlib.Path("/tmp/zxdb-agent-test/agent.sock")
+        self.mock_bridge = mock.create_autospec(
+            bridge_mod.DebugAgentBridge, instance=True, spec_set=True
+        )
+        self.mock_bridge.unix_socket_path = self.agent_socket_path
+        self.mock_bridge.relay_error = None
+        self.mock_bridge.close.return_value = None
+        self.mock_resolve_zxdb = self.enterContext(
             mock.patch.object(
-                daemon_mod, "FfxCmd", autospec=True, spec_set=True
+                host_env,
+                "resolve_zxdb_path",
+                autospec=True,
+                spec_set=True,
+                return_value=self.zxdb_path,
+            )
+        )
+        self.mock_register_symbols = self.enterContext(
+            mock.patch.object(
+                host_env,
+                "ensure_symbol_index_registered",
+                autospec=True,
+                spec_set=True,
+            )
+        )
+        self.mock_bridge_start = self.enterContext(
+            mock.patch.object(
+                bridge_mod.DebugAgentBridge,
+                "start",
+                autospec=True,
+                return_value=self.mock_bridge,
+            )
+        )
+        self.mock_async_cmd_create = self.enterContext(
+            mock.patch.object(
+                AsyncCommand,
+                "create",
+                autospec=True,
             )
         )
         self.mock_ensure_serving = self.enterContext(
@@ -2756,7 +2799,7 @@ class TestStartDapServer(DaemonTestCase):
             )
         )
         self.mock_dap_proc = _make_mock_dap_proc()
-        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+        self.mock_async_cmd_create.return_value = self.mock_dap_proc
 
     def _capture_loop_exceptions(self) -> Sequence[Mapping[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -2780,10 +2823,204 @@ class TestStartDapServer(DaemonTestCase):
         assert resp is not None
         self.assertFalse(resp.success)
         self.assertEqual(resp.message, "Failed to start package server")
+        self.mock_resolve_zxdb.assert_called_once_with()
         self.mock_ensure_serving.assert_awaited_once_with(daemon.target_repo)
-        self.mock_ffx_cmd.return_value.start.assert_not_called()
+        self.mock_register_symbols.assert_not_called()
+        self.mock_bridge_start.assert_not_awaited()
+        self.mock_async_cmd_create.assert_not_awaited()
 
-    async def test_start_dap_server_core_file_skips_target_repo_and_uses_debug_core(
+    async def test_start_dap_server_returns_missing_zxdb_error(self) -> None:
+        self.mock_resolve_zxdb.side_effect = FileNotFoundError(
+            "zxdb host tool not found"
+        )
+
+        daemon = Daemon(port=15678)
+        resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "zxdb host tool not found")
+        self.mock_ensure_serving.assert_not_awaited()
+        self.mock_register_symbols.assert_not_called()
+        self.mock_bridge_start.assert_not_awaited()
+        self.mock_async_cmd_create.assert_not_awaited()
+
+    async def test_start_dap_server_returns_bridge_start_error(self) -> None:
+        self.mock_bridge_start.side_effect = bridge_mod.DebugAgentBridgeError(
+            "No Fuchsia targets found"
+        )
+
+        daemon = Daemon(port=15678)
+        resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "No Fuchsia targets found")
+        self.mock_register_symbols.assert_called_once_with()
+        self.mock_async_cmd_create.assert_not_awaited()
+        self.assertIsNone(daemon._debug_bridge)
+
+    async def test_start_dap_server_spawns_zxdb_directly_with_bridge_socket(
+        self,
+    ) -> None:
+        terminated = asyncio.Event()
+        events: list[str] = []
+        mock_dap_proc = _make_mock_dap_proc(terminated, return_code=-15)
+        orig_terminate = mock_dap_proc.terminate.side_effect
+
+        def record_terminate() -> None:
+            events.append("terminate_zxdb")
+            if orig_terminate is not None:
+                orig_terminate()
+
+        mock_dap_proc.terminate.side_effect = record_terminate
+
+        async def record_bridge_close() -> None:
+            events.append("close_bridge")
+
+        self.mock_bridge.close.side_effect = record_bridge_close
+        self.mock_async_cmd_create.return_value = mock_dap_proc
+        loop = asyncio.get_running_loop()
+
+        def trigger_sigusr1(callback: Callable[..., Any]) -> None:
+            if callback is not daemon_mod._ignore_sigusr1:
+                loop.call_soon(callback)
+
+        daemon = Daemon(port=15678)
+        with _intercept_sigusr1_handlers(trigger_sigusr1):
+            resp = await daemon._start_dap_server()
+
+        self.assertIsNone(resp)
+        self.mock_register_symbols.assert_called_once_with()
+        self.mock_bridge_start.assert_awaited_once_with(
+            socket_dir=None,
+            stop_event=daemon.stop_event,
+            on_fc_imported=daemon._reinstall_shutdown_signal_handlers,
+            bootstrap_timeout=daemon_mod._DAP_READY_TIMEOUT_SECS,
+        )
+        self.mock_async_cmd_create.assert_awaited_once_with(
+            os.fspath(self.zxdb_path),
+            f"--unix-connect={self.agent_socket_path}",
+            "--enable-debug-adapter",
+            f"--signal-when-ready={os.getpid()}",
+            "--debug-adapter-port",
+            "15678",
+        )
+        await daemon.cleanup_session_resources()
+        self.assertSequenceEqual(events, ("terminate_zxdb", "close_bridge"))
+        self.assertIsNone(daemon._debug_bridge)
+
+    async def test_start_dap_server_passes_session_socket_dir_and_omits_none_port(
+        self,
+    ) -> None:
+        self.mock_async_cmd_create.return_value = _make_mock_dap_proc(
+            asyncio.Event()
+        )
+        loop = asyncio.get_running_loop()
+
+        def trigger_sigusr1(callback: Callable[..., Any]) -> None:
+            if callback is not daemon_mod._ignore_sigusr1:
+                loop.call_soon(callback)
+
+        daemon = Daemon(port=None, session_id="my-session")
+        with _intercept_sigusr1_handlers(trigger_sigusr1):
+            resp = await daemon._start_dap_server()
+
+        self.assertIsNone(resp)
+        self.mock_bridge_start.assert_awaited_once_with(
+            socket_dir=daemon.socket_path.parent,
+            stop_event=daemon.stop_event,
+            on_fc_imported=daemon._reinstall_shutdown_signal_handlers,
+            bootstrap_timeout=daemon_mod._DAP_READY_TIMEOUT_SECS,
+        )
+        self.mock_async_cmd_create.assert_awaited_once_with(
+            os.fspath(self.zxdb_path),
+            f"--unix-connect={self.agent_socket_path}",
+            "--enable-debug-adapter",
+            f"--signal-when-ready={os.getpid()}",
+        )
+        await daemon.cleanup_session_resources()
+
+    async def test_reinstall_shutdown_signal_handlers_respects_flag(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(loop, "add_signal_handler") as mock_add:
+            daemon._reinstall_shutdown_signal_handlers()
+            mock_add.assert_not_called()
+
+            daemon._shutdown_signals_registered = True
+            daemon._reinstall_shutdown_signal_handlers()
+            self.assertEqual(mock_add.call_count, 2)
+            mock_add.assert_any_call(signal.SIGINT, daemon.stop_event.set)
+            mock_add.assert_any_call(signal.SIGTERM, daemon.stop_event.set)
+
+    async def test_stop_event_after_bridge_start_closes_bridge_without_spawning_zxdb(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+
+        async def start_and_stop(**_kwargs: Any) -> Any:
+            daemon.stop_event.set()
+            return self.mock_bridge
+
+        self.mock_bridge_start.side_effect = start_and_stop
+        resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "Daemon stopping")
+        self.mock_async_cmd_create.assert_not_awaited()
+        self.mock_bridge.close.assert_awaited_once_with()
+        self.assertIsNone(daemon._debug_bridge)
+
+    async def test_shared_startup_timeout_exhausted_by_bridge_skips_zxdb(
+        self,
+    ) -> None:
+        daemon = Daemon(port=15678)
+
+        async def slow_bridge_start(**_kwargs: Any) -> Any:
+            await asyncio.sleep(0.02)
+            return self.mock_bridge
+
+        self.mock_bridge_start.side_effect = slow_bridge_start
+        with mock.patch.object(daemon_mod, "_DAP_READY_TIMEOUT_SECS", 0.01):
+            resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertIn("Timed out waiting 0.01s", resp.message or "")
+        self.mock_async_cmd_create.assert_not_awaited()
+        self.mock_bridge.close.assert_awaited_once_with()
+        self.assertIsNone(daemon._debug_bridge)
+
+    async def test_early_exit_includes_bridge_relay_error(self) -> None:
+        self.mock_bridge.relay_error = RuntimeError("fdomain reset")
+        self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
+            stdout="",
+            stderr="",
+            return_code=1,
+            runtime=0.1,
+            wrapper_return_code=None,
+        )
+
+        daemon = Daemon(port=15678)
+        resp = await daemon._start_dap_server()
+
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertFalse(resp.success)
+        self.assertIn("zxdb exited early with code 1", resp.message or "")
+        self.assertIn(
+            "Debug IPC bridge error: fdomain reset", resp.message or ""
+        )
+
+    async def test_start_dap_server_core_file_skips_target_repo_and_bridge(
         self,
     ) -> None:
         self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
@@ -2801,14 +3038,18 @@ class TestStartDapServer(DaemonTestCase):
         self.assertIsNotNone(resp)
         assert resp is not None
         self.assertFalse(resp.success)
-        self.mock_ensure_serving.assert_not_called()
-        start_args = self.mock_ffx_cmd.return_value.start.call_args[0]
-        self.assertEqual(
-            start_args[:4],
-            ("debug", "core", "--zxdb-args", "--enable-debug-adapter"),
+        self.mock_ensure_serving.assert_not_awaited()
+        self.mock_bridge_start.assert_not_awaited()
+        self.mock_register_symbols.assert_called_once_with()
+        self.mock_async_cmd_create.assert_awaited_once_with(
+            os.fspath(self.zxdb_path),
+            "--core=/tmp/archivist.a.zst",
+            "--enable-debug-adapter",
+            f"--signal-when-ready={os.getpid()}",
+            "--debug-adapter-port",
+            "15678",
         )
-        self.assertIn("--debug-adapter-port=15678", start_args)
-        self.assertEqual(start_args[-2:], ("--", "/tmp/archivist.a.zst"))
+        self.assertIsNone(daemon._debug_bridge)
 
     def test_check_already_running_rejects_core_file_mismatch(self) -> None:
         daemon = Daemon(port=15678)
@@ -2851,6 +3092,8 @@ class TestStartDapServer(DaemonTestCase):
         self.assertEqual(resp.message, "zxdb exited early with code 123")
         self.mock_dap_proc.terminate.assert_not_called()
         self.mock_dap_proc.kill.assert_not_called()
+        self.assertEqual(self.mock_bridge.close.await_count, 1)
+        self.assertIsNone(daemon._debug_bridge)
 
         # Simulate early exit with stderr, stdout, and oversized output.
         self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
@@ -2870,6 +3113,7 @@ class TestStartDapServer(DaemonTestCase):
         )
         self.mock_dap_proc.terminate.assert_not_called()
         self.mock_dap_proc.kill.assert_not_called()
+        self.assertEqual(self.mock_bridge.close.await_count, 2)
 
         self.mock_dap_proc.run_to_completion.return_value = CommandOutput(
             stdout="HEAD" + "x" * 3000 + "TAIL",
@@ -2890,6 +3134,7 @@ class TestStartDapServer(DaemonTestCase):
         self.assertLessEqual(len(resp_long.message), 2100)
         self.mock_dap_proc.terminate.assert_not_called()
         self.mock_dap_proc.kill.assert_not_called()
+        self.assertEqual(self.mock_bridge.close.await_count, 3)
 
         # Simulate SIGUSR1 and immediate process exit completing together.
         loop = asyncio.get_running_loop()
@@ -2918,6 +3163,8 @@ class TestStartDapServer(DaemonTestCase):
         )
         self.assertEqual(len(daemon.background_tasks), 0)
         self.assertIsNone(daemon._dap_wait_task)
+        self.assertEqual(self.mock_bridge.close.await_count, 4)
+        self.assertIsNone(daemon._debug_bridge)
 
     async def test_start_dap_server_aborts_on_stop_event_and_cancels_dap_wait_task(
         self,
@@ -2931,7 +3178,7 @@ class TestStartDapServer(DaemonTestCase):
             release=release_wait,
             cancelled=dap_wait_cancelled,
         )
-        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+        self.mock_async_cmd_create.return_value = self.mock_dap_proc
 
         daemon = Daemon(port=15678)
         with mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01):
@@ -2948,7 +3195,9 @@ class TestStartDapServer(DaemonTestCase):
         self.assertEqual(len(daemon.background_tasks), 0)
         self.mock_dap_proc.terminate.assert_called_once_with()
         self.mock_dap_proc.kill.assert_called_once_with()
+        self.mock_bridge.close.assert_awaited_once_with()
         self.assertIsNone(daemon.dap_proc)
+        self.assertIsNone(daemon._debug_bridge)
         self.assertNotIn(
             signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)
         )
@@ -2962,7 +3211,7 @@ class TestStartDapServer(DaemonTestCase):
         self.mock_dap_proc = _make_mock_dap_proc(
             started=dap_wait_started, release=release_wait
         )
-        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+        self.mock_async_cmd_create.return_value = self.mock_dap_proc
 
         daemon = Daemon(port=15678)
         with mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 0.01):
@@ -2975,7 +3224,9 @@ class TestStartDapServer(DaemonTestCase):
 
         self.mock_dap_proc.terminate.assert_called_once_with()
         self.mock_dap_proc.kill.assert_called_once_with()
+        self.mock_bridge.close.assert_awaited_once_with()
         self.assertIsNone(daemon.dap_proc)
+        self.assertIsNone(daemon._debug_bridge)
         self.assertNotIn(
             signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)
         )
@@ -2988,7 +3239,7 @@ class TestStartDapServer(DaemonTestCase):
         ):
             terminated = asyncio.Event()
             mock_dap_proc = _make_mock_dap_proc(terminated, return_code=-15)
-            self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+            self.mock_async_cmd_create.return_value = mock_dap_proc
 
             loop = asyncio.get_running_loop()
 
@@ -3014,8 +3265,10 @@ class TestStartDapServer(DaemonTestCase):
             self.assertTrue(dap_wait_task.done())
             mock_dap_proc.terminate.assert_called_once_with()
             mock_dap_proc.kill.assert_not_called()
+            self.assertEqual(self.mock_bridge.close.await_count, 1)
             self.assertIsNone(daemon.dap_proc)
             self.assertIsNone(daemon._dap_wait_task)
+            self.assertIsNone(daemon._debug_bridge)
 
         with self.subTest(case="start_dap_server_stop_event_graceful_exit"):
             terminated = asyncio.Event()
@@ -3023,7 +3276,7 @@ class TestStartDapServer(DaemonTestCase):
             mock_dap_proc = _make_mock_dap_proc(
                 terminated, return_code=-15, started=wait_started
             )
-            self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+            self.mock_async_cmd_create.return_value = mock_dap_proc
 
             daemon = Daemon(port=15678)
             start_task = asyncio.create_task(daemon._start_dap_server())
@@ -3037,7 +3290,9 @@ class TestStartDapServer(DaemonTestCase):
             self.assertEqual(resp.message, "Daemon stopping")
             mock_dap_proc.terminate.assert_called_once_with()
             mock_dap_proc.kill.assert_not_called()
+            self.assertEqual(self.mock_bridge.close.await_count, 2)
             self.assertIsNone(daemon.dap_proc)
+            self.assertIsNone(daemon._debug_bridge)
 
     @mock.patch.object(daemon_mod, "_TEARDOWN_GRACE_PERIOD_SECS", 10.0)
     async def test_start_dap_server_finally_completes_cleanup_on_repeated_cancellation(
@@ -3056,7 +3311,7 @@ class TestStartDapServer(DaemonTestCase):
             release=allow_exit,
             cancelled=dap_wait_cancelled,
         )
-        self.mock_ffx_cmd.return_value.start.return_value = self.mock_dap_proc
+        self.mock_async_cmd_create.return_value = self.mock_dap_proc
 
         daemon = Daemon(port=15678)
         with _intercept_sigusr1_handlers() as registered_handlers:
@@ -3082,11 +3337,13 @@ class TestStartDapServer(DaemonTestCase):
         self.assertFalse(dap_wait_cancelled.is_set())
         self.mock_dap_proc.terminate.assert_called_once_with()
         self.mock_dap_proc.kill.assert_not_called()
+        self.mock_bridge.close.assert_awaited_once_with()
         self.assertIsNone(daemon.dap_proc)
+        self.assertIsNone(daemon._debug_bridge)
 
     async def test_start_dap_server_duplicate_sigusr1_is_safe(self) -> None:
         terminated = asyncio.Event()
-        self.mock_ffx_cmd.return_value.start.return_value = _make_mock_dap_proc(
+        self.mock_async_cmd_create.return_value = _make_mock_dap_proc(
             terminated
         )
 
@@ -3120,7 +3377,7 @@ class TestStartDapServer(DaemonTestCase):
         self.assertIs(registered_handlers[1], daemon_mod._ignore_sigusr1)
         self.assertEqual(len(daemon.background_tasks), 1)
 
-    async def test_start_dap_server_handles_early_sigusr1_during_ffx_start_repeatedly(
+    async def test_start_dap_server_handles_early_sigusr1_during_zxdb_start_repeatedly(
         self,
     ) -> None:
         terminated = asyncio.Event()
@@ -3148,7 +3405,7 @@ class TestStartDapServer(DaemonTestCase):
             await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
             return mock_dap_proc
 
-        self.mock_ffx_cmd.return_value.start.side_effect = start_and_signal
+        self.mock_async_cmd_create.side_effect = start_and_signal
 
         daemon = Daemon(port=15678)
         self.addAsyncCleanup(daemon.cleanup_session_resources)
@@ -3203,14 +3460,13 @@ class TestStartDapServer(DaemonTestCase):
             wraps=loop.remove_signal_handler,
         ) as mock_remove:
             with self.subTest(case="after_early_exit"):
-                self.mock_ffx_cmd.return_value.start.side_effect = None
-                self.mock_ffx_cmd.return_value.start.return_value = (
-                    self.mock_dap_proc
-                )
+                self.mock_async_cmd_create.side_effect = None
+                self.mock_async_cmd_create.return_value = self.mock_dap_proc
                 resp = await daemon._start_dap_server()
                 self.assertIsNotNone(resp)
                 assert resp is not None
                 self.assertFalse(resp.success)
+                self.assertEqual(self.mock_bridge.close.await_count, 1)
                 mock_remove.assert_not_called()
                 self.assertNotIn(
                     signal.getsignal(signal.SIGUSR1),
@@ -3221,7 +3477,7 @@ class TestStartDapServer(DaemonTestCase):
                 await asyncio.wait_for(sigusr1_handled.wait(), timeout=1.0)
 
             with self.subTest(case="after_spawn_failure"):
-                self.mock_ffx_cmd.return_value.start.side_effect = RuntimeError(
+                self.mock_async_cmd_create.side_effect = RuntimeError(
                     "spawn failed"
                 )
                 resp = await daemon._start_dap_server()
@@ -3231,6 +3487,8 @@ class TestStartDapServer(DaemonTestCase):
                 self.assertIsNotNone(resp.message)
                 assert resp.message is not None
                 self.assertIn("spawn failed", resp.message)
+                self.assertEqual(self.mock_bridge.close.await_count, 2)
+                self.assertIsNone(daemon._debug_bridge)
                 mock_remove.assert_not_called()
                 self.assertNotIn(
                     signal.getsignal(signal.SIGUSR1),
@@ -3244,8 +3502,23 @@ class TestStartDapServer(DaemonTestCase):
 
     async def test_start_dap_server_times_out_and_reaps_dap_proc(self) -> None:
         terminated = asyncio.Event()
+        events: list[str] = []
         mock_dap_proc = _make_mock_dap_proc(terminated)
-        self.mock_ffx_cmd.return_value.start.return_value = mock_dap_proc
+        orig_terminate = mock_dap_proc.terminate.side_effect
+
+        def record_terminate() -> None:
+            events.append("terminate_zxdb")
+            if orig_terminate is not None:
+                orig_terminate()
+
+        mock_dap_proc.terminate.side_effect = record_terminate
+
+        async def record_bridge_close() -> None:
+            events.append("close_bridge")
+
+        self.mock_bridge.close.side_effect = record_bridge_close
+        self.mock_bridge.relay_error = RuntimeError("socket stalled")
+        self.mock_async_cmd_create.return_value = mock_dap_proc
 
         daemon = Daemon(port=15678)
         with mock.patch.object(daemon_mod, "_DAP_READY_TIMEOUT_SECS", 0.01):
@@ -3258,13 +3531,17 @@ class TestStartDapServer(DaemonTestCase):
         self.assertFalse(resp.success)
         self.assertEqual(
             resp.message,
-            "Timed out waiting 0.01s for zxdb debug adapter to become ready",
+            "Timed out waiting 0.01s for zxdb debug adapter to become ready "
+            "(Debug IPC bridge error: socket stalled)",
         )
         mock_dap_proc.terminate.assert_called_once_with()
         mock_dap_proc.kill.assert_not_called()
         mock_dap_proc.run_to_completion.assert_called_once_with()
+        self.mock_bridge.close.assert_awaited_once_with()
+        self.assertSequenceEqual(events, ("terminate_zxdb", "close_bridge"))
         self.assertIsNone(daemon.dap_proc)
         self.assertIsNone(daemon._dap_wait_task)
+        self.assertIsNone(daemon._debug_bridge)
         self.assertEqual(len(daemon.background_tasks), 0)
         self.assertNotIn(
             signal.getsignal(signal.SIGUSR1), (signal.SIG_DFL, signal.SIG_IGN)

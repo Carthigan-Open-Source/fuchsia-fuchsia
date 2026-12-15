@@ -384,9 +384,12 @@ The system is built around two primary components: a long-lived background
 **Daemon** and a short-lived **CLI** wrapper (`fx debug cli`).
 
 *   **The Daemon**: This process maintains the continuous connection to the
-    debugger. It starts the package server and `zxdb`, connects to the DAP
-    server, and listens on a Unix Domain Socket (UDS) for requests. It queues
-    critical events and maintains the aggregate state of the session.
+    debugger. It starts the package server, launches `DebugAgent` via
+    `fuchsia-controller` (`/core/debugger`), relays Debug IPC bytes between the
+    target `zx::socket` and a local Unix Domain Socket (UDS), spawns and
+    supervises `zxdb` directly without `ffx debug connect`, connects to the DAP
+    server, and listens on a UDS for CLI requests. It queues critical events and
+    maintains the aggregate state of the session.
 *   **The CLI (`fx debug cli`)**: This is a stateless tool designed for
     automated agents. It connects to the daemon via UDS, sends a command,
     receives the response, and exits.
@@ -398,11 +401,12 @@ graph TD
     subgraph Host Machine
         AI["Automated Agent"] -->|Invokes| CLI["fx debug cli"]
         CLI -->|"UDS (JSON Protocol)"| Daemon["Daemon Binary"]
-        Daemon -->|"DAP (TCP Port 15678)"| Zxdb["zxdb"]
+        Daemon -->|"DAP (TCP)"| Zxdb["zxdb"]
+        Zxdb <-->|"Debug IPC (local UDS)"| Daemon
         Daemon -->|Manages| PkgServer["Package Server"]
     end
     subgraph Fuchsia Target
-        Zxdb -->|"Debug IPC"| DebugAgent["Debug Agent"]
+        Daemon <-->|"FIDL + zx::socket (fuchsia-controller)"| DebugAgent["Debug Agent"]
         DebugAgent -->|"syscalls"| TargetApp["Target Application"]
     end
 ```

@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Generator, Sequence
 from typing import Any, Final, final
 
 from async_utils.command import AsyncCommand, CommandOutput
-from daemon import constants, socket_utils
+from daemon import constants, debug_agent_bridge, host_env, socket_utils
 from daemon.handlers import (
     aspace,
     async_backtrace,
@@ -45,7 +45,6 @@ from daemon.handlers import (
 )
 from daemon.state import Process, Thread
 from daemon.target_repo import TargetRepoError, TargetRepoManager
-from ffx_cmd.lib import FfxCmd
 from pydap.client import READER_STOPPED_EVENT
 from pydap.dap_types import Breakpoint
 from pydap.models import InitializeArguments, PauseArguments
@@ -256,7 +255,7 @@ class DapEventWaiter:
     @contextlib.contextmanager
     def wait_for_thread_stop(
         self, thread_id: int
-    ) -> Generator[asyncio.Future[dict[str, Any]], None, None]:
+    ) -> Generator[asyncio.Future[dict[str, Any]]]:
         """Context manager to automatically register and unregister a waiter."""
         fut = self.register_thread_stop(thread_id)
         try:
@@ -295,7 +294,7 @@ class DapEventWaiter:
     @contextlib.contextmanager
     def wait_for_process_stop(
         self, process_id: int
-    ) -> Generator[asyncio.Future[dict[str, Any]], None, None]:
+    ) -> Generator[asyncio.Future[dict[str, Any]]]:
         """Context manager to automatically register and unregister a process stop waiter."""
         fut = self.register_process_stop(process_id)
         try:
@@ -355,6 +354,8 @@ class Daemon:
         self.next_target_id = 1
         self.dap_proc: AsyncCommand | None = None
         self._dap_wait_task: asyncio.Task[CommandOutput] | None = None
+        self._debug_bridge: debug_agent_bridge.DebugAgentBridge | None = None
+        self._shutdown_signals_registered = False
         self.target_repo = TargetRepoManager(self.stop_event)
         self.ready_fd = ready_fd
         normalized_session_id = session.normalize_session_id(session_id)
@@ -423,10 +424,10 @@ class Daemon:
             try:
                 await asyncio.wait_for(fut, timeout=10.0)
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError as err:
                 raise Exception(
                     f"Timed out waiting for thread {thread_id} to stop"
-                )
+                ) from err
 
     async def ensure_process_stopped(self, pid: int) -> None:
         """Ensures the process is stopped. Returns immediately if it is,
@@ -449,8 +450,10 @@ class Daemon:
             try:
                 await asyncio.wait_for(fut, timeout=10.0)
                 return
-            except asyncio.TimeoutError:
-                raise Exception(f"Timed out waiting for process {pid} to stop")
+            except TimeoutError as err:
+                raise Exception(
+                    f"Timed out waiting for process {pid} to stop"
+                ) from err
 
     def _check_already_running(self, req: StartRequest) -> Response[Any] | None:
         if not self.dap_ready_event.is_set():
@@ -533,6 +536,27 @@ class Daemon:
             dap_wait_task.cancel()
             await asyncio.gather(dap_wait_task, return_exceptions=True)
 
+    def _reinstall_shutdown_signal_handlers(self) -> None:
+        """Restores asyncio SIGINT/SIGTERM handlers after fuchsia-controller init."""
+        if not self._shutdown_signals_registered:
+            return
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.stop_event.set)
+
+    async def _cleanup_debug_bridge(self) -> None:
+        if (bridge := self._debug_bridge) is not None:
+            self._debug_bridge = None
+            await bridge.close()
+
+    async def _cleanup_zxdb_and_bridge(
+        self, dap_wait_task: asyncio.Task[CommandOutput] | None
+    ) -> None:
+        try:
+            await self._cleanup_dap_proc(dap_wait_task)
+        finally:
+            await self._cleanup_debug_bridge()
+
     async def _cleanup_session_resources_impl(self) -> None:
         await self.dap_client.close()
 
@@ -551,7 +575,7 @@ class Daemon:
         await self._close_zxdb_streams()
 
         results = await asyncio.gather(
-            self._cleanup_dap_proc(dap_wait_task),
+            self._cleanup_zxdb_and_bridge(dap_wait_task),
             self.target_repo.stop(),
             return_exceptions=True,
         )
@@ -577,6 +601,8 @@ class Daemon:
     ) -> None:
         dap_proc_to_reap = self.dap_proc
         self.dap_proc = None
+        bridge_to_close = self._debug_bridge
+        self._debug_bridge = None
         if (
             dap_proc_to_reap is None
             and dap_wait_task is not None
@@ -585,41 +611,32 @@ class Daemon:
             dap_wait_task.cancel()
 
         async def _finish_start_cleanup() -> None:
-            if stop_task is not None:
-                await asyncio.gather(stop_task, return_exceptions=True)
-            if dap_proc_to_reap is not None:
-                await _reap_dap_proc(dap_proc_to_reap, dap_wait_task)
-            elif dap_wait_task is not None and not dap_wait_task.done():
-                await asyncio.gather(dap_wait_task, return_exceptions=True)
+            try:
+                if stop_task is not None:
+                    await asyncio.gather(stop_task, return_exceptions=True)
+                if dap_proc_to_reap is not None:
+                    await _reap_dap_proc(dap_proc_to_reap, dap_wait_task)
+                elif dap_wait_task is not None and not dap_wait_task.done():
+                    await asyncio.gather(dap_wait_task, return_exceptions=True)
+            finally:
+                if bridge_to_close is not None:
+                    await bridge_to_close.close()
 
         cleanup_task = asyncio.create_task(_finish_start_cleanup())
         await cleanup.await_shielded_cleanup(
             cleanup_task, logger, "DAP startup cleanup failed"
         )
 
-    def _build_dap_connect_args(self) -> Sequence[str]:
+    def _build_zxdb_args(
+        self, unix_socket_path: pathlib.Path | None
+    ) -> Sequence[str]:
         if self.core_file is not None:
-            port_args = (
-                ("--zxdb-args", f"--debug-adapter-port={self.port}")
-                if self.port is not None
-                else ()
-            )
-            return (
-                "debug",
-                "core",
-                "--zxdb-args",
-                "--enable-debug-adapter",
-                "--zxdb-args",
-                f"--signal-when-ready={os.getpid()}",
-                *port_args,
-                "--",
-                self.core_file,
-            )
+            source_arg = f"--core={self.core_file}"
+        else:
+            assert unix_socket_path is not None
+            source_arg = f"--unix-connect={unix_socket_path}"
         args = (
-            "debug",
-            "connect",
-            "--new-agent",
-            "--",
+            source_arg,
             "--enable-debug-adapter",
             f"--signal-when-ready={os.getpid()}",
         )
@@ -628,6 +645,13 @@ class Daemon:
         return args
 
     async def _start_dap_server(self) -> Response[Any] | None:
+        if self.stop_event.is_set():
+            return Response(success=False, message="Daemon stopping")
+        try:
+            zxdb_path = host_env.resolve_zxdb_path()
+        except FileNotFoundError as e:
+            return Response(success=False, message=str(e))
+
         if self.core_file is None:
             try:
                 await self.target_repo.ensure_serving()
@@ -636,9 +660,26 @@ class Daemon:
         if self.stop_event.is_set():
             return Response(success=False, message="Daemon stopping")
 
-        ffx_cmd = FfxCmd()
-        args = self._build_dap_connect_args()
+        host_env.ensure_symbol_index_registered()
+
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DAP_READY_TIMEOUT_SECS
+        bridge: debug_agent_bridge.DebugAgentBridge | None = None
+        if self.core_file is None:
+            socket_dir = (
+                self.socket_path.parent if self.session_id is not None else None
+            )
+            try:
+                bridge = await debug_agent_bridge.DebugAgentBridge.start(
+                    socket_dir=socket_dir,
+                    stop_event=self.stop_event,
+                    on_fc_imported=self._reinstall_shutdown_signal_handlers,
+                    bootstrap_timeout=_DAP_READY_TIMEOUT_SECS,
+                )
+            except debug_agent_bridge.DebugAgentBridgeError as e:
+                return Response(success=False, message=str(e))
+            self._debug_bridge = bridge
+
         signal_fut = loop.create_future()
 
         def handle_sigusr1() -> None:
@@ -649,10 +690,33 @@ class Daemon:
         stop_task: asyncio.Task[bool] | None = None
         dap_started = False
 
+        def _append_bridge_error(message: str) -> str:
+            if bridge is not None and bridge.relay_error is not None:
+                return (
+                    f"{message} (Debug IPC bridge error: {bridge.relay_error})"
+                )
+            return message
+
         try:
+            if self.stop_event.is_set():
+                return Response(success=False, message="Daemon stopping")
+            remaining_timeout = deadline - loop.time()
+            if remaining_timeout <= 0:
+                return Response(
+                    success=False,
+                    message=_append_bridge_error(
+                        f"Timed out waiting {_DAP_READY_TIMEOUT_SECS}s for "
+                        "zxdb debug adapter to become ready"
+                    ),
+                )
+            args = self._build_zxdb_args(
+                bridge.unix_socket_path if bridge is not None else None
+            )
             loop.add_signal_handler(signal.SIGUSR1, handle_sigusr1)
             try:
-                self.dap_proc = await ffx_cmd.start(*args)
+                self.dap_proc = await AsyncCommand.create(
+                    os.fspath(zxdb_path), *args
+                )
             except Exception as e:
                 return Response(
                     success=False, message=f"Failed to start zxdb: {e}"
@@ -665,16 +729,21 @@ class Daemon:
                 self.dap_proc.run_to_completion()
             )
             stop_task = asyncio.create_task(self.stop_event.wait())
-            done, _ = await asyncio.wait(
-                (signal_fut, dap_wait_task, stop_task),
-                timeout=_DAP_READY_TIMEOUT_SECS,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            remaining_timeout = deadline - loop.time()
+            done: set[asyncio.Future[Any]]
+            if remaining_timeout <= 0:
+                done = set()
+            else:
+                done, _ = await asyncio.wait(
+                    (signal_fut, dap_wait_task, stop_task),
+                    timeout=remaining_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
             if not done:
                 return Response(
                     success=False,
-                    message=(
+                    message=_append_bridge_error(
                         f"Timed out waiting {_DAP_READY_TIMEOUT_SECS}s for "
                         "zxdb debug adapter to become ready"
                     ),
@@ -682,7 +751,9 @@ class Daemon:
             if stop_task in done and self.stop_event.is_set():
                 return Response(success=False, message="Daemon stopping")
             if dap_wait_task in done:
-                err_msg = _format_early_exit_message(dap_wait_task.result())
+                err_msg = _append_bridge_error(
+                    _format_early_exit_message(dap_wait_task.result())
+                )
                 print(err_msg)
                 return Response(success=False, message=err_msg)
             if signal_fut in done:
@@ -846,6 +917,7 @@ class Daemon:
             ):
                 loop.add_signal_handler(sig, handler)
                 registered_signals.append(sig)
+            self._shutdown_signals_registered = True
             self._notify_ready_fd()
 
             # Wait for stop event (sent by handle_stop)
@@ -859,6 +931,7 @@ class Daemon:
                     "Daemon shutdown teardown failed",
                 )
             finally:
+                self._shutdown_signals_registered = False
                 for sig in registered_signals:
                     loop.remove_signal_handler(sig)
 
@@ -881,7 +954,7 @@ class Daemon:
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=1.0)
                     return False
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
 
         if not connected:
@@ -908,7 +981,7 @@ class Daemon:
                 self.dap_initialized_event.wait(), timeout=5.0
             )
             print("Received 'initialized' event from DAP server.")
-        except asyncio.TimeoutError:
+        except TimeoutError:
             print("Timed out waiting for 'initialized' event from DAP server.")
             return False
         except Exception as e:
@@ -1210,7 +1283,7 @@ class Daemon:
         watchpoint and the id map are refreshed, not just the changed entry.
         """
         self.watchpoint_ids_by_bp_id = {}
-        for wp, bp in zip(watchpoints.values(), breakpoints):
+        for wp, bp in zip(watchpoints.values(), breakpoints, strict=False):
             wp.verified = bp.verified
             wp.message = bp.message
             if bp.id is not None:
