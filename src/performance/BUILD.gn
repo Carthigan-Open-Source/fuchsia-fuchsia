@@ -19,7 +19,6 @@ group("tests") {
   testonly = true
   deps = [
     ":bazel_tests",
-    "ktrace_provider:tests",
     "lib:tests",
     "perf-analyze:tests",
     "perfetto-bridge:tests",
