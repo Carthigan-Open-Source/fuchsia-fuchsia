@@ -2,15 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/drivers.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because `hang_on_stop_driver` transitively links `libvfs` (a
-# dual-built `rustc_dylib`), and GN-built `driver_manager`/`driver-host`
-# only ship GN `libvfs_rust.so` (https://fxbug.dev/592187182).
-fuchsia_driver_package("hang_on_stop_package") {
+# Bridged in GN because `//src/tests/end_to_end/reboot_hang:reboot_hang_test`
+# and `:tests` still depend on `:hang_on_stop_package` in GN.
+bazel_fuchsia_package("hang_on_stop_package") {
   testonly = true
+  bazel_config = "fuchsia_platform"
   package_name = "hang-on-stop"
-  driver_components = [ ":component" ]
 }
 
 group("tests") {

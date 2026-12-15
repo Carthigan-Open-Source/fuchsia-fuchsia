@@ -115,7 +115,6 @@ rustc_binary(
     ],
 )
 
-# TODO(https://fxbug.dev/570694755): Verify whether fake_syscalls should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "fake_syscalls",
     testonly = True,
@@ -125,7 +124,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# TODO(https://fxbug.dev/570694755): Verify whether fake_syscalls_for_integration should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "fake_syscalls_for_integration",
     testonly = True,

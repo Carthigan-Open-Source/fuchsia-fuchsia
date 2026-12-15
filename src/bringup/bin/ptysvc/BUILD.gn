@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("package") {
+# Bridged in GN because `//src/lib/pty:pty_tests` and
+# `//src/ui/bin/terminal:terminal_tests` still consume it via `subpackages`.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "ptysvc"
-  deps = [ ":component" ]
 }
 
 group("tests") {

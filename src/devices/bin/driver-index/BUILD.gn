@@ -5,20 +5,10 @@
 import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
-import("//build/toolchain/concurrent_jobs.gni")
-
-group("driver-index") {
-  deps = [ ":package" ]
-}
 
 group("tests") {
   testonly = true
   deps = [ ":driver-index-unittests" ]
-}
-
-fuchsia_package("package") {
-  package_name = "driver-index"
-  deps = [ ":component" ]
 }
 
 fuchsia_cc_driver("fake-driver") {

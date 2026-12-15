@@ -51,14 +51,14 @@ rustc_binary(
     ],
 )
 
-# @bazel2gn:skip
 rustc_test(
     name = "kernel_args_forwarder_bin_test",
     crate = ":bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
 # Run with `fx test kernel-args-forwarder-unittests`.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "kernel-args-forwarder-unittests",
     unit_tests = [":kernel_args_forwarder_bin_test"],
