@@ -635,6 +635,7 @@ multiconst!(zx_signals_t, [
     ZX_JOB_TERMINATED           = ZX_OBJECT_SIGNAL_3;
     ZX_JOB_NO_JOBS              = ZX_OBJECT_SIGNAL_4;
     ZX_JOB_NO_PROCESSES         = ZX_OBJECT_SIGNAL_5;
+    ZX_JOB_SUSPENDED            = ZX_OBJECT_SIGNAL_7;
 
     // Process
     ZX_PROCESS_TERMINATED       = ZX_OBJECT_SIGNAL_3;

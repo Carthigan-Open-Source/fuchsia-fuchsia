@@ -73,6 +73,7 @@
     "zx_job_create",
     "zx_job_set_critical",
     "zx_job_set_policy",
+    "zx_job_suspend",
     "zx_ktrace_control",
     "zx_ktrace_read",
     "zx_membarrier_sync_process_data",

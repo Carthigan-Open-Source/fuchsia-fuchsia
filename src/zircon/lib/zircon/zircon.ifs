@@ -76,6 +76,7 @@ Symbols:
   - { Name: _zx_job_create, Type: Func }
   - { Name: _zx_job_set_critical, Type: Func }
   - { Name: _zx_job_set_policy, Type: Func }
+  - { Name: _zx_job_suspend, Type: Func }
   - { Name: _zx_ktrace_control, Type: Func }
   - { Name: _zx_ktrace_read, Type: Func }
   - { Name: _zx_membarrier_sync_process_data, Type: Func }
@@ -297,6 +298,7 @@ Symbols:
   - { Name: zx_job_create, Type: Func, Weak: true }
   - { Name: zx_job_set_critical, Type: Func, Weak: true }
   - { Name: zx_job_set_policy, Type: Func, Weak: true }
+  - { Name: zx_job_suspend, Type: Func, Weak: true }
   - { Name: zx_ktrace_control, Type: Func, Weak: true }
   - { Name: zx_ktrace_read, Type: Func, Weak: true }
   - { Name: zx_membarrier_sync_process_data, Type: Func, Weak: true }
