@@ -606,21 +606,29 @@ async fn bench_tcp<'a, I: IpExt>(
 async fn bench_udp<'a, I: IpExt>(
     test_suite: &'static str,
     iter_count: usize,
+    name: &'static str,
     client_realm: &netemul::TestRealm<'a>,
     server_realm: &netemul::TestRealm<'a>,
+    server_addr: fnet::IpAddress,
     message_size: usize,
     message_count: usize,
+    links: &mut [Link<'a>],
 ) -> fuchsiaperf::FuchsiaPerfBenchmarkResult {
     let label = if message_count > 1 {
         format!(
-            "MultiWriteRead/UDP/{}/{}/{}Messages",
+            "{}/UDP/{}/{}/{}Messages",
+            name,
             I::NAME,
             format_byte_count(message_size),
             message_count
         )
     } else {
-        format!("WriteRead/UDP/{}/{}", I::NAME, format_byte_count(message_size))
+        format!("{}/UDP/{}/{}", name, I::NAME, format_byte_count(message_size))
     };
+    let capture_prefix = label.replace("/", "-");
+    let _packet_captures: Vec<Option<PacketCapture>> =
+        futures::future::join_all(links.iter_mut().map(|link| link.start_capture(&capture_prefix)))
+            .await;
 
     let (mut client_sock, mut server_sock) = {
         let (server_sock, client_sock) = futures::future::join(
@@ -637,7 +645,7 @@ async fn bench_udp<'a, I: IpExt>(
         // here we "manually" use non-blocking calls to connect sockets instead of
         // using the normal async facilities.
         let bind_sockaddr = {
-            let fnet_ext::IpAddress(listen_addr) = I::DIRECT.server.addr.into();
+            let fnet_ext::IpAddress(listen_addr) = server_addr.into();
             socket2::SockAddr::from(std::net::SocketAddr::from((listen_addr, 0)))
         };
         server_sock.bind(&bind_sockaddr).expect("bind");
@@ -905,29 +913,71 @@ async fn main() {
             // benchmark to facilitate comparison of results, and 250 is as large as
             // reasonably possible to stay within Infra runtime limits.
             for message_count in [1, 10, 50, 250] {
+                let name = if message_count > 1 { "MultiWriteRead" } else { "WriteRead" };
                 metrics.push(
-                    bench_udp::<net_types::ip::Ipv4>(
+                    bench_udp::<Ipv4>(
                         test_suite,
                         iter_count,
+                        name,
                         &client_realm,
                         &server_realm,
+                        Ipv4::DIRECT.server.addr,
                         message_size,
                         message_count,
+                        &mut fidl_proxies.links,
                     )
                     .await,
                 );
                 metrics.push(
-                    bench_udp::<net_types::ip::Ipv6>(
+                    bench_udp::<Ipv6>(
                         test_suite,
                         iter_count,
+                        name,
                         &client_realm,
                         &server_realm,
+                        Ipv6::DIRECT.server.addr,
                         message_size,
                         message_count,
+                        &mut fidl_proxies.links,
                     )
                     .await,
                 );
             }
+        }
+
+        // NB: Smaller message sizes are omitted on the forwarding path to stay
+        // within Infra runtime limits; 1KiB across [1, 10, 50, 250] messages
+        // covers single-datagram latency through full GRO/GSO bursts.
+        for message_count in [1, 10, 50, 250] {
+            const MESSAGE_SIZE: usize = 1 << 10;
+            metrics.push(
+                bench_udp::<Ipv4>(
+                    test_suite,
+                    iter_count,
+                    "Forward",
+                    &forward_client_realm,
+                    &forward_server_realm,
+                    Ipv4::FORWARDING.server.addr,
+                    MESSAGE_SIZE,
+                    message_count,
+                    &mut forward_fidl_proxies.links,
+                )
+                .await,
+            );
+            metrics.push(
+                bench_udp::<Ipv6>(
+                    test_suite,
+                    iter_count,
+                    "Forward",
+                    &forward_client_realm,
+                    &forward_server_realm,
+                    Ipv6::FORWARDING.server.addr,
+                    MESSAGE_SIZE,
+                    message_count,
+                    &mut forward_fidl_proxies.links,
+                )
+                .await,
+            );
         }
         metrics
     };
