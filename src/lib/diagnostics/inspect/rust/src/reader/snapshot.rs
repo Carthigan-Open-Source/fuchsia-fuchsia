@@ -25,6 +25,11 @@ pub use crate::reader::tree_reader::SnapshotTree;
 pub struct Snapshot {
     /// The buffer read from an Inspect VMO.
     buffer: BackingBuffer,
+    /// Logical byte length of the snapshot within `buffer` (always `<= buffer.len()`).
+    ///
+    /// For frozen mappings whose header `vmo_size` is not page-aligned, `buffer` is mapped up to
+    /// the next page boundary while `len` bounds block access to the exact header `vmo_size`.
+    len: usize,
 }
 
 /// A scanned block.
@@ -33,18 +38,27 @@ pub type ScannedBlock<'a, K> = Block<&'a BackingBuffer, K>;
 const SNAPSHOT_TRIES: u64 = 1024;
 
 impl Snapshot {
+    fn from_buffer(buffer: BackingBuffer) -> Self {
+        let len = buffer.len();
+        Snapshot { buffer, len }
+    }
+
     /// Returns an iterator that returns all the Blocks in the buffer.
     pub fn scan(&self) -> BlockIterator<'_> {
-        BlockIterator::from(&self.buffer)
+        BlockIterator::from_buffer_with_length(&self.buffer, self.len)
     }
 
     /// Gets the block at the given |index|.
     pub fn get_block(&self, index: BlockIndex) -> Result<ScannedBlock<'_, Unknown>, ReaderError> {
-        if index.offset() < self.buffer.len() {
-            Ok(self.buffer.block_at(index))
-        } else {
-            Err(ReaderError::GetBlock(index))
+        let offset = index.offset();
+        if self.len.saturating_sub(offset) < constants::MIN_ORDER_SIZE {
+            return Err(ReaderError::GetBlock(index));
         }
+        let block = self.buffer.block_at(index);
+        if self.len - offset < utils::order_to_size(block.order()) {
+            return Err(ReaderError::GetBlock(index));
+        }
+        Ok(block)
     }
 
     // =========================================================================
@@ -96,8 +110,25 @@ impl Snapshot {
                     return Err(ReaderError::Vmo(zx::Status::BAD_STATE));
                 }
             }
-            if let Ok(buffer) = BackingBuffer::try_from_with_max_size(source, max_vmo_size) {
-                return Ok(Snapshot { buffer });
+            // Clamp the frozen mapping to the page-aligned `header_vmo_size` (bounded by
+            // `max_vmo_size`) so sparse VMOs do not map or fault unallocated trailing pages,
+            // while setting `len` to the exact `header_vmo_size` to match the copy path.
+            // Rounding up to `PAGE_SIZE_BYTES` satisfies `Container::read_only_with_max_size`
+            // on Fuchsia (including for non-page-aligned `"BLOB"` logical sizes).
+            let aligned_header_size = header_vmo_size.and_then(|size| {
+                (size as usize).checked_next_multiple_of(constants::PAGE_SIZE_BYTES)
+            });
+            let frozen_max_size = match (aligned_header_size, max_vmo_size) {
+                (Some(aligned), Some(max_size)) => Some(cmp::min(aligned, max_size)),
+                (Some(aligned), None) => Some(aligned),
+                (None, max_size) => max_size,
+            };
+            if let Ok(buffer) = BackingBuffer::try_from_with_max_size(source, frozen_max_size) {
+                let len = match header_vmo_size {
+                    Some(size) => cmp::min(buffer.len(), size as usize),
+                    None => buffer.len(),
+                };
+                return Ok(Snapshot { buffer, len });
             }
         }
 
@@ -125,7 +156,7 @@ impl Snapshot {
             Some(new_generation) if new_generation != generation => {
                 Err(ReaderError::InconsistentSnapshot)
             }
-            Some(_) => Ok(Snapshot { buffer: BackingBuffer::from(buffer) }),
+            Some(_) => Ok(Snapshot::from_buffer(BackingBuffer::from(buffer))),
         }
     }
 
@@ -292,12 +323,12 @@ impl Snapshot {
     }
 
     fn blob_payload_len(&self) -> Result<usize, ReaderError> {
-        if self.buffer.len() < BLOB_HEADER_SIZE_BYTES {
+        if self.len < BLOB_HEADER_SIZE_BYTES {
             return Err(ReaderError::InvalidVmo);
         }
         let header = Block::parse_blob_header(&self.buffer).ok_or(ReaderError::InvalidVmo)?;
         let vmo_size = header.vmo_size()?.ok_or(ReaderError::InvalidVmo)? as usize;
-        if vmo_size > self.buffer.len() {
+        if vmo_size > self.len {
             return Err(ReaderError::InvalidVmo);
         }
         vmo_size.checked_sub(BLOB_HEADER_SIZE_BYTES).ok_or(ReaderError::InvalidVmo)
@@ -474,7 +505,7 @@ impl Snapshot {
         total_length: usize,
         first_extent: BlockIndex,
     ) -> Result<Vec<u8>, ReaderError> {
-        if total_length > self.buffer.len() {
+        if total_length > self.len {
             return Err(ReaderError::InvalidVmo);
         }
         let mut buffer = vec![0u8; total_length];
@@ -500,7 +531,7 @@ impl Snapshot {
     // Used for snapshot tests.
     #[cfg(test)]
     pub fn build(bytes: &[u8]) -> Self {
-        Snapshot { buffer: BackingBuffer::from(bytes.to_vec()) }
+        Snapshot::from_buffer(BackingBuffer::from(bytes.to_vec()))
     }
 }
 
@@ -526,7 +557,7 @@ impl TryFrom<Vec<u8>> for Snapshot {
 
     fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
         if header_generation_count(&bytes).is_some() {
-            Ok(Snapshot { buffer: BackingBuffer::from(bytes) })
+            Ok(Snapshot::from_buffer(BackingBuffer::from(bytes)))
         } else {
             Err(ReaderError::MissingHeaderOrLocked)
         }
@@ -567,13 +598,22 @@ pub struct BlockIterator<'a> {
     /// Current offset at which the iterator is reading.
     offset: usize,
 
+    /// Upper byte bound for scanning within `container`.
+    len: usize,
+
     /// The bytes being read.
     container: &'a BackingBuffer,
 }
 
+impl<'a> BlockIterator<'a> {
+    fn from_buffer_with_length(container: &'a BackingBuffer, len: usize) -> Self {
+        BlockIterator { offset: 0, len: cmp::min(len, container.len()), container }
+    }
+}
+
 impl<'a> From<&'a BackingBuffer> for BlockIterator<'a> {
     fn from(container: &'a BackingBuffer) -> Self {
-        BlockIterator { offset: 0, container }
+        Self::from_buffer_with_length(container, container.len())
     }
 }
 
@@ -581,15 +621,16 @@ impl<'a> Iterator for BlockIterator<'a> {
     type Item = ScannedBlock<'a, Unknown>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset >= self.container.len() {
+        if self.len.saturating_sub(self.offset) < constants::MIN_ORDER_SIZE {
             return None;
         }
         let index = BlockIndex::from_offset(self.offset);
         let block = self.container.block_at(index);
-        if self.container.len() - self.offset < utils::order_to_size(block.order()) {
+        let size = utils::order_to_size(block.order());
+        if self.len - self.offset < size {
             return None;
         }
-        self.offset += utils::order_to_size(block.order());
+        self.offset += size;
         Some(block)
     }
 }
@@ -1068,6 +1109,274 @@ mod tests {
         };
         assert!(matches!(snapshot.buffer, BackingBuffer::Container(_)));
         assert_eq!(snapshot.buffer.len(), constants::MAX_VMO_SIZE);
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    fn get_frozen_source(
+        _container: &Container,
+        parent_storage: &zx::Vmo,
+        size: usize,
+    ) -> Result<SnapshotSource, Error> {
+        Ok(parent_storage.create_child(
+            zx::VmoChildOptions::SNAPSHOT | zx::VmoChildOptions::NO_WRITE,
+            0,
+            size as u64,
+        )?)
+    }
+
+    #[cfg(not(target_os = "fuchsia"))]
+    fn get_frozen_source(
+        container: &Container,
+        _parent_storage: &(),
+        size: usize,
+    ) -> Result<SnapshotSource, Error> {
+        Ok(container.get_slice(size).unwrap().to_vec())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_does_not_read_blocks_past_stated_header_size() -> Result<(), Error> {
+        let size = 4 * constants::PAGE_SIZE_BYTES;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(PAGE_SIZE)?;
+        let out_of_range = BlockIndex::from_offset(constants::PAGE_SIZE_BYTES);
+        let _ = Block::free(&mut container, out_of_range, 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_int_value(99, 0.into(), 0.into());
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
+        assert_eq!(snapshot.len, constants::PAGE_SIZE_BYTES);
+        assert!(snapshot.scan().all(|b| b.index().offset() < constants::PAGE_SIZE_BYTES));
+        assert_matches!(
+            snapshot.get_block(out_of_range),
+            Err(ReaderError::GetBlock(index)) if index == out_of_range
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_bounds_reads_to_non_page_aligned_header_size() -> Result<(), Error> {
+        // Because VMO mappings must be page-aligned, a 48-byte header `vmo_size` in a 2-page VMO
+        // still maps 1 full page (4096 bytes), but `scan()`, `get_block()`, and `read_extents()`
+        // must stop at byte 48 (including block 2 at 32..48, excluding block 3 at 48..64).
+        let size = 2 * constants::PAGE_SIZE_BYTES;
+        let header_vmo_size: u32 = 48;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(header_vmo_size)?;
+        let _ = Block::free(&mut container, 2.into(), 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_int_value(1, 0.into(), 0.into());
+        let _ = Block::free(&mut container, 3.into(), 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_int_value(2, 0.into(), 0.into());
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
+        assert_eq!(snapshot.len, header_vmo_size as usize);
+        let indices: Vec<u32> = snapshot.scan().map(|b| *b.index()).collect();
+        assert_eq!(indices, vec![0, 2]);
+        assert!(snapshot.get_block(2.into()).is_ok());
+        assert_matches!(
+            snapshot.get_block(3.into()),
+            Err(ReaderError::GetBlock(index)) if *index == 3
+        );
+        assert_matches!(snapshot.read_extents(49, 2.into()), Err(ReaderError::InvalidVmo));
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_rejects_block_straddling_unaligned_header_size() -> Result<(), Error> {
+        // Header size 52 is not divisible by 16: block 2 (32..48) fits, while block 3 (48..64)
+        // starts before byte 52 but extends past it and must be rejected by both `scan()` and
+        // `get_block()`.
+        let size = 2 * constants::PAGE_SIZE_BYTES;
+        let header_vmo_size: u32 = 52;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(header_vmo_size)?;
+        let _ = Block::free(&mut container, 2.into(), 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_int_value(1, 0.into(), 0.into());
+        let _ = Block::free(&mut container, 3.into(), 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_int_value(2, 0.into(), 0.into());
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
+        assert_eq!(snapshot.len, header_vmo_size as usize);
+        let indices: Vec<u32> = snapshot.scan().map(|b| *b.index()).collect();
+        assert_eq!(indices, vec![0, 2]);
+        assert!(snapshot.get_block(2.into()).is_ok());
+        assert_matches!(
+            snapshot.get_block(3.into()),
+            Err(ReaderError::GetBlock(index)) if *index == 3
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_rejects_multi_order_block_straddling_header_size() -> Result<(), Error> {
+        // An order-1 (32-byte) block at index 2 (32..64) has >= MIN_ORDER_SIZE bytes before byte
+        // 48, but its full size extends past `header_vmo_size` and must be rejected.
+        let size = 2 * constants::PAGE_SIZE_BYTES;
+        let header_vmo_size: u32 = 48;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(header_vmo_size)?;
+        let _ = Block::free(&mut container, 2.into(), 1, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_extent(BlockIndex::EMPTY);
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
+        assert_eq!(snapshot.len, header_vmo_size as usize);
+        let indices: Vec<u32> = snapshot.scan().map(|b| *b.index()).collect();
+        assert_eq!(indices, vec![0]);
+        assert_matches!(
+            snapshot.get_block(2.into()),
+            Err(ReaderError::GetBlock(index)) if *index == 2
+        );
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_clamps_oversized_header_size_to_vmo_size() -> Result<(), Error> {
+        let size = constants::PAGE_SIZE_BYTES;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(MAX_VMO_SIZE)?;
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), size);
+        assert_eq!(snapshot.len, size);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_with_zero_header_size_produces_empty_snapshot() -> Result<(), Error> {
+        let size = 2 * constants::PAGE_SIZE_BYTES;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_inspect_header(0)?;
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        // On Fuchsia, mapping a 0-byte VMO fails with `INVALID_ARGS` and falls back to the copy
+        // path (`BackingBuffer::Bytes`); on host, `portable::Container` allows an empty slice.
+        #[cfg(target_os = "fuchsia")]
+        assert_matches!(snapshot.buffer, BackingBuffer::Bytes(_));
+        #[cfg(not(target_os = "fuchsia"))]
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), 0);
+        assert_eq!(snapshot.len, 0);
+        assert!(snapshot.scan().next().is_none());
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_vmo_without_header_size_maps_full_vmo() -> Result<(), Error> {
+        let size = 2 * constants::PAGE_SIZE_BYTES;
+        let (mut container, parent_storage) = Container::read_and_write(size).unwrap();
+        let mut header = Block::free(&mut container, BlockIndex::HEADER, 0, BlockIndex::EMPTY)?
+            .become_reserved()
+            .become_inspect_header(PAGE_SIZE)?;
+        header.set_order(0)?;
+        let _ = header.freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, size)?;
+        let snapshot = Snapshot::try_from(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), size);
+        assert_eq!(snapshot.len, size);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn snapshot_frozen_blob_vmo_maps_only_pages_needed_for_header_size() -> Result<(), Error> {
+        let allocated_size = 4 * constants::PAGE_SIZE_BYTES;
+        let payload = b"hello";
+        let logical_size: u32 = BLOB_HEADER_SIZE + payload.len() as u32;
+        let (mut container, parent_storage) = Container::read_and_write(allocated_size).unwrap();
+        let _ = Block::free(
+            &mut container,
+            BlockIndex::HEADER,
+            constants::HEADER_ORDER,
+            BlockIndex::EMPTY,
+        )?
+        .become_reserved()
+        .become_blob_header(logical_size)?;
+        container.copy_from_slice_at(BLOB_HEADER_SIZE_BYTES, payload);
+        let _ = container.block_at_unchecked_mut::<Header>(BlockIndex::HEADER).freeze();
+
+        let source = get_frozen_source(&container, &parent_storage, allocated_size)?;
+        let snapshot = Snapshot::try_from_blob_vmo(&source)?;
+        assert_matches!(snapshot.buffer, BackingBuffer::Container(_));
+        assert_eq!(snapshot.buffer.len(), constants::PAGE_SIZE_BYTES);
+        assert_eq!(snapshot.len, logical_size as usize);
+        assert_eq!(snapshot.blob_payload()?, payload);
 
         Ok(())
     }
