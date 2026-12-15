@@ -783,3 +783,51 @@ TEST_F(TracefsTest, ZeroSizeTruncateDoesNotUpdateTimestamps) {
               std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
   }
 }
+
+TEST_F(TracefsTest, DisabledTraceMarkerWriteReturnsEbadf) {
+  // On Linux, writing to `trace_marker` while `tracing_on` is `0` fails with `EBADF` without
+  // advancing `st_mtim` or `st_ctim`.
+  auto restore_tracing_on = test_helper::ScopedSysctl::Create(Path("tracing_on"), "0\n");
+  ASSERT_THAT(restore_tracing_on, SyscallResultIsOk());
+
+  std::string full_path = Path("trace_marker");
+  struct stat before{};
+  ASSERT_THAT(stat(full_path.c_str(), &before), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_mtim));
+
+  fbl::unique_fd fd(open(full_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  constexpr std::string_view kPayload = "tracefs_timestamp_marker\n";
+  ASSERT_THAT(write(fd.get(), kPayload.data(), kPayload.size()), SyscallFailsWithErrno(EBADF));
+
+  struct stat after{};
+  ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+            std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+  EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+}
+
+TEST_F(TracefsTest, DirectoryUtimensatUpdatesCtime) {
+  std::string events_path = Path("events");
+  struct stat orig{};
+  ASSERT_THAT(stat(events_path.c_str(), &orig), SyscallSucceeds());
+  const struct timespec orig_times[2] = {orig.st_atim, orig.st_mtim};
+
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(orig.st_ctim));
+  struct timespec before_op{};
+  ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &before_op), SyscallSucceeds());
+  ASSERT_THAT(utimensat(AT_FDCWD, events_path.c_str(), kBackdatedTimes, 0), SyscallSucceeds());
+  auto restore = fit::defer([events_path, orig_times] {
+    EXPECT_THAT(utimensat(AT_FDCWD, events_path.c_str(), orig_times, 0), SyscallSucceeds());
+  });
+  struct stat after{};
+  ASSERT_THAT(stat(events_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_atim.tv_sec, kBackdatedTimes[0].tv_sec);
+  EXPECT_EQ(after.st_mtim.tv_sec, kBackdatedTimes[1].tv_sec);
+  EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(orig.st_ctim.tv_sec, orig.st_ctim.tv_nsec));
+  EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(before_op.tv_sec, before_op.tv_nsec));
+}
