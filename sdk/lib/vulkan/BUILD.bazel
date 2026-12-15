@@ -21,5 +21,6 @@ cml_shard(
         "//src/lib/ui/fuchsia-vulkan:__pkg__",
         "//src/sys/runners/dso:__pkg__",
         "//src/ui/bin/system_monitor:__pkg__",
+        "//src/ui/lib/diagnostic_overlay:__pkg__",
     ],
 )
