@@ -38,6 +38,7 @@ group("tests") {
     "procfs:tests",
     "remote_block_device:tests",
     "selinuxfs:tests",
+    "signalfd:tests",
     "syscalls:tests",
     "system_mode:tests",
     "thermal:tests",

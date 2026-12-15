@@ -140,8 +140,6 @@ rustc_library("core") {
     "security/yama.rs",
     "signals/mod.rs",
     "signals/signal_handling.rs",
-    "signals/signalfd.rs",
-    "signals/syscalls.rs",
     "signals/types.rs",
     "syscalls/mod.rs",
     "syscalls/time.rs",

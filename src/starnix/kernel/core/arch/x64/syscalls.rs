@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use crate::mm::MemoryAccessorExt;
-use crate::signals::syscalls::sys_signalfd4;
 use crate::task::CurrentTask;
 use crate::task::syscalls::do_clone;
 use crate::time::utc;
@@ -370,15 +369,6 @@ pub fn sys_time(
 
 pub fn sys_unlink(current_task: &CurrentTask, user_path: UserCString) -> Result<(), Errno> {
     sys_unlinkat(current_task, FdNumber::AT_FDCWD, user_path, 0)
-}
-
-pub fn sys_signalfd(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    mask_addr: UserRef<SigSet>,
-    mask_size: usize,
-) -> Result<FdNumber, Errno> {
-    sys_signalfd4(current_task, fd, mask_addr, mask_size, 0)
 }
 
 pub fn sys_vfork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {

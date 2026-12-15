@@ -1,11 +1,11 @@
-// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::signalfd::SignalFd;
-use crate::mm::MemoryAccessorExt;
-use crate::task::CurrentTask;
-use crate::vfs::{FdFlags, FdNumber};
+use crate::signalfd::SignalFd;
+use starnix_core::mm::MemoryAccessorExt;
+use starnix_core::task::CurrentTask;
+use starnix_core::vfs::{FdFlags, FdNumber};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::SigSet;
 use starnix_uapi::user_address::UserRef;
@@ -52,12 +52,21 @@ pub fn sys_signalfd4(
     }
 }
 
+pub fn sys_signalfd(
+    current_task: &CurrentTask,
+    fd: FdNumber,
+    mask_addr: UserRef<SigSet>,
+    mask_size: usize,
+) -> Result<FdNumber, Errno> {
+    sys_signalfd4(current_task, fd, mask_addr, mask_size, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::PAGE_SIZE;
-    use crate::task::{EventHandler, ExitStatus, Waiter};
-    use crate::testing::*;
+    use starnix_core::mm::PAGE_SIZE;
+    use starnix_core::task::{EventHandler, ExitStatus, Waiter};
+    use starnix_core::testing::*;
     use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
     use starnix_uapi::signals::{SIGCHLD, SIGINT, SIGTERM};
     use starnix_uapi::user_address::UserAddress;

@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::signals::SignalDetail;
-use crate::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
-use crate::vfs::buffers::{InputBuffer, OutputBuffer};
-use crate::vfs::{
+use starnix_core::signals::SignalDetail;
+use starnix_core::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
+use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::{
     Anon, FileHandle, FileObject, FileOps, fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use starnix_sync::{LockDepMutex, SignalFdMaskLock};

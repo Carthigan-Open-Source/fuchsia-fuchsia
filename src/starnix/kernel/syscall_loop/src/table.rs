@@ -56,7 +56,6 @@ pub fn dispatch_syscall(
 ) -> Result<SyscallResult, Errno> {
     use starnix_core::bpf::syscalls::sys_bpf;
     use starnix_core::signals::signal_handling::sys_restart_syscall;
-    use starnix_core::signals::syscalls::sys_signalfd4;
     use starnix_core::syscalls::time::{
         sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep, sys_getitimer, sys_gettimeofday,
         sys_nanosleep, sys_setitimer, sys_settimeofday, sys_timer_create, sys_timer_delete,
@@ -93,6 +92,7 @@ pub fn dispatch_syscall(
         sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup,
     };
     use starnix_modules_perf::sys_perf_event_open;
+    use starnix_modules_signalfd::syscalls::sys_signalfd4;
     use starnix_modules_syscalls::misc::{
         sys_delete_module, sys_getrandom, sys_personality, sys_sched_yield, sys_setdomainname,
         sys_sethostname, sys_sysinfo, sys_uname, sys_unknown,
@@ -136,11 +136,12 @@ pub fn dispatch_syscall(
             sys_access, sys_alarm, sys_arch_prctl, sys_chmod, sys_chown, sys_creat, sys_dup2,
             sys_epoll_create, sys_epoll_wait, sys_eventfd, sys_fork, sys_getdents, sys_getpgrp,
             sys_lchown, sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_open, sys_pipe, sys_poll,
-            sys_readlink, sys_rename, sys_renameat, sys_rmdir, sys_signalfd, sys_stat, sys_symlink,
-            sys_time, sys_unlink, sys_vfork,
+            sys_readlink, sys_rename, sys_renameat, sys_rmdir, sys_stat, sys_symlink, sys_time,
+            sys_unlink, sys_vfork,
         };
         pub use starnix_core::vfs::syscalls::sys_select;
         pub use starnix_modules_inotify::syscalls::sys_inotify_init;
+        pub use starnix_modules_signalfd::syscalls::sys_signalfd;
         pub use starnix_modules_syscalls::signals::sys_pause;
     }
     #[cfg(target_arch = "x86_64")]
