@@ -35,6 +35,12 @@ class RsProfileTest(unittest.TestCase):
         self.assertEqual(profile.results_url, "http://fake-results-url")
         self.assertEqual(profile.profile_name, "fake-profile")
         self.assertEqual(profile.auth_type, "fake-auth")
+        self.assertFalse(profile.uses_google_auth)
+        self.assertFalse(profile.auth_disabled)
+        self.assertTrue(rs_profile.fake(auth_type="google").uses_google_auth)
+        self.assertFalse(rs_profile.fake(auth_type="google").auth_disabled)
+        self.assertTrue(rs_profile.fake(auth_type="none").auth_disabled)
+        self.assertFalse(rs_profile.fake(auth_type="none").uses_google_auth)
 
     def test_rs_project_validation(self) -> None:
         # Valid format

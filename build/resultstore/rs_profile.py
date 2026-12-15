@@ -115,7 +115,7 @@ class RsProfile:
     cas_instance: str
     results_url: str
     profile_name: str
-    auth_type: str = "google"
+    auth_type: str = service_profile.ProfileAuthType.GOOGLE
     rs_service: str = DEFAULT_RS_SERVICE
     cas_service: str = DEFAULT_CAS_SERVICE
     bes_backend: str = DEFAULT_BES_BACKEND
@@ -170,7 +170,7 @@ class RsProfile:
             rs_endpoint.no_security
             or cas_endpoint.no_security
             or bes_endpoint.no_security
-        ) and self.auth_type == "google":
+        ) and self.uses_google_auth:
             raise ValueError(
                 "Plaintext 'grpc://' ResultStore/BES endpoints cannot be used "
                 "when auth_type is 'google'; use 'grpcs://' or set auth_type "
@@ -225,6 +225,16 @@ class RsProfile:
         return service_profile.resolve_tls_ca_cert(
             self.tls_ca_cert, fuchsia_dir
         )
+
+    @property
+    def uses_google_auth(self) -> bool:
+        """Returns True if this profile authenticates with Google Cloud."""
+        return self.auth_type == service_profile.ProfileAuthType.GOOGLE
+
+    @property
+    def auth_disabled(self) -> bool:
+        """Returns True if this profile explicitly disables authentication."""
+        return self.auth_type == service_profile.ProfileAuthType.NONE
 
     @property
     def rs_project(self) -> str:
@@ -294,7 +304,9 @@ class RsProfile:
         rs_instance = environ[_ENV_RS_INSTANCE]
         cas_instance = environ[_ENV_CAS_INSTANCE]
         results_url = environ[_ENV_RESULTS_URL]
-        auth_type = environ.get(_ENV_AUTH_TYPE, "google")
+        auth_type = environ.get(
+            _ENV_AUTH_TYPE, service_profile.ProfileAuthType.GOOGLE
+        )
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rs_service = environ.get(_ENV_RS_SERVICE_URI, DEFAULT_RS_SERVICE)
         cas_service = environ.get(_ENV_CAS_SERVICE_URI, DEFAULT_CAS_SERVICE)

@@ -233,7 +233,7 @@ class RbeProfile:
     # LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/fuchsia_platform_build.bzl:rbe_worker_pools)
     profile_name: str
     os_family: str
-    auth_type: str = "google"
+    auth_type: str = service_profile.ProfileAuthType.GOOGLE
     rbe_service: str = DEFAULT_RBE_SERVICE
     cas_service: str | None = None
     tls_ca_cert: str | None = None
@@ -253,7 +253,7 @@ class RbeProfile:
         # Pre-populate the cached_property slots so serialization.py does not
         # see annotated fields while repeated accesses avoid re-parsing URIs.
         object.__setattr__(self, "rbe_endpoint", rbe_endpoint)
-        if rbe_endpoint.no_security and self.auth_type == "google":
+        if rbe_endpoint.no_security and self.uses_google_auth:
             raise ValueError(
                 "Plaintext 'grpc://' rbe_service cannot be used when auth_type "
                 "is 'google'; use 'grpcs://' or set auth_type to 'none'"
@@ -288,7 +288,7 @@ class RbeProfile:
         _validate_compression_threshold(self.compression_threshold)
         # Non-Google backends (auth_type != "google") may use any REAPI
         # instance name (including "", "main", or "default").
-        if self.auth_type == "google" and not self.rbe_instance.startswith(
+        if self.uses_google_auth and not self.rbe_instance.startswith(
             "projects/"
         ):
             raise ValueError(
@@ -409,6 +409,16 @@ class RbeProfile:
         )
 
     @property
+    def uses_google_auth(self) -> bool:
+        """Returns True if this profile authenticates with Google Cloud."""
+        return self.auth_type == service_profile.ProfileAuthType.GOOGLE
+
+    @property
+    def auth_disabled(self) -> bool:
+        """Returns True if this profile explicitly disables authentication."""
+        return self.auth_type == service_profile.ProfileAuthType.NONE
+
+    @property
     def quota_project(self) -> str:
         """Extracts the GCP project ID from rbe_instance, or empty string if not found."""
         return service_profile.extract_gcp_project_id(self.rbe_instance)
@@ -505,7 +515,9 @@ class RbeProfile:
                 f"worker_pools in environment is missing required pool entries: {sorted(missing_pools)}"
             )
 
-        auth_type = environ.get(_ENV_AUTH_TYPE, "google")
+        auth_type = environ.get(
+            _ENV_AUTH_TYPE, service_profile.ProfileAuthType.GOOGLE
+        )
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
         cas_service = service_profile.optional_nonempty(

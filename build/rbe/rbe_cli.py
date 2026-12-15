@@ -83,7 +83,7 @@ def _rs_needs_auth(
     if not rs_profile.is_fx_resultstore_enabled(env):
         return False, ""
     rs_prof = rs_profile.load(fuchsia_dir, env)
-    if rs_prof.auth_type == "none":
+    if rs_prof.auth_disabled:
         return False, ""
     return True, rs_prof.quota_project
 
@@ -107,7 +107,7 @@ def _rbe_needs_auth(
     if not _rbe_settings_needs_auth(build_dir):
         return False, ""
     profile = rbe_profile.load(fuchsia_dir, env)
-    if profile.auth_type == "none":
+    if profile.auth_disabled:
         return False, ""
     return True, profile.quota_project
 
@@ -176,7 +176,7 @@ def _cmd_auth(
         )
     )
 
-    if profile.auth_type == "none":
+    if profile.auth_disabled:
         print(
             _style_stdout(
                 f"The active RBE profile ('{profile.profile_name}') does not "
@@ -205,9 +205,7 @@ def _cmd_auth(
 
         # Run check-runt-network command if available for Google corp endpoints (http://b/399096925).
         check_runt_script = fuchsia_dir / _CHECK_RUNT_RELPATH
-        if profile.auth_type == "google" and os.access(
-            check_runt_script, os.X_OK
-        ):
+        if profile.uses_google_auth and os.access(check_runt_script, os.X_OK):
             runt_proc = subprocess.run(
                 (str(check_runt_script),),
                 env=active_env,

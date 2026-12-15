@@ -323,7 +323,7 @@ def resolve_build_auth_type(
       5. cached_auth_type() -> auth type cached by `fx rbe`
       6. detect_system_auth_type() -> host system detection (cached when env is None)
     """
-    if profile_auth_type == AuthType.NONE.value:
+    if profile_auth_type == "none":
         return AuthType.NONE
 
     if use_machine_credentials:

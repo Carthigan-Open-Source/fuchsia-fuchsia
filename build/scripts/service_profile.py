@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import enum
 import json
 import os
 import sys
@@ -147,6 +148,15 @@ JSONObject = dict[str, JSONValue]
 
 DEFAULT_PROFILE_NAME = "default"
 PROFILE_NAME_KEY = "profile_name"
+
+
+@enum.unique
+class ProfileAuthType(enum.StrEnum):
+    """Supported authentication provider identifiers for service profiles."""
+
+    GOOGLE = "google"
+    NONE = "none"
+
 
 _SUPPORTED_GRPC_SCHEMES = frozenset({"grpcs", "grpc"})
 
@@ -680,7 +690,7 @@ class ServiceProfileManager(Generic[T]):
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
         prof = self.load(args.fuchsia_dir, environ)
-        print(getattr(prof, "auth_type", "none"))
+        print(getattr(prof, "auth_type", ProfileAuthType.NONE))
         return 0
 
     def _cmd_quota_project(

@@ -53,5 +53,6 @@ Each profile JSON file supports the following fields:
 - `results_url` (string, required): The base web URL used to view build
   results on Sponge/ResultStore (e.g., `http://go/fxbtx`). May be `""` for
   local/headless BES servers without a web UI.
-- `auth_type` (string, required): The authentication strategy or provider
-  to use for this service (e.g., `"google"`, `"none"`, or `"api_key"`).
+- `auth_type` (string, optional, defaults to `"google"`): The authentication
+  provider to use for this service: `"google"` (Google Cloud credentials) or
+  `"none"` (unauthenticated).

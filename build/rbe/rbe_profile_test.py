@@ -57,6 +57,12 @@ class RbeProfileTest(unittest.TestCase):
         )
         self.assertFalse(profile.rbe_endpoint.no_security)
         self.assertEqual(profile.quota_project, "fake-project")
+        self.assertFalse(profile.uses_google_auth)
+        self.assertFalse(profile.auth_disabled)
+        self.assertTrue(rbe_profile.fake(auth_type="google").uses_google_auth)
+        self.assertFalse(rbe_profile.fake(auth_type="google").auth_disabled)
+        self.assertTrue(rbe_profile.fake(auth_type="none").auth_disabled)
+        self.assertFalse(rbe_profile.fake(auth_type="none").uses_google_auth)
 
     def test_rbe_profile_from_dict_success(self) -> None:
         data: rbe_profile.JSONObject = {

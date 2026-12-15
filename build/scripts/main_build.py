@@ -1335,11 +1335,11 @@ class FuchsiaBuildContext(object):
     def needs_auth(self) -> bool:
         if (
             self.config.resultstore != "none"
-            and self.resultstore_profile.auth_type != "none"
+            and not self.resultstore_profile.auth_disabled
         ):
             return True
 
-        if self.rbe_enabled and self.rbe_profile.auth_type != "none":
+        if self.rbe_enabled and not self.rbe_profile.auth_disabled:
             return self._rbe_settings.needs_auth
 
         return False
@@ -1382,7 +1382,7 @@ class FuchsiaBuildContext(object):
         """Determines the authentication mechanism for RBE."""
         if self.config.auth_mode == "none":
             return auth_env.AuthType.NONE
-        if not self.rbe_enabled or self.rbe_profile.auth_type == "none":
+        if not self.rbe_enabled or self.rbe_profile.auth_disabled:
             return auth_env.AuthType.NONE
         if not self._rbe_settings.needs_auth:
             return auth_env.AuthType.NONE
@@ -1395,7 +1395,7 @@ class FuchsiaBuildContext(object):
             return auth_env.AuthType.NONE
         if (
             self.config.resultstore == "none"
-            or self.resultstore_profile.auth_type == "none"
+            or self.resultstore_profile.auth_disabled
         ):
             return auth_env.AuthType.NONE
         return self._detected_auth_type
