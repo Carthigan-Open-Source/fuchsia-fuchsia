@@ -94,6 +94,7 @@ mod tests {
         assert_rcu_droppable::<zx::BootInstant>();
         assert_rcu_droppable::<zx::BootTimeline>();
         assert_rcu_droppable::<zx::Clock>();
+        assert_rcu_droppable::<zx::Event>();
         assert_rcu_droppable::<zx::Koid>();
         assert_rcu_droppable::<zx::MonotonicDuration>();
         assert_rcu_droppable::<zx::MonotonicDurationTicks>();
@@ -107,10 +108,15 @@ mod tests {
 
     #[test]
     fn test_rcu_drop_handles() {
-        // Verify zx::Vmo can be stored and dropped in RcuOptionArc.
+        // Verify zx::Vmo and zx::Event can be stored and dropped in RcuOptionArc.
         let vmo = zx::Vmo::create(0).expect("failed to create VMO");
         let rcu_vmo = crate::RcuOptionArc::new(Some(Arc::new(vmo)));
         rcu_vmo.update(None);
+
+        let event = zx::Event::create();
+        let rcu_event = crate::RcuOptionArc::new(Some(Arc::new(event)));
+        rcu_event.update(None);
+
         crate::rcu_run_callbacks();
     }
 }

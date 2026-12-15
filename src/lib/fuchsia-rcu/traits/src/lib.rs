@@ -195,6 +195,14 @@ unsafe impl<R: RcuDroppable + lock_api::RawRwLock, T: ?Sized + RcuDroppable> Rcu
 #[cfg(target_os = "fuchsia")]
 impl_rcu_droppable!(zx::BootTimeline, zx::Koid, zx::MonotonicTimeline, zx::Rights);
 
+// SAFETY: Dropping `zx::Event` closes the underlying Zircon kernel handle, which is non-blocking
+// and has no thread affinity. `zx::Event` is non-peered (unlike `zx::EventPair`, `zx::Channel`,
+// `zx::Socket`, or `zx::Fifo`, which must not implement `RcuDroppable` because deferring close
+// delays `PEER_CLOSED` signals). Note that handle-count observers (`ZX_INFO_HANDLE_COUNT`) observe
+// the close asynchronously after the RCU grace period.
+#[cfg(target_os = "fuchsia")]
+unsafe impl RcuDroppable for zx::Event {}
+
 // SAFETY: Dropping `zx::Vmo` closes the underlying Zircon kernel handle, which is non-blocking
 // and has no thread affinity.
 #[cfg(target_os = "fuchsia")]
