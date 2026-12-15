@@ -21,6 +21,8 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "functionfs",
     srcs = [
+        "adb_policy.rs",
+        "endpoint_actor.rs",
         "lib.rs",
         "slot_pool.rs",
     ],

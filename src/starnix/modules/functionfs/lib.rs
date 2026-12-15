@@ -4,6 +4,8 @@
 
 #![recursion_limit = "256"]
 
+mod adb_policy;
+mod endpoint_actor;
 mod slot_pool;
 
 use fidl_fuchsia_hardware_adb as fadb;
@@ -121,6 +123,11 @@ impl<T> PendingResult<T> {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(*self.state.lock(), PendingState::Waiting)
+    }
 }
 
 struct ReadCommand {
@@ -154,15 +161,16 @@ struct EventRecord {
 }
 
 #[derive(Default)]
-struct FunctionFsStats {
-    ep1_total_bytes_read: AtomicU64,
-    ep1_read_count: AtomicU64,
-    ep1_read_errors: AtomicU64,
-    ep1_buffer_overflow_errors: AtomicU64,
+pub(crate) struct FunctionFsStats {
+    pub(crate) ep1_total_bytes_read: AtomicU64,
+    pub(crate) ep1_read_count: AtomicU64,
+    pub(crate) ep1_read_errors: AtomicU64,
+    pub(crate) ep1_buffer_overflow_errors: AtomicU64,
 
-    ep2_total_bytes_written: AtomicU64,
-    ep2_write_count: AtomicU64,
-    ep2_write_errors: AtomicU64,
+    pub(crate) ep2_total_bytes_written: AtomicU64,
+    pub(crate) ep2_write_count: AtomicU64,
+    pub(crate) ep2_write_errors: AtomicU64,
+    pub(crate) ep2_dropped_stale_tx: AtomicU64,
 }
 
 fn create_lazy_inspect_node(

@@ -34,6 +34,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("functionfs") {
   sources = [
+    "adb_policy.rs",
+    "endpoint_actor.rs",
     "lib.rs",
     "slot_pool.rs",
   ]
@@ -70,6 +72,8 @@ rustc_library("functionfs") {
 
 rustc_test("functionfs_test") {
   sources = [
+    "adb_policy.rs",
+    "endpoint_actor.rs",
     "lib.rs",
     "slot_pool.rs",
   ]
