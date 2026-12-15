@@ -4,6 +4,15 @@
 
 """Fuchsia USB End-to-End Test Common Library."""
 
+from .battery_metrics import (
+    AndroidBatteryStatus,
+    BatteryStatusSnapshot,
+    assert_battery_connected,
+    assert_battery_status_after_disconnect,
+    assert_battery_status_unchanged,
+    collect_battery_status_with_retry,
+    expected_battery_transitions,
+)
 from .dmc_virtual_usb_hub import (
     DmcVirtualUsbPowerHub,
     DmcVirtualUsbResetPowerHub,
@@ -70,8 +79,11 @@ from .usb_traffic import (
     check_adb_traffic,
     check_cdc_traffic,
 )
+from .virtual_usb_hub import VirtualUsbPowerHub
 
 __all__ = [
+    "AndroidBatteryStatus",
+    "BatteryStatusSnapshot",
     "DEFAULT_BUS_ID_LOOKUP_ATTEMPTS",
     "DEFAULT_BUS_ID_LOOKUP_TIMEOUT_SEC",
     "DEFAULT_COMMAND_TIMEOUT_SEC",
@@ -93,12 +105,18 @@ __all__ = [
     "UsbConfigParseError",
     "UsbPowerHubBaseTest",
     "UsbResetCapable",
+    "VirtualUsbPowerHub",
+    "assert_battery_connected",
+    "assert_battery_status_after_disconnect",
+    "assert_battery_status_unchanged",
     "assert_no_dwc3_unhandled_irq_storm",
     "assert_no_irq_storm",
     "build_config_matrix",
     "check_adb_traffic",
     "check_cdc_traffic",
+    "collect_battery_status_with_retry",
     "collect_dwc3_irq_metrics",
+    "expected_battery_transitions",
     "find_diag_problems",
     "find_dut_diag_problems",
     "find_host_device",

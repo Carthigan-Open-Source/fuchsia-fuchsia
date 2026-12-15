@@ -14,12 +14,14 @@ from honeydew.auxiliary_devices.usb_power_hub import (
 )
 from honeydew.utils import host_shell
 
-from . import usb_reset
+from . import usb_reset, virtual_usb_hub
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
-class _DmcVirtualUsbPowerHubBase(usb_power_hub.UsbPowerHub):
+class _DmcVirtualUsbPowerHubBase(
+    usb_power_hub.UsbPowerHub, virtual_usb_hub.VirtualUsbPowerHub
+):
     """Shared base of the DMC based virtual USB power hubs.
 
     Runs `dmc` commands that make the device management server (DMS) on the

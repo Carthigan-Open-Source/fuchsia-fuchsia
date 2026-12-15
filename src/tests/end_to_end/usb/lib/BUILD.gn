@@ -11,6 +11,7 @@ python_library("usb_lib") {
   source_root = "usb_lib"
   sources = [
     "__init__.py",
+    "battery_metrics.py",
     "dmc_virtual_usb_hub.py",
     "driver_restart_hooks.py",
     "dwc3_irq_metrics.py",
@@ -24,6 +25,7 @@ python_library("usb_lib") {
     "usb_power_hub_base_test.py",
     "usb_reset.py",
     "usb_traffic.py",
+    "virtual_usb_hub.py",
   ]
 
   # Shared with //src/tests/end_to_end/usb/lib/disconnect/udev.sh. Read by
@@ -43,6 +45,17 @@ python_library("usb_lib") {
 }
 
 if (is_host) {
+  python_host_test("battery_metrics_test") {
+    main_source = "battery_metrics_test.py"
+    libraries = [
+      ":usb_lib",
+      "//src/testing/end_to_end/honeydew",
+      "//third_party/mobly",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
   python_host_test("dmc_virtual_usb_hub_test") {
     main_source = "dmc_virtual_usb_hub_test.py"
     libraries = [
@@ -129,6 +142,7 @@ if (is_host) {
 group("tests") {
   testonly = true
   public_deps = [
+    ":battery_metrics_test($host_toolchain)",
     ":dmc_virtual_usb_hub_test($host_toolchain)",
     ":driver_restart_hooks_test($host_toolchain)",
     ":dwc3_irq_metrics_test($host_toolchain)",

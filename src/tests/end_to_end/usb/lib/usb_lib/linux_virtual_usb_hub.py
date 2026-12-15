@@ -18,7 +18,7 @@ from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.utils import common, host_shell
 from testusb import ioctl
 
-from . import usb_reset
+from . import usb_reset, virtual_usb_hub
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -32,7 +32,9 @@ _PID_LIST_FILE: str = "fuchsia_usb_pids.json"
 _SYSFS_USB_DEVICES_DIR: str = "/sys/bus/usb/devices"
 
 
-class _LinuxVirtualUsbPowerHubBase(usb_power_hub.UsbPowerHub):
+class _LinuxVirtualUsbPowerHubBase(
+    usb_power_hub.UsbPowerHub, virtual_usb_hub.VirtualUsbPowerHub
+):
     """Shared base of the Linux virtual USB power hubs.
 
     Finds the sysfs USB bus ID of the Fuchsia device on a Linux host and
