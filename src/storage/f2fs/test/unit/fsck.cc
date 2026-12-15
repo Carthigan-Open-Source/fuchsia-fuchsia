@@ -171,6 +171,8 @@ TEST(FsckTest, UnreachableNatEntryCountedInCheckpoint) {
   // Insert an unreachable entry.
   BlockBuffer<NatBlock> nat_block;
   ASSERT_EQ(fsck.ReadBlock(nat_block.get(), nat_blkaddr), ZX_OK);
+  ASSERT_EQ(nat_block->entries[fake_nid].ino, 0u);
+  ASSERT_EQ(nat_block->entries[fake_nid].block_addr, 0u);
   nat_block->entries[fake_nid] = {.ino = fake_ino, .block_addr = fake_block_addr};
   ASSERT_EQ(fsck.WriteBlock(nat_block.get(), nat_blkaddr), ZX_OK);
 
