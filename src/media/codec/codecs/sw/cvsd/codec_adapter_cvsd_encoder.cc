@@ -12,7 +12,7 @@
 namespace {
 
 // The implementations are based off of the CVSD codec algorithm defined in
-// Bluetooth Core Spec v5.3, Vol 2, Part B Sec 9.2.
+// Bluetooth Core Spec v5.3, Vol 2, Part B, Section 9.2.
 uint8_t SingleEncode(CvsdParams* params, const int16_t& input_sample) {
   const int16_t x = input_sample;
 
