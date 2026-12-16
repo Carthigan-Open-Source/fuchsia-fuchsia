@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use chrono::DateTime;
+use log::warn;
 use objects::{Builder, ObexObjectError as Error, Parser};
 use std::collections::HashSet;
 use std::fmt;
@@ -64,7 +64,6 @@ const RECIPIENT_NAME_ATTR: &str = "recipient_name";
 const RECIPIENT_ADDRESSING_ATTR: &str = "recipient_addressing";
 const TYPE_ATTR: &str = "type";
 
-// Must have one of these attributes.
 const SIZE_ATTR: &str = "size";
 const TEXT_ATTR: &str = "text";
 const RECEPTION_STATUS_ATTR: &str = "reception_status";
@@ -241,10 +240,10 @@ impl PartialEq for AttributeV1_0 {
 
 impl Eq for AttributeV1_0 {}
 
-impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
-    type Error = Error;
-
-    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+impl AttributeV1_0 {
+    /// Parses a known Messages-Listing v1.0 XML attribute, returning `Ok(None)` for unrecognized
+    /// attribute names.
+    fn from_xml_attribute(src: &OwnedAttribute) -> Result<Option<Self>, Error> {
         let attr_name = src.name.local_name.as_str();
         let attribute = match attr_name {
             HANDLE_ATTR => Self::Handle(parse_handle(&src.value)?),
@@ -285,21 +284,9 @@ impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
             SENT_ATTR => Self::Sent(str_to_bool(&src.value)?),
             PROTECTED_ATTR => Self::Protected(str_to_bool(&src.value)?),
             RECEPTION_STATUS_ATTR => Self::ReceiptionStatus(str::parse(src.value.as_str())?),
-            val => return Err(Error::invalid_data(val)),
+            _ => return Ok(None),
         };
-        Ok(attribute)
-    }
-}
-
-impl AttributeV1_0 {
-    // Validate the attribute against the message listing version.
-    fn validate(&self) -> Result<(), Error> {
-        if let Self::RecipientAddressing(v) = self {
-            if v.len() == 0 {
-                return Err(Error::MissingData(RECIPIENT_ADDRESSING_ATTR.to_string()));
-            }
-        }
-        Ok(())
+        Ok(Some(attribute))
     }
 
     fn xml_attribute_name(&self) -> &'static str {
@@ -345,57 +332,13 @@ impl AttributeV1_0 {
             Self::AttachmentSize(v) => v.to_string(),
         }
     }
+}
 
-    fn validate_all(attrs: &HashSet<AttributeV1_0>) -> Result<(), Error> {
-        // See MAP v1.4.2 section 3.1.6.1 for details.
-        // We are checking if the attribute types exist at all in the hashset, so
-        // the values are irrelevant.
-        let required_attrs = vec![
-            AttributeV1_0::Handle(0),
-            AttributeV1_0::Subject(String::new()),
-            AttributeV1_0::Datetime(MapTimestamp::Local(
-                DateTime::from_timestamp(0, 0).unwrap().naive_utc(),
-            )),
-            AttributeV1_0::RecipientAddressing(Vec::new()),
-            AttributeV1_0::Type(MessageType::Email),
-        ];
-        for a in &required_attrs {
-            if !attrs.contains(&a) {
-                return Err(Error::MissingData(a.xml_attribute_name().to_string()));
-            }
-        }
+impl TryFrom<&OwnedAttribute> for AttributeV1_0 {
+    type Error = Error;
 
-        // At least one of these types shall be supported by the MSE.
-        let required_oneof: HashSet<AttributeV1_0> = HashSet::from([
-            AttributeV1_0::Size(0),
-            AttributeV1_0::Text(false),
-            AttributeV1_0::ReceiptionStatus(ReceptionStatus::Complete),
-            AttributeV1_0::AttachmentSize(0),
-            AttributeV1_0::Priority(false),
-            AttributeV1_0::Read(false),
-            AttributeV1_0::Sent(false),
-            AttributeV1_0::Protected(false),
-        ]);
-        if attrs.intersection(&required_oneof).next().is_none() {
-            return Err(Error::MissingData(format!(
-                "should have one of {:?}",
-                vec![
-                    SIZE_ATTR,
-                    TEXT_ATTR,
-                    RECEPTION_STATUS_ATTR,
-                    ATTACHMENT_SIZE_ATTR,
-                    PRIORITY_ATTR,
-                    READ_ATTR,
-                    SENT_ATTR,
-                    PROTECTED_ATTR,
-                ]
-            )));
-        }
-
-        for a in attrs {
-            a.validate()?;
-        }
-        Ok(())
+    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+        Self::from_xml_attribute(src)?.ok_or_else(|| Error::invalid_data(&src.name.local_name))
     }
 }
 
@@ -426,36 +369,34 @@ impl PartialEq for AttributeV1_1 {
 
 impl Eq for AttributeV1_1 {}
 
-impl TryFrom<&OwnedAttribute> for AttributeV1_1 {
-    type Error = Error;
-
-    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
-        let attr_name = src.name.local_name.as_str();
-        // See MAP v1.4.2 section 3.1.6.1 Messages-Listing Object.
-        match attr_name {
-            DELIVERY_STATUS_ATTR => Ok(Self::DeliveryStatus(str::parse(src.value.as_str())?)),
+impl AttributeV1_1 {
+    /// Parses a known Messages-Listing v1.1 XML attribute, returning `Ok(None)` for unrecognized
+    /// attribute names.
+    fn from_xml_attribute(src: &OwnedAttribute) -> Result<Option<Self>, Error> {
+        // See MAP v1.4.2 section 3.1.6.2 Messages-Listing Object.
+        let attr = match src.name.local_name.as_str() {
+            DELIVERY_STATUS_ATTR => Self::DeliveryStatus(str::parse(src.value.as_str())?),
             CONVERSATION_ID_ATTR => {
                 let id = hex::decode(src.value.as_str()).map_err(|e| Error::invalid_data(e))?;
                 if id.len() != 16 {
                     return Err(Error::invalid_data(&src.value));
                 }
                 let bytes: &[u8; 16] = id[..].try_into().unwrap();
-                Ok(Self::ConversationId(u128::from_be_bytes(*bytes)))
+                Self::ConversationId(u128::from_be_bytes(*bytes))
             }
-            CONVERSATION_NAME_ATTR => Ok(Self::ConversationName(src.value.to_string())),
-            DIRECTION_ATTR => Ok(Self::Direction(str::parse(src.value.as_str())?)),
+            CONVERSATION_NAME_ATTR => Self::ConversationName(src.value.to_string()),
+            DIRECTION_ATTR => Self::Direction(str::parse(src.value.as_str())?),
             ATTACHMENT_MIME_TYPES_ATTR => {
                 // Mime type shall be separated by comma.
                 let mut mime_types = Vec::new();
                 src.value.split(",").for_each(|t| mime_types.push(t.to_string()));
-                Ok(Self::AttachmentMimeTypes(mime_types))
+                Self::AttachmentMimeTypes(mime_types)
             }
-            val => Err(Error::invalid_data(val)),
-        }
+            _ => return Ok(None),
+        };
+        Ok(Some(attr))
     }
-}
 
-impl AttributeV1_1 {
     fn xml_attribute_name(&self) -> &'static str {
         match self {
             Self::DeliveryStatus(_) => DELIVERY_STATUS_ATTR,
@@ -475,19 +416,13 @@ impl AttributeV1_1 {
             Self::AttachmentMimeTypes(vals) => vals.join(","),
         }
     }
+}
 
-    fn validate_all(attrs: &HashSet<AttributeV1_1>) -> Result<(), Error> {
-        // See MAP v1.4.2 section 3.1.6.2 for details.
-        let required_attrs: HashSet<AttributeV1_1> = HashSet::from([
-            AttributeV1_1::ConversationId(0),
-            AttributeV1_1::Direction(Direction::Incoming),
-        ]);
-        for a in required_attrs {
-            if !attrs.contains(&a) {
-                return Err(Error::MissingData(a.xml_attribute_name().to_string()));
-            }
-        }
-        Ok(())
+impl TryFrom<&OwnedAttribute> for AttributeV1_1 {
+    type Error = Error;
+
+    fn try_from(src: &OwnedAttribute) -> Result<Self, Error> {
+        Self::from_xml_attribute(src)?.ok_or_else(|| Error::invalid_data(&src.name.local_name))
     }
 }
 
@@ -541,23 +476,41 @@ impl Message {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        match self {
+        // Per MAP v1.4.2 Sections 3.1.6.1 and 5.5.4.4, ParameterMask may suppress DTD-required
+        // attributes other than `handle`.
+        let attrs_v1_0 = match self {
             Message::V1_0 { attrs } => {
-                AttributeV1_0::validate_all(attrs)?;
-                match attrs.get(&AttributeV1_0::Type(MessageType::Im)).unwrap() {
-                    AttributeV1_0::Type(t) => {
-                        if *t == MessageType::Im {
-                            return Err(Error::invalid_data(t));
-                        }
-                    }
-                    _ => unreachable!(),
-                };
+                if let Some(AttributeV1_0::Type(MessageType::Im)) =
+                    attrs.get(&AttributeV1_0::Type(MessageType::Im))
+                {
+                    return Err(Error::invalid_data(MessageType::Im));
+                }
+                attrs
             }
-            Message::V1_1 { attrs_v1_0, attrs_v1_1 } => {
-                AttributeV1_0::validate_all(attrs_v1_0)?;
-                AttributeV1_1::validate_all(attrs_v1_1)?;
-            }
+            Message::V1_1 { attrs_v1_0, .. } => attrs_v1_0,
         };
+        if !attrs_v1_0.contains(&AttributeV1_0::Handle(0)) {
+            return Err(Error::MissingData(HANDLE_ATTR.to_string()));
+        }
+        Ok(())
+    }
+
+    fn insert_parsed_attr<'a, T: Eq + Hash>(
+        set: &mut HashSet<T>,
+        seen_attrs: &mut HashSet<&'a str>,
+        attr_name: &'a str,
+        parsed: Result<T, Error>,
+    ) -> Result<(), Error> {
+        if !seen_attrs.insert(attr_name) {
+            return Err(Error::DuplicateData(attr_name.to_string()));
+        }
+        match parsed {
+            Ok(attr) => {
+                let _ = set.insert(attr);
+            }
+            Err(e) if attr_name == HANDLE_ATTR => return Err(e),
+            Err(_) => warn!(attr = attr_name; "Ignoring unparsable MessagesListing attribute"),
+        }
         Ok(())
     }
 }
@@ -571,25 +524,29 @@ impl TryFrom<(XmlEvent, MessagesListingVersion)> for Message {
         if name.local_name.as_str() != MESSAGE_ELEM {
             return Err(Error::invalid_data(&name.local_name));
         }
+        let mut seen_attrs: HashSet<&str> = HashSet::new();
         let mut attrs_v1_0 = HashSet::new();
         let mut attrs_v1_1 = HashSet::new();
-        attributes.iter().try_for_each(|a| {
-            let new_insert = match AttributeV1_0::try_from(a) {
-                Ok(attr) => attrs_v1_0.insert(attr),
-                Err(e) => match src.1 {
-                    MessagesListingVersion::V1_0 => return Err(e),
-                    MessagesListingVersion::V1_1 => attrs_v1_1.insert(AttributeV1_1::try_from(a)?),
-                },
-            };
-            if !new_insert {
-                return Err(Error::DuplicateData(a.name.local_name.to_string()));
+
+        // Per MAP v1.4.2 Section 3.1.6, gracefully skip unknown attributes and unparsable
+        // optional attribute values.
+        for a in attributes {
+            let attr_name = a.name.local_name.as_str();
+            if let Some(parsed) = AttributeV1_0::from_xml_attribute(a).transpose() {
+                Self::insert_parsed_attr(&mut attrs_v1_0, &mut seen_attrs, attr_name, parsed)?;
+            } else if src.1 == MessagesListingVersion::V1_1 {
+                if let Some(parsed) = AttributeV1_1::from_xml_attribute(a).transpose() {
+                    Self::insert_parsed_attr(&mut attrs_v1_1, &mut seen_attrs, attr_name, parsed)?;
+                }
             }
-            Ok(())
-        })?;
-        Ok(match src.1 {
+        }
+
+        let msg = match src.1 {
             MessagesListingVersion::V1_0 => Message::v1_0(attrs_v1_0),
             MessagesListingVersion::V1_1 => Message::v1_1(attrs_v1_0, attrs_v1_1),
-        })
+        };
+        msg.validate()?;
+        Ok(msg)
     }
 }
 
@@ -610,8 +567,8 @@ impl MessagesListing {
         MessagesListing { version, messages: Vec::new() }
     }
 
-    // Given the XML StartElement, checks whether or not it is a valid folder
-    // listing element.
+    // Given the XML StartElement, checks whether or not it is a valid
+    // `MAP-msg-listing` element.
     fn validate_messages_listing_element(
         element: XmlEvent,
     ) -> Result<MessagesListingVersion, Error> {
@@ -654,7 +611,7 @@ impl Parser for MessagesListing {
             Err(e) => return Err(Error::ReadXml(e)),
         };
 
-        // Process start of folder listing element.
+        // Process start of messages listing element.
         let mut xml_event = reader.next()?;
         while matches!(xml_event, XmlEvent::Doctype { .. } | XmlEvent::Comment(_)) {
             xml_event = reader.next()?;
@@ -668,11 +625,14 @@ impl Parser for MessagesListing {
         let mut finished_document = false;
         let mut finished_messages_listing = false;
         while !finished_document {
-            // Could be either end of folder listing element,
+            // Could be a `msg` element or the end of `MAP-msg-listing`.
             let e = reader.next()?;
             let invalid_elem_err = Err(Error::InvalidData(format!("{:?}", e)));
             match e {
                 XmlEvent::StartElement { ref name, .. } => {
+                    if !matches!(prev.last(), Some(ParsedXmlEvent::MessagesListingElement)) {
+                        return invalid_elem_err;
+                    }
                     match name.local_name.as_str() {
                         MESSAGE_ELEM => prev.push(ParsedXmlEvent::MessageElement(
                             (e, messages_listing.version).try_into()?,
@@ -697,7 +657,6 @@ impl Parser for MessagesListing {
                             let ParsedXmlEvent::MessageElement(m) = parsed_elem else {
                                 return Err(Error::MissingData(format!("closing {MESSAGE_ELEM}")));
                             };
-                            let _ = m.validate()?;
                             messages_listing.messages.push(m);
                         }
                         _ => return invalid_elem_err,
@@ -727,6 +686,15 @@ impl Builder for MessagesListing {
 
     /// Builds self into raw bytes of the specific Document Type.
     fn build<W: std::io::Write>(&self, buf: W) -> Result<(), Self::Error> {
+        // Validate each message against the listing version before writing.
+        self.messages.iter().try_for_each(|m| {
+            m.validate()?;
+            if m.version() != self.version {
+                return Err(Error::invalid_data(m.version()));
+            }
+            Ok(())
+        })?;
+
         let mut w = EmitterConfig::new()
             .write_document_declaration(true)
             .perform_indent(true)
@@ -737,19 +705,6 @@ impl Builder for MessagesListing {
         let messages_listing = XmlWriteEvent::start_element(MESSAGES_LISTING_ELEM)
             .attr(VERSION_ATTR, version.as_str());
         w.write(messages_listing)?;
-
-        // Validate each message before writing it and ensure that all the messages have the same version.
-        if self.messages.len() > 0 {
-            let mut prev_version = self.messages[0].version();
-            self.messages.iter().try_for_each(|m| {
-                m.validate()?;
-                if m.version() != prev_version {
-                    return Err(Error::invalid_data(m.version()));
-                }
-                prev_version = m.version();
-                Ok(())
-            })?;
-        }
 
         // Write each msg element.
         self.messages.iter().try_for_each(|m| m.write(&mut w))?;
@@ -956,13 +911,8 @@ mod tests {
 
     #[fuchsia::test]
     fn parse_messages_listing_fail() {
-        let bad_sample_xml_files = vec![
-            "/pkg/data/bad_sample.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_0_1.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_0_2.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_1_1.xml",
-            "/pkg/data/bad_sample_messages_listing_v1_1_2.xml",
-        ];
+        let bad_sample_xml_files =
+            vec!["/pkg/data/bad_sample.xml", "/pkg/data/bad_sample_messages_listing_v1_0_2.xml"];
 
         bad_sample_xml_files.iter().for_each(|f| {
             let bytes = fs::read(f).expect("should be ok");
@@ -1226,11 +1176,159 @@ mod tests {
         let mut v1_0_buf = Vec::new();
         v1_0_listing.build(&mut v1_0_buf).expect("v1.0 build should succeed");
         assert!(String::from_utf8(v1_0_buf).unwrap().contains("datetime=\"20140706T095000+0530\""));
+    }
 
-        let invalid_dt_xml = r#"<MAP-msg-listing version="1.0">
-            <msg handle="1" subject="A" datetime="20140706T095000Z" recipient_addressing="+123" type="SMS_GSM" size="10"/>
+    #[test]
+    fn parse_parameter_mask_filtered_messages() {
+        let v1_0_handle_only =
+            r#"<MAP-msg-listing version="1.0"><msg handle="1"/></MAP-msg-listing>"#;
+        let parsed = MessagesListing::parse(Cursor::new(v1_0_handle_only))
+            .expect("handle-only v1.0 listing should succeed");
+        assert_eq!(parsed.messages.len(), 1);
+        let Message::V1_0 { attrs } = &parsed.messages[0] else {
+            panic!("expected v1.0 message");
+        };
+        assert_eq!(attrs.len(), 1);
+        assert!(attrs.iter().any(|a| matches!(a, AttributeV1_0::Handle(1))));
+
+        let v1_1_missing_direction = r#"<MAP-msg-listing version="1.1">
+            <msg handle="20000100001" subject="A" datetime="20140706T095000" recipient_addressing="" type="IM" size="256" conversation_id="E1E2E3E4F1F2F3F4A1A2A3A4B1B2B3B4"/>
         </MAP-msg-listing>"#;
-        let _ = MessagesListing::parse(Cursor::new(invalid_dt_xml))
-            .expect_err("invalid datetime should fail");
+        let parsed = MessagesListing::parse(Cursor::new(v1_1_missing_direction))
+            .expect("ParameterMask-filtered v1.1 listing should succeed");
+        assert_eq!(parsed.messages.len(), 1);
+    }
+
+    #[test]
+    fn parse_ignores_unknown_attributes_and_unparsable_optional_values() {
+        let v1_0_xml = r#"<MAP-msg-listing version="1.0">
+            <msg handle="1" thisisrandom="ignored" direction="outgoing" datetime="20140706T095000Z" size="not_a_num" type="UNKNOWN"/>
+        </MAP-msg-listing>"#;
+        let parsed_v1_0 = MessagesListing::parse(Cursor::new(v1_0_xml))
+            .expect("unknown and unparsable optional attrs should be ignored in v1.0");
+        let Message::V1_0 { attrs } = &parsed_v1_0.messages[0] else {
+            panic!("expected v1.0 message");
+        };
+        assert_eq!(attrs.len(), 1);
+        assert!(attrs.iter().any(|a| matches!(a, AttributeV1_0::Handle(1))));
+
+        let v1_1_xml = r#"<MAP-msg-listing version="1.1">
+            <msg handle="2" subject="Ok" unknown_attr="ignored" datetime="bad" conversation_id="short" direction="sideways"/>
+        </MAP-msg-listing>"#;
+        let parsed_v1_1 = MessagesListing::parse(Cursor::new(v1_1_xml))
+            .expect("unknown and unparsable optional attrs should be ignored in v1.1");
+        let Message::V1_1 { attrs_v1_0, attrs_v1_1 } = &parsed_v1_1.messages[0] else {
+            panic!("expected v1.1 message");
+        };
+        assert_eq!(attrs_v1_0.len(), 2);
+        assert!(attrs_v1_0.iter().any(|a| matches!(a, AttributeV1_0::Handle(2))));
+        assert!(attrs_v1_0.iter().any(|a| matches!(a, AttributeV1_0::Subject(s) if s == "Ok")));
+        assert!(attrs_v1_1.is_empty());
+
+        let unknown = OwnedAttribute::new(xml::name::OwnedName::local("unknown"), "v".to_string());
+        let _ = AttributeV1_0::try_from(&unknown).expect_err("TryFrom rejects unknown v1.0 attr");
+        let _ = AttributeV1_1::try_from(&unknown).expect_err("TryFrom rejects unknown v1.1 attr");
+    }
+
+    #[test]
+    fn parse_rejects_nested_and_trailing_elements_and_duplicate_attrs() {
+        let nested_xml = r#"<MAP-msg-listing version="1.0"><msg handle="1"><msg handle="2"/></msg></MAP-msg-listing>"#;
+        assert!(matches!(
+            MessagesListing::parse(Cursor::new(nested_xml)),
+            Err(Error::InvalidData(_))
+        ));
+
+        let trailing_xml = r#"<MAP-msg-listing version="1.0"><msg handle="1"/></MAP-msg-listing><msg handle="2"/>"#;
+        let _ = MessagesListing::parse(Cursor::new(trailing_xml))
+            .expect_err("trailing element after closing tag should fail");
+
+        let make_msg_event = |attrs: Vec<(&str, &str)>| XmlEvent::StartElement {
+            name: xml::name::OwnedName::local(MESSAGE_ELEM),
+            attributes: attrs
+                .into_iter()
+                .map(|(k, v)| OwnedAttribute::new(xml::name::OwnedName::local(k), v.to_string()))
+                .collect(),
+            namespace: xml::namespace::Namespace::empty(),
+        };
+
+        let dup_v1_0 =
+            make_msg_event(vec![(HANDLE_ATTR, "1"), (SIZE_ATTR, "bad"), (SIZE_ATTR, "10")]);
+        assert!(matches!(
+            Message::try_from((dup_v1_0, MessagesListingVersion::V1_0)),
+            Err(Error::DuplicateData(ref attr)) if attr == SIZE_ATTR
+        ));
+
+        let dup_v1_1 = make_msg_event(vec![
+            (HANDLE_ATTR, "1"),
+            (DIRECTION_ATTR, "bad"),
+            (DIRECTION_ATTR, "incoming"),
+        ]);
+        assert!(matches!(
+            Message::try_from((dup_v1_1, MessagesListingVersion::V1_1)),
+            Err(Error::DuplicateData(ref attr)) if attr == DIRECTION_ATTR
+        ));
+    }
+
+    #[test]
+    fn validate_and_build_version_checks() {
+        let v1_0_im =
+            r#"<MAP-msg-listing version="1.0"><msg handle="1" type="IM"/></MAP-msg-listing>"#;
+        let _ = MessagesListing::parse(Cursor::new(v1_0_im))
+            .expect_err("type=IM must be rejected in v1.0");
+
+        let built_v1_0_im = MessagesListing {
+            version: MessagesListingVersion::V1_0,
+            messages: vec![Message::v1_0(HashSet::from([
+                AttributeV1_0::Handle(1),
+                AttributeV1_0::Type(MessageType::Im),
+            ]))],
+        };
+        let mut buf = Vec::new();
+        let _ = built_v1_0_im.build(&mut buf).expect_err("v1.0 build must reject type=IM");
+        assert!(buf.is_empty());
+
+        let mismatched_v1_0 = MessagesListing {
+            version: MessagesListingVersion::V1_0,
+            messages: vec![Message::v1_1(
+                HashSet::from([AttributeV1_0::Handle(1)]),
+                HashSet::from([AttributeV1_1::Direction(Direction::Incoming)]),
+            )],
+        };
+        let _ = mismatched_v1_0.build(&mut buf).expect_err("v1.0 listing must reject v1.1 message");
+        assert!(buf.is_empty());
+
+        let mismatched_v1_1 = MessagesListing {
+            version: MessagesListingVersion::V1_1,
+            messages: vec![Message::v1_0(HashSet::from([AttributeV1_0::Handle(1)]))],
+        };
+        let _ = mismatched_v1_1.build(&mut buf).expect_err("v1.1 listing must reject v1.0 message");
+        assert!(buf.is_empty());
+
+        // Unparsable `handle` must fail parsing rather than being ignored.
+        let bad_handle =
+            r#"<MAP-msg-listing version="1.0"><msg handle="not_hex"/></MAP-msg-listing>"#;
+        let _ = MessagesListing::parse(Cursor::new(bad_handle))
+            .expect_err("unparsable handle must be rejected");
+
+        // Missing `handle` must fail parsing in v1.1 and building with MissingData.
+        let missing_v1_1_handle =
+            r#"<MAP-msg-listing version="1.1"><msg subject="No handle"/></MAP-msg-listing>"#;
+        assert!(matches!(
+            MessagesListing::parse(Cursor::new(missing_v1_1_handle)),
+            Err(Error::MissingData(ref attr)) if attr == HANDLE_ATTR
+        ));
+
+        let missing_build_handle = MessagesListing {
+            version: MessagesListingVersion::V1_1,
+            messages: vec![Message::v1_1(
+                HashSet::from([AttributeV1_0::Subject("No handle".to_string())]),
+                HashSet::new(),
+            )],
+        };
+        assert!(matches!(
+            missing_build_handle.build(&mut buf),
+            Err(Error::MissingData(ref attr)) if attr == HANDLE_ATTR
+        ));
+        assert!(buf.is_empty());
     }
 }
