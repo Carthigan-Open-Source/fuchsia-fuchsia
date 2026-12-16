@@ -61,11 +61,10 @@ impl SuperParser {
         self.metadata_used_regions.iter().map(|r| (**r).clone()).collect()
     }
 
-    /// Returns a vector of the used partition regions in-order, as a half-open Range(start..end).
-    /// Note that the results would be more meaningful for extents with target type
-    /// `TARGET_TYPE_LINEAR` as it implies that the extent is a dm-linear target which are made by
-    /// concatenating linear regions (extents) of disk together. For `TARGET_TYPE_ZERO`, this would
-    /// return [Range(0..0)].
+    /// Returns a vector of the non-empty physical partition regions in-order, as a half-open
+    /// `Range(start..end)`. Only non-empty `TARGET_TYPE_LINEAR` extents are included;
+    /// `TARGET_TYPE_ZERO` extents (which have no physical backing on disk) and zero-length linear
+    /// extents are omitted.
     pub fn partition_used_regions_in_bytes(&self) -> Result<Vec<Range<u64>>, Error> {
         let mut partition_used_regions = BTreeSet::new();
         for metadata_slot in &self.super_metadata.metadata_slots {
@@ -82,12 +81,12 @@ impl SuperParser {
         slot_index: usize,
     ) -> Result<SuperPartitionDevice, Error> {
         let metadata_slot = &self.super_metadata.metadata_slots[slot_index];
-        let extent_locations = metadata_slot.extent_locations_for_partition(name)?;
+        let extents = metadata_slot.extents_for_partition(name)?;
         assert!(
             self.block_size() % self.device.block_size() == 0,
             "block size must be a multiple of device block size."
         );
-        Ok(SuperPartitionDevice::new(self.device.clone(), extent_locations)?)
+        SuperPartitionDevice::from_metadata_extents(self.device.clone(), extents)
     }
 
     fn block_size(&self) -> u32 {
@@ -120,12 +119,20 @@ fn into_merged_regions(mut regions: BTreeSet<SuperDeviceRange>) -> BTreeSet<Supe
     merged_used_regions
 }
 
+enum LogicalExtent {
+    Linear(SuperDeviceRange),
+    Zero(u64),
+}
+
 #[derive(Clone)]
 pub struct SuperPartitionDevice {
     device: Arc<dyn Device>,
     // Stores mapping of the (inclusive) end of the logical range to the physical range (which is
     // a half-open bounded range. So for `x` in the range (start..end), start <= x < end).
+    // Logical gaps (and trailing bytes up to `logical_size_in_bytes`) represent `TARGET_TYPE_ZERO`
+    // extents and read back as zeroes.
     extents_map: BTreeMap<u64, SuperDeviceRange>,
+    logical_size_in_bytes: u64,
     partition_size_in_bytes: u64,
 }
 
@@ -134,18 +141,60 @@ impl SuperPartitionDevice {
         device: Arc<dyn Device>,
         extent_locations: Vec<SuperDeviceRange>,
     ) -> Result<Self, Error> {
+        Self::from_logical_extents(
+            device,
+            extent_locations.into_iter().map(|r| Ok(LogicalExtent::Linear(r))),
+        )
+    }
+
+    fn from_metadata_extents(
+        device: Arc<dyn Device>,
+        extents: &[format::MetadataExtent],
+    ) -> Result<Self, Error> {
+        Self::from_logical_extents(
+            device,
+            extents.iter().map(|extent| match extent.as_byte_range()? {
+                Some(range) => Ok(LogicalExtent::Linear(range)),
+                None => Ok(LogicalExtent::Zero(extent.length_in_bytes()?)),
+            }),
+        )
+    }
+
+    fn from_logical_extents(
+        device: Arc<dyn Device>,
+        extents: impl IntoIterator<Item = Result<LogicalExtent, Error>>,
+    ) -> Result<Self, Error> {
         let mut extent_map = BTreeMap::new();
-        let mut cursor = 0;
-        for physical_range in &extent_locations {
-            let size = physical_range.end - physical_range.start;
-            cursor += size;
-            // Subtract 1 to get the inclusive end of the logical range.
-            extent_map.insert(cursor - 1, physical_range.clone());
+        let mut cursor: u64 = 0;
+        for extent in extents {
+            match extent? {
+                LogicalExtent::Linear(physical_range) => {
+                    let size = physical_range
+                        .end
+                        .checked_sub(physical_range.start)
+                        .ok_or_else(|| anyhow!("invalid extent range: {:?}", physical_range.0))?;
+                    if size == 0 {
+                        continue;
+                    }
+                    cursor = cursor.checked_add(size).ok_or_else(|| {
+                        anyhow!("overflow occurred when calculating partition size")
+                    })?;
+                    // Subtract 1 to get the inclusive end of the logical range.
+                    extent_map.insert(cursor - 1, physical_range);
+                }
+                LogicalExtent::Zero(size) => {
+                    cursor = cursor.checked_add(size).ok_or_else(|| {
+                        anyhow!("overflow occurred when calculating partition size")
+                    })?;
+                }
+            }
         }
+        let partition_size_in_bytes = round_up_to_alignment(cursor, device.block_size() as u64)?;
         Ok(Self {
-            device: device.clone(),
+            device,
             extents_map: extent_map,
-            partition_size_in_bytes: round_up_to_alignment(cursor, device.block_size() as u64)?,
+            logical_size_in_bytes: cursor,
+            partition_size_in_bytes,
         })
     }
 
@@ -189,6 +238,8 @@ impl SuperPartitionDevice {
                 } else {
                     bail!("bug in get_extents_for_range or extent_maps corrupt");
                 }
+            } else if current_logical < self.logical_size_in_bytes {
+                bail!("get_extents_for_range() called over a sparse range.");
             } else {
                 bail!("get_extents_for_range() tried to read past end of partition.");
             }
@@ -224,45 +275,72 @@ impl Device for SuperPartitionDevice {
             return Ok(());
         }
 
+        let end_offset = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or_else(|| anyhow!("Offset {} with length {} overflows", offset, buffer.len()))?;
+        ensure!(
+            end_offset <= self.logical_size_in_bytes,
+            "Offset {}..{} is out of bounds",
+            offset,
+            end_offset
+        );
+
         // Read may have to be split across multiple sub-reads across different extents.
         let mut logical_cursor = offset;
         let mut buffer_offset = 0;
 
-        // Find the first extent to read from.
-        let mut extents = self.extents_map.range(logical_cursor..);
-        let (&logical_range_inclusive_end, mut physical_range) =
-            extents.next().ok_or_else(|| anyhow!("Offset {} is out of bounds", offset))?;
-        let mut extent_len = physical_range.end - physical_range.start;
-        let mut logical_range =
-            (logical_range_inclusive_end + 1 - extent_len)..(logical_range_inclusive_end + 1);
+        // Find the first physical extent covering or following `logical_cursor`.
+        let mut extents = self.extents_map.range(logical_cursor..).peekable();
 
         while buffer_offset < buffer.len() {
-            // Jump to the next extent if we're past the end of the current one.
-            if logical_cursor >= logical_range.end {
-                let (next_logical_range_inclusive_end, next_physical_range) = extents
-                    .next()
-                    .ok_or_else(|| anyhow!("Offset {} is out of bounds", logical_cursor))?;
-                physical_range = next_physical_range;
-                extent_len = physical_range.end - physical_range.start;
-                logical_range = (next_logical_range_inclusive_end + 1 - extent_len)
-                    ..(next_logical_range_inclusive_end + 1);
-            }
+            let remaining = buffer.len() - buffer_offset;
+            if let Some((&logical_range_inclusive_end, physical_range)) = extents.peek().copied() {
+                let physical_start = physical_range.start;
+                let extent_len = physical_range.end - physical_range.start;
+                let logical_end = logical_range_inclusive_end + 1;
+                let logical_start = logical_end - extent_len;
 
-            let physical_cursor = physical_range.start + (logical_cursor - logical_range.start);
-            let subbuffer_len = std::cmp::min(
-                (logical_range.end - logical_cursor) as usize,
-                buffer.len() - buffer_offset,
-            );
-            ensure!(physical_cursor % block_size == 0, "misaligned read at offset");
-            ensure!(subbuffer_len % block_size as usize == 0, "misaligned read for buffer length");
-            self.device
-                .read(
-                    physical_cursor,
-                    buffer.reborrow().subslice_mut(buffer_offset..buffer_offset + subbuffer_len),
-                )
-                .await?;
-            buffer_offset += subbuffer_len;
-            logical_cursor += subbuffer_len as u64;
+                if logical_cursor < logical_start {
+                    // Logical gap (`TARGET_TYPE_ZERO` extent) before the next physical extent.
+                    let zero_len =
+                        std::cmp::min(logical_start - logical_cursor, remaining as u64) as usize;
+                    buffer.reborrow().subslice_mut(buffer_offset..buffer_offset + zero_len).fill(0);
+                    buffer_offset += zero_len;
+                    logical_cursor += zero_len as u64;
+                    continue;
+                }
+
+                let physical_cursor = physical_start + (logical_cursor - logical_start);
+                let subbuffer_len =
+                    std::cmp::min(logical_end - logical_cursor, remaining as u64) as usize;
+                ensure!(physical_cursor % block_size == 0, "misaligned read at offset");
+                ensure!(
+                    buffer_offset % block_size as usize == 0,
+                    "misaligned read for buffer offset"
+                );
+                ensure!(
+                    subbuffer_len % block_size as usize == 0,
+                    "misaligned read for buffer length"
+                );
+                self.device
+                    .read(
+                        physical_cursor,
+                        buffer
+                            .reborrow()
+                            .subslice_mut(buffer_offset..buffer_offset + subbuffer_len),
+                    )
+                    .await?;
+                buffer_offset += subbuffer_len;
+                logical_cursor += subbuffer_len as u64;
+                if logical_cursor >= logical_end {
+                    extents.next();
+                }
+            } else {
+                // Trailing `TARGET_TYPE_ZERO` extent up to `self.logical_size_in_bytes`
+                // (bounds already verified above).
+                buffer.reborrow().subslice_mut(buffer_offset..buffer_offset + remaining).fill(0);
+                break;
+            }
         }
         Ok(())
     }
@@ -313,7 +391,7 @@ mod tests {
         MetadataGeometry, MetadataHeader, MetadataHeaderFlags, MetadataPartition,
         MetadataPartitionGroup, MetadataTableDescriptor, PARTITION_RESERVED_BYTES,
         PartitionAttributes, PartitionGroupFlags, RESERVED_AND_GEOMETRIES_SIZE, SECTOR_SIZE,
-        TARGET_TYPE_LINEAR,
+        TARGET_TYPE_LINEAR, TARGET_TYPE_ZERO,
     };
     use sha2::Digest;
 
@@ -574,6 +652,18 @@ mod tests {
                 target_type: TARGET_TYPE_LINEAR,
                 target_data,
                 target_source,
+            });
+            if let Some(partition) = self.partitions.last_mut() {
+                partition.num_extents += 1;
+            }
+        }
+
+        fn add_zero_extent(&mut self, num_sectors: u64) {
+            self.extents.push(MetadataExtent {
+                num_sectors,
+                target_type: TARGET_TYPE_ZERO,
+                target_data: 0,
+                target_source: 0,
             });
             if let Some(partition) = self.partitions.last_mut() {
                 partition.num_extents += 1;
@@ -871,5 +961,379 @@ mod tests {
         // Test crossing from second to third extent (out of order)
         let extents = partition.get_extents_for_range(1400..1600).expect("valid range");
         assert_eq!(extents, vec![5400..5500, 4000..4100]);
+    }
+
+    async fn write_pattern(device: &dyn Device, offset: u64, data: &[u8]) {
+        let mut buf = device.allocate_buffer(data.len()).await;
+        buf.copy_from_slice(data);
+        device.write(offset, buf.as_ref()).await.expect("failed to write pattern");
+    }
+
+    fn make_block_pattern(num_blocks: usize, seed: u8) -> Vec<u8> {
+        let mut data = vec![0u8; num_blocks * BLOCK_SIZE as usize];
+        for (block_idx, chunk) in data.chunks_exact_mut(BLOCK_SIZE as usize).enumerate() {
+            let tag = seed.wrapping_add(block_idx as u8);
+            for (i, byte) in chunk.iter_mut().enumerate() {
+                *byte = tag.wrapping_add((i & 0xff) as u8);
+            }
+        }
+        data
+    }
+
+    async fn init_test_super_device(num_blocks: u64) -> (Arc<FakeDevice>, MetadataGeometry, u64) {
+        let device = Arc::new(FakeDevice::new(num_blocks, BLOCK_SIZE));
+        let geometry = create_geometry();
+        {
+            let mut geom_buf = device.allocate_buffer(BLOCK_SIZE as usize).await;
+            geom_buf.as_mut_ptr_slice().write(geometry);
+            device
+                .write(PARTITION_RESERVED_BYTES as u64, geom_buf.as_ref())
+                .await
+                .expect("failed to write geometry");
+        }
+
+        let first_logical_sector = (RESERVED_AND_GEOMETRIES_SIZE
+            + (METADATA_MAX_SIZE * METADATA_SLOT_COUNT * 2) as u64)
+            / SECTOR_SIZE as u64;
+        (device, geometry, first_logical_sector)
+    }
+
+    #[fuchsia::test]
+    async fn test_out_of_order_extents_end_to_end() {
+        let (device, geometry, first_logical_sector) = init_test_super_device(4096).await;
+        let sector_size = SECTOR_SIZE as u64;
+        let block_size = BLOCK_SIZE as u64;
+
+        // Slot 0 has two out-of-order partitions:
+        // - `system_a`: physically adjacent out-of-order extents matching the shape
+        //   [1000..2000, 500..1000, 2000..3000] scaled by 2 sectors (all 4 KiB-aligned and past
+        //   the metadata region): [2000..4000, 1000..2000, 4000..6000] sectors.
+        // - `vendor_a`: non-contiguous out-of-order extents with gaps between physical regions:
+        //   [8000..8024, 6400..6416, 9600..9632] sectors (3, 2, and 4 blocks).
+        let mut builder_0 = MetadataBuilder::new();
+        builder_0.add_block_device("super", device.size(), first_logical_sector);
+        builder_0.add_group("default", 0);
+        builder_0.add_partition("system_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_extent(2000, 2000, 0); // logical 0..1_024_000   -> phys 1_024_000..2_048_000
+        builder_0.add_extent(1000, 1000, 0); // logical 1_024_000..1_536_000 -> phys 512_000..1_024_000
+        builder_0.add_extent(2000, 4000, 0); // logical 1_536_000..2_560_000 -> phys 2_048_000..3_072_000
+
+        builder_0.add_partition("vendor_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_extent(24, 8000, 0); // logical 0..12_288        -> phys 4_096_000..4_108_288
+        builder_0.add_extent(16, 6400, 0); // logical 12_288..20_480   -> phys 3_276_800..3_284_992
+        builder_0.add_extent(32, 9600, 0); // logical 20_480..36_864   -> phys 4_915_200..4_931_584
+        write_metadata_to_device(device.as_ref(), &geometry, builder_0, 0).await;
+
+        // Slot 1 metadata (required because `METADATA_SLOT_COUNT == 2`).
+        let mut builder_1 = MetadataBuilder::new();
+        builder_1.add_block_device("super", device.size(), first_logical_sector);
+        builder_1.add_group("default", 0);
+        write_metadata_to_device(device.as_ref(), &geometry, builder_1, 1).await;
+
+        // Write distinct deterministic patterns to each physical extent of `system_a`.
+        let sys_ext0 = make_block_pattern(250, 0x10);
+        let sys_ext1 = make_block_pattern(125, 0x50);
+        let sys_ext2 = make_block_pattern(250, 0x90);
+        write_pattern(device.as_ref(), 2000 * sector_size, &sys_ext0).await;
+        write_pattern(device.as_ref(), 1000 * sector_size, &sys_ext1).await;
+        write_pattern(device.as_ref(), 4000 * sector_size, &sys_ext2).await;
+        let expected_system: Vec<u8> =
+            [sys_ext0.as_slice(), sys_ext1.as_slice(), sys_ext2.as_slice()].concat();
+
+        // Write distinct deterministic patterns to each physical extent of `vendor_a`.
+        let ven_ext0 = make_block_pattern(3, 0xa0);
+        let ven_ext1 = make_block_pattern(2, 0xc0);
+        let ven_ext2 = make_block_pattern(4, 0xe0);
+        write_pattern(device.as_ref(), 8000 * sector_size, &ven_ext0).await;
+        write_pattern(device.as_ref(), 6400 * sector_size, &ven_ext1).await;
+        write_pattern(device.as_ref(), 9600 * sector_size, &ven_ext2).await;
+        let expected_vendor: Vec<u8> =
+            [ven_ext0.as_slice(), ven_ext1.as_slice(), ven_ext2.as_slice()].concat();
+
+        let super_parser = SuperParser::new(device.clone()).await.expect("SuperParser::new failed");
+
+        // `partition_used_regions_in_bytes` merges the physically adjacent extents of `system_a`
+        // while keeping the disjoint extents of `vendor_a` sorted in physical order.
+        assert_eq!(
+            super_parser.partition_used_regions_in_bytes().expect("partition_used_regions"),
+            vec![
+                512_000..3_072_000,
+                3_276_800..3_284_992,
+                4_096_000..4_108_288,
+                4_915_200..4_931_584,
+            ]
+        );
+
+        // Verify `system_a`: full read, boundary-spanning reads, and logical extent ordering.
+        let system = super_parser.get_sub_partition("system_a", 0).expect("get system_a");
+        assert_eq!(system.block_count(), 625);
+        assert_eq!(
+            system.extents(),
+            vec![1_024_000..2_048_000, 512_000..1_024_000, 2_048_000..3_072_000]
+        );
+        assert_eq!(
+            system
+                .get_extents_for_range(1_024_000 - block_size..1_536_000 + block_size)
+                .expect("spanning all 3 extents"),
+            vec![
+                2_048_000 - block_size..2_048_000,
+                512_000..1_024_000,
+                2_048_000..2_048_000 + block_size,
+            ]
+        );
+
+        let mut full_buf = system.allocate_buffer(expected_system.len()).await;
+        system.read(0, full_buf.as_mut()).await.expect("full system_a read");
+        assert_eq!(full_buf.to_vec(), expected_system);
+
+        // Boundary-spanning read across extent 0 -> extent 1 (physical offset jumps backwards).
+        let boundary_01 = 1_024_000 - block_size;
+        let mut span_buf = system.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        system.read(boundary_01, span_buf.as_mut()).await.expect("boundary 0->1 read");
+        assert_eq!(
+            span_buf.to_vec(),
+            expected_system[boundary_01 as usize..boundary_01 as usize + 2 * BLOCK_SIZE as usize]
+        );
+
+        // Boundary-spanning read across extent 1 -> extent 2 (physical offset jumps forwards).
+        let boundary_12 = 1_536_000 - block_size;
+        system.read(boundary_12, span_buf.as_mut()).await.expect("boundary 1->2 read");
+        assert_eq!(
+            span_buf.to_vec(),
+            expected_system[boundary_12 as usize..boundary_12 as usize + 2 * BLOCK_SIZE as usize]
+        );
+
+        // Verify `vendor_a`: non-contiguous out-of-order extents with a read spanning all 3.
+        let vendor = super_parser.get_sub_partition("vendor_a", 0).expect("get vendor_a");
+        assert_eq!(vendor.block_count(), 9);
+        assert_eq!(
+            vendor.extents(),
+            vec![4_096_000..4_108_288, 3_276_800..3_284_992, 4_915_200..4_931_584]
+        );
+
+        let mut ven_full = vendor.allocate_buffer(expected_vendor.len()).await;
+        vendor.read(0, ven_full.as_mut()).await.expect("full vendor_a read");
+        assert_eq!(ven_full.to_vec(), expected_vendor);
+
+        // Read 4 blocks starting at block 2: spans last block of extent 0, all 2 blocks of
+        // extent 1, and first block of extent 2.
+        let ven_span_offset = 2 * block_size;
+        let ven_span_len = 4 * BLOCK_SIZE as usize;
+        let mut ven_span = vendor.allocate_buffer(ven_span_len).await;
+        vendor.read(ven_span_offset, ven_span.as_mut()).await.expect("vendor_a 3-extent span");
+        assert_eq!(
+            ven_span.to_vec(),
+            expected_vendor[ven_span_offset as usize..ven_span_offset as usize + ven_span_len]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_zero_length_extents() {
+        let device = Arc::new(FakeDevice::new(16, BLOCK_SIZE));
+        let block0 = make_block_pattern(1, 0x11);
+        let block1 = make_block_pattern(1, 0x22);
+        write_pattern(device.as_ref(), 0, &block0).await;
+        write_pattern(device.as_ref(), BLOCK_SIZE as u64, &block1).await;
+
+        // A single zero-length extent must not underflow `cursor - 1`.
+        let empty = SuperPartitionDevice::new(device.clone(), vec![SuperDeviceRange(1000..1000)])
+            .expect("zero-length extent should succeed");
+        assert_eq!(empty.block_count(), 0);
+        assert!(empty.extents().is_empty());
+        assert!(empty.get_extents_for_range(0..0).expect("empty range").is_empty());
+        empty.get_extents_for_range(0..BLOCK_SIZE as u64).expect_err("read past empty should fail");
+        let mut buf = empty.allocate_buffer(BLOCK_SIZE as usize).await;
+        empty.read(0, buf.as_mut()).await.expect_err("read past empty partition should fail");
+
+        // Leading, middle, and trailing zero-length extents must neither underflow nor overwrite
+        // neighboring extents.
+        let mixed = SuperPartitionDevice::new(
+            device.clone(),
+            vec![
+                SuperDeviceRange(1000..1000),
+                SuperDeviceRange(BLOCK_SIZE as u64..2 * BLOCK_SIZE as u64),
+                SuperDeviceRange(9000..9000),
+                SuperDeviceRange(0..BLOCK_SIZE as u64),
+                SuperDeviceRange(12000..12000),
+            ],
+        )
+        .expect("mixed zero-length extents should succeed");
+        assert_eq!(mixed.block_count(), 2);
+        assert_eq!(
+            mixed.extents(),
+            vec![BLOCK_SIZE as u64..2 * BLOCK_SIZE as u64, 0..BLOCK_SIZE as u64]
+        );
+        assert_eq!(
+            mixed.get_extents_for_range(0..2 * BLOCK_SIZE as u64).expect("valid range"),
+            vec![BLOCK_SIZE as u64..2 * BLOCK_SIZE as u64, 0..BLOCK_SIZE as u64]
+        );
+        let mut read_buf = mixed.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        mixed.read(0, read_buf.as_mut()).await.expect("read mixed extents");
+        assert_eq!(read_buf.to_vec(), [block1.as_slice(), block0.as_slice()].concat());
+
+        // An inverted physical range must return an error rather than underflow.
+        assert!(
+            SuperPartitionDevice::new(device.clone(), vec![SuperDeviceRange(2000..1000)]).is_err()
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_target_type_zero_extents_end_to_end() {
+        let (device, geometry, first_logical_sector) = init_test_super_device(2048).await;
+        let sector_size = SECTOR_SIZE as u64;
+        let block_size = BLOCK_SIZE as u64;
+
+        // Poison reserved bytes at physical offset 0..4096 to verify `TARGET_TYPE_ZERO` extents
+        // never read from physical offset 0.
+        write_pattern(device.as_ref(), 0, &[0xee; BLOCK_SIZE as usize]).await;
+
+        // Slot 0:
+        // - `mixed_a`: linear (1 block at sector 2000), zero (1 block), zero (0 sectors),
+        //   zero-length linear (0 sectors at sector 3000), out-of-order linear (1 block at sector
+        //   1000), trailing zero (1 block).
+        // - `leading_zero_a`: leading zero (1 block), then linear (1 block at sector 2000).
+        // - `subblock_zero_a`: 1-sector zero extent followed by a 1-block linear extent, and a
+        //   7-sector trailing zero extent so total size is 2 blocks (buffer_offset misaligned).
+        // - `zeros_only_a`: 2 blocks of `TARGET_TYPE_ZERO`.
+        // - `empty_a`: partition with 0 extents.
+        let mut builder_0 = MetadataBuilder::new();
+        builder_0.add_block_device("super", device.size(), first_logical_sector);
+        builder_0.add_group("default", 0);
+        builder_0.add_partition("mixed_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_extent(8, 2000, 0);
+        builder_0.add_zero_extent(8);
+        builder_0.add_zero_extent(0);
+        builder_0.add_extent(0, 3000, 0);
+        builder_0.add_extent(8, 1000, 0);
+        builder_0.add_zero_extent(8);
+
+        builder_0.add_partition("leading_zero_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_zero_extent(8);
+        builder_0.add_extent(8, 2000, 0);
+
+        builder_0.add_partition("subblock_zero_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_zero_extent(1);
+        builder_0.add_extent(8, 2000, 0);
+        builder_0.add_zero_extent(7);
+
+        builder_0.add_partition("zeros_only_a", PartitionAttributes::READONLY, 0);
+        builder_0.add_zero_extent(16);
+
+        builder_0.add_partition("empty_a", PartitionAttributes::READONLY, 0);
+        write_metadata_to_device(device.as_ref(), &geometry, builder_0, 0).await;
+
+        let mut builder_1 = MetadataBuilder::new();
+        builder_1.add_block_device("super", device.size(), first_logical_sector);
+        builder_1.add_group("default", 0);
+        write_metadata_to_device(device.as_ref(), &geometry, builder_1, 1).await;
+
+        let lin0 = make_block_pattern(1, 0x33);
+        let lin1 = make_block_pattern(1, 0x77);
+        write_pattern(device.as_ref(), 2000 * sector_size, &lin0).await;
+        write_pattern(device.as_ref(), 1000 * sector_size, &lin1).await;
+
+        let super_parser = SuperParser::new(device.clone()).await.expect("SuperParser::new failed");
+
+        // Verify `extents_for_partition` and `extent_locations_for_partition`.
+        let slot0 = &super_parser.super_metadata().metadata_slots[0];
+        assert!(slot0.extents_for_partition("empty_a").expect("empty_a extents").is_empty());
+        assert!(slot0.extents_for_partition("missing_a").is_err());
+        assert_eq!(
+            slot0.extent_locations_for_partition("mixed_a").expect("mixed_a extent locations"),
+            vec![
+                Some(SuperDeviceRange(1_024_000..1_028_096)),
+                None,
+                None,
+                Some(SuperDeviceRange(1_536_000..1_536_000)),
+                Some(SuperDeviceRange(512_000..516_096)),
+                None,
+            ]
+        );
+        assert_eq!(
+            slot0
+                .extent_locations_for_partition("zeros_only_a")
+                .expect("zeros_only_a extent locations"),
+            vec![None]
+        );
+
+        // `TARGET_TYPE_ZERO` extents (`None`) and zero-length linear extents are omitted from
+        // `partition_used_regions_in_bytes`.
+        assert_eq!(
+            super_parser.partition_used_regions_in_bytes().expect("partition_used_regions"),
+            vec![512_000..516_096, 1_024_000..1_028_096]
+        );
+
+        let mixed = super_parser.get_sub_partition("mixed_a", 0).expect("get mixed_a");
+        assert_eq!(mixed.block_count(), 4);
+        assert_eq!(mixed.extents(), vec![1_024_000..1_028_096, 512_000..516_096]);
+
+        // Pre-fill buffer with non-zero bytes to prove `TARGET_TYPE_ZERO` actively zeroes it.
+        let mut read_buf = mixed.allocate_buffer(4 * BLOCK_SIZE as usize).await;
+        read_buf.fill(0xaa);
+        mixed.read(0, read_buf.as_mut()).await.expect("read mixed_a");
+        let zero_block = [0u8; BLOCK_SIZE as usize];
+        let expected_mixed =
+            [lin0.as_slice(), zero_block.as_slice(), lin1.as_slice(), zero_block.as_slice()]
+                .concat();
+        assert_eq!(read_buf.to_vec(), expected_mixed);
+
+        // Read starting inside the middle zero extent and spanning into the second linear extent.
+        let mut mid_buf = mixed.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        mid_buf.fill(0xcc);
+        mixed.read(block_size, mid_buf.as_mut()).await.expect("read starting at middle zero");
+        assert_eq!(mid_buf.to_vec(), [zero_block.as_slice(), lin1.as_slice()].concat());
+
+        // `get_extents_for_range` succeeds on linear extents and rejects middle/trailing zero gaps.
+        assert_eq!(
+            mixed.get_extents_for_range(0..block_size).expect("linear extent 0"),
+            vec![1_024_000..1_028_096]
+        );
+        assert_eq!(
+            mixed.get_extents_for_range(2 * block_size..3 * block_size).expect("linear extent 1"),
+            vec![512_000..516_096]
+        );
+        mixed
+            .get_extents_for_range(block_size..2 * block_size)
+            .expect_err("middle zero extent should fail as sparse");
+        mixed
+            .get_extents_for_range(3 * block_size..4 * block_size)
+            .expect_err("trailing zero extent should fail as sparse");
+        mixed
+            .get_extents_for_range(4 * block_size..5 * block_size)
+            .expect_err("past-end range should fail");
+
+        // Leading `TARGET_TYPE_ZERO` extent followed by a linear extent.
+        let leading =
+            super_parser.get_sub_partition("leading_zero_a", 0).expect("get leading_zero_a");
+        assert_eq!(leading.block_count(), 2);
+        let mut leading_buf = leading.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        leading_buf.fill(0xdd);
+        leading.read(0, leading_buf.as_mut()).await.expect("read leading_zero_a");
+        assert_eq!(leading_buf.to_vec(), [zero_block.as_slice(), lin0.as_slice()].concat());
+        leading
+            .get_extents_for_range(0..block_size)
+            .expect_err("leading zero extent should fail as sparse");
+
+        // Sub-block `TARGET_TYPE_ZERO` extent before a block-aligned linear extent must be rejected
+        // because the sub-read's `buffer_offset` is not block-aligned.
+        let subblock =
+            super_parser.get_sub_partition("subblock_zero_a", 0).expect("get subblock_zero_a");
+        let mut subblock_buf = subblock.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        subblock
+            .read(0, subblock_buf.as_mut())
+            .await
+            .expect_err("sub-block zero extent before linear extent should fail alignment");
+
+        let zeros_only =
+            super_parser.get_sub_partition("zeros_only_a", 0).expect("get zeros_only_a");
+        assert_eq!(zeros_only.block_count(), 2);
+        assert!(zeros_only.extents().is_empty());
+        let mut zero_buf = zeros_only.allocate_buffer(2 * BLOCK_SIZE as usize).await;
+        zero_buf.fill(0xbb);
+        zeros_only.read(0, zero_buf.as_mut()).await.expect("read zeros_only_a");
+        assert_eq!(zero_buf.to_vec(), vec![0u8; 2 * BLOCK_SIZE as usize]);
+        zeros_only
+            .get_extents_for_range(0..block_size)
+            .expect_err("zeros_only range should fail as sparse");
     }
 }

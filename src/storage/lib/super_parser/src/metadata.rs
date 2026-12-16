@@ -396,37 +396,41 @@ impl Metadata {
         Ok(metadata)
     }
 
-    // Returns the locations of extents used by partitions.
+    // Returns the non-empty physical byte ranges of extents used by partitions.
     pub fn get_all_used_extents_as_byte_range(&self) -> Result<BTreeSet<SuperDeviceRange>, Error> {
         let mut used_regions = BTreeSet::new();
-        for (partition, _partition_metadata) in &self.partitions {
-            let used_extents = self.extent_locations_for_partition(&partition)?;
-            for extent in used_extents {
-                used_regions.insert(extent);
-            }
+        for partition in self.partitions.keys() {
+            let used_extents = self.extent_locations_for_partition(partition)?;
+            used_regions.extend(used_extents.into_iter().flatten().filter(|r| !r.is_empty()));
         }
         Ok(used_regions)
     }
 
-    // Returns the list of extent locations as a byte range for a given partition.
-    pub fn extent_locations_for_partition(
-        &self,
-        partition_name: &str,
-    ) -> Result<Vec<SuperDeviceRange>, Error> {
+    /// Returns the raw metadata extents for a given partition in logical order.
+    pub fn extents_for_partition(&self, partition_name: &str) -> Result<&[MetadataExtent], Error> {
         let partition_metadata = self
             .partitions
             .get(partition_name)
             .ok_or_else(|| anyhow!("Could not find partition with name {partition_name}"))?;
+        let first_extent_index = partition_metadata.first_extent_index as usize;
+        let end_extent_index = first_extent_index
+            .checked_add(partition_metadata.num_extents as usize)
+            .ok_or_else(|| anyhow!("failed to get extent index"))?;
+        self.extents
+            .get(first_extent_index..end_extent_index)
+            .ok_or_else(|| anyhow!("partition extent range out of bounds"))
+    }
 
-        let mut extent_locations = Vec::new();
-        let first_extent_index = partition_metadata.first_extent_index;
-        for extent_offset in 0..partition_metadata.num_extents {
-            let extent_index = (first_extent_index as usize)
-                .checked_add(extent_offset as usize)
-                .ok_or_else(|| anyhow!("failed to get extent index"))?;
-            extent_locations.push(self.extents[extent_index].as_byte_range()?);
-        }
-        Ok(extent_locations)
+    /// Returns the physical byte range for each extent of a given partition in logical order, or
+    /// `None` for `TARGET_TYPE_ZERO` extents that have no physical backing on disk.
+    pub fn extent_locations_for_partition(
+        &self,
+        partition_name: &str,
+    ) -> Result<Vec<Option<SuperDeviceRange>>, Error> {
+        self.extents_for_partition(partition_name)?
+            .iter()
+            .map(MetadataExtent::as_byte_range)
+            .collect()
     }
 
     async fn load_metadata_from_device(
@@ -593,10 +597,10 @@ mod tests {
             let extent_locations = metadata.extent_locations_for_partition(&name)?;
             if !name.contains("ext") {
                 assert_eq!(system_partition_extent_index, 0);
-                assert_eq!(extent_locations, [SuperDeviceRange(1048576..1056768)]);
+                assert_eq!(extent_locations, [Some(SuperDeviceRange(1048576..1056768))]);
             } else {
                 assert_eq!(system_partition_extent_index, 1);
-                assert_eq!(extent_locations, [SuperDeviceRange(2097152..2101248)]);
+                assert_eq!(extent_locations, [Some(SuperDeviceRange(2097152..2101248))]);
             }
             let system_partition_num_extents = partition_metadata.num_extents;
             assert_eq!(system_partition_num_extents, 1);
