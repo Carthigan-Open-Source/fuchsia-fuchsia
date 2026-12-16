@@ -144,6 +144,7 @@ pub struct RouteSourcesSpec {
 /// Input query type for matching routes by target. Usually, either a `path` or
 /// a `name` or a `source_name` is specified.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UseSpec {
     /// Route capability types.
     #[serde(rename = "use_type")]
@@ -2916,5 +2917,27 @@ mod tests {
             serde_json5::from_str::<RouteSourcesConfig>(valid_any_of).expect("valid any_of config");
         assert_eq!(parsed.component_routes.len(), 1);
         assert!(matches!(parsed.component_routes[0], RouteSourcesEntry::AnyOf(_)));
+    }
+
+    #[fuchsia::test]
+    fn test_use_spec_rejects_unknown_fields() {
+        let with_source_name_typo = r#"{
+            component_routes: [
+                {
+                    target_node_path: "/core/pkg-resolver",
+                    routes_to_skip: [
+                        {
+                            use_type: "protocol",
+                            source_name: "fuchsia.logger.LogSink",
+                            use_numbered_handle: 0x3D,
+                        },
+                    ],
+                    routes_to_verify: [],
+                },
+            ],
+        }"#;
+        let err = serde_json5::from_str::<RouteSourcesConfig>(with_source_name_typo)
+            .expect_err("unknown field source_name inside UseSpec must be rejected");
+        assert!(err.to_string().contains("source_name"), "unexpected err: {err}");
     }
 }
