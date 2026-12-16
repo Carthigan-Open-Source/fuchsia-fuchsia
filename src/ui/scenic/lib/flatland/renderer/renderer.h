@@ -60,10 +60,12 @@ class Renderer {
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) = 0;
 
   // Safe from any thread. Creates and memory-binds a client GPU image without
-  // touching main-thread Escher state, relying on `vkAllocateMemory()` /
-  // `vkBindImageMemory()` to validate against the imported buffer VMO.
-  // `per_buffer_bytes` is the size of each buffer's VMO
-  // (`ImportedCollection::VmoBytesPerBuffer()`), not sysmem's `size_bytes`.
+  // touching main-thread Escher state. `per_buffer_bytes` is Sysmem's
+  // `buffer_settings.raw_vmo_size` (which equals `zx_vmo_get_size()` and includes
+  // driver `pad_*` padding such as Lavapipe's block padding), not `size_bytes`.
+  // On non-virtual GPUs, `CreateGpuImage()` rejects
+  // `vkGetImageMemoryRequirements().size > per_buffer_bytes` with
+  // `kImageTooLarge` before calling `vkAllocateMemory()`.
   //
   // Preconditions: `collection` must come from this `Renderer`, sysmem
   // allocation for `collection` must be complete, `metadata.collection_id` must
@@ -77,9 +79,10 @@ class Renderer {
   // (image_import/DESIGN.md#renderer-contract).
   //
   // Failure codes: `kInvalidVmoIndex` when `metadata.vmo_index` is out of
-  // bounds, `kImageTooLarge` when `per_buffer_bytes == 0`, and
-  // `kGpuImportFailed` for invalid metadata or any other Vulkan or driver
-  // import failure.
+  // bounds, `kImageTooLarge` when `per_buffer_bytes == 0` or
+  // `memory_requirements.size > per_buffer_bytes` (checked before
+  // `vkAllocateMemory()` on non-virtual GPUs), and `kGpuImportFailed` for
+  // invalid metadata or any other Vulkan or driver import failure.
   virtual fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
       const allocation::ImageMetadata& metadata, GpuCollection& collection,
       uint64_t per_buffer_bytes) = 0;
@@ -112,7 +115,10 @@ class Renderer {
   // Main thread only. Imports a render-target or readback image (`kRenderTarget` or `kReadback`)
   // from a registered buffer collection. Passing `kClientImage` aborts; client images are imported
   // through `CreateGpuImage()` instead. Sysmem allocation for `metadata.collection_id` must already
-  // be complete; the returned promise is already resolved (an error if allocation is incomplete).
+  // be complete; the returned promise is already resolved and returns an error if allocation is
+  // incomplete, if `metadata` violates the collection's negotiated Sysmem `ImageFormatConstraints`
+  // or `buffer_settings.size_bytes`, or (on non-virtual GPUs) if
+  // `vkGetImageMemoryRequirements().size > raw_vmo_size`.
   virtual fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
                                                 allocation::BufferCollectionUsage usage) = 0;
 

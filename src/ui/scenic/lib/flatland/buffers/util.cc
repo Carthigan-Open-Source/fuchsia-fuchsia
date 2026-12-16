@@ -5,10 +5,76 @@
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <lib/image-format/image_format.h>
 #include <lib/zx/vmar.h>
+
+#include <algorithm>
+#include <string_view>
+
+#include <safemath/safe_math.h>
 
 namespace flatland {
 
+namespace {
+
+bool HasValidAllocatedSysmemSettings(const fuchsia_sysmem2::BufferCollectionInfo& sysmem_info) {
+  if (!sysmem_info.buffers().has_value() || sysmem_info.buffers()->empty()) {
+    FX_LOGS(ERROR) << "Allocated buffer collection has no buffers.";
+    return false;
+  }
+  if (!sysmem_info.settings().has_value() ||
+      !sysmem_info.settings()->buffer_settings().has_value() ||
+      !sysmem_info.settings()->image_format_constraints().has_value()) {
+    FX_LOGS(ERROR) << "Allocated buffer collection is missing buffer or image format settings.";
+    return false;
+  }
+  const auto& buffer_settings = *sysmem_info.settings()->buffer_settings();
+  if (!buffer_settings.size_bytes().has_value() || buffer_settings.size_bytes().value() == 0 ||
+      !buffer_settings.raw_vmo_size().has_value() || buffer_settings.raw_vmo_size().value() == 0) {
+    FX_LOGS(ERROR) << "Allocated buffer collection has invalid buffer size settings.";
+    return false;
+  }
+  const auto& image_constraints = *sysmem_info.settings()->image_format_constraints();
+  if (!image_constraints.pixel_format().has_value() || !image_constraints.min_size().has_value() ||
+      !image_constraints.max_size().has_value() ||
+      !image_constraints.size_alignment().has_value() ||
+      image_constraints.size_alignment()->width() == 0 ||
+      image_constraints.size_alignment()->height() == 0 ||
+      !image_constraints.max_width_times_height().has_value() ||
+      !image_constraints.min_bytes_per_row().has_value() ||
+      !image_constraints.max_bytes_per_row().has_value() ||
+      !image_constraints.bytes_per_row_divisor().has_value() ||
+      image_constraints.bytes_per_row_divisor().value() == 0) {
+    FX_LOGS(ERROR) << "Allocated buffer collection has incomplete image format constraints.";
+    return false;
+  }
+  return true;
+}
+
+std::string_view ImageConstraintViolationReason(ImageConstraintViolation violation) {
+  switch (violation) {
+    case ImageConstraintViolation::kZeroDimensions:
+      return "zero dimensions";
+    case ImageConstraintViolation::kVmoIndexOutOfBounds:
+      return "vmo_index out of bounds";
+    case ImageConstraintViolation::kDimensionsOutOfRange:
+      return "dimensions outside sysmem [min_size, max_size]";
+    case ImageConstraintViolation::kDimensionsUnaligned:
+      return "dimensions not aligned to sysmem size_alignment";
+    case ImageConstraintViolation::kAreaExceedsMax:
+      return "area exceeds sysmem max_width_times_height";
+    case ImageConstraintViolation::kRowBytesOverflow:
+      return "row byte size overflow";
+    case ImageConstraintViolation::kRowAlignmentOverflow:
+      return "row alignment overflow";
+    case ImageConstraintViolation::kRowBytesExceedsMax:
+      return "row bytes exceed sysmem max_bytes_per_row";
+    case ImageConstraintViolation::kImageSizeExceedsBufferSize:
+      return "image byte size exceeds sysmem size_bytes";
+  }
+}
+
+}  // namespace
 fuchsia_sysmem2::BufferUsage get_none_usage() {
   fuchsia_sysmem2::BufferUsage result;
   result.none(fuchsia_sysmem2::kNoneUsage);
@@ -240,6 +306,119 @@ void MapHostPointer(const zx::vmo& vmo, HostPointerAccessMode host_pointer_acces
   uintptr_t address = reinterpret_cast<uintptr_t>(vmo_host);
   status = zx::vmar::root_self()->unmap(address, vmo_bytes);
   FX_DCHECK(status == ZX_OK);
+}
+
+std::optional<ValidatedSysmemImageConstraints> ExtractValidatedSysmemImageConstraints(
+    const fuchsia_sysmem2::BufferCollectionInfo& sysmem_info) {
+  if (!HasValidAllocatedSysmemSettings(sysmem_info)) {
+    return std::nullopt;
+  }
+  const auto& buffer_settings = *sysmem_info.settings()->buffer_settings();
+  const auto& image_constraints = *sysmem_info.settings()->image_format_constraints();
+  const PixelFormatAndModifier pixel_format_and_modifier =
+      PixelFormatAndModifierFromConstraints(image_constraints);
+  if (!ImageFormatIsSupported(pixel_format_and_modifier)) {
+    FX_LOGS(ERROR) << "Allocated buffer collection has unsupported pixel format ("
+                   << static_cast<uint32_t>(pixel_format_and_modifier.pixel_format) << ", modifier="
+                   << static_cast<uint64_t>(pixel_format_and_modifier.pixel_format_modifier)
+                   << ").";
+    return std::nullopt;
+  }
+  const uint32_t stride_bytes_per_width_pixel =
+      ImageFormatStrideBytesPerWidthPixel(pixel_format_and_modifier);
+
+  return ValidatedSysmemImageConstraints(ValidatedSysmemImageConstraints::Fields{
+      .buffer_count = static_cast<uint32_t>(sysmem_info.buffers()->size()),
+      .size_bytes = buffer_settings.size_bytes().value(),
+      .raw_vmo_size = buffer_settings.raw_vmo_size().value(),
+      .pixel_format = pixel_format_and_modifier.pixel_format,
+      .pixel_format_modifier = pixel_format_and_modifier.pixel_format_modifier,
+      .stride_bytes_per_width_pixel = stride_bytes_per_width_pixel,
+      .min_width = image_constraints.min_size()->width(),
+      .min_height = image_constraints.min_size()->height(),
+      .max_width = image_constraints.max_size()->width(),
+      .max_height = image_constraints.max_size()->height(),
+      .size_alignment_width = image_constraints.size_alignment()->width(),
+      .size_alignment_height = image_constraints.size_alignment()->height(),
+      .max_width_times_height = image_constraints.max_width_times_height().value(),
+      .min_bytes_per_row = image_constraints.min_bytes_per_row().value(),
+      .max_bytes_per_row = image_constraints.max_bytes_per_row().value(),
+      .bytes_per_row_divisor = image_constraints.bytes_per_row_divisor().value(),
+  });
+}
+
+std::optional<ImageConstraintViolation> ValidateImageMetadataAgainstConstraints(
+    const allocation::ImageMetadata& metadata, const ValidatedSysmemImageConstraints& constraints) {
+  FX_DCHECK(constraints.size_alignment_width() > 0);
+  FX_DCHECK(constraints.size_alignment_height() > 0);
+  FX_DCHECK(constraints.bytes_per_row_divisor() > 0);
+  FX_DCHECK(ImageFormatIsSupported(
+      PixelFormatAndModifier{constraints.pixel_format(), constraints.pixel_format_modifier()}));
+
+  if (metadata.width == 0 || metadata.height == 0) {
+    return ImageConstraintViolation::kZeroDimensions;
+  }
+  if (metadata.vmo_index >= constraints.buffer_count()) {
+    return ImageConstraintViolation::kVmoIndexOutOfBounds;
+  }
+  if (metadata.width < constraints.min_width() || metadata.width > constraints.max_width() ||
+      metadata.height < constraints.min_height() || metadata.height > constraints.max_height()) {
+    return ImageConstraintViolation::kDimensionsOutOfRange;
+  }
+  if ((metadata.width % constraints.size_alignment_width()) != 0 ||
+      (metadata.height % constraints.size_alignment_height()) != 0) {
+    return ImageConstraintViolation::kDimensionsUnaligned;
+  }
+  if (uint64_t{metadata.width} * uint64_t{metadata.height} > constraints.max_width_times_height()) {
+    return ImageConstraintViolation::kAreaExceedsMax;
+  }
+
+  // Compute `bytes_per_row` directly instead of calling `ImageFormatMinimumRowBytesChecked()` to
+  // avoid rebuilding a `fuchsia_sysmem2::ImageFormatConstraints` table on each call. This relies
+  // on Sysmem2's constraint sanitizer having already folded `ImageFormatRowBytesMinDivisor()` into
+  // `bytes_per_row_divisor`.
+  uint32_t one_row_non_padding_bytes = 0;
+  if (!safemath::CheckMul(constraints.stride_bytes_per_width_pixel(), metadata.width)
+           .AssignIfValid(&one_row_non_padding_bytes)) {
+    return ImageConstraintViolation::kRowBytesOverflow;
+  }
+  const uint32_t min_unaligned_row_bytes =
+      std::max(one_row_non_padding_bytes, constraints.min_bytes_per_row());
+  const uint32_t row_divisor = constraints.bytes_per_row_divisor();
+  const uint32_t row_remainder = min_unaligned_row_bytes % row_divisor;
+  uint32_t bytes_per_row = 0;
+  if (!(row_remainder == 0
+            ? safemath::CheckedNumeric<uint32_t>(min_unaligned_row_bytes)
+            : safemath::CheckAdd(min_unaligned_row_bytes, row_divisor - row_remainder))
+           .AssignIfValid(&bytes_per_row)) {
+    return ImageConstraintViolation::kRowAlignmentOverflow;
+  }
+  if (bytes_per_row > constraints.max_bytes_per_row()) {
+    return ImageConstraintViolation::kRowBytesExceedsMax;
+  }
+
+  fuchsia_images2::ImageFormat image_format;
+  image_format.pixel_format() = constraints.pixel_format();
+  image_format.pixel_format_modifier() = constraints.pixel_format_modifier();
+  image_format.size() = fuchsia_math::SizeU(metadata.width, metadata.height);
+  image_format.bytes_per_row() = bytes_per_row;
+  const safemath::CheckedNumeric<uint64_t> image_size_bytes =
+      ImageFormatImageSizeChecked(image_format);
+  if (!image_size_bytes.IsValid() || image_size_bytes.ValueOrDie() > constraints.size_bytes()) {
+    return ImageConstraintViolation::kImageSizeExceedsBufferSize;
+  }
+
+  return std::nullopt;
+}
+
+void LogImageConstraintViolation(ImageConstraintViolation violation,
+                                 const allocation::ImageMetadata& metadata,
+                                 const ValidatedSysmemImageConstraints& constraints) {
+  FX_LOGS(WARNING) << "Image (" << metadata.width << "x" << metadata.height
+                   << ", vmo_index=" << metadata.vmo_index << ") violates sysmem constraints ("
+                   << ImageConstraintViolationReason(violation)
+                   << "; buffer_count=" << constraints.buffer_count()
+                   << ", size_bytes=" << constraints.size_bytes() << ").";
 }
 
 }  // namespace flatland

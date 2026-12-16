@@ -14,6 +14,7 @@
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/allocation/image_metadata.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 
 #include <vulkan/vulkan.hpp>
@@ -50,12 +51,18 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
   // asynchronously.
   virtual void ReleaseBufferImage(allocation::GlobalImageId image_id);
 
-  // A |BufferCount| will be returned if all buffers have been allocated and the
-  // collection_id exists. Otherwise, |std::nullopt| will be returned.
+  // Returns the `BufferCount` if `collection_id` exists, all buffers have been allocated, and the
+  // allocated sysmem settings are valid. Otherwise, returns `std::nullopt`.
   std::optional<BufferCount> GetBufferCollectionBufferCount(
       allocation::GlobalBufferCollectionId collection_id);
 
  private:
+  // Returns the validated sysmem image constraints for `collection_id` if all buffers have been
+  // allocated and their settings are valid, or `nullptr` otherwise. The pointer stays valid until
+  // `ReleaseBufferCollection()` is called for `collection_id`.
+  const flatland::ValidatedSysmemImageConstraints* GetBufferCollectionConstraints(
+      allocation::GlobalBufferCollectionId collection_id);
+
   // Re-allocates and re-registers new render targets. Sometimes there is no overlap between the
   // client's constraints and renderer's render target constraints. As a fallback, we allocate
   // render target buffers by *only* using the renderer's render target constraints, which should
@@ -68,15 +75,17 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
 
   std::shared_ptr<flatland::Renderer> renderer_;
 
-  // |buffer_collection_sync_clients_| is populated during the call to ImportBufferCollection().
-  // |buffer_collection_buffer_counts_| is lazily populated after buffers are allocated, during a
-  // call to GetBufferCollectionBufferCount() or ImportBufferImage(). If the
-  // |GlobalBufferCollectionId| key exists in one map, it does not exist in the other.
+  // `buffer_collection_sync_clients_` is populated during the call to `ImportBufferCollection()`.
+  // `buffer_collection_constraints_` is lazily populated with plain-data constraints (retaining no
+  // VMO handles) after buffers are allocated, during a call to `GetBufferCollectionBufferCount()`
+  // or `ImportBufferImage()`. If the `GlobalBufferCollectionId` key exists in one map, it does not
+  // exist in the other.
   std::unordered_map<allocation::GlobalBufferCollectionId,
                      fidl::SyncClient<fuchsia_sysmem2::BufferCollection>>
       buffer_collection_sync_clients_;
-  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCount>
-      buffer_collection_buffer_counts_;
+  std::unordered_map<allocation::GlobalBufferCollectionId,
+                     flatland::ValidatedSysmemImageConstraints>
+      buffer_collection_constraints_;
 
   // Resetting render target for readback only should happen once at the first ImportBufferImage
   // from that BufferCollection. This set keeps track of BufferCollections that have been reset.

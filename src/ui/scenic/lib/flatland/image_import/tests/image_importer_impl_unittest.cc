@@ -23,8 +23,10 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
+#include <lib/zx/vmo.h>
 #include <zircon/syscalls.h>
 #include <zircon/syscalls/object.h>
 
@@ -74,10 +76,20 @@ struct CollectionSpec {
   bool allocation_succeeds = true;
   bool display_branch_succeeds = true;
   uint32_t buffer_count = 4;
-  uint64_t per_buffer_bytes = 8192;
+  // Logical buffer byte size (`buffer_settings.size_bytes`). Defaults to 16 KiB so default 64x64
+  // RGBA test images fit without overriding.
+  uint64_t size_bytes = 16384;
+  // Backing VMO byte size (`buffer_settings.raw_vmo_size`). When unset, defaults to
+  // `size_bytes` rounded up to the system page size (matching real Sysmem VMOs).
+  std::optional<uint64_t> raw_vmo_size;
+  fuchsia_images2::PixelFormat pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
   fuchsia_images2::PixelFormatModifier modifier = fuchsia_images2::PixelFormatModifier::kLinear;
   fuchsia_math::SizeU min_size{1, 1};
   fuchsia_math::SizeU max_size{4096, 4096};
+  uint32_t bytes_per_row_divisor = 1;
+  // Optional hook invoked on the built `BufferCollectionInfo` before replying to
+  // `WaitForAllBuffersAllocated()`, used to inject malformed settings or real `VmoBuffer` handles.
+  std::function<void(fuchsia_sysmem2::BufferCollectionInfo&)> customize_info;
 };
 
 // In-process `fuchsia.sysmem2` test server running on its own loop thread for
@@ -212,19 +224,31 @@ class FakeSysmem final {
     std::vector<fuchsia_sysmem2::VmoBuffer> buffers(spec.buffer_count);
     info.buffers(std::move(buffers));
 
+    const uint64_t page_size = zx_system_get_page_size();
+    const uint64_t default_raw_vmo_size =
+        spec.size_bytes == 0 ? 0u : ((spec.size_bytes + page_size - 1) / page_size) * page_size;
     fuchsia_sysmem2::BufferMemorySettings mem_settings;
-    mem_settings.size_bytes(spec.per_buffer_bytes);
+    mem_settings.size_bytes(spec.size_bytes);
+    mem_settings.raw_vmo_size(spec.raw_vmo_size.value_or(default_raw_vmo_size));
 
     fuchsia_sysmem2::ImageFormatConstraints img_constraints;
-    img_constraints.pixel_format(fuchsia_images2::PixelFormat::kR8G8B8A8);
+    img_constraints.pixel_format(spec.pixel_format);
     img_constraints.pixel_format_modifier(spec.modifier);
     img_constraints.min_size(spec.min_size);
     img_constraints.max_size(spec.max_size);
+    img_constraints.size_alignment(fuchsia_math::SizeU{1, 1});
+    img_constraints.max_width_times_height(UINT32_MAX);
+    img_constraints.min_bytes_per_row(0);
+    img_constraints.max_bytes_per_row(UINT32_MAX);
+    img_constraints.bytes_per_row_divisor(spec.bytes_per_row_divisor);
 
     fuchsia_sysmem2::SingleBufferSettings settings;
     settings.buffer_settings(std::move(mem_settings));
     settings.image_format_constraints(std::move(img_constraints));
     info.settings(std::move(settings));
+    if (spec.customize_info) {
+      spec.customize_info(info);
+    }
     return info;
   }
 
@@ -1128,13 +1152,15 @@ TEST(ParseImageImportPolicyDeathTest, AbortsOnInvalidPolicy) {
   EXPECT_DEATH(ParseImageImportPolicy("kinds=bogus", cfg), "Unknown kinds");
 }
 
-TEST_F(ImageImporterImplTest, PerBufferBytesIsSysmemSizeRoundedUpToPage) {
+TEST_F(ImageImporterImplTest, PerBufferBytesPropagatesSysmemRawVmoSize) {
   ImageImporterImpl::Config cfg;
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg);
 
-  // A 1x1 RGBA buffer's `size_bytes` (64) can be smaller than Vulkan's memory requirements for the
-  // image, but the VMO is a whole page, so the renderer must be given the page-rounded size.
+  // Sysmem's `raw_vmo_size` can exceed `size_bytes` both from page rounding (e.g. 64-byte 1x1 RGBA
+  // image backed by a full page) and from driver `pad_*` padding (such as Lavapipe's block
+  // padding). Both `ImportedCollection::per_buffer_bytes()` and `Renderer::CreateGpuImage()` must
+  // receive `raw_vmo_size` directly.
   std::atomic<uint64_t> renderer_per_buffer_bytes{0};
   renderer_->SetCreateGpuImageHook([&](ControllableRenderer& r,
                                        const allocation::ImageMetadata& meta,
@@ -1143,26 +1169,221 @@ TEST_F(ImageImporterImplTest, PerBufferBytesIsSysmemSizeRoundedUpToPage) {
     return r.MakeTrackedImage(meta.identifier);
   });
 
+  const uint64_t page_size = zx_system_get_page_size();
+  for (const uint64_t raw_vmo_size : {page_size, 4 * page_size}) {
+    SCOPED_TRACE(raw_vmo_size);
+    renderer_per_buffer_bytes.store(0);
+    auto coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = false,
+        .buffer_count = 1,
+        .size_bytes = 64,
+        .raw_vmo_size = raw_vmo_size,
+    });
+    ASSERT_TRUE(coll.registered_ok);
+    auto img =
+        importer_->ImportImage(MakeMetadata(coll.id, /*vmo_index=*/0, 1, 1),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    ASSERT_NE(img, nullptr);
+    RunLoopUntil([&] { return img->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(img->collection()->per_buffer_bytes(), raw_vmo_size);
+    EXPECT_EQ(renderer_per_buffer_bytes.load(), raw_vmo_size);
+  }
+
+  renderer_->SetCreateGpuImageHook(nullptr);
+}
+
+TEST_F(ImageImporterImplTest, InvalidAllocatedSysmemSettingsFailsCollection) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  // Representative malformed allocation reply (missing `raw_vmo_size`); individual field
+  // permutations are exhaustively covered in `flatland_buffers_unittests`.
   auto coll = RegisterCollection(CollectionSpec{
-      .display_branch_succeeds = false,
-      .buffer_count = 1,
-      .per_buffer_bytes = 64,
+      .auto_allocate = false,
+      .customize_info = [](fuchsia_sysmem2::BufferCollectionInfo& info) {
+        info.settings()->buffer_settings()->raw_vmo_size().reset();
+      },
   });
   ASSERT_TRUE(coll.registered_ok);
-  auto img = importer_->ImportImage(MakeMetadata(coll.id, /*vmo_index=*/0, 1, 1),
+
+  // Pre-allocation image fails with `kCollectionFailed` once malformed sysmem info arrives.
+  std::optional<ImportImageError> pre_err;
+  auto pre_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 0, 32, 32), ImageReadinessPolicy::kWaitForImports, reply_holder_,
+      [&](allocation::GlobalImageId, ImportImageError e) { pre_err = e; });
+  fake_sysmem_->CompleteAllocation(coll.sysmem_index);
+  RunLoopUntil([&] { return pre_err.has_value(); });
+  EXPECT_EQ(*pre_err, ImportImageError::kCollectionFailed);
+  EXPECT_EQ(pre_img->display_state(), ImportState::kFailed);
+  EXPECT_EQ(pre_img->gpu_state(), ImportState::kFailed);
+  EXPECT_EQ(pre_img->gpu_error(), ImportImageError::kCollectionFailed);
+  ASSERT_NE(pre_img->collection(), nullptr);
+  EXPECT_EQ(pre_img->collection()->state(), ImportedCollection::State::kFailed);
+
+  // Post-allocation image on the same collection immediately fails with `kCollectionFailed`.
+  std::optional<ImportImageError> post_err;
+  auto post_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 0, 32, 32), ImageReadinessPolicy::kWaitForImports, reply_holder_,
+      [&](allocation::GlobalImageId, ImportImageError e) { post_err = e; });
+  RunLoopUntil([&] { return post_err.has_value(); });
+  EXPECT_EQ(*post_err, ImportImageError::kCollectionFailed);
+  EXPECT_EQ(post_img->display_state(), ImportState::kFailed);
+  EXPECT_EQ(post_img->gpu_state(), ImportState::kFailed);
+  EXPECT_EQ(post_img->gpu_error(), ImportImageError::kCollectionFailed);
+
+  const auto root = ReadInspectRoot();
+  const auto* node = root.GetByPath({"image_import"});
+  ASSERT_NE(node, nullptr);
+  EXPECT_EQ(GetInspectUint(*node, "collection_allocations_failed"), 1u);
+  EXPECT_EQ(GetInspectUint(*node, "image_imports_rejected"), 2u);
+}
+
+TEST_F(ImageImporterImplTest, ValidateImageEnforcesSysmemConstraintsAndSizeBytes) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  const uint64_t page_size = zx_system_get_page_size();
+
+  // 1. Dimensions that fit within `max_size` and page-rounded `raw_vmo_size` (4096) but exceed
+  // `buffer_settings.size_bytes` (1024) are rejected on both post-allocation and pre-allocation
+  // paths, while dimensions fitting in `size_bytes` succeed.
+  {
+    auto coll = RegisterCollection(CollectionSpec{
+        .buffer_count = 2,
+        .size_bytes = 1024,
+        .raw_vmo_size = page_size,
+        .max_size = {64, 64},
+    });
+    ASSERT_TRUE(coll.registered_ok);
+
+    // 32x32 RGBA = 4096 bytes <= `raw_vmo_size`, but > `size_bytes` (1024).
+    std::optional<ImportImageError> err;
+    auto oversized = importer_->ImportImage(
+        MakeMetadata(coll.id, 0, 32, 32), ImageReadinessPolicy::kWaitForImports, reply_holder_,
+        [&](allocation::GlobalImageId, ImportImageError e) { err = e; });
+    RunLoopUntil([&] { return err.has_value(); });
+    EXPECT_EQ(*err, ImportImageError::kImageTooLarge);
+    EXPECT_EQ(oversized->gpu_error(), ImportImageError::kImageTooLarge);
+
+    // Out-of-bounds `vmo_index` takes precedence over `kImageTooLarge`.
+    std::optional<ImportImageError> vmo_err;
+    auto bad_vmo = importer_->ImportImage(
+        MakeMetadata(coll.id, /*vmo_index=*/2, 32, 32), ImageReadinessPolicy::kWaitForImports,
+        reply_holder_, [&](allocation::GlobalImageId, ImportImageError e) { vmo_err = e; });
+    RunLoopUntil([&] { return vmo_err.has_value(); });
+    EXPECT_EQ(*vmo_err, ImportImageError::kInvalidVmoIndex);
+    EXPECT_EQ(bad_vmo->gpu_error(), ImportImageError::kInvalidVmoIndex);
+
+    // Out-of-bounds `vmo_index` also takes precedence over zero dimensions (`kZeroDimensions`).
+    std::optional<ImportImageError> zero_dim_vmo_err;
+    auto bad_vmo_zero_dim = importer_->ImportImage(
+        MakeMetadata(coll.id, /*vmo_index=*/2, 0, 32), ImageReadinessPolicy::kWaitForImports,
+        reply_holder_,
+        [&](allocation::GlobalImageId, ImportImageError e) { zero_dim_vmo_err = e; });
+    RunLoopUntil([&] { return zero_dim_vmo_err.has_value(); });
+    EXPECT_EQ(*zero_dim_vmo_err, ImportImageError::kInvalidVmoIndex);
+    EXPECT_EQ(bad_vmo_zero_dim->gpu_error(), ImportImageError::kInvalidVmoIndex);
+
+    // 16x16 RGBA = 1024 bytes <= `size_bytes` succeeds.
+    auto ok_img =
+        importer_->ImportImage(MakeMetadata(coll.id, 0, 16, 16),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    RunLoopUntil([&] { return ok_img->gpu_state() == ImportState::kReady; });
+  }
+
+  // Same `size_bytes` check on the pre-allocation path.
+  {
+    auto pre_coll = RegisterCollection(CollectionSpec{
+        .auto_allocate = false,
+        .buffer_count = 1,
+        .size_bytes = 1024,
+        .raw_vmo_size = page_size,
+        .max_size = {64, 64},
+    });
+    ASSERT_TRUE(pre_coll.registered_ok);
+    std::optional<ImportImageError> pre_err;
+    auto pre_oversized = importer_->ImportImage(
+        MakeMetadata(pre_coll.id, 0, 32, 32), ImageReadinessPolicy::kWaitForImports, reply_holder_,
+        [&](allocation::GlobalImageId, ImportImageError e) { pre_err = e; });
+    fake_sysmem_->CompleteAllocation(pre_coll.sysmem_index);
+    RunLoopUntil([&] { return pre_err.has_value(); });
+    EXPECT_EQ(*pre_err, ImportImageError::kImageTooLarge);
+    EXPECT_EQ(pre_oversized->gpu_error(), ImportImageError::kImageTooLarge);
+  }
+
+  // 2. Unsupported pixel format fails collection allocation and rejects image import with
+  // `kCollectionFailed`.
+  {
+    auto coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = false,
+        .size_bytes = 65536,
+        .pixel_format = fuchsia_images2::PixelFormat::kMjpeg,
+    });
+    ASSERT_TRUE(coll.registered_ok);
+    std::optional<ImportImageError> err;
+    auto bad = importer_->ImportImage(
+        MakeMetadata(coll.id, 0, 16, 16), ImageReadinessPolicy::kWaitForImports, reply_holder_,
+        [&](allocation::GlobalImageId, ImportImageError e) { err = e; });
+    RunLoopUntil([&] { return err.has_value(); });
+    EXPECT_EQ(*err, ImportImageError::kCollectionFailed);
+    EXPECT_EQ(bad->gpu_error(), ImportImageError::kCollectionFailed);
+    ASSERT_NE(bad->collection(), nullptr);
+    EXPECT_EQ(bad->collection()->state(), ImportedCollection::State::kFailed);
+  }
+}
+
+TEST_F(ImageImporterImplTest, AllocationReplyClosesVmoBufferHandlesImmediately) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  constexpr uint32_t kBufferCount = 2;
+  const uint64_t page_size = zx_system_get_page_size();
+  struct SentHandles {
+    std::array<zx::vmo, kBufferCount> child_vmos;
+    std::array<zx::eventpair, kBufferCount> peer_eps;
+  };
+  auto sent = std::make_shared<SentHandles>();
+  std::array<zx::vmo, kBufferCount> parent_vmos;
+  std::array<zx::eventpair, kBufferCount> local_eps;
+  for (uint32_t i = 0; i < kBufferCount; ++i) {
+    ASSERT_EQ(zx::vmo::create(page_size, 0, &parent_vmos[i]), ZX_OK);
+    ASSERT_EQ(parent_vmos[i].create_child(ZX_VMO_CHILD_SLICE, 0, page_size, &sent->child_vmos[i]),
+              ZX_OK);
+    ASSERT_EQ(zx::eventpair::create(0, &local_eps[i], &sent->peer_eps[i]), ZX_OK);
+  }
+
+  auto coll = RegisterCollection(CollectionSpec{
+      .display_branch_succeeds = false,
+      .buffer_count = kBufferCount,
+      .size_bytes = page_size,
+      .raw_vmo_size = page_size,
+      .customize_info = [sent, kBufferCount](fuchsia_sysmem2::BufferCollectionInfo& info) {
+        ASSERT_EQ(info.buffers()->size(), kBufferCount);
+        for (uint32_t i = 0; i < kBufferCount; ++i) {
+          info.buffers()->at(i).vmo(std::move(sent->child_vmos[i]));
+          info.buffers()->at(i).close_weak_asap(std::move(sent->peer_eps[i]));
+        }
+      },
+  });
+  ASSERT_TRUE(coll.registered_ok);
+
+  // Keep the collection and an imported image alive while verifying that both `vmo` and
+  // `close_weak_asap` handles across every buffer entry were closed immediately upon reply.
+  auto img = importer_->ImportImage(MakeMetadata(coll.id, 0, 16, 16),
                                     ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   ASSERT_NE(img, nullptr);
   RunLoopUntil([&] { return img->gpu_state() == ImportState::kReady; });
 
-  const uint64_t page_size = zx_system_get_page_size();
-  EXPECT_EQ(img->collection()->per_buffer_bytes(), page_size);
-  EXPECT_EQ(renderer_per_buffer_bytes.load(), page_size);
-  renderer_->SetCreateGpuImageHook(nullptr);
-
-  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(0), 0u);
-  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(1), page_size);
-  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(page_size), page_size);
-  EXPECT_EQ(ImportedCollection::VmoBytesPerBuffer(page_size + 1), 2 * page_size);
+  for (uint32_t i = 0; i < kBufferCount; ++i) {
+    SCOPED_TRACE(::testing::Message() << "buffer_index=" << i);
+    EXPECT_EQ(local_eps[i].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+              ZX_OK);
+    EXPECT_EQ(parent_vmos[i].wait_one(ZX_VMO_ZERO_CHILDREN, zx::time::infinite_past(), nullptr),
+              ZX_OK);
+  }
 }
 
 TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMatrix) {
@@ -1172,12 +1393,14 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   EXPECT_TRUE(importer_->SupportsDirectToDisplay());
 
   // 1. Display-capable collection with Y-tiled modifier -> tiling 2, both sysmem clients released.
+  constexpr uint64_t kDispCollBytes = 512u * 512u * 4u;
   auto disp_coll = RegisterCollection(CollectionSpec{
       .buffer_count = 3,
-      .per_buffer_bytes = 16384,
+      .size_bytes = kDispCollBytes,
       .modifier = fuchsia_images2::PixelFormatModifier::kIntelI915YTiled,
       .min_size = {16, 16},
       .max_size = {512, 512},
+      .bytes_per_row_divisor = 128,
   });
   ASSERT_TRUE(disp_coll.registered_ok);
   const auto disp_stats = fake_sysmem_->GetStats(disp_coll.sysmem_index);
@@ -1193,7 +1416,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   ASSERT_NE(img->collection(), nullptr);
   EXPECT_EQ(img->collection()->state(), ImportedCollection::State::kDisplayCapable);
   EXPECT_EQ(img->collection()->tiling_type(), 2u);
-  EXPECT_EQ(img->collection()->per_buffer_bytes(), 16384u);
+  EXPECT_EQ(img->collection()->per_buffer_bytes(), kDispCollBytes);
   RunLoopUntil([&] {
     return img->display_state() == ImportState::kReady && img->gpu_state() == ImportState::kReady;
   });
@@ -1203,7 +1426,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   auto gpu_only_coll = RegisterCollection(CollectionSpec{
       .display_branch_succeeds = false,
       .buffer_count = 2,
-      .per_buffer_bytes = 4096,
+      .size_bytes = 4096,
   });
   ASSERT_TRUE(gpu_only_coll.registered_ok);
 
@@ -1335,14 +1558,17 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationAllocationAndSysmemReleaseMa
   EXPECT_EQ(pre_bounds_img->gpu_error(), ImportImageError::kImageTooLarge);
 
   // Dimensions exceeding `INT32_MAX` (both width and height) are rejected with `kImageTooLarge`
-  // even when sysmem `max_size` allows `UINT32_MAX`.
+  // even when sysmem `max_size`, `max_width_times_height`, `max_bytes_per_row`, and `size_bytes`
+  // would all accept the image.
   auto huge_max_coll = RegisterCollection(CollectionSpec{
+      .size_bytes = uint64_t{0x80000000u},
+      .pixel_format = fuchsia_images2::PixelFormat::kR8,
       .min_size = {1, 1},
       .max_size = {UINT32_MAX, UINT32_MAX},
   });
   ASSERT_TRUE(huge_max_coll.registered_ok);
   for (const auto& [w, h] :
-       std::array<std::pair<uint32_t, uint32_t>, 2>{{{0x80000000u, 64}, {64, 0x80000000u}}}) {
+       std::array<std::pair<uint32_t, uint32_t>, 2>{{{0x80000000u, 1}, {1, 0x80000000u}}}) {
     SCOPED_TRACE(::testing::Message() << "int32_overflow=" << w << "x" << h);
     std::optional<ImportImageError> int32_overflow_err;
     auto int32_overflow_img = importer_->ImportImage(
@@ -2117,7 +2343,7 @@ TEST_F(ImageImporterImplTest, DirectToDisplayDisabledSkipsTokenGroupAndCoordinat
   CreateImporter(cfg);
   EXPECT_FALSE(importer_->SupportsDirectToDisplay());
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2, .size_bytes = 4096});
   ASSERT_TRUE(coll.registered_ok);
   const auto stats = fake_sysmem_->GetStats(coll.sysmem_index);
   EXPECT_EQ(stats.token_groups_created, 0u);
@@ -2154,7 +2380,7 @@ TEST_P(ReplyThreadModeTest, DisplayImportsFrameWaitFailureForgetAndPeerClosed) {
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg);
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4, .size_bytes = 16384});
   ASSERT_TRUE(coll.registered_ok);
 
   // 1. Idle-window display + GPU import completes and steady-state `SignalWhenReady()` returns an
@@ -4098,7 +4324,7 @@ TEST_F(ImageImporterImplTest,
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg);
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 2, .size_bytes = 16384});
   ASSERT_TRUE(coll.registered_ok);
 
   libsync::Completion gpu_entered;
@@ -4160,17 +4386,19 @@ TEST_F(ImageImporterImplTest, DeduplicationWastedCountersAndInspectMetrics) {
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg, "kinds=concurrent,never_shown=when_free");
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 6, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 6, .size_bytes = 4096});
   ASSERT_TRUE(coll.registered_ok);
 
   // `used_direct` is presented and composed direct-to-display after deduplicating a duplicate span;
   // its GPU import was never sampled (`wasted_gpu_imports == 1`, `wasted_display_imports == 0`).
-  auto used_direct = importer_->ImportImage(
-      MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto used_direct =
+      importer_->ImportImage(MakeMetadata(coll.id, 0, 32, 32),
+                             ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   // `never_used` finishes both imports and is released unused (`wasted_display == 1`,
   // `wasted_gpu == 1`).
-  auto never_used = importer_->ImportImage(
-      MakeMetadata(coll.id, 1), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto never_used =
+      importer_->ImportImage(MakeMetadata(coll.id, 1, 32, 32),
+                             ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
 
   // `sampled_img` has its GPU image marked sampled (`gpu_frames_ == 0`), proving `WasSampled()`
   // suppresses `wasted_gpu_imports`.
@@ -4181,15 +4409,17 @@ TEST_F(ImageImporterImplTest, DeduplicationWastedCountersAndInspectMetrics) {
            never_used->gpu_state() == ImportState::kReady;
   });
   renderer_->set_default_sampled(true);
-  auto sampled_img = importer_->ImportImage(
-      MakeMetadata(coll.id, 2), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto sampled_img =
+      importer_->ImportImage(MakeMetadata(coll.id, 2, 32, 32),
+                             ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
   RunLoopUntil([&] { return sampled_img->gpu_state() == ImportState::kReady; });
   renderer_->set_default_sampled(false);
 
   // `gpu_composed` is composed in a non-direct frame (`gpu_frames_ == 1`), proving `gpu_frames_ >
   // 0` suppresses `wasted_gpu_imports`.
-  auto gpu_composed = importer_->ImportImage(
-      MakeMetadata(coll.id, 3), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  auto gpu_composed =
+      importer_->ImportImage(MakeMetadata(coll.id, 3, 32, 32),
+                             ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
 
   RunLoopUntil([&] {
     return used_direct->display_state() == ImportState::kReady &&
@@ -4354,7 +4584,7 @@ TEST_F(ImageImporterImplTest, MultiThreadedConcurrentSessionsWorkersAndFramesStr
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg);
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 16, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 16, .size_bytes = 16384});
   ASSERT_TRUE(coll.registered_ok);
 
   std::mutex shared_images_mutex;
@@ -4478,7 +4708,7 @@ TEST_F(ImageImporterImplTest, LiveQueueAndInFlightInspectGaugesAndReleasePruning
   cfg.never_shown_imports = NeverShownImports::kWhenFree;
   CreateImporter(cfg);
 
-  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4, .per_buffer_bytes = 4096});
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 4, .size_bytes = 16384});
   ASSERT_TRUE(coll.registered_ok);
 
   libsync::Completion disp_entered;

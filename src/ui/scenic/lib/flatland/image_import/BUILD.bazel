@@ -28,11 +28,11 @@ fx_cc_library(
     visibility = ["//src/ui/scenic/lib/flatland:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
-        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/lib/fit",
         "//src/ui/scenic/lib/allocation",
         "//src/ui/scenic/lib/display:types",
+        "//src/ui/scenic/lib/flatland/buffers",
         "//src/ui/scenic/lib/utils",
         "//zircon/system/ulib/zx",
     ],

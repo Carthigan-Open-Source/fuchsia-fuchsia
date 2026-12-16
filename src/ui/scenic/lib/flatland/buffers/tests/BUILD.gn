@@ -34,7 +34,10 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 cc_test_executable("unittests") {
-  sources = [ "buffer_collection_unittest.cc" ]
+  sources = [
+    "buffer_collection_unittest.cc",
+    "util_unittest.cc",
+  ]
   output_name = "flatland_buffers_unittests"
   visibility = [
     ":*",

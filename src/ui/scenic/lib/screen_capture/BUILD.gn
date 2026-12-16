@@ -18,6 +18,7 @@ source_set("screen_capture") {
     "//src/lib/fsl",
     "//src/ui/lib/escher",
     "//src/ui/scenic/lib/allocation",
+    "//src/ui/scenic/lib/flatland/buffers",
     "//src/ui/scenic/lib/flatland/engine",
   ]
 

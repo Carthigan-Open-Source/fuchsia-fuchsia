@@ -6,6 +6,7 @@
 #define SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_VK_RENDERER_H_
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 
 #include <memory>
 #include <memory_resource>
@@ -18,6 +19,7 @@
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 
 namespace flatland {
@@ -118,14 +120,17 @@ class VkRenderer final : public Renderer {
 
   void WrapGpuImage(VkGpuImage& slot, GlobalImageId id);
 
-  // Wrapper struct to contain the sysmem collection handle, the vulkan
-  // buffer collection.
+  // Wrapper struct to contain the sysmem collection handle, the vulkan buffer collection, and the
+  // validated sysmem image constraints once allocation completes.
   struct CollectionData {
     fidl::WireSyncClient<fuchsia_sysmem2::BufferCollection> collection;
     vk::BufferCollectionFUCHSIA vk_collection;
+    std::optional<ValidatedSysmemImageConstraints> image_constraints;
+  };
 
-    // Bit to track whether we've confirmed the allocation's completion.
-    bool is_allocated = false;
+  struct AllocatedVulkanBufferCollection {
+    vk::BufferCollectionFUCHSIA vk_collection;
+    const ValidatedSysmemImageConstraints* image_constraints = nullptr;
   };
 
   // Creates a vk::BufferCollectionFUCHSIA with the proper constraints set.
@@ -135,19 +140,21 @@ class VkRenderer final : public Renderer {
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
       std::optional<fuchsia_math::SizeU> size);
 
-  // Finds the relevant vulkan buffer collection, checks that it is allocated, and returns it.
-  // If the buffer is missing or not allocated it returns std::nullopt.
-  std::optional<vk::BufferCollectionFUCHSIA> GetAllocatedVulkanBufferCollection(
+  // Finds the relevant vulkan buffer collection, verifies that it is allocated, and caches its
+  // validated sysmem image constraints. Returns `std::nullopt` if the collection is missing, not
+  // allocated, or has invalid sysmem settings. The returned `image_constraints` pointer remains
+  // valid until `ReleaseBufferCollection()` erases `collection_id`.
+  std::optional<AllocatedVulkanBufferCollection> GetAllocatedVulkanBufferCollection(
       allocation::GlobalBufferCollectionId collection_id, BufferCollectionUsage usage);
 
   bool ImportRenderTargetImage(const allocation::ImageMetadata& metadata,
-                               vk::BufferCollectionFUCHSIA vk_collection);
+                               const AllocatedVulkanBufferCollection& collection);
   bool ImportReadbackImage(const allocation::ImageMetadata& metadata,
-                           vk::BufferCollectionFUCHSIA vk_collection);
+                           const AllocatedVulkanBufferCollection& collection);
 
-  // The function ExtractImage() creates an escher Image from a sysmem collection vmo.
+  // Creates an Escher `Image` from a sysmem collection VMO.
   escher::ImagePtr ExtractImage(const ImageMetadata& metadata, BufferCollectionUsage bc_usage,
-                                vk::BufferCollectionFUCHSIA collection,
+                                const AllocatedVulkanBufferCollection& collection,
                                 vk::ImageUsageFlags image_usage, bool readback = false);
 
   // Copies |source_image| into |dest_image|.
@@ -173,13 +180,14 @@ class VkRenderer final : public Renderer {
   // Escher is how we access Vulkan on the main thread.
   escher::EscherWeakPtr escher_;
 
-  // `vk_device_` and `vk_physical_device_memory_properties_` are captured by
-  // value and `vk_loader_` as a `const` reference into
+  // `vk_device_`, `is_virtual_gpu_`, and `vk_physical_device_memory_properties_`
+  // are captured by value and `vk_loader_` as a `const` reference into
   // `escher_->device()->dispatch_loader()` at construction on main so worker
   // threads never dereference the `escher_` `fxl::WeakPtr`
   // (image_import/DESIGN.md#renderer-contract).
   vk::Device vk_device_;
   const vk::detail::DispatchLoaderDynamic& vk_loader_;
+  const bool is_virtual_gpu_;
   const vk::PhysicalDeviceMemoryProperties vk_physical_device_memory_properties_;
 
   // Vulkan rendering component.

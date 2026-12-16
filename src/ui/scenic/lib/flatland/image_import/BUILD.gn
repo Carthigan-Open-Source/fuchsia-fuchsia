@@ -18,6 +18,7 @@ source_set("impl") {
     "//sdk/lib/fit-promise",
     "//src/lib/fxl",
     "//src/ui/scenic/lib/display/coordinator_proxy",
+    "//src/ui/scenic/lib/flatland/buffers",
     "//src/ui/scenic/lib/flatland/renderer",
     "//src/ui/scenic/lib/scheduling:duration_predictors",
     "//zircon/system/ulib/inspect",
@@ -92,11 +93,11 @@ if (is_fuchsia) {
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
-      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
       "//sdk/lib/fit",
       "//src/ui/scenic/lib/allocation",
       "//src/ui/scenic/lib/display:types",
+      "//src/ui/scenic/lib/flatland/buffers",
       "//src/ui/scenic/lib/utils",
       "//zircon/system/ulib/zx",
     ]

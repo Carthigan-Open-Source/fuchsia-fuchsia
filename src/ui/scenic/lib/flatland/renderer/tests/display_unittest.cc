@@ -257,8 +257,8 @@ VK_TEST_F(DisplayTest, SetAllConstraintsTest) {
     client_collection_info = std::move(wait_result->buffer_collection_info().value());
   }
   EXPECT_TRUE(observer_collection->Release().ok());
-  const uint64_t per_buffer_bytes = flatland::ImportedCollection::VmoBytesPerBuffer(
-      client_collection_info.settings()->buffer_settings()->size_bytes().value());
+  const uint64_t per_buffer_bytes =
+      client_collection_info.settings()->buffer_settings()->raw_vmo_size().value();
 
   // Now that the renderer, client, and display have set their constraints and sysmem has allocated,
   // creating a GPU image slot should succeed.

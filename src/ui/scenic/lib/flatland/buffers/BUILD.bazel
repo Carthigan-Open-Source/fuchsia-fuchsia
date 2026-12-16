@@ -16,7 +16,14 @@ fx_cc_library(
         "buffer_collection.h",
         "util.h",
     ],
-    visibility = ["//src/ui/scenic/lib/flatland:__subpackages__"],
+    implementation_deps = [
+        "//zircon/system/ulib/image-format",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [
+        "//src/ui/scenic/lib/flatland:__subpackages__",
+        "//src/ui/scenic/lib/screen_capture:__pkg__",
+    ],
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",

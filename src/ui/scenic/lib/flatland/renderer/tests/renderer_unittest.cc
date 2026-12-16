@@ -97,6 +97,87 @@ static void sRGBtoLinear(const uint8_t* in_sRGB, uint8_t* out_linear, uint32_t n
 }
 
 namespace {
+
+class ScopedGetImageMemoryRequirementsHook {
+ public:
+  // Intercepts `loader.vkGetImageMemoryRequirements` for the lifetime of this guard.
+  // `override_size`, when set, replaces the reported `memory_requirements->size`.
+  // `observed_size_out`, when non-null, records the driver's real reported size before overriding.
+  ScopedGetImageMemoryRequirementsHook(vk::detail::DispatchLoaderDynamic& loader,
+                                       std::optional<uint64_t> override_size,
+                                       uint64_t* observed_size_out = nullptr)
+      : loader_(loader),
+        original_(loader.vkGetImageMemoryRequirements),
+        override_size_(override_size),
+        observed_size_out_(observed_size_out) {
+    FX_CHECK(active_instance_ == nullptr);
+    active_instance_ = this;
+    loader_.vkGetImageMemoryRequirements = &Trampoline;
+  }
+
+  ~ScopedGetImageMemoryRequirementsHook() {
+    loader_.vkGetImageMemoryRequirements = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedGetImageMemoryRequirementsHook(const ScopedGetImageMemoryRequirementsHook&) = delete;
+  ScopedGetImageMemoryRequirementsHook& operator=(const ScopedGetImageMemoryRequirementsHook&) =
+      delete;
+
+ private:
+  static void VKAPI_CALL Trampoline(VkDevice device, VkImage image,
+                                    VkMemoryRequirements* memory_requirements) {
+    ScopedGetImageMemoryRequirementsHook* self = active_instance_;
+    self->original_(device, image, memory_requirements);
+    if (self->observed_size_out_ != nullptr) {
+      *self->observed_size_out_ = memory_requirements->size;
+    }
+    if (self->override_size_.has_value()) {
+      memory_requirements->size = *self->override_size_;
+    }
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkGetImageMemoryRequirements original_;
+  std::optional<uint64_t> override_size_;
+  uint64_t* observed_size_out_ = nullptr;
+  static inline ScopedGetImageMemoryRequirementsHook* active_instance_ = nullptr;
+};
+
+class ScopedAllocateMemoryCounterHook {
+ public:
+  // Counts calls to `loader.vkAllocateMemory` for the lifetime of this guard.
+  ScopedAllocateMemoryCounterHook(vk::detail::DispatchLoaderDynamic& loader, uint32_t* call_count)
+      : loader_(loader), original_(loader.vkAllocateMemory), call_count_(call_count) {
+    FX_CHECK(active_instance_ == nullptr);
+    FX_CHECK(call_count_ != nullptr);
+    active_instance_ = this;
+    loader_.vkAllocateMemory = &Trampoline;
+  }
+
+  ~ScopedAllocateMemoryCounterHook() {
+    loader_.vkAllocateMemory = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedAllocateMemoryCounterHook(const ScopedAllocateMemoryCounterHook&) = delete;
+  ScopedAllocateMemoryCounterHook& operator=(const ScopedAllocateMemoryCounterHook&) = delete;
+
+ private:
+  static VkResult VKAPI_CALL Trampoline(VkDevice device, const VkMemoryAllocateInfo* allocate_info,
+                                        const VkAllocationCallbacks* allocator,
+                                        VkDeviceMemory* memory) {
+    ScopedAllocateMemoryCounterHook* self = active_instance_;
+    ++(*self->call_count_);
+    return self->original_(device, allocate_info, allocator, memory);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkAllocateMemory original_;
+  uint32_t* call_count_;
+  static inline ScopedAllocateMemoryCounterHook* active_instance_ = nullptr;
+};
+
 static constexpr float kDegreesToRadians = glm::pi<float>() / 180.f;
 
 const size_t kBytesPerRGBAPixel = 4;
@@ -198,8 +279,7 @@ struct ScopedClientCollection {
 
   static ScopedClientCollection CreateFromAllocated(
       allocation::GlobalBufferCollectionId id,
-      std::unique_ptr<Renderer::GpuCollection> gpu_collection, uint64_t per_buffer_bytes,
-      uint32_t num_buffers = 1) {
+      std::unique_ptr<Renderer::GpuCollection> gpu_collection, uint64_t per_buffer_bytes) {
     ScopedClientCollection out;
     if (!utils::IsOnMainThread() && async_get_default_dispatcher() != nullptr) {
       out.dispatcher_setter = std::make_unique<utils::ScopedThreadDispatcherSetter>(
@@ -212,8 +292,7 @@ struct ScopedClientCollection {
     }
     ImageImportTestPeer::SetCollectionState(
         *out.imported_collection, ImportedCollection::State::kGpuOnly,
-        fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, per_buffer_bytes,
-        num_buffers);
+        fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, per_buffer_bytes);
     return out;
   }
 
@@ -240,11 +319,10 @@ struct ScopedClientCollection {
     EXPECT_TRUE(wait_result.is_ok());
     fuchsia_sysmem2::BufferCollectionInfo info =
         std::move(wait_result->buffer_collection_info().value());
-    const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-        info.settings()->buffer_settings()->size_bytes().value());
+    const uint64_t per_buffer_bytes = info.settings()->buffer_settings()->raw_vmo_size().value();
 
     ScopedClientCollection out = CreateFromAllocated(
-        id, gpu_col.is_ok() ? std::move(gpu_col.value()) : nullptr, per_buffer_bytes, num_buffers);
+        id, gpu_col.is_ok() ? std::move(gpu_col.value()) : nullptr, per_buffer_bytes);
     out.collection_info = std::move(info);
     out.collection_ptr = std::move(collection_ptr);
     return out;
@@ -742,6 +820,145 @@ void AsyncEventSignalTest(async::TestLoop& loop, Renderer* renderer,
   EXPECT_TRUE(signaled);
 }
 
+void ImportBufferImageRejectsDimensionsExceedingAllocatedBufferSizeTest(
+    async::TestLoop& loop, Renderer* renderer,
+    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator, bool use_vulkan) {
+  constexpr BufferCollectionUsage kUsages[] = {
+      BufferCollectionUsage::kRenderTarget,
+      BufferCollectionUsage::kReadback,
+  };
+
+  for (const BufferCollectionUsage usage : kUsages) {
+    SCOPED_TRACE(::testing::Message()
+                 << "usage="
+                 << (usage == BufferCollectionUsage::kRenderTarget ? "kRenderTarget"
+                                                                   : "kReadback"));
+    auto [dup_token, local_token] = SysmemTokens::Create(sysmem_allocator);
+    const auto bcid = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(
+        RunPromise(loop, renderer->ImportBufferCollection(
+                             bcid, sysmem_allocator, std::move(dup_token), usage, std::nullopt)));
+
+    // Allocate a 16x16 buffer and read back the negotiated sysmem constraints so the tested
+    // dimensions account for driver-specific row-stride and size constraints (such as Freedreno's
+    // 256-byte row divisor and 32-pixel `required_max_size` height padding, as well as any driver
+    // `size_alignment`).
+    constexpr uint32_t kAllocatedWidth = 16;
+    constexpr uint32_t kAllocatedHeight = 16;
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+    {
+      fidl::Arena arena;
+      auto bind_result = sysmem_allocator->BindSharedCollection(
+          fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+              .token(std::move(local_token))
+              .buffer_collection_request(std::move(server_end))
+              .Build());
+      ASSERT_TRUE(bind_result.ok());
+    }
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> client_collection(std::move(client_end));
+
+    std::vector<fuchsia_images2::PixelFormatModifier> format_modifiers = {
+        fuchsia_images2::PixelFormatModifier::kLinear,
+    };
+    if (use_vulkan && escher::VulkanIsSupported() && escher::test::GlobalEscherUsesVirtualGpu()) {
+      format_modifiers.push_back(fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal);
+    }
+    std::vector<fuchsia_sysmem2::ImageFormatConstraints> image_format_constraints;
+    image_format_constraints.reserve(format_modifiers.size());
+    for (const auto modifier : format_modifiers) {
+      fuchsia_sysmem2::ImageFormatConstraints ifc;
+      ifc.color_spaces(std::vector{fuchsia_images2::ColorSpace::kSrgb});
+      ifc.pixel_format(fuchsia_images2::PixelFormat::kR8G8B8A8);
+      ifc.pixel_format_modifier(modifier);
+      ifc.required_min_size(fuchsia_math::SizeU(kAllocatedWidth, kAllocatedHeight));
+      ifc.required_max_size_list(
+          std::vector{fuchsia_math::SizeU(kAllocatedWidth, kAllocatedHeight)});
+      image_format_constraints.push_back(std::move(ifc));
+    }
+    fuchsia_sysmem2::BufferCollectionConstraints client_constraints;
+    client_constraints.usage(use_vulkan ? get_none_usage() : get_cpu_usage_read());
+    client_constraints.min_buffer_count(1);
+    client_constraints.image_format_constraints(std::move(image_format_constraints));
+    fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+    set_constraints_request.constraints(std::move(client_constraints));
+    ASSERT_TRUE(client_collection->SetConstraints(std::move(set_constraints_request)).is_ok());
+
+    auto wait_result = client_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    const auto& info = wait_result->buffer_collection_info().value();
+    ASSERT_TRUE(client_collection->Release().is_ok());
+
+    const auto constraints = ExtractValidatedSysmemImageConstraints(info);
+    ASSERT_TRUE(constraints.has_value());
+    const uint32_t align_w = constraints->size_alignment_width();
+    const uint32_t align_h = constraints->size_alignment_height();
+    const uint32_t valid_width =
+        ((std::max(kAllocatedWidth, constraints->min_width()) + align_w - 1) / align_w) * align_w;
+    const uint32_t valid_height =
+        ((std::max(kAllocatedHeight, constraints->min_height()) + align_h - 1) / align_h) * align_h;
+    const uint32_t min_unaligned_row_bytes =
+        std::max(constraints->stride_bytes_per_width_pixel() * valid_width,
+                 constraints->min_bytes_per_row());
+    const uint32_t row_divisor = constraints->bytes_per_row_divisor();
+    const uint32_t bytes_per_row =
+        ((min_unaligned_row_bytes + row_divisor - 1) / row_divisor) * row_divisor;
+    ASSERT_GT(bytes_per_row, 0u);
+
+    const uint32_t min_failing_height =
+        static_cast<uint32_t>(constraints->size_bytes() / bytes_per_row) + 1;
+    const uint32_t rejected_height = ((min_failing_height + align_h - 1) / align_h) * align_h;
+    const ImageMetadata oversized_size_bytes = {
+        .collection_id = bcid,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = valid_width,
+        .height = rejected_height,
+    };
+    ASSERT_EQ(ValidateImageMetadataAgainstConstraints(oversized_size_bytes, *constraints),
+              ImageConstraintViolation::kImageSizeExceedsBufferSize);
+    EXPECT_FALSE(RunPromise(loop, renderer->ImportBufferImage(oversized_size_bytes, usage)));
+
+    // Exceed both `size_bytes` and `raw_vmo_size`.
+    const uint32_t min_vmo_failing_height =
+        static_cast<uint32_t>(constraints->raw_vmo_size() / bytes_per_row) + 1;
+    const uint32_t rejected_vmo_height =
+        ((min_vmo_failing_height + align_h - 1) / align_h) * align_h;
+    const ImageMetadata oversized_raw_vmo = {
+        .collection_id = bcid,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = valid_width,
+        .height = rejected_vmo_height,
+    };
+    ASSERT_EQ(ValidateImageMetadataAgainstConstraints(oversized_raw_vmo, *constraints),
+              ImageConstraintViolation::kImageSizeExceedsBufferSize);
+    EXPECT_FALSE(RunPromise(loop, renderer->ImportBufferImage(oversized_raw_vmo, usage)));
+
+    // Importing at the allocated dimensions (rounded up to `size_alignment` / `min_size` when
+    // required by the driver) and smaller valid dimensions (1x1, when permitted by driver
+    // alignment/min_size) on the same collection should succeed.
+    const ImageMetadata valid_image = {
+        .collection_id = bcid,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = valid_width,
+        .height = valid_height,
+    };
+    ASSERT_EQ(ValidateImageMetadataAgainstConstraints(valid_image, *constraints), std::nullopt);
+    EXPECT_TRUE(RunPromise(loop, renderer->ImportBufferImage(valid_image, usage)));
+    const ImageMetadata one_by_one = {
+        .collection_id = bcid,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = 1,
+        .height = 1,
+    };
+    if (!ValidateImageMetadataAgainstConstraints(one_by_one, *constraints).has_value()) {
+      EXPECT_TRUE(RunPromise(loop, renderer->ImportBufferImage(one_by_one, usage)));
+    }
+  }
+}
+
 TEST_F(NullRendererTest, ImportCollectionTest) {
   async::TestLoop loop;
   NullRenderer renderer;
@@ -768,6 +985,14 @@ TEST_F(NullRendererTest, ImportImageTest) {
   NullRenderer renderer;
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   ImportImageTest(loop, &renderer, sysmem_allocator, /*use_vulkan*/ false);
+}
+
+TEST_F(NullRendererTest, ImportBufferImageRejectsDimensionsExceedingAllocatedBufferSize) {
+  async::TestLoop loop;
+  NullRenderer renderer;
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  ImportBufferImageRejectsDimensionsExceedingAllocatedBufferSizeTest(
+      loop, &renderer, sysmem_allocator, /*use_vulkan=*/false);
 }
 
 TEST_F(NullRendererTest, DeregistrationTest) {
@@ -895,6 +1120,84 @@ VK_TEST_F(VulkanRendererTest, BadImageInputTest) {
   auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   BadImageInputTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
+}
+
+VK_TEST_F(VulkanRendererTest, ImportBufferImageRejectsDimensionsExceedingAllocatedBufferSize) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  ImportBufferImageRejectsDimensionsExceedingAllocatedBufferSizeTest(
+      loop, renderer.get(), sysmem_allocator, /*use_vulkan=*/true);
+}
+
+VK_TEST_F(VulkanRendererTest, ExtractImageRejectsMemoryRequirementsExceedingRawVmoSize) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto& dispatch_loader =
+      const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+
+  constexpr BufferCollectionUsage kUsages[] = {
+      BufferCollectionUsage::kRenderTarget,
+      BufferCollectionUsage::kReadback,
+  };
+
+  for (const BufferCollectionUsage usage : kUsages) {
+    SCOPED_TRACE(::testing::Message()
+                 << "usage="
+                 << (usage == BufferCollectionUsage::kRenderTarget ? "kRenderTarget"
+                                                                   : "kReadback"));
+    fuchsia_sysmem2::BufferCollectionInfo collection_info;
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+    constexpr uint32_t kWidth = 16;
+    constexpr uint32_t kHeight = 16;
+    const auto bcid = SetupBufferCollection(loop, 1, kWidth, kHeight, usage, renderer.get(),
+                                            sysmem_allocator, &collection_info, collection_ptr);
+    const uint64_t raw_vmo_size =
+        collection_info.settings()->buffer_settings()->raw_vmo_size().value();
+
+    {
+      uint32_t allocate_memory_calls = 0;
+      ScopedAllocateMemoryCounterHook alloc_hook(dispatch_loader, &allocate_memory_calls);
+      ScopedGetImageMemoryRequirementsHook hook(dispatch_loader, raw_vmo_size + 1);
+
+      EXPECT_FALSE(RunPromise(
+          loop, renderer->ImportBufferImage({.collection_id = bcid,
+                                             .identifier = allocation::GenerateUniqueImageId(),
+                                             .vmo_index = 0,
+                                             .width = kWidth,
+                                             .height = kHeight},
+                                            usage)));
+      EXPECT_EQ(allocate_memory_calls, 0u);
+    }
+
+    {
+      uint32_t allocate_memory_calls = 0;
+      ScopedAllocateMemoryCounterHook alloc_hook(dispatch_loader, &allocate_memory_calls);
+      ScopedGetImageMemoryRequirementsHook hook(dispatch_loader, raw_vmo_size);
+
+      EXPECT_TRUE(RunPromise(
+          loop, renderer->ImportBufferImage({.collection_id = bcid,
+                                             .identifier = allocation::GenerateUniqueImageId(),
+                                             .vmo_index = 0,
+                                             .width = kWidth,
+                                             .height = kHeight},
+                                            usage)));
+      EXPECT_EQ(allocate_memory_calls, 1u);
+    }
+
+    // With the normal `vkGetImageMemoryRequirements()` restored, importing the image succeeds.
+    EXPECT_TRUE(RunPromise(
+        loop, renderer->ImportBufferImage({.collection_id = bcid,
+                                           .identifier = allocation::GenerateUniqueImageId(),
+                                           .vmo_index = 0,
+                                           .width = kWidth,
+                                           .height = kHeight},
+                                          usage)));
+  }
 }
 
 VK_TEST_F(VulkanRendererTest, ImportImageTest) {
@@ -2595,8 +2898,8 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
                   .value(),
               pixel_format);
   }
-  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-      image_collection_info.settings()->buffer_settings()->size_bytes().value());
+  const uint64_t per_buffer_bytes =
+      image_collection_info.settings()->buffer_settings()->raw_vmo_size().value();
   ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
       image_collection_id, std::move(gpu_col.value()), per_buffer_bytes);
 
@@ -2773,8 +3076,8 @@ VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {
     EXPECT_TRUE(
         image_collection_info.settings().value().buffer_settings().value().is_secure().value());
   }
-  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-      image_collection_info.settings()->buffer_settings()->size_bytes().value());
+  const uint64_t per_buffer_bytes =
+      image_collection_info.settings()->buffer_settings()->raw_vmo_size().value();
   ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
       image_collection_id, std::move(gpu_col.value()), per_buffer_bytes);
 
@@ -2856,11 +3159,13 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
   // Setup the render target collection.
+  const uint32_t kTargetWidth = 16;
+  const uint32_t kTargetHeight = 8;
   allocation::GlobalBufferCollectionId target_id = allocation::GenerateUniqueBufferCollectionId();
   auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
-  auto promise1 =
-      renderer->ImportBufferCollection(target_id, sysmem_allocator, std::move(dup_token),
-                                       BufferCollectionUsage::kRenderTarget, std::nullopt);
+  auto promise1 = renderer->ImportBufferCollection(
+      target_id, sysmem_allocator, std::move(dup_token), BufferCollectionUsage::kRenderTarget,
+      std::optional<fuchsia_math::SizeU>({kTargetWidth, kTargetHeight}));
   ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
   auto [target_client_end, target_server_end] =
       fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
@@ -2892,8 +3197,6 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
   EXPECT_EQ(target_id, readback_id);
 
   // Create the render_target image metadata and import.
-  const uint32_t kTargetWidth = 16;
-  const uint32_t kTargetHeight = 8;
   ImageMetadata render_target = {.collection_id = target_id,
                                  .identifier = allocation::GenerateUniqueImageId(),
                                  .vmo_index = 0,
@@ -2953,11 +3256,13 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
   // Setup the render target collection.
+  const uint32_t kTargetWidth = 16;
+  const uint32_t kTargetHeight = 8;
   allocation::GlobalBufferCollectionId target_id = allocation::GenerateUniqueBufferCollectionId();
   auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
-  auto promise1 =
-      renderer->ImportBufferCollection(target_id, sysmem_allocator, std::move(dup_token),
-                                       BufferCollectionUsage::kRenderTarget, std::nullopt);
+  auto promise1 = renderer->ImportBufferCollection(
+      target_id, sysmem_allocator, std::move(dup_token), BufferCollectionUsage::kRenderTarget,
+      std::optional<fuchsia_math::SizeU>({kTargetWidth, kTargetHeight}));
   ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
   auto [target_client_end, target_server_end] =
       fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
@@ -2981,8 +3286,6 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   EXPECT_TRUE(release_result.is_ok());
 
   // Setup the readback collection to verify that layer2 was filtered out.
-  const uint32_t kTargetWidth = 16;
-  const uint32_t kTargetHeight = 8;
   fuchsia_sysmem2::BufferCollectionInfo readback_info;
   fidl::SyncClient<fuchsia_sysmem2::BufferCollection> readback_ptr;
   auto readback_id = SetupBufferCollection(
@@ -3296,8 +3599,7 @@ class VkRendererGpuSlotTest : public RendererTest {
     ImageImportTestPeer::SetGpuCollection(*collection, std::move(client_col.gpu_collection));
     ImageImportTestPeer::SetCollectionState(
         *collection, ImportedCollection::State::kGpuOnly,
-        fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, client_col.per_buffer_bytes,
-        static_cast<uint32_t>(client_col.info.buffers()->size()));
+        fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, client_col.per_buffer_bytes);
     armed_collections_.push_back(collection);
     return collection;
   }
@@ -3350,8 +3652,7 @@ class VkRendererGpuSlotTest : public RendererTest {
     auto wait_result = out->collection_ptr->WaitForAllBuffersAllocated();
     ASSERT_TRUE(wait_result.is_ok());
     out->info = std::move(wait_result->buffer_collection_info().value());
-    out->per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-        out->info.settings()->buffer_settings()->size_bytes().value());
+    out->per_buffer_bytes = out->info.settings()->buffer_settings()->raw_vmo_size().value();
   }
 
   static void FillSolidRgbaBuffer(fuchsia_sysmem2::BufferCollectionInfo& info, uint32_t vmo_index,
@@ -3864,8 +4165,8 @@ VK_TEST_F(VkRendererGpuSlotTest,
   ASSERT_TRUE(client_wait.is_ok());
   const auto& client_info = client_wait->buffer_collection_info().value();
   ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
-  const uint64_t per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-      client_info.settings()->buffer_settings()->size_bytes().value());
+  const uint64_t per_buffer_bytes =
+      client_info.settings()->buffer_settings()->raw_vmo_size().value();
 
   const ImageMetadata protected_meta = {.collection_id = client_col_id,
                                         .identifier = allocation::GenerateUniqueImageId(),
@@ -4169,8 +4470,7 @@ VK_TEST_F(VkRendererGpuSlotTest, WeakCollectionStrongVmosDroppedBeforeCreateGpuI
         auto wait_result = out->collection_ptr->WaitForAllBuffersAllocated();
         ASSERT_TRUE(wait_result.is_ok());
         out->info = std::move(wait_result->buffer_collection_info().value());
-        out->per_buffer_bytes = ImportedCollection::VmoBytesPerBuffer(
-            out->info.settings()->buffer_settings()->size_bytes().value());
+        out->per_buffer_bytes = out->info.settings()->buffer_settings()->raw_vmo_size().value();
       };
 
   auto drop_strong_vmos_and_wait_closed =
@@ -4244,6 +4544,67 @@ VK_TEST_F(VkRendererGpuSlotTest, WeakCollectionStrongVmosDroppedBeforeCreateGpuI
       EXPECT_EQ(res1.error_value(), ImportImageError::kGpuImportFailed);
     }
   }
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageRejectsMemoryRequirementsExceedingPerBufferBytes) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
+
+  constexpr uint32_t kWidth = 16;
+  constexpr uint32_t kHeight = 16;
+  AllocatedClientCollection client_col;
+  ASSERT_NO_FATAL_FAILURE(
+      AllocateClientCollection(&client_col, /*image_count=*/1, kWidth, kHeight));
+
+  auto& dispatch_loader =
+      const_cast<vk::detail::DispatchLoaderDynamic&>(escher_->device()->dispatch_loader());
+
+  const ImageMetadata meta = {.collection_id = client_col.id,
+                              .identifier = allocation::GenerateUniqueImageId(),
+                              .vmo_index = 0,
+                              .width = kWidth,
+                              .height = kHeight};
+
+  // Observe the driver's real `vkGetImageMemoryRequirements().size` for this image.
+  uint64_t actual_mem_req_size = 0;
+  {
+    ScopedGetImageMemoryRequirementsHook observe_hook(dispatch_loader, std::nullopt,
+                                                      &actual_mem_req_size);
+    auto ok_res =
+        renderer_->CreateGpuImage(meta, *client_col.gpu_collection, client_col.per_buffer_bytes);
+    ASSERT_TRUE(ok_res.is_ok()) << "error " << static_cast<uint32_t>(ok_res.error_value());
+    EXPECT_NE(ok_res.value(), nullptr);
+  }
+  ASSERT_GT(actual_mem_req_size, 1u);
+  ASSERT_LE(actual_mem_req_size, client_col.per_buffer_bytes);
+
+  // Without inflating `memory_requirements.size`, the real VMO fits the image so
+  // `vkAllocateMemory()` would succeed if reached. Passing `actual_mem_req_size - 1` proves the
+  // pre-`vkAllocateMemory()` guard rejects it with `kImageTooLarge`.
+  {
+    auto under_limit =
+        renderer_->CreateGpuImage(meta, *client_col.gpu_collection, actual_mem_req_size - 1);
+    ASSERT_TRUE(under_limit.is_error());
+    EXPECT_EQ(under_limit.error_value(), ImportImageError::kImageTooLarge);
+  }
+
+  // Inflating `vkGetImageMemoryRequirements().size` past `client_col.per_buffer_bytes` is also
+  // rejected with `kImageTooLarge`.
+  {
+    ScopedGetImageMemoryRequirementsHook inflate_hook(dispatch_loader,
+                                                      client_col.per_buffer_bytes + 1);
+    auto res =
+        renderer_->CreateGpuImage(meta, *client_col.gpu_collection, client_col.per_buffer_bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value(), ImportImageError::kImageTooLarge);
+  }
+
+  // With the normal `vkGetImageMemoryRequirements()` restored, the exact boundary
+  // `actual_mem_req_size` succeeds.
+  auto exact_limit =
+      renderer_->CreateGpuImage(meta, *client_col.gpu_collection, actual_mem_req_size);
+  ASSERT_TRUE(exact_limit.is_ok()) << "error " << static_cast<uint32_t>(exact_limit.error_value());
+  EXPECT_NE(exact_limit.value(), nullptr);
 }
 
 TEST(NullRendererGpuSlotTest, CreateGpuCollectionCreateGpuImageAndRenderErrorAndReadyPaths) {
@@ -4350,7 +4711,7 @@ TEST(NullRendererGpuSlotTest, CreateGpuCollectionCreateGpuImageAndRenderErrorAnd
   ImageImportTestPeer::SetGpuCollection(*imported_collection, std::move(col_res.value()));
   ImageImportTestPeer::SetCollectionState(
       *imported_collection, ImportedCollection::State::kGpuOnly,
-      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, 4096, 1);
+      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, 4096);
 
   auto ready_image = std::make_shared<ImportedImage>(valid_meta, ImageReadinessPolicy::kOptimistic,
                                                      nullptr, nullptr);
@@ -4444,7 +4805,7 @@ TEST(NullRendererGpuSlotTest, RenderSkipsReleasedGpuImageWithoutCounting) {
   ImageImportTestPeer::SetGpuCollection(*imported_collection, std::move(col_res.value()));
   ImageImportTestPeer::SetCollectionState(
       *imported_collection, ImportedCollection::State::kGpuOnly,
-      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, 4096, 2);
+      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear, 4096);
 
   auto valid_image = std::make_shared<ImportedImage>(valid_meta, ImageReadinessPolicy::kOptimistic,
                                                      nullptr, nullptr);

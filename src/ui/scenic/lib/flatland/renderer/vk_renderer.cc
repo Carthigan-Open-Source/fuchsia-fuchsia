@@ -4,8 +4,10 @@
 
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
+#include <lib/fidl/cpp/wire_natural_conversions.h>
 #include <lib/fit/defer.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
@@ -28,6 +30,7 @@
 #include "src/ui/lib/escher/util/fuchsia_utils.h"
 #include "src/ui/lib/escher/util/image_utils.h"
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
+#include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/image_formats.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 #include "src/ui/scenic/lib/utils/shader_warmup.h"
@@ -312,6 +315,7 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
     : escher_(std::move(escher)),
       vk_device_(escher_->vk_device()),
       vk_loader_(escher_->device()->dispatch_loader()),
+      is_virtual_gpu_(escher_->device()->caps().is_virtual_gpu),
       vk_physical_device_memory_properties_([this] {
         TRACE_DURATION("gfx", "vkGetPhysicalDeviceMemoryProperties");
         return escher_->vk_physical_device().getMemoryProperties();
@@ -463,7 +467,21 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   vk::MemoryRequirements memory_requirements;
   {
     TRACE_DURATION("gfx", "vkGetImageMemoryRequirements", "image_id", metadata.identifier.value());
-    memory_requirements = vk_device_.getImageMemoryRequirements(image);
+    // Dispatch through `vk_loader_` so tests can intercept via
+    // `escher->device()->dispatch_loader()`.
+    memory_requirements = vk_device_.getImageMemoryRequirements(image, vk_loader_);
+  }
+
+  // On virtual GPUs (Goldfish), `getImageMemoryRequirements()` queries the host GPU's tiled
+  // image requirements rather than the guest VMO size, whereas
+  // `ImageImporterImpl::ValidateImageForCollection()` validates the guest sysmem buffer size. On
+  // non-virtual GPUs, the `vk::DeviceMemory` is backed directly by the Zircon VMO, so
+  // `memory_requirements.size` must not exceed `per_buffer_bytes` (Sysmem's `raw_vmo_size`, which
+  // includes driver `pad_*` padding such as Lavapipe's block padding).
+  if (!is_virtual_gpu_ && memory_requirements.size > per_buffer_bytes) {
+    FX_LOGS(ERROR) << "Memory requirements for client image exceed available memory: "
+                   << memory_requirements.size << " " << per_buffer_bytes;
+    return fit::error(ImportImageError::kImageTooLarge);
   }
 
   const uint32_t candidate_memory_types =
@@ -493,9 +511,7 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   }
   if (alloc_result != vk::Result::eSuccess) {
     FX_LOGS(ERROR) << "vkAllocateMemory failed: " << vk::to_string(alloc_result);
-    return fit::error(memory_requirements.size > per_buffer_bytes
-                          ? ImportImageError::kImageTooLarge
-                          : ImportImageError::kGpuImportFailed);
+    return fit::error(ImportImageError::kGpuImportFailed);
   }
 
   escher::GpuMemPtr gpu_mem = escher::GpuMem::AdoptVkMemory(
@@ -508,9 +524,7 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   }
   if (bind_result != vk::Result::eSuccess) {
     FX_LOGS(ERROR) << "vkBindImageMemory failed: " << vk::to_string(bind_result);
-    return fit::error(memory_requirements.size > per_buffer_bytes
-                          ? ImportImageError::kImageTooLarge
-                          : ImportImageError::kGpuImportFailed);
+    return fit::error(ImportImageError::kGpuImportFailed);
   }
 
   escher::ImageInfo escher_image_info;
@@ -574,7 +588,8 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
   return vk_collection;
 }
 
-std::optional<vk::BufferCollectionFUCHSIA> VkRenderer::GetAllocatedVulkanBufferCollection(
+std::optional<VkRenderer::AllocatedVulkanBufferCollection>
+VkRenderer::GetAllocatedVulkanBufferCollection(
     const allocation::GlobalBufferCollectionId collection_id, const BufferCollectionUsage usage) {
   // Make sure that the collection that will back this image's memory
   // is actually registered with the renderer.
@@ -586,26 +601,63 @@ std::optional<vk::BufferCollectionFUCHSIA> VkRenderer::GetAllocatedVulkanBufferC
     return std::nullopt;
   }
 
-  auto& [collection, vk_collection, is_allocated] = collection_itr->second;
-  // If we've checked the allocation before we don't need to do so again.
-  if (is_allocated) {
-    return vk_collection;
+  CollectionData& collection_data = collection_itr->second;
+  // Runs only once per cold render-target or readback collection setup (never on client images or
+  // steady-state frames). `fuchsia.sysmem2/BufferCollection` has no combined non-blocking
+  // check-and-fetch call, so check allocation before fetching the collection info.
+  if (!collection_data.image_constraints.has_value()) {
+    // Check to see if the buffers are allocated and return `std::nullopt` if not.
+    auto result = [&] {
+      TRACE_DURATION("gfx", "VkRenderer::CheckAllBuffersAllocated", "collection_id", collection_id);
+      return collection_data.collection->CheckAllBuffersAllocated();
+    }();
+    if (!result.ok()) {
+      FX_LOGS(WARNING) << "Collection was not allocated (FIDL error): " << result.status_string();
+      return std::nullopt;
+    }
+    if (result->is_error()) {
+      FX_LOGS(WARNING) << "Collection was not allocated (framework error): "
+                       << fidl::ToUnderlying(result->error_value());
+      return std::nullopt;
+    }
+
+    auto wait_result = [&] {
+      TRACE_DURATION("gfx", "VkRenderer::WaitForAllBuffersAllocated", "collection_id",
+                     collection_id);
+      return collection_data.collection->WaitForAllBuffersAllocated();
+    }();
+    if (!wait_result.ok()) {
+      FX_LOGS(WARNING) << "WaitForAllBuffersAllocated failed (FIDL error): "
+                       << wait_result.status_string();
+      return std::nullopt;
+    }
+    if (wait_result->is_error()) {
+      FX_LOGS(WARNING) << "WaitForAllBuffersAllocated failed (framework error): "
+                       << fidl::ToUnderlying(wait_result->error_value());
+      return std::nullopt;
+    }
+    if (!wait_result->value()->has_buffer_collection_info()) {
+      FX_LOGS(ERROR) << "WaitForAllBuffersAllocated returned no buffer_collection_info.";
+      return std::nullopt;
+    }
+
+    // Extract plain-data constraints without retaining `BufferCollectionInfo`, so every `vmo` and
+    // `close_weak_asap` handle in the temporary natural object closes immediately. This runs once
+    // per cold render-target or readback collection setup, so the brief natural conversion is
+    // accepted to avoid duplicating wire extraction logic in
+    // `ExtractValidatedSysmemImageConstraints()`.
+    auto image_constraints = ExtractValidatedSysmemImageConstraints(
+        fidl::ToNatural(wait_result->value()->buffer_collection_info()));
+    if (!image_constraints.has_value()) {
+      return std::nullopt;
+    }
+    collection_data.image_constraints = *image_constraints;
   }
 
-  // Check to see if the buffers are allocated and return std::nullptr if not.
-  auto result = collection->CheckAllBuffersAllocated();
-  if (!result.ok()) {
-    FX_LOGS(WARNING) << "Collection was not allocated (FIDL error): " << result.status_string();
-    return std::nullopt;
-  }
-  if (result->is_error()) {
-    FX_LOGS(WARNING) << "Collection was not allocated (framework error): "
-                     << fidl::ToUnderlying(result->error_value());
-    return std::nullopt;
-  }
-
-  is_allocated = true;
-  return vk_collection;
+  return AllocatedVulkanBufferCollection{
+      .vk_collection = collection_data.vk_collection,
+      .image_constraints = &*collection_data.image_constraints,
+  };
 }
 
 escher::Rectangle2D GetNormalizedUvRect(const ResolvedLayer& layer) {
@@ -787,7 +839,7 @@ bool VkRenderer::ImageIsAlreadyRegisteredForUsage(const allocation::GlobalImageI
   }
 }
 bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metadata,
-                                         const vk::BufferCollectionFUCHSIA vk_collection) {
+                                         const AllocatedVulkanBufferCollection& collection) {
   const bool needs_readback =
       readback_collections_.find(metadata.collection_id) != readback_collections_.end();
 
@@ -802,8 +854,8 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
   const vk::ImageUsageFlags kRenderTargetFlags =
       escher::RectangleCompositor::kRenderTargetUsageFlags | kRenderTargetReadbackFlags |
       kRenderTargetDebugFontFlags;
-  const auto image = ExtractImage(metadata, BufferCollectionUsage::kRenderTarget, vk_collection,
-                                  kRenderTargetFlags);
+  const auto image =
+      ExtractImage(metadata, BufferCollectionUsage::kRenderTarget, collection, kRenderTargetFlags);
   if (!image) {
     FX_LOGS(ERROR) << "Could not extract render target.";
     return false;
@@ -830,10 +882,9 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
 }
 
 bool VkRenderer::ImportReadbackImage(const allocation::ImageMetadata& metadata,
-                                     const vk::BufferCollectionFUCHSIA vk_collection) {
-  const escher::ImagePtr readback_image =
-      ExtractImage(metadata, BufferCollectionUsage::kReadback, vk_collection,
-                   vk::ImageUsageFlagBits::eTransferDst);
+                                     const AllocatedVulkanBufferCollection& collection) {
+  const escher::ImagePtr readback_image = ExtractImage(
+      metadata, BufferCollectionUsage::kReadback, collection, vk::ImageUsageFlagBits::eTransferDst);
   if (!readback_image) {
     FX_LOGS(ERROR) << "Could not extract readback image.";
     return false;
@@ -853,10 +904,15 @@ fpromise::promise<> VkRenderer::ImportBufferImage(const allocation::ImageMetadat
     return fpromise::make_error_promise();
   }
 
-  vk::BufferCollectionFUCHSIA vk_collection;
-  if (const auto collection = GetAllocatedVulkanBufferCollection(metadata.collection_id, usage)) {
-    vk_collection = *collection;
-  } else {
+  const auto collection = GetAllocatedVulkanBufferCollection(metadata.collection_id, usage);
+  if (!collection) {
+    return fpromise::make_error_promise();
+  }
+  FX_DCHECK(collection->image_constraints != nullptr);
+  if (const auto violation =
+          ValidateImageMetadataAgainstConstraints(metadata, *collection->image_constraints);
+      violation.has_value()) {
+    LogImageConstraintViolation(*violation, metadata, *collection->image_constraints);
     return fpromise::make_error_promise();
   }
 
@@ -869,11 +925,11 @@ fpromise::promise<> VkRenderer::ImportBufferImage(const allocation::ImageMetadat
   bool import_result = false;
   switch (usage) {
     case BufferCollectionUsage::kRenderTarget: {
-      import_result = ImportRenderTargetImage(metadata, vk_collection);
+      import_result = ImportRenderTargetImage(metadata, *collection);
       break;
     }
     case BufferCollectionUsage::kReadback: {
-      import_result = ImportReadbackImage(metadata, vk_collection);
+      import_result = ImportReadbackImage(metadata, *collection);
       break;
     }
     default:
@@ -897,7 +953,7 @@ void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
 
 escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metadata,
                                           const BufferCollectionUsage bc_usage,
-                                          const vk::BufferCollectionFUCHSIA collection,
+                                          const AllocatedVulkanBufferCollection& collection,
                                           const vk::ImageUsageFlags image_usage,
                                           const bool readback) {
   // Render-target and readback image-extraction path; `CreateGpuImage()` is the
@@ -911,7 +967,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   // token gets invalidated when importing images.
   const auto properties_results = [&] {
     TRACE_DURATION("gfx", "vkGetBufferCollectionPropertiesFUCHSIA", "image_id", image_id);
-    return vk_device_.getBufferCollectionPropertiesFUCHSIA(collection, vk_loader_);
+    return vk_device_.getBufferCollectionPropertiesFUCHSIA(collection.vk_collection, vk_loader_);
   }();
   if (properties_results.result != vk::Result::eSuccess) {
     FX_LOGS(WARNING) << "Could not get buffer collection properties: "
@@ -935,7 +991,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
 
   // Setup the create info Fuchsia extension.
   vk::BufferCollectionImageCreateInfoFUCHSIA collection_image_info;
-  collection_image_info.collection = collection;
+  collection_image_info.collection = collection.vk_collection;
   collection_image_info.index = metadata.vmo_index;
 
   // Setup the create info.
@@ -963,13 +1019,31 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
     return nullptr;
   }
   const vk::Image image = image_result.value;
+  auto destroy_image_on_error = fit::defer([this, image, image_id] {
+    TRACE_DURATION("gfx", "vkDestroyImage", "image_id", image_id);
+    vk_device_.destroyImage(image, nullptr);
+  });
 
   // Now we have to allocate VK memory for the image. This memory is going to come from
   // the imported buffer collection's vmo.
   const auto memory_requirements = [&] {
     TRACE_DURATION("gfx", "vkGetImageMemoryRequirements", "image_id", image_id);
-    return vk_device_.getImageMemoryRequirements(image);
+    // Dispatch through `vk_loader_` so tests can intercept via
+    // `escher->device()->dispatch_loader()`.
+    return vk_device_.getImageMemoryRequirements(image, vk_loader_);
   }();
+  // On virtual GPUs (Goldfish), `getImageMemoryRequirements()` queries the host GPU's tiled
+  // image requirements rather than the guest VMO size, whereas
+  // `ValidateImageMetadataAgainstConstraints()` validates the guest sysmem buffer size. On
+  // non-virtual GPUs, the `vk::DeviceMemory` is backed directly by the Zircon VMO, so
+  // `memory_requirements.size` must not exceed `raw_vmo_size`.
+  FX_DCHECK(collection.image_constraints != nullptr);
+  const uint64_t raw_vmo_size = collection.image_constraints->raw_vmo_size();
+  if (!is_virtual_gpu_ && memory_requirements.size > raw_vmo_size) {
+    FX_LOGS(ERROR) << "Memory requirements for image exceed available memory: "
+                   << memory_requirements.size << " " << raw_vmo_size;
+    return nullptr;
+  }
   const uint32_t memory_type_index =
       escher::CountTrailingZeros(memory_requirements.memoryTypeBits & properties.memoryTypeBits);
   const vk::StructureChain<vk::MemoryAllocateInfo, vk::ImportMemoryBufferCollectionFUCHSIA,
@@ -978,20 +1052,19 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
                      .setAllocationSize(memory_requirements.size)
                      .setMemoryTypeIndex(memory_type_index),
                  vk::ImportMemoryBufferCollectionFUCHSIA()
-                     .setCollection(collection)
+                     .setCollection(collection.vk_collection)
                      .setIndex(metadata.vmo_index),
                  vk::MemoryDedicatedAllocateInfoKHR().setImage(image));
   vk::DeviceMemory memory = nullptr;
   const vk::Result err = [&] {
     TRACE_DURATION("gfx", "vkAllocateMemory", "image_id", image_id);
-    return vk_device_.allocateMemory(&alloc_info.get<vk::MemoryAllocateInfo>(), nullptr, &memory);
+    // Dispatch through `vk_loader_` so tests can intercept via
+    // `escher->device()->dispatch_loader()`.
+    return vk_device_.allocateMemory(&alloc_info.get<vk::MemoryAllocateInfo>(), nullptr, &memory,
+                                     vk_loader_);
   }();
   if (err != vk::Result::eSuccess) {
     FX_LOGS(ERROR) << "Could not successfully allocate memory: " << vk::to_string(err);
-    {
-      TRACE_DURATION("gfx", "vkDestroyImage", "image_id", image_id);
-      vk_device_.destroyImage(image, nullptr);
-    }
     return nullptr;
   }
 
@@ -1016,6 +1089,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   escher_image_info.color_space = escher::FromSysmemColorSpace(
       static_cast<fuchsia_images2::ColorSpace>(properties.sysmemColorSpaceIndex.colorSpace));
   // TODO(https://fxbug.dev/580156981): Bind memory directly and adopt via AdoptBoundVkImage().
+  destroy_image_on_error.cancel();
   return escher::impl::NaiveImage::AdoptVkImage(escher_->resource_recycler(), escher_image_info,
                                                 image, std::move(gpu_mem),
                                                 create_info.initialLayout);
@@ -1256,7 +1330,7 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
 
     // TODO(https://fxbug.dev/42174813): Semaphore lifetime should be guaranteed by Escher. This
     // wait is a workaround for the issue where we destroy semaphores before they are signalled.
-    if (escher_->device()->caps().is_virtual_gpu) {
+    if (is_virtual_gpu_) {
       TRACE_DURATION("gfx", "VkRenderer::Render[WaitOnce]");
       auto wait = std::make_shared<async::WaitOnce>(fence_original.get(), ZX_EVENT_SIGNALED,
                                                     ZX_WAIT_ASYNC_TIMESTAMP);

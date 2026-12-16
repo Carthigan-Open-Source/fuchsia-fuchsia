@@ -189,8 +189,7 @@ struct StubClientImage {
     stub.collection = std::make_shared<ImportedCollection>(metadata.collection_id);
     ImageImportTestPeer::SetCollectionState(
         *stub.collection, ImportedCollection::State::kDisplayCapable,
-        fuchsia_hardware_display_types::kImageTilingTypeLinear, /*per_buffer_bytes=*/4096,
-        /*buffer_count=*/2);
+        fuchsia_hardware_display_types::kImageTilingTypeLinear, /*per_buffer_bytes=*/4096);
     ImageImportTestPeer::SetGpuCollection(*stub.collection, std::make_unique<DummyGpuCollection>());
     ImageImportTestPeer::SetCollectionLiveImages(*stub.collection, 1);
 
@@ -487,6 +486,7 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
     ifc.color_spaces(std::vector{fuchsia_images2::ColorSpace::kSrgb});
     ifc.min_size(fuchsia_math::SizeU{{.width = 1, .height = 1}});
     ifc.max_size(fuchsia_math::SizeU{{.width = 1024, .height = 1024}});
+    ifc.required_max_size_list(std::vector{fuchsia_math::SizeU{{.width = 1024, .height = 1024}}});
     client_constraints.image_format_constraints(std::vector{std::move(ifc)});
     SetConstraintsAndClose(sysmem_allocator_, std::move(client_token),
                            std::move(client_constraints));
