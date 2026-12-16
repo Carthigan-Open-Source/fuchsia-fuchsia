@@ -1315,8 +1315,7 @@ impl FsNodeOps for OverlayNodeOps {
         match op {
             PosixAclSetOp::FromXattr { acl, owner_auth, sgid_auth } => {
                 self.node.as_mounter(current_task, || {
-                    // Verify mounter SELinux access and ownership/`CAP_FOWNER` before triggering
-                    // copy-up, matching `FsNode::{set,remove}_posix_acl_xattr` and
+                    // Verify mounter SELinux access before triggering copy-up, matching
                     // `OverlayNodeOps::check_setattr_access`.
                     let target: &FsNode =
                         self.node.upper.get().map_or(node, |upper| &upper.entry().node);
@@ -1335,10 +1334,6 @@ impl FsNodeOps for OverlayNodeOps {
                             kind.xattr_name(),
                         )?;
                     }
-                    let backing = &self.node.main_entry().entry().node;
-                    let mounter_owner_auth =
-                        PosixAclOwnerAuth::check(current_task, backing.info().uid)?;
-                    let owner_auth = owner_auth.intersect(mounter_owner_auth)?;
                     if acl.is_none() && self.node.upper.get().is_none() {
                         // Removing or clearing an absent ACL on a lower-only node returns
                         // `ENODATA` without triggering copy-up (after the upper write check above,
@@ -1355,16 +1350,25 @@ impl FsNodeOps for OverlayNodeOps {
                             return error!(ENODATA);
                         }
                     }
+                    // Match Linux `ovl_set_or_remove_acl`: copy up to `upper` before checking
+                    // mounter ownership/`CAP_FOWNER` (`vfs_set_acl`/`vfs_remove_acl` runs on the
+                    // promoted upper inode after `ovl_copy_up`).
                     let upper = self.node.ensure_upper(current_task, &node.fs())?;
                     let upper_node = &upper.entry().node;
+                    let (upper_uid, upper_gid, has_sgid) = {
+                        let upper_info = upper_node.info();
+                        (
+                            upper_info.uid,
+                            upper_info.gid,
+                            upper_info.mode.intersects(FileMode::ISGID),
+                        )
+                    };
+                    let mounter_owner_auth = PosixAclOwnerAuth::check(current_task, upper_uid)?;
+                    let owner_auth = owner_auth.intersect(mounter_owner_auth)?;
                     let sgid_auth = if kind == PosixAclKind::Access
                         && acl.is_some()
                         && sgid_auth != PosixAclSgidAuth::Clear
                     {
-                        let (upper_gid, has_sgid) = {
-                            let upper_info = upper_node.info();
-                            (upper_info.gid, upper_info.mode.intersects(FileMode::ISGID))
-                        };
                         sgid_auth.intersect(PosixAclSgidAuth::check(
                             current_task,
                             upper_gid,
