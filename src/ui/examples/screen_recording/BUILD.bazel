@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -69,4 +70,9 @@ fx_component(
     compiled_manifest = ":screen_recording_manifest",
     visibility = ["//src/ui/examples:__pkg__"],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "screen_recording",
+    components = [":screen_recording_component"],
 )
