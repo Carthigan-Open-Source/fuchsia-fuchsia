@@ -218,13 +218,25 @@ zx_status_t RndisFunction::SetOid(uint32_t oid, const uint8_t* buffer, size_t le
         fdf::Arena arena(kArenaTag);
         std::array<frequest::wire::Request, kRequestPoolSize> requests;
         auto reqs_iter = requests.begin();
+        std::vector<usb::FidlRequest> failed_reqs;
         while (reqs_iter != requests.end()) {
           std::optional req = bulk_out_ep_.GetRequest();
           if (!req.has_value()) {
             break;
           }
-          req.value().reset_buffers(bulk_out_ep_.GetMapped());
-          *reqs_iter++ = fidl::ToWire(arena, req.value().take_request());
+          req->reset_buffers(bulk_out_ep_.GetMapped());
+          // Clean and invalidate RX buffers before exposing them to non-coherent DMA so dirty cache
+          // lines cannot evict over incoming hardware writes.
+          if (zx_status_t status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
+              status != ZX_OK) {
+            fdf::error("Failed to invalidate rx cache: {}", zx_status_get_string(status));
+            failed_reqs.push_back(std::move(*req));
+            continue;
+          }
+          *reqs_iter++ = fidl::ToWire(arena, req->take_request());
+        }
+        for (auto& req : failed_reqs) {
+          bulk_out_ep_.PutRequest(std::move(req));
         }
         if (reqs_iter != requests.begin()) {
           fidl::OneWayStatus status =
