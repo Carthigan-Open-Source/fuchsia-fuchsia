@@ -447,7 +447,7 @@ new_local_repository = use_repo_rule(
 )
 
 new_local_repository(
-    name = "freetype",
+    name = "freetype2",
     build_file = "//third_party/freetype2:BUILD.bazel",
     path = "third_party/freetype2",
 )

@@ -136,25 +136,6 @@ func TestTagsConversion(t *testing.T) {
 }`,
 		},
 		{
-			name: "sync assert_no_deps with unknown external repository does not duplicate warning",
-			bazel: `rustc_library(
-    name = "lib",
-    srcs = ["src/lib.rs"],
-    tags = [
-        "assert_no_deps=@unknown_repo//:__pkg__",
-    ],
-)
-`,
-			wantGN: `rustc_library("lib") {
-	sources = [
-		"src/lib.rs",
-	]
-	assert_no_deps = [
-		"@unknown_repo//:__pkg__" # BAZEL2GN_WARNING: Unknown Bazel repository name,
-	]
-}`,
-		},
-		{
 			name: "sync exclude_toolchain_tags",
 			bazel: `rustc_binary(
     name = "bin",

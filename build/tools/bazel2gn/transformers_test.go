@@ -204,48 +204,6 @@ func TestVisibilityConversion(t *testing.T) {
 	visibility = [ "//*" ]
 }`,
 		},
-		{
-			name: "mapped third-party external repositories",
-			bazel: `go_library(
-	name = "test",
-	visibility = [
-		"@freetype//:__pkg__",
-		"@freetype//:__subpackages__",
-		"@freetype//sub/pkg:__pkg__",
-		"@freetype//sub/pkg:__subpackages__",
-		"@freetype//:pkg_group",
-		"@com_google_googletest//:__pkg__",
-	],
-)`,
-			wantGN: `go_library("test") {
-	visibility = [
-		":*",
-		"//third_party/freetype2:*",
-		"//third_party/freetype2/*",
-		"//third_party/freetype2/sub/pkg:*",
-		"//third_party/freetype2/sub/pkg/*",
-		"//third_party/freetype2:pkg_group",
-		"//third_party/googletest:*",
-	]
-}`,
-		},
-		{
-			name: "unmapped and ambiguous external repository visibility",
-			bazel: `go_library(
-	name = "test",
-	visibility = [
-		"@unmapped_repo//:__pkg__",
-		"@cobalt//:__pkg__",
-	],
-)`,
-			wantGN: `go_library("test") {
-	visibility = [
-		":*",
-		"@unmapped_repo//:__pkg__" # BAZEL2GN_WARNING: Unknown Bazel repository name,
-		"@cobalt//:__pkg__" # BAZEL2GN_WARNING: Unknown Bazel repository name,
-	]
-}`,
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)

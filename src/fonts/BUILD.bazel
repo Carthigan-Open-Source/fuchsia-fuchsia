@@ -54,7 +54,7 @@ rustc_binary(
     link_deps = [
         # TODO(https://fxbug.dev/42182239): Fix the leaks and remove this.
         "//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS",
-        "@freetype",
+        "@freetype2",
     ],
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:async-trait",
