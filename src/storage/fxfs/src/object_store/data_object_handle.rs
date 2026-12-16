@@ -7197,4 +7197,121 @@ pub mod tests {
         fsck_volume(&fs, store_id, None).await.expect("fsck");
         fs.close().await.expect("close failed");
     }
+
+    #[fuchsia::test]
+    async fn test_multi_overwrite_second_write_checksums_survive_replay() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystemBuilder::new()
+            .barriers_enabled(false)
+            .format(device)
+            .await
+            .expect("format failed");
+        let block_size = fs.block_size().get();
+        let store = fs.root_store();
+        let root_directory = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_directory failed");
+
+        let object = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        store.store_object_id(),
+                        root_directory.object_id()
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let object = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            root_directory
+                .add_child_file(&mut transaction, "overwrite_checksum_only", &object)
+                .await
+                .expect("add_child_file failed");
+            transaction.commit().await.expect("commit failed");
+            object
+        };
+
+        // Preallocate one block as OverwritePartial(0).
+        object.allocate(0..block_size).await.expect("allocate failed");
+
+        // First overwrite transitions OverwritePartial -> Overwrite and journals
+        // `DataChecksums(..., first_write: true)`.
+        {
+            let mut buf = object.allocate_buffer(block_size as usize).await;
+            buf.fill(0x11);
+            let mut transaction = object.new_transaction().await.expect("new_transaction");
+            object
+                .multi_overwrite(
+                    &mut transaction,
+                    AttributeId::DATA,
+                    &[0..block_size],
+                    buf.as_mut(),
+                )
+                .await
+                .expect("first multi_overwrite failed");
+            transaction.commit().await.expect("first commit failed");
+        }
+
+        // Second overwrite hits an already-Overwrite extent with no metadata mutations, so the
+        // transaction carries only `DataChecksums(..., first_write: false)`. It must still commit
+        // so replay does not fail the first_write checksum and discard the journal tail.
+        {
+            let mut buf = object.allocate_buffer(block_size as usize).await;
+            buf.fill(0x22);
+            let mut transaction = object.new_transaction().await.expect("new_transaction");
+            object
+                .multi_overwrite(
+                    &mut transaction,
+                    AttributeId::DATA,
+                    &[0..block_size],
+                    buf.as_mut(),
+                )
+                .await
+                .expect("second multi_overwrite failed");
+            assert!(transaction.mutations().is_empty());
+            assert!(!transaction.checksums().is_empty());
+            assert!(!transaction.is_empty());
+            transaction.commit().await.expect("second commit failed");
+        }
+
+        // Sync the journal without a subsequent transaction (so no `DidFlushDevice` record is
+        // emitted yet), then replay from a snapshot so `ChecksumList::verify` validates block 0.
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+        let snapshot = fs.device().snapshot().expect("snapshot failed");
+        let replayed_fs = FxFilesystemBuilder::new()
+            .barriers_enabled(false)
+            .open(snapshot)
+            .await
+            .expect("replay open failed");
+        let replayed_object = ObjectStore::open_object(
+            &replayed_fs.root_store(),
+            object.object_id(),
+            HandleOptions::default(),
+        )
+        .await
+        .expect("open_object failed");
+        assert_eq!(replayed_object.get_size(), block_size);
+        assert_eq!(
+            replayed_object.read_bytes(0..block_size).await.unwrap().as_ref(),
+            &vec![0x22u8; block_size as usize]
+        );
+        fsck_with_options(
+            replayed_fs.clone(),
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+        )
+        .await
+        .expect("fsck failed");
+        replayed_fs.close().await.expect("replayed close failed");
+        fs.close().await.expect("close failed");
+    }
 }
