@@ -486,6 +486,7 @@ lock_ordering! {
     Terminal(SeLinuxPendingFileSystemsLock),
     Terminal(SeLinuxSecurityServerStateLock),
     Terminal(ServiceWatcherInnerLock),
+    Terminal(ShmemRegistryObjectsLock),
     Terminal(SignalActionsLock),
     Terminal(SocketStateLock),
     Terminal(StackCleanerRegistryLock),

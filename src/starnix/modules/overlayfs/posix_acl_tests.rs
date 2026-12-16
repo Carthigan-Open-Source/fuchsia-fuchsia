@@ -629,9 +629,9 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
         on_read_held: Mutex<Option<mpsc::Sender<()>>>,
     }
     impl HookNode {
-        fn new() -> Self {
+        fn new(kernel: &Kernel) -> Self {
             Self {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 on_before_read: Mutex::new(None),
                 on_read_held: Mutex::new(None),
             }
@@ -684,7 +684,8 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
                 .expect("create hook lower fs");
         let mut lower_info = FsNodeInfo::new(mode!(IFREG, 0o600), FsCred::root());
         lower_info.time_status_change = old_ctime;
-        let lower_file = lower_fs.create_node_and_allocate_node_id(HookNode::new(), lower_info);
+        let lower_file =
+            lower_fs.create_node_and_allocate_node_id(HookNode::new(kernel), lower_info);
         let lower_dir = SimpleDirectory::new();
         lower_dir.edit(&lower_fs, |dir| {
             dir.node("file".into(), lower_file.clone());
@@ -730,7 +731,8 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
                 .expect("create hook upper fs");
         let mut upper_info = FsNodeInfo::new(mode!(IFREG, 0o600), FsCred::root());
         upper_info.time_status_change = old_ctime;
-        let upper_node = upper_fs.create_node_and_allocate_node_id(HookNode::new(), upper_info);
+        let upper_node =
+            upper_fs.create_node_and_allocate_node_id(HookNode::new(kernel), upper_info);
         let upper_root_dir = SimpleDirectory::new();
         upper_root_dir.edit(&upper_fs, |dir| {
             dir.node("file".into(), upper_node.clone());
@@ -1491,7 +1493,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
         let with_acl_opens = Arc::new(AtomicUsize::new(0));
         let with_acl_node = lower_fs.create_node_and_allocate_node_id(
             TrackingAclLowerNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 acl: Some(acl),
                 open_count: with_acl_opens.clone(),
             },
@@ -1500,7 +1502,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
         let plain_opens = Arc::new(AtomicUsize::new(0));
         let plain_node = lower_fs.create_node_and_allocate_node_id(
             TrackingAclLowerNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 acl: None,
                 open_count: plain_opens.clone(),
             },
@@ -1709,7 +1711,7 @@ async fn test_posix_acl_failed_upper_mutation_restores_seeded_ctime() {
         upper_info.time_status_change = old_ctime;
         let upper_node = upper_fs.create_node_and_allocate_node_id(
             FailingUpperNode {
-                inner: MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                inner: MemoryRegularNode::new(kernel).expect("MemoryRegularNode::new"),
                 concurrent_ctime_on_set_acl: Mutex::new(None),
             },
             upper_info,

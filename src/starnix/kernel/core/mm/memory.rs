@@ -8,11 +8,12 @@ use crate::mm::{
 use fuchsia_runtime::UtcClock;
 use mapped_clock::{CLOCK_SIZE, MappedClock};
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, set_zx_name};
+use starnix_sync::{LockDepMutex, ShmemRegistryObjectsLock};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use zerocopy::FromBytes;
 use zx::Koid;
 
@@ -160,9 +161,75 @@ impl Drop for VmoAndBasicInfo {
     }
 }
 
+/// Keeps a root shared-memory VMO alive in [`ShmemRegistry`] for as long as any tracked
+/// `MemoryObject::ShmemVmo` (or duplicated handle / CoW child derived from it) exists.
+#[derive(Debug)]
+struct ShmemRegistration {
+    vmo: Arc<zx::Vmo>,
+}
+
+/// Per-`Kernel` registry of live shared-memory VMOs (tmpfs/memfd files, `MAP_SHARED` ashmem
+/// regions, `/dev/zero` shared mappings, and `MAP_SHARED | MAP_ANONYMOUS` mappings) used to
+/// report `/proc/meminfo`'s `Shmem` field without adding fields to non-shmem `MemoryObject`s.
+#[derive(Debug, Default)]
+pub struct ShmemRegistry {
+    objects: LockDepMutex<Vec<Weak<ShmemRegistration>>, ShmemRegistryObjectsLock>,
+}
+
+impl ShmemRegistry {
+    fn register_vmo(&self, vmo: Arc<zx::Vmo>) -> Arc<ShmemRegistration> {
+        let reg = Arc::new(ShmemRegistration { vmo });
+        let mut objects = self.objects.lock();
+        if objects.len() >= 64 && objects.len().is_power_of_two() {
+            objects.retain(|entry| entry.strong_count() > 0);
+        }
+        objects.push(Arc::downgrade(&reg));
+        reg
+    }
+
+    /// Wraps `memory` as a tracked [`MemoryObject::ShmemVmo`] registered with this registry.
+    /// If `memory` is already a `ShmemVmo` (or not a VMO), returns it unchanged.
+    pub fn register_memory(&self, memory: MemoryObject) -> MemoryObject {
+        match memory {
+            MemoryObject::Vmo(vmo) => {
+                let shmem = self.register_vmo(Arc::clone(&vmo.vmo));
+                MemoryObject::ShmemVmo(Box::new(ShmemVmoInfo { vmo, shmem }))
+            }
+            other => other,
+        }
+    }
+
+    /// Returns the live committed bytes across all registered shared-memory objects.
+    pub fn committed_bytes(&self) -> u64 {
+        let live: Vec<Arc<ShmemRegistration>> = {
+            let mut objects = self.objects.lock();
+            objects.retain(|entry| entry.strong_count() > 0);
+            objects.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut total = 0u64;
+        for reg in &live {
+            if let Ok(info) = reg.vmo.info() {
+                total = total.saturating_add(info.committed_bytes);
+            }
+        }
+        total
+    }
+}
+
+/// VMO handle metadata plus a reference to the root [`ShmemRegistration`], boxed inside
+/// [`MemoryObject::ShmemVmo`] so non-shmem VMOs pay zero inline size overhead.
+#[derive(Debug)]
+pub struct ShmemVmoInfo {
+    vmo: VmoAndBasicInfo,
+    shmem: Arc<ShmemRegistration>,
+}
+
 #[derive(Debug)]
 pub enum MemoryObject {
     Vmo(VmoAndBasicInfo),
+    /// A VMO-backed object tracked by a kernel's [`ShmemRegistry`] (or a duplicated handle /
+    /// CoW child retaining the root shmem registration).
+    ShmemVmo(Box<ShmemVmoInfo>),
     /// The memory object is a bpf ring buffer. The layout it represents is:
     /// |Page1 - Page2 - Page3 .. PageN - Page3 .. PageN| where the vmo is
     /// |Page1 - Page2 - Page3 .. PageN|
@@ -197,6 +264,13 @@ impl std::cmp::PartialEq for MemoryObject {
     fn eq(&self, other: &MemoryObject) -> bool {
         match (self, other) {
             (MemoryObject::Vmo(info1), MemoryObject::Vmo(info2)) => info1.vmo == info2.vmo,
+            (MemoryObject::ShmemVmo(info1), MemoryObject::ShmemVmo(info2)) => {
+                info1.vmo.vmo == info2.vmo.vmo
+            }
+            (MemoryObject::Vmo(info1), MemoryObject::ShmemVmo(info2))
+            | (MemoryObject::ShmemVmo(info2), MemoryObject::Vmo(info1)) => {
+                info1.vmo == info2.vmo.vmo
+            }
             (MemoryObject::RingBuf(info1), MemoryObject::RingBuf(info2)) => info1.vmo == info2.vmo,
             (MemoryObject::MemoryMappedClock { .. }, MemoryObject::MemoryMappedClock { .. }) => {
                 self.get_koid() == other.get_koid()
@@ -226,17 +300,22 @@ impl From<UtcClock> for MemoryObject {
 }
 
 impl MemoryObject {
-    pub fn as_vmo(&self) -> Option<&zx::Vmo> {
+    fn as_vmo_info(&self) -> Option<&VmoAndBasicInfo> {
         match self {
-            Self::Vmo(info) => Some(&info.vmo),
+            Self::Vmo(info) => Some(info),
+            Self::ShmemVmo(info) => Some(&info.vmo),
             Self::RingBuf(_) | Self::MemoryMappedClock { .. } => None,
         }
+    }
+
+    pub fn as_vmo(&self) -> Option<&zx::Vmo> {
+        self.as_vmo_info().map(|info| &*info.vmo)
     }
 
     /// Returns true if this [MemoryObject] is a memory mapped clock.
     pub fn is_clock(&self) -> bool {
         match self {
-            Self::Vmo(_) | Self::RingBuf(_) => false,
+            Self::Vmo(_) | Self::ShmemVmo(_) | Self::RingBuf(_) => false,
             Self::MemoryMappedClock { .. } => true,
         }
     }
@@ -246,6 +325,9 @@ impl MemoryObject {
             Self::Vmo(info) => {
                 Some(info.into_owned_vmo().expect("duplicate_handle failed in into_vmo"))
             }
+            Self::ShmemVmo(info) => {
+                Some(info.vmo.into_owned_vmo().expect("duplicate_handle failed in into_vmo"))
+            }
             Self::RingBuf(_) | Self::MemoryMappedClock { .. } => None,
         }
     }
@@ -253,6 +335,9 @@ impl MemoryObject {
     pub fn get_content_size(&self) -> u64 {
         match self {
             Self::Vmo(info) => info.vmo.get_stream_size().map_err(impossible_error).unwrap(),
+            Self::ShmemVmo(info) => {
+                info.vmo.vmo.get_stream_size().map_err(impossible_error).unwrap()
+            }
             Self::RingBuf(_) => self.get_size(),
             Self::MemoryMappedClock { .. } => CLOCK_SIZE as u64,
         }
@@ -261,6 +346,7 @@ impl MemoryObject {
     pub fn set_content_size(&self, size: u64) -> Result<(), zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.set_stream_size(size),
+            Self::ShmemVmo(info) => info.vmo.vmo.set_stream_size(size),
             Self::RingBuf(_) => Ok(()),
             Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
         }
@@ -269,6 +355,7 @@ impl MemoryObject {
     pub fn get_size(&self) -> u64 {
         match self {
             Self::Vmo(info) => info.vmo.get_size().map_err(impossible_error).unwrap(),
+            Self::ShmemVmo(info) => info.vmo.vmo.get_size().map_err(impossible_error).unwrap(),
             Self::RingBuf(info) => {
                 let base_size = info.vmo.get_size().map_err(impossible_error).unwrap();
                 (base_size - *PAGE_SIZE) * 2
@@ -280,6 +367,7 @@ impl MemoryObject {
     pub fn set_size(&self, size: u64) -> Result<(), zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.set_size(size),
+            Self::ShmemVmo(info) => info.vmo.vmo.set_size(size),
             Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
         }
     }
@@ -292,6 +380,13 @@ impl MemoryObject {
     ) -> Result<Self, zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.create_child(option, offset, size).map(Self::from),
+            Self::ShmemVmo(info) => {
+                let child = info.vmo.vmo.create_child(option, offset, size)?;
+                Ok(Self::ShmemVmo(Box::new(ShmemVmoInfo {
+                    vmo: VmoAndBasicInfo::from(child),
+                    shmem: Arc::clone(&info.shmem),
+                })))
+            }
             Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
         }
     }
@@ -315,6 +410,9 @@ impl MemoryObject {
     pub fn duplicate_handle(&self, rights: zx::Rights) -> Result<Self, zx::Status> {
         match self {
             Self::Vmo(info) => info.share_or_duplicate(rights).map(Self::Vmo),
+            Self::ShmemVmo(info) => info.vmo.share_or_duplicate(rights).map(|vmo| {
+                Self::ShmemVmo(Box::new(ShmemVmoInfo { vmo, shmem: Arc::clone(&info.shmem) }))
+            }),
             Self::RingBuf(info) => info.share_or_duplicate(rights).map(Self::RingBuf),
             Self::MemoryMappedClock { utc_clock, .. } => {
                 utc_clock.duplicate_handle(rights).map(|c| Self::from(c))
@@ -323,9 +421,9 @@ impl MemoryObject {
     }
 
     pub fn read(&self, data: &mut [u8], offset: u64) -> Result<(), zx::Status> {
-        match self {
-            Self::Vmo(info) => info.vmo.read(data, offset),
-            Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.read(data, offset),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -333,20 +431,16 @@ impl MemoryObject {
         &self,
         offset: u64,
     ) -> Result<[T; N], zx::Status> {
-        match self {
-            Self::Vmo(info) => info.vmo.read_to_array(offset),
-            Self::RingBuf(_) => Err(zx::Status::NOT_SUPPORTED),
-            // There does not seem to be an API that allows this read.
-            Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.read_to_array(offset),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
     pub fn read_to_vec(&self, offset: u64, length: u64) -> Result<Vec<u8>, zx::Status> {
-        match self {
-            Self::Vmo(info) => info.vmo.read_to_vec(offset, length),
-            Self::RingBuf(_) => Err(zx::Status::NOT_SUPPORTED),
-            // See the note in `read_to_array` above.
-            Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.read_to_vec(offset, length),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -355,11 +449,9 @@ impl MemoryObject {
         data: &'a mut [MaybeUninit<u8>],
         offset: u64,
     ) -> Result<&'a mut [u8], zx::Status> {
-        match self {
-            Self::Vmo(info) => info.vmo.read_uninit(data, offset),
-            Self::RingBuf(_) => Err(zx::Status::NOT_SUPPORTED),
-            // See the note in `read_to_array` above.
-            Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.read_uninit(data, offset),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -378,12 +470,10 @@ impl MemoryObject {
         buffer_length: usize,
         offset: u64,
     ) -> Result<(), zx::Status> {
-        match self {
+        match self.as_vmo_info() {
             #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-            Self::Vmo(info) => unsafe { info.vmo.read_raw(buffer, buffer_length, offset) },
-            Self::RingBuf(_) => Err(zx::Status::NOT_SUPPORTED),
-            // See the note in `read_to_array` above.
-            Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+            Some(info) => unsafe { info.vmo.read_raw(buffer, buffer_length, offset) },
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -393,9 +483,9 @@ impl MemoryObject {
     ///
     /// Returns `zx::Status::NOT_SUPPORTED` for read-only memory.
     pub fn write(&self, data: &[u8], offset: u64) -> Result<(), zx::Status> {
-        match self {
-            Self::Vmo(info) => info.vmo.write(data, offset),
-            Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.write(data, offset),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -419,8 +509,8 @@ impl MemoryObject {
         buffer_length: usize,
         offset: u64,
     ) -> Result<(), zx::Status> {
-        match self {
-            Self::Vmo(info) => {
+        match self.as_vmo_info() {
+            Some(info) => {
                 // SAFETY: The caller guarantees that `buffer` can be read for `buffer_length`
                 // bytes, and `zx_vmo_write` does not retain the pointer.
                 let status = unsafe {
@@ -428,7 +518,7 @@ impl MemoryObject {
                 };
                 zx::Status::ok(status)
             }
-            Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -437,8 +527,8 @@ impl MemoryObject {
     /// Should be cheap to call frequently.
     pub fn get_koid(&self) -> Koid {
         match self {
-            Self::Vmo(info) => info.get_koid(),
-            Self::RingBuf(info) => info.get_koid(),
+            Self::Vmo(info) | Self::RingBuf(info) => info.get_koid(),
+            Self::ShmemVmo(info) => info.vmo.get_koid(),
             Self::MemoryMappedClock { koid, .. } => *koid,
         }
     }
@@ -446,8 +536,8 @@ impl MemoryObject {
     /// Returns the rights of the underlying memory-like object.
     pub fn get_rights(&self) -> zx::Rights {
         match self {
-            Self::Vmo(info) => info.get_rights(),
-            Self::RingBuf(info) => info.get_rights(),
+            Self::Vmo(info) | Self::RingBuf(info) => info.get_rights(),
+            Self::ShmemVmo(info) => info.vmo.get_rights(),
             Self::MemoryMappedClock { utc_clock, .. } => {
                 utc_clock.basic_info().map_err(impossible_error).unwrap().rights
             }
@@ -463,6 +553,7 @@ impl MemoryObject {
     pub fn info(&self) -> Result<zx::VmoInfo, Errno> {
         match self {
             Self::Vmo(info) | Self::RingBuf(info) => info.vmo.info().map_err(|_| errno!(EIO)),
+            Self::ShmemVmo(info) => info.vmo.vmo.info().map_err(|_| errno!(EIO)),
             // Use `is_clock` to avoid calling info on a clock.
             Self::MemoryMappedClock { .. } => {
                 panic!("info() is not supported on a memory mapped clock")
@@ -473,6 +564,7 @@ impl MemoryObject {
     pub fn set_zx_name(&self, name: &[u8]) {
         match self {
             Self::Vmo(info) | Self::RingBuf(info) => set_zx_name(&*info.vmo, name),
+            Self::ShmemVmo(info) => set_zx_name(&*info.vmo.vmo, name),
             Self::MemoryMappedClock { .. } => {
                 // The memory mapped clock is a singleton, so it does not
                 // seem appropriate to give it a zx name.
@@ -510,6 +602,7 @@ impl MemoryObject {
     pub fn op_range(&self, op: zx::VmoOp, offset: u64, mut size: u64) -> Result<(), zx::Status> {
         match self {
             Self::Vmo(info) => info.vmo.op_range(op, offset, size),
+            Self::ShmemVmo(info) => info.vmo.vmo.op_range(op, offset, size),
             Self::RingBuf(info) => {
                 let (vmo_size, offset) = Self::ringbuf_normalize_range(info, offset, size)?;
                 // If the operation spills over the end of the vmo, it must also be done on the
@@ -533,6 +626,15 @@ impl MemoryObject {
                 let exec_vmo = vmo.replace_as_executable(vmex)?;
                 Ok(Self::from(exec_vmo))
             }
+            Self::ShmemVmo(info) => {
+                let ShmemVmoInfo { vmo, shmem } = *info;
+                let owned = vmo.into_owned_vmo()?;
+                let exec_vmo = owned.replace_as_executable(vmex)?;
+                Ok(Self::ShmemVmo(Box::new(ShmemVmoInfo {
+                    vmo: VmoAndBasicInfo::from(exec_vmo),
+                    shmem,
+                })))
+            }
             Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
         }
     }
@@ -547,6 +649,7 @@ impl MemoryObject {
     ) -> Result<usize, zx::Status> {
         match self {
             Self::Vmo(info) => vmar.map(vmar_offset, &info.vmo, memory_offset, len, flags),
+            Self::ShmemVmo(info) => vmar.map(vmar_offset, &info.vmo.vmo, memory_offset, len, flags),
             Self::RingBuf(info) => {
                 let (vmo_size, memory_offset) =
                     Self::ringbuf_normalize_range(info, memory_offset, len as u64)?;
@@ -642,11 +745,9 @@ impl MemoryObject {
         src_offset: u64,
         size: u64,
     ) -> Result<(), zx::Status> {
-        match self {
-            Self::Vmo(info) => {
-                info.vmo.transfer_data(options, dst_offset, size, &info.vmo, src_offset)
-            }
-            Self::RingBuf(_) | Self::MemoryMappedClock { .. } => Err(zx::Status::NOT_SUPPORTED),
+        match self.as_vmo_info() {
+            Some(info) => info.vmo.transfer_data(options, dst_offset, size, &info.vmo, src_offset),
+            None => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -1088,5 +1189,140 @@ mod tests {
 
             assert_eq!(info.cached_info(), Some((expected.koid, expected.rights)));
         }
+    }
+}
+
+#[cfg(test)]
+mod shmem_registry_tests {
+    use super::*;
+
+    #[::fuchsia::test]
+    fn test_shmem_registry_counts_live_committed_pages() {
+        let registry = ShmemRegistry::default();
+        let page = zx::system_get_page_size() as u64;
+        let memory =
+            Arc::new(registry.register_memory(MemoryObject::from(
+                zx::Vmo::create(4 * page).expect("create vmo"),
+            )));
+        assert!(matches!(&*memory, MemoryObject::ShmemVmo(_)));
+        assert_eq!(registry.committed_bytes(), 0);
+
+        memory.write(&vec![1u8; (2 * page) as usize], 0).expect("write");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        // Duplicated handles must share the single root registration (never double-counted) and
+        // keep it alive after the original handle is dropped.
+        let same_dup = Arc::new(
+            memory.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate SAME_RIGHTS"),
+        );
+        let ro_dup = Arc::new(
+            memory
+                .duplicate_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE)
+                .expect("duplicate read-only"),
+        );
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        std::mem::drop(memory);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        let exec_mem = Arc::try_unwrap(ro_dup)
+            .expect("unique handle")
+            .replace_as_executable(&VMEX_RESOURCE)
+            .expect("replace_as_executable");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        std::mem::drop(exec_mem);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        // CoW child retains the root registration after all parent/duplicated handles drop,
+        // without counting its own private CoW writes into root shmem.
+        let cow_child = same_dup
+            .create_child(zx::VmoChildOptions::SNAPSHOT_MODIFIED, 0, 4 * page)
+            .expect("create cow child");
+        cow_child.write(&vec![2u8; page as usize], 2 * page).expect("write cow child");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        std::mem::drop(same_dup);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+        std::mem::drop(cow_child);
+        assert_eq!(registry.committed_bytes(), 0);
+
+        // Fresh un-duplicated MemoryObject (`info.get().is_none()`) through replace_as_executable.
+        let uncached = registry
+            .register_memory(MemoryObject::from(zx::Vmo::create(2 * page).expect("create vmo")));
+        uncached.write(&vec![3u8; page as usize], 0).expect("write");
+        let exec_uncached = uncached.replace_as_executable(&VMEX_RESOURCE).expect("exec");
+        assert_eq!(registry.committed_bytes(), page);
+        std::mem::drop(exec_uncached);
+        assert_eq!(registry.committed_bytes(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn test_shmem_registry_subsecond_alloc_and_free() {
+        let registry = ShmemRegistry::default();
+        let page = zx::system_get_page_size() as u64;
+        assert_eq!(registry.committed_bytes(), 0);
+
+        let memory = registry
+            .register_memory(MemoryObject::from(zx::Vmo::create(4 * page).expect("create vmo")));
+        memory.write(&vec![7u8; (3 * page) as usize], 0).expect("write");
+        // Must be visible immediately on consecutive calls without waiting for a cache TTL.
+        assert_eq!(registry.committed_bytes(), 3 * page);
+
+        std::mem::drop(memory);
+        assert_eq!(registry.committed_bytes(), 0);
+
+        // Registering many short-lived objects without calling `committed_bytes()` must compact
+        // stale weak entries rather than growing unboundedly.
+        for _ in 0..130 {
+            let _temp = registry
+                .register_memory(MemoryObject::from(zx::Vmo::create(page).expect("create temp")));
+        }
+        assert!(registry.objects.lock().len() <= 64);
+    }
+
+    #[::fuchsia::test]
+    fn test_shmem_registry_private_child_retains_parent_until_drop() {
+        let registry = ShmemRegistry::default();
+        let page = zx::system_get_page_size() as u64;
+        let parent = Arc::new(
+            registry.register_memory(
+                MemoryObject::from(zx::Vmo::create(4 * page).expect("create vmo"))
+                    .replace_as_executable(&VMEX_RESOURCE)
+                    .expect("exec"),
+            ),
+        );
+        parent.write(&vec![5u8; (2 * page) as usize], 0).expect("write");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        let private_child = parent.create_private_child().expect("create_private_child");
+        let fork_child = parent
+            .clone_memory(zx::Rights::VMO_DEFAULT, MappingOptions::empty())
+            .expect("clone_memory");
+        std::mem::drop(parent);
+
+        // Dropping the parent handle must not drop its shmem registration while private CoW
+        // children still reference its unmodified shared pages.
+        assert_eq!(registry.committed_bytes(), 2 * page);
+        private_child.write(&vec![9u8; page as usize], 0).expect("cow write private_child");
+        fork_child.write(&vec![8u8; page as usize], page).expect("cow write fork_child");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        let same_child = private_child
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .expect("duplicate private child SAME_RIGHTS");
+        let exec_child = private_child.replace_as_executable(&VMEX_RESOURCE).expect("exec child");
+        assert_eq!(registry.committed_bytes(), 2 * page);
+        std::mem::drop(exec_child);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        let nested_child = fork_child.create_private_child().expect("nested private child");
+        std::mem::drop(fork_child);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+
+        std::mem::drop(nested_child);
+        assert_eq!(registry.committed_bytes(), 2 * page);
+        std::mem::drop(same_child);
+        assert_eq!(registry.committed_bytes(), 0);
     }
 }

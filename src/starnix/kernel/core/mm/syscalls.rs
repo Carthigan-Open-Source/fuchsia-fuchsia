@@ -178,7 +178,19 @@ pub fn do_mmap(
             "prot" => prot,
             "map_fixed" => (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0,
         );
-        current_task.mm()?.map_anonymous(addr, length, prot_flags, options, MappingName::None)
+        let mm = current_task.mm()?;
+        if options.contains(MappingOptions::SHARED) {
+            mm.map_shared_anonymous(
+                current_task.kernel(),
+                addr,
+                length,
+                prot_flags,
+                options,
+                MappingName::None,
+            )
+        } else {
+            mm.map_anonymous(addr, length, prot_flags, options, MappingName::None)
+        }
     } else {
         let file = file.expect("file retrieved above for file-backed mapping");
         fuchsia_trace::duration!(

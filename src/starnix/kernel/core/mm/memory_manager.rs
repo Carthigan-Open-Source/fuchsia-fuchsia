@@ -1248,6 +1248,29 @@ impl MemoryManagerState {
         name: MappingName,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<UserAddress, Errno> {
+        self.map_anonymous_with_kernel(
+            mm,
+            None,
+            addr,
+            length,
+            prot_flags,
+            options,
+            name,
+            released_mappings,
+        )
+    }
+
+    fn map_anonymous_with_kernel(
+        &mut self,
+        mm: &MemoryManager,
+        kernel: Option<&Kernel>,
+        addr: DesiredAddress,
+        length: usize,
+        prot_flags: ProtectionFlags,
+        options: MappingOptions,
+        name: MappingName,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<UserAddress, Errno> {
         if !options.contains(MappingOptions::SHARED) {
             return self.map_private_anonymous(
                 mm,
@@ -1260,7 +1283,11 @@ impl MemoryManagerState {
                 released_mappings,
             );
         }
-        let memory = create_anonymous_mapping_memory(length as u64)?;
+        // Shared anonymous memory is shared memory in Linux's accounting.
+        let memory = match kernel {
+            Some(kernel) => create_shmem_anonymous_mapping_memory(kernel, length as u64)?,
+            None => create_anonymous_mapping_memory(length as u64)?,
+        };
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
         self.add_memory_mapping(
             mm,
@@ -6380,13 +6407,40 @@ impl MemoryManager {
         options: MappingOptions,
         name: MappingName,
     ) -> Result<UserAddress, Errno> {
+        debug_assert!(!options.contains(MappingOptions::SHARED));
+        self.map_anonymous_with_kernel(None, addr, length, prot_flags, options, name)
+    }
+
+    pub fn map_shared_anonymous(
+        self: &Arc<Self>,
+        kernel: &Kernel,
+        addr: DesiredAddress,
+        length: usize,
+        prot_flags: ProtectionFlags,
+        options: MappingOptions,
+        name: MappingName,
+    ) -> Result<UserAddress, Errno> {
+        debug_assert!(options.contains(MappingOptions::SHARED));
+        self.map_anonymous_with_kernel(Some(kernel), addr, length, prot_flags, options, name)
+    }
+
+    fn map_anonymous_with_kernel(
+        self: &Arc<Self>,
+        kernel: Option<&Kernel>,
+        addr: DesiredAddress,
+        length: usize,
+        prot_flags: ProtectionFlags,
+        options: MappingOptions,
+        name: MappingName,
+    ) -> Result<UserAddress, Errno> {
         let is_aio_context = matches!(name, MappingName::AioContext(_));
         let mut released_mappings = ReleasedMappings::default();
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
         let mut state = self.state.write();
-        let result = state.map_anonymous(
+        let result = state.map_anonymous_with_kernel(
             self,
+            kernel,
             addr,
             length,
             prot_flags,
@@ -7749,10 +7803,9 @@ pub struct MemoryStats {
     pub rss_locked: usize,
 }
 
-/// Creates a memory object that can be used in an anonymous mapping for the `mmap` syscall.
-pub fn create_anonymous_mapping_memory(size: u64) -> Result<Arc<MemoryObject>, Errno> {
+fn create_anonymous_mapping_memory_object(size: u64) -> Result<MemoryObject, Errno> {
     // mremap can grow memory regions, so make sure the memory object is resizable.
-    let mut memory = MemoryObject::from(
+    let memory = MemoryObject::from(
         zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, size).map_err(|s| match s {
             zx::Status::NO_MEMORY => errno!(ENOMEM),
             zx::Status::OUT_OF_RANGE => errno!(ENOMEM),
@@ -7764,8 +7817,22 @@ pub fn create_anonymous_mapping_memory(size: u64) -> Result<Arc<MemoryObject>, E
     memory.set_zx_name(b"starnix-anon");
 
     // TODO(https://fxbug.dev/42056890): Audit replace_as_executable usage
-    memory = memory.replace_as_executable(&VMEX_RESOURCE).map_err(impossible_error)?;
-    Ok(Arc::new(memory))
+    memory.replace_as_executable(&VMEX_RESOURCE).map_err(impossible_error)
+}
+
+/// Creates a memory object that can be used in an anonymous mapping for the `mmap` syscall.
+pub fn create_anonymous_mapping_memory(size: u64) -> Result<Arc<MemoryObject>, Errno> {
+    Ok(Arc::new(create_anonymous_mapping_memory_object(size)?))
+}
+
+/// Creates a shared-memory-tracked anonymous mapping memory object (for `MAP_SHARED | MAP_ANONYMOUS`
+/// and `/dev/zero` `MAP_SHARED`).
+pub fn create_shmem_anonymous_mapping_memory(
+    kernel: &Kernel,
+    size: u64,
+) -> Result<Arc<MemoryObject>, Errno> {
+    let memory = create_anonymous_mapping_memory_object(size)?;
+    Ok(Arc::new(kernel.expando.get::<crate::mm::memory::ShmemRegistry>().register_memory(memory)))
 }
 
 fn generate_random_offset_for_aslr() -> usize {
@@ -12494,7 +12561,8 @@ mod tests {
                 error!(EPERM),
             );
             assert_eq!(
-                mm.map_anonymous(
+                mm.map_shared_anonymous(
+                    current_task.kernel(),
                     DesiredAddress::Any,
                     page_size,
                     ProtectionFlags::READ,
@@ -12695,7 +12763,8 @@ mod tests {
                     error!(EPERM),
                 );
                 assert_eq!(
-                    mm.map_anonymous(
+                    mm.map_shared_anonymous(
+                        current_task.kernel(),
                         DesiredAddress::Any,
                         page_size,
                         prot,

@@ -355,7 +355,7 @@ fn create_child_node(
             if noswap {
                 Box::new(MemoryRegularNode::new_pinned(current_task.kernel())?)
             } else {
-                Box::new(MemoryRegularNode::new()?)
+                Box::new(MemoryRegularNode::new(current_task.kernel())?)
             }
         }
         FileMode::IFIFO | FileMode::IFBLK | FileMode::IFCHR | FileMode::IFSOCK => {

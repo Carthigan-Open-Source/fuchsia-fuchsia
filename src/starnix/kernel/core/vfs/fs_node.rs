@@ -4657,7 +4657,7 @@ mod tests {
             .expect("create skip_write fs");
             let skip_write_node = FsNode::new_uncached(
                 1,
-                MemoryRegularNode::new().expect("memory regular node"),
+                MemoryRegularNode::new(current_task.kernel()).expect("memory regular node"),
                 &skip_write_fs,
                 FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
                 FsNodeFlags::empty(),

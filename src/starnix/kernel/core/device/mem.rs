@@ -79,7 +79,7 @@ impl FileOps for DevNull {
 }
 
 #[derive(Default)]
-struct DevZero;
+pub struct DevZero;
 impl FileOps for DevZero {
     fileops_impl_seekless!();
     fileops_impl_noop_sync!();
@@ -99,17 +99,17 @@ impl FileOps for DevZero {
         // shared only with forked children (and never between separate `mmap` calls).
         options |= MappingOptions::ANONYMOUS;
 
-        current_task.mm()?.map_anonymous(
-            addr,
-            length,
-            prot_flags,
-            options,
-            // We set the filename here, even though we are creating what is
-            // functionally equivalent to an anonymous mapping. Doing so affects
-            // the output of `/proc/self/maps` and identifies this mapping as
-            // `/dev/zero`.
-            MappingName::File(file.to_mapping(None)?),
-        )
+        let mm = current_task.mm()?;
+        // We set the filename here, even though we are creating what is
+        // functionally equivalent to an anonymous mapping. Doing so affects
+        // the output of `/proc/self/maps` and identifies this mapping as
+        // `/dev/zero`.
+        let name = MappingName::File(file.to_mapping(None)?);
+        if options.contains(MappingOptions::SHARED) {
+            mm.map_shared_anonymous(current_task.kernel(), addr, length, prot_flags, options, name)
+        } else {
+            mm.map_anonymous(addr, length, prot_flags, options, name)
+        }
     }
 
     fn write(

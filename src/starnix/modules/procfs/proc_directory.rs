@@ -109,7 +109,13 @@ impl ProcDirectory {
             })),
             "kmsg".into() => kmsg_file(fs),
             "loadavg".into() => read_only_file(fs, LoadavgFile::new_node(kernel)),
-            "meminfo".into() => read_only_file(fs, MeminfoFile::new_node(&kernel.stats)),
+            "meminfo".into() => read_only_file(
+                fs,
+                MeminfoFile::new_node(
+                    &kernel.stats,
+                    &kernel.expando.get::<starnix_core::mm::memory::ShmemRegistry>(),
+                ),
+            ),
             "misc".into() => read_only_file(fs, MiscFile::new_node()),
             // Starnix does not support dynamically loading modules.
             // Instead, we pretend to have loaded a single module, ferris (named after

@@ -11,7 +11,7 @@ use linux_uapi::{
 };
 use range_map::RangeMap;
 use starnix_core::device::DeviceOps;
-use starnix_core::mm::memory::MemoryObject;
+use starnix_core::mm::memory::{MemoryObject, ShmemRegistry};
 use starnix_core::mm::{
     DesiredAddress, MappingName, MappingOptions, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE,
     ProtectionFlags, VMEX_RESOURCE,
@@ -69,7 +69,7 @@ struct AshmemState {
 }
 
 impl AshmemState {
-    fn create_memory(&self) -> Result<Arc<MemoryObject>, Errno> {
+    fn create_memory(&self, current_task: &CurrentTask) -> Result<Arc<MemoryObject>, Errno> {
         // Round up to page boundary
         let size_paged_aligned = round_up_to_increment(self.size, *PAGE_SIZE as usize)?;
         let vmo = zx::Vmo::create(size_paged_aligned as u64)
@@ -79,6 +79,7 @@ impl AshmemState {
             .replace_as_executable(&VMEX_RESOURCE)
             .map_err(|_| errno!(ENOMEM))?;
         let memory = MemoryObject::from(vmo).with_zx_name(b"starnix:ashmem");
+        let memory = current_task.kernel().expando.get::<ShmemRegistry>().register_memory(memory);
         Ok(Arc::new(memory))
     }
 
@@ -257,7 +258,7 @@ impl FileOps for Ashmem {
                 let memory = match &state.memory {
                     Some(memory) => memory.clone(),
                     None => {
-                        let memory = state.create_memory()?;
+                        let memory = state.create_memory(current_task)?;
                         state.memory = Some(memory.clone());
                         memory
                     }
