@@ -281,7 +281,7 @@ group("usb_bus_driver") {
 }
 
 group("fake_battery_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/fake-battery:fake_battery" ]
+  deps = []
 }
 
 group("fake_power_sensor") {

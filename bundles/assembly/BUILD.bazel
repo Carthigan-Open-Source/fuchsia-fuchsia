@@ -816,7 +816,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/power/testing/fake-battery:fake_battery",
+            "package_target": "//src/power/testing/fake-battery:fake_battery",
             "driver_components": ["meta/fake-battery.cm"],
         },
     ],

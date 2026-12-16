@@ -1,0 +1,158 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake-battery_dml",
+    dml = "meta/fake-battery.dml",
+    driver_name = "fake-battery",
+)
+
+driver_bind_bytecode(
+    name = "fake_battery_bind",
+    bind_output = "fake-battery.bindbc",
+    dml = ":fake-battery_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "battery_protocol_server.cc",
+        "driver.cc",
+        "hardware_battery_server.cc",
+    ],
+    hdrs = [
+        "battery_protocol_server.h",
+        "driver.h",
+        "hardware_battery_server.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_cpp",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/power/testing/fake-hardware-power-control:test.hardwarepowercontrol_cpp",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "fake_battery_driver",
+    output_name = "fake_battery",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "fake_battery_component",
+    cm_label = ":fake-battery_dml_manifest",
+    visibility = [
+        "//src/power:__pkg__",
+        "//src/power/battery-manager/tests:__pkg__",
+    ],
+    deps = [
+        ":fake_battery_bind",
+        ":fake_battery_driver",
+    ],
+)
+
+fx_package(
+    name = "fake_battery",
+    components = [":fake_battery_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//boards/vim3:__pkg__",
+        "//bundles/assembly:__subpackages__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "fake_battery_test_bin",
+    srcs = ["driver_unittest.cc"],
+    gn_output_name = "fake_battery_driver_unittests",
+    deps = [
+        ":common",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "fake_battery_driver_tests",
+    unit_tests = [":fake_battery_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "fake_battery_integration_test",
+    srcs = ["integration_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_cpp",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_component(
+    name = "integration_tests_component",
+    binary = ":fake_battery_integration_test",
+    component_name = "fake_battery_integration_test",
+)
+
+fx_package(
+    name = "integration_tests",
+    package_name = "fake_battery_integration_test",
+    testonly = True,
+    components = [
+        # Driver(s) to be tested.
+        ":fake_battery_component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        # Include the platform bus (if driver binds to it)
+        "//src/devices/bus/drivers/platform:platform-bus",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    # Test component.
+    test_components = [":integration_tests_component"],
+)
+
+fx_test(
+    name = "integration_tests_test",
+    package = ":integration_tests",
+)
