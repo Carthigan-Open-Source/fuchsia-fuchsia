@@ -52,9 +52,9 @@ def workspace_should_exclude_file(path: str) -> bool:
         return True
     # LINT.IfChange(convenience_symlinks)
     # Don't symlink the convenience symlinks created by //build/regenerator.py
-    # in the Fuchsia source tree (created after generate_fuchsia_workspace(),
-    # so including them invalidates generated-info.json on the next regeneration
-    # and forces a full Bazel server restart and external repo re-fetch).
+    # in the Fuchsia source tree: they collide with Bazel's own output symlinks
+    # (creating symlink cycles) or are local IDE links that should not leak
+    # into workspace/.
     if path in (
         "bazel-bin",
         "bazel-out",
@@ -67,9 +67,9 @@ def workspace_should_exclude_file(path: str) -> bool:
         return True
     # LINT.ThenChange(//build/regenerator.py:convenience_symlinks)
     # Don't symlink go.mod or go.sum created by `fx setup-go`
-    # (//tools/devshell/contrib/setup-go) in the Fuchsia source tree. They are
-    # gitignored IDE symlinks pointing to //third_party/golibs and would
-    # otherwise invalidate generated-info.json on subsequent regenerations.
+    # (//tools/devshell/contrib/setup-go) in the Fuchsia source tree: they are
+    # gitignored local IDE symlinks pointing to //third_party/golibs that
+    # should not leak into workspace/.
     if path in ("go.mod", "go.sum"):
         return True
     return False
@@ -445,11 +445,6 @@ def record_fuchsia_workspace(
         fuchsia_dir / "build" / "bazel" / "toplevel.REPO.bazel",
     )
 
-    # Generate top-level symlinks
-    for name in os.listdir(fuchsia_dir):
-        if not workspace_should_exclude_file(name):
-            generated.record_symlink(f"workspace/{name}", fuchsia_dir / name)
-
     # Generate a platform mapping file to ensure that using --platforms=<value>
     # also sets --cpu properly, as required by the Bazel SDK rules. See comments
     # in template file for more details.
@@ -717,6 +712,32 @@ def _record_abseil_cpp_repository(
                 generated.record_symlink(dst_path, src_dir / name)
 
 
+def _sync_toplevel_symlinks(
+    workspace_dir: Path, fuchsia_dir: Path, reserved: Set[str]
+) -> None:
+    """Sync top-level checkout symlinks in |workspace_dir| in place."""
+    wanted = {
+        name
+        for name in os.listdir(fuchsia_dir)
+        if not workspace_should_exclude_file(name) and name not in reserved
+    }
+    for name in sorted(wanted):
+        build_utils.force_symlink(workspace_dir / name, fuchsia_dir / name)
+    workspace_abs = os.path.abspath(workspace_dir)
+    for entry in os.scandir(workspace_dir):
+        if (
+            entry.name in wanted
+            or entry.name in reserved
+            or not entry.is_symlink()
+        ):
+            continue
+        target = os.path.normpath(
+            os.path.join(workspace_abs, os.readlink(entry.path))
+        )
+        if target == os.path.abspath(fuchsia_dir / entry.name):
+            os.remove(entry.path)
+
+
 def generate_fuchsia_workspace(
     fuchsia_dir: Path,
     build_dir: Path,
@@ -800,6 +821,19 @@ def generate_fuchsia_workspace(
 
         generated.write(top_dir)
         generated_info_file.write_text(generated_json)
+
+    # Sync top-level checkout symlinks outside generated-info.json so
+    # transient root entries (editor settings, temporary action HOME dirs,
+    # restored build dirs) do not recreate the workspace or wipe
+    # output_base/external.
+    reserved = {
+        parts[1]
+        for path, entry in generated._files.items()
+        if entry["type"] != "input_file"
+        and len(parts := Path(path).parts) >= 2
+        and parts[0] == "workspace"
+    }
+    _sync_toplevel_symlinks(workspace_dir, fuchsia_dir, reserved)
 
     return input_files | generated.input_files
 
