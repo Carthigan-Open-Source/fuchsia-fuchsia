@@ -187,6 +187,9 @@
                 // TODO(https://fxbug.dev/568843829): Populate aio_ring header magic in AioContext::create.
                 "AIOTest.BasicWrite",
 
+                // TODO(https://fxbug.dev/597777649): Check DONT_EXPAND before SHARED on zero-length mremap.
+                "AIOTest.MremapCopy",
+
                 // cgroup_test
                 "Cgroup.SubcontainersHaveIndependentState",
                 "JobCgroup.ReadWriteRead",
@@ -586,6 +589,9 @@
                 "MountTest.BindMountNamespaceFile",
                 "MountTest.BindMountNamespaceFileInTree",
 
+                // TODO(https://fxbug.dev/376149316): Default tmpfs f_blocks and f_files to half of total RAM.
+                "MountTest.TmpfsDefaultLimitsAreHalfOfTotalRam",
+
                 // msgqueue_test
                 // See https://fxbug.dev/529448634: Requires SysV message queues.
                 "MsgqueueTest.InterruptRecv",
@@ -852,6 +858,10 @@
                 "ProcSysNetIpv6KeepAddrOnDown.Exists",
                 "ProcSysNetIpv6KeepAddrOnDown.CanReadAndWrite",
 
+                // TODO(https://fxbug.dev/519607444): Support CLONE_NEWPID (and share sysctl state across proc mounts per fxbug.dev/582636340).
+                "ProcSysNetIPv4Forwarding.SharedAcrossProcMounts",
+                "ProcSysNetIPv6Forwarding.SharedAcrossProcMounts",
+
                 // proc_net_udp_test
                 "ProcNetUDP.Exists",
                 "ProcNetUDP.BoundSocketStateClosed",
@@ -954,6 +964,11 @@
                 // TODO(https://fxbug.dev/586788852): Wake signalfd epoll waiters when signal mask changes.
                 "Signalfd/SignalfdTest.SetMask/kSigno",
                 "Signalfd/SignalfdTest.SetMask/kSignoMax",
+
+                // sigprocmask_test
+                // TODO(https://fxbug.dev/597777711): Accept sigsetsize smaller than sizeof(SigSet) in rt_sigpending.
+                "RtSigpendingTest.BadAddress",
+                "RtSigpendingTest.SizeSmall",
 
                 // socket_abstract_test - https://fxbug.dev/297460498
                 "AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*",
@@ -1178,6 +1193,10 @@
                 "All/StatxMountRootTest.*",
                 "StatTest.StatxMountRootAdvertisedOnRegularFile",
                 "StatTest.StatxMountRootOnRootDirectory",
+
+                // TODO(https://fxbug.dev/597777321): Report allocated blocks instead of logical VMO size in st_blocks.
+                "StatSparseTest.TmpfsSparseBlocks",
+                "StatSparseTest.MemfdGrowSealedFallocateNoBlocks",
 
                 // statfs_test
                 "FstatfsTest.BlocksFree",
