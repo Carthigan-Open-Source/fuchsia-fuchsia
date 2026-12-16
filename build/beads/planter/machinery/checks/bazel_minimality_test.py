@@ -43,9 +43,16 @@ def _init_repo(tmpdir: str, files: dict[str, str]) -> str:
     return _git(tmpdir, "rev-parse", "HEAD")
 
 
-def _run_minimality(
-    repo: str, base_sha: str, target_dir: str, changed_files: list[str]
+def _run_check_script(
+    script_name: str,
+    repo: str,
+    base_sha: str,
+    target_dir: str,
+    changed_files: list[str],
 ) -> list[dict]:
+    script_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), script_name
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")}
     env.update(
         {
@@ -58,9 +65,21 @@ def _run_minimality(
         }
     )
     out = subprocess.run(
-        ["bash", SCRIPT], env=env, capture_output=True, text=True, check=True
+        ["bash", script_path],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     return json.loads(out.stdout)
+
+
+def _run_minimality(
+    repo: str, base_sha: str, target_dir: str, changed_files: list[str]
+) -> list[dict]:
+    return _run_check_script(
+        "bazel_minimality.sh", repo, base_sha, target_dir, changed_files
+    )
 
 
 class BazelMinimalityLintConfigTest(unittest.TestCase):
@@ -7129,6 +7148,134 @@ class DanglingLocalGnDepTest(unittest.TestCase):
                 ],
                 [],
             )
+
+
+class PlanterIncludeAndCoptsRetirementTest(unittest.TestCase):
+    def test_build_only_scope_allows_fidl_test_base_removal_and_rejects_sdk_lib_rewrite(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/pkg/BUILD.gn": 'source_set("pkg") {}\n',
+                    "src/pkg/a.cc": (
+                        "#include <fidl/fuchsia.example/cpp/test_base.h>\n"
+                        "#include <zircon/types.h>\n"
+                    ),
+                    "src/pkg/b.cc": (
+                        "#include <fidl/fuchsia.example/cpp/wire_test_base.h>\n"
+                        "#include <zircon/types.h>\n"
+                    ),
+                    "src/pkg/c.cc": "#include <sdk/lib/foo/bar.h>\n",
+                },
+            )
+            with open(
+                os.path.join(tmpdir, "src/pkg/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n\n'
+                    + 'fx_cc_library(name = "pkg", srcs = ["a.cc", "b.cc", "c.cc"])\n'
+                )
+            # (a1) Removing unused FIDL test_base.h include alone is allowed.
+            with open(
+                os.path.join(tmpdir, "src/pkg/a.cc"), "w", encoding="utf-8"
+            ) as f:
+                f.write("#include <zircon/types.h>\n")
+            # (a2) Replacing FIDL wire_test_base.h with standard FIDL header is allowed.
+            with open(
+                os.path.join(tmpdir, "src/pkg/b.cc"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    "#include <fidl/fuchsia.example/cpp/wire.h>\n"
+                    "#include <zircon/types.h>\n"
+                )
+            # (b) Rewriting <sdk/lib/...> -> <lib/...> is no longer exempted.
+            with open(
+                os.path.join(tmpdir, "src/pkg/c.cc"), "w", encoding="utf-8"
+            ) as f:
+                f.write("#include <lib/foo/bar.h>\n")
+
+            findings = _run_check_script(
+                "build_only_scope.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                [
+                    "src/pkg/BUILD.bazel",
+                    "src/pkg/a.cc",
+                    "src/pkg/b.cc",
+                    "src/pkg/c.cc",
+                ],
+            )
+            non_build = [
+                hit
+                for hit in findings
+                if hit["category"] == "non_build_file_modified"
+            ]
+            self.assertEqual(
+                [hit["file"] for hit in non_build],
+                ["src/pkg/c.cc"],
+                findings,
+            )
+
+    def test_copts_default_include_dirs_unconditional_error_across_cc_rules(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/other/header.h": "#pragma once\n",
+                    "src/pkg/BUILD.gn": 'source_set("pkg") {}\n',
+                    "src/pkg/foo.cc": "#include <src/other/header.h>\n",
+                },
+            )
+            cases = [
+                ("fx_cc_library", "lib"),
+                ("fx_cc_shared_library", "shlib"),
+                ("fx_cc_test_binary", "test_bin"),
+                ("cc_library", "raw_lib"),
+                ("cc_driver", "drv"),
+                ("idk_cc_source_library", "idk_lib"),
+                ("host_cc_test", "host_test"),
+            ]
+            targets = "\n".join(
+                f"{rule}(\n"
+                f'    name = "{name}",\n'
+                '    srcs = ["foo.cc"],\n'
+                "    # Documented -I. workaround should still be an ERROR.\n"
+                '    copts = ["-I."],\n'
+                ")\n"
+                for rule, name in cases
+            )
+            with open(
+                os.path.join(tmpdir, "src/pkg/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(HEADER + targets)
+            findings = _run_check_script(
+                "cc_header_deps_and_annotations.sh",
+                tmpdir,
+                base,
+                "src/pkg",
+                ["src/pkg/BUILD.bazel"],
+            )
+            copts_hits = [
+                hit
+                for hit in findings
+                if hit["category"] == "copts_default_include_dirs"
+            ]
+            self.assertEqual(len(copts_hits), len(cases), copts_hits)
+            for hit in copts_hits:
+                self.assertEqual(hit["severity"], "ERROR", hit)
+            msgs = "\n".join(hit["message"] for hit in copts_hits)
+            for rule, name in cases:
+                self.assertIn(f'{rule}(name = "{name}")', msgs)
 
 
 if __name__ == "__main__":

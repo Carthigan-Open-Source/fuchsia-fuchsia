@@ -82,9 +82,9 @@ emit findings to re-litigate rules owned by passing checks:
   `lint_config_parity`): Do not nitpick buildifier formatting, load paths, copyright years, or valid
   `!= None`/`== None` checks on `None`-defaulted `attr.label()` or `inherit_attrs` symbolic macro
   attributes, and defer to `build_only_scope` on permitted narrow source/manifest edits
-  (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints, `<sdk/lib/...>` include fixes,
-  new/relocated test `.cml`, and `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
-  updates).
+  (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints, unused FIDL `test_base.h` include
+  removals, new/relocated test `.cml`, and `#[cfg(test)]`/test-file `host_test_data` `runtime_dir`
+  path updates).
 
 ## 1. Target Completeness & Dual-Build Sentinel Sync
 1. **Complete Migration of Convertible Targets (No Partial Directory Migrations)**:

@@ -89,7 +89,7 @@ workspace changes (`modified_files: []`), and set `"macro_change_needed": true` 
 exact prerequisite changes needed so another agent or developer can pick it up. Never edit
 `.rs`/`.cc`/`.h` sources except narrow
 `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
-`<sdk/lib/...>` include fixes, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
+unused FIDL `test_base.h` include removals, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
 updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
@@ -145,9 +145,8 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `target_compatible_with = HOST_OS_CONSTRAINTS` (`//build/bazel/platforms:constraints.bzl`).
   Never add `@rules_cc//cc/compiler:gcc`.
 - **`copts` & `public_configs`**: Keep local `config(...)` above the sentinel, list flags in `copts`,
-  and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`. For angled
-  workspace-root `#include <src/...>`, set documented `copts = ["-I."]` (with `# @bazel2gn:skip` in
-  dual builds). `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
+  and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`.
+  `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
   in `summary` (always set `testonly = True` on `build_flags` targets mirroring a test-specific GN config).
 
 ### 2. Rust (`rustc_*`), Go (`go_*`), Python (`py_*`), FIDL & `.gni` Build Args
