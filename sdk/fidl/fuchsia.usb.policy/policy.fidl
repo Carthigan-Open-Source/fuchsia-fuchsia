@@ -207,6 +207,12 @@ open protocol PolicyProvider {
 open protocol Configuration {
     /// Retrieves the current USB device descriptor and active configuration descriptors.
     ///
+    /// When no peripheral functions are currently configured (for example, after
+    /// clearing all functions via an empty `SetConfiguration` call), returns an
+    /// empty `config_descriptors` vector with `b_num_configurations == 0`,
+    /// `id_product == 0`, and an empty product string. The vendor ID and the
+    /// manufacturer and serial strings are kept.
+    ///
     /// # Errors
     ///
     /// * `ZX_ERR_NOT_SUPPORTED`: Peripheral function querying is not supported on the target
@@ -220,8 +226,12 @@ open protocol Configuration {
     /// Sets and activates a new USB peripheral function configuration.
     ///
     /// Teardown of the previous peripheral function stack occurs before initializing
-    /// and binding the newly specified functions. The call completes once the peripheral
-    /// controller and underlying function drivers are registered and ready.
+    /// and binding the newly specified functions. Passing an empty `config_descriptors`
+    /// vector tears down all active peripheral functions and leaves the peripheral
+    /// controller stopped with no functions bound; `device_desc` is ignored in that case.
+    /// Otherwise, `b_num_configurations` is set to the length of `config_descriptors`, and
+    /// the call completes once the peripheral controller and underlying function drivers
+    /// are registered and ready.
     ///
     /// # Errors
     ///

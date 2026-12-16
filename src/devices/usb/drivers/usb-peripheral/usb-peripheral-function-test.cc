@@ -6,6 +6,7 @@
 
 #include <cstring>
 
+#include "src/devices/usb/drivers/usb-peripheral/config-parser.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral-test-harness.h"
 
 namespace usb_peripheral::test {
@@ -268,6 +269,79 @@ TEST_F(UsbPeripheralFunctionTest, ClearFunctionsWaitsForTeardown) {
   ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
 
   fake_events.WaitUntilCleared(this->dut().runtime());
+  fake_events.Unbind();
+}
+
+TEST_F(UsbPeripheralFunctionTest, ClearFunctionsFreesFunctionStringsAndKeepsDeviceIdentity) {
+  zx::result peripheral_client_result = ConnectPeripheral();
+  ASSERT_OK(peripheral_client_result);
+  auto peripheral_client = std::move(peripheral_client_result.value());
+
+  zx::result endpoints = fidl::CreateEndpoints<fperipheral::Events>();
+  ASSERT_OK(endpoints);
+  FakeEvents fake_events;
+  fake_events.Bind(std::move(endpoints->server));
+  auto set_listener_res = peripheral_client->SetStateChangeListener(std::move(endpoints->client));
+  ASSERT_TRUE(set_listener_res.ok()) << set_listener_res.FormatDescription();
+
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  zx::result fake_function_result = BindFakeFunction();
+  ASSERT_OK(fake_function_result);
+  auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
+
+  // The function allocates its own interface string on top of the 3 device strings.
+  fidl::Arena arena;
+  auto strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings[0] = fidl::StringView(arena, "function_string");
+  fidl::WireResult alloc_res = function_client->AllocResources(1, {}, strings);
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 4u); });
+
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = alloc_res->value()->interface_nums[0],
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 0,
+      .b_interface_class = 8,
+      .b_interface_sub_class = 6,
+      .b_interface_protocol = 80,
+      .i_interface = alloc_res->value()->string_indices[0],
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  fidl::WireResult configure_res = function_client->Configure(
+      fidl::VectorView<uint8_t>::FromExternal(descriptors.data(), descriptors.size()),
+      std::move(fake_function_endpoint));
+  ASSERT_TRUE(configure_res.ok()) << configure_res.FormatDescription();
+  ASSERT_OK(configure_res.value());
+
+  auto clear_res = peripheral_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  fake_events.WaitUntilCleared(this->dut().runtime());
+
+  // The function string and the function-derived product string are freed; manufacturer and
+  // serial remain.
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 2u); });
+  auto get_res = peripheral_client->GetConfiguration();
+  ASSERT_TRUE(get_res.ok()) << get_res.FormatDescription();
+  ASSERT_TRUE(get_res->is_ok());
+  EXPECT_TRUE(get_res->value()->config_descriptors.empty());
+  const auto& desc = get_res->value()->device_desc;
+  EXPECT_EQ(desc.b_num_configurations, 0);
+  EXPECT_EQ(desc.id_vendor, GOOGLE_USB_VID);
+  EXPECT_EQ(desc.id_product, 0);
+  EXPECT_TRUE(desc.product.empty());
+  EXPECT_EQ(std::string_view(desc.manufacturer.data(), desc.manufacturer.size()), kManufacturer);
+  EXPECT_EQ(std::string_view(desc.serial.data(), desc.serial.size()), kSerialNumber);
+
   fake_events.Unbind();
 }
 
@@ -6174,7 +6248,8 @@ TEST_F(UsbPeripheralAllocationTest,
     peripheral_client->GetConfiguration().ThenExactlyOnce(
         [cfg_done,
          cfg_cleared](fidl::WireUnownedResult<fperipheral::Device::GetConfiguration>& res) {
-          if (res.ok() && res->is_error() && res->error_value() == ZX_ERR_BAD_STATE) {
+          if (res.ok() && res->is_ok() && res->value()->config_descriptors.empty() &&
+              res->value()->device_desc.b_num_configurations == 0) {
             cfg_cleared->store(true);
           }
           cfg_done->Signal();

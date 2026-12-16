@@ -22,6 +22,7 @@
 #include <lib/zx/channel.h>
 #include <zircon/errors.h>
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <optional>
@@ -306,6 +307,9 @@ class UsbPeripheral : public fdf::DriverBase2,
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }
   bool HasActiveFunctionsForTesting() const { return HasActiveFunctions(); }
   size_t functions_count_for_testing() const { return functions_.size(); }
+  size_t allocated_strings_count_for_testing() const {
+    return std::ranges::count_if(strings_, [](const StringDescriptor& s) { return s.allocated; });
+  }
 
   // Updates host connection status and, on disconnect, drains `UsbFunction::Unconfigure()` across
   // all functions before transitioning back to `kPeripheralReady`.

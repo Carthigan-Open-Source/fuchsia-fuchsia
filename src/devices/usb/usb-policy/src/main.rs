@@ -437,16 +437,20 @@ async fn fetch_serial_number() -> String {
     }
 }
 
-async fn handle_get_configuration()
--> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status> {
+async fn handle_get_configuration_with_device<FConnect, FConnectFut>(
+    connect_device: FConnect,
+) -> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status>
+where
+    FConnect: FnOnce() -> FConnectFut,
+    FConnectFut: futures::Future<Output = Result<peripheral::DeviceProxy, anyhow::Error>>,
+{
     let get_config_fut = async {
-        let device = get_peripheral_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
-        let (device_desc, config_descriptors) = device
+        let device = connect_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+        device
             .get_configuration()
             .await
             .map_err(|_| zx::Status::INTERNAL)?
-            .map_err(zx::Status::err_from_raw)?;
-        Ok((device_desc, config_descriptors))
+            .map_err(zx::Status::err_from_raw)
     };
 
     get_config_fut
@@ -454,22 +458,55 @@ async fn handle_get_configuration()
         .await
 }
 
-async fn handle_set_configuration(
+async fn handle_get_configuration()
+-> Result<(peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>), zx::Status> {
+    handle_get_configuration_with_device(get_peripheral_device).await
+}
+
+async fn handle_set_configuration_with_device<FConnect, FConnectFut>(
     mut device_desc: peripheral::DeviceDescriptor,
     config_descriptors: Vec<Vec<peripheral::FunctionDescriptor>>,
     serial_number: String,
-) -> Result<(), zx::Status> {
-    let device = get_peripheral_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+    connect_device: FConnect,
+) -> Result<(), zx::Status>
+where
+    FConnect: FnOnce() -> FConnectFut,
+    FConnectFut: futures::Future<Output = Result<peripheral::DeviceProxy, anyhow::Error>>,
+{
+    if config_descriptors.iter().any(Vec::is_empty) {
+        return Err(zx::Status::INVALID_ARGS);
+    }
+    let b_num_configurations =
+        u8::try_from(config_descriptors.len()).map_err(|_| zx::Status::INVALID_ARGS)?;
+    let device = connect_device().await.map_err(|_| zx::Status::UNAVAILABLE)?;
+    device.clear_functions().await.map_err(|_| zx::Status::INTERNAL)?;
+    if config_descriptors.is_empty() {
+        return Ok(());
+    }
     if device_desc.serial.is_empty() {
         device_desc.serial = serial_number;
     }
-    device.clear_functions().await.map_err(|_| zx::Status::INTERNAL)?;
+    device_desc.b_num_configurations = b_num_configurations;
     device
         .set_configuration(&device_desc, &config_descriptors)
         .await
         .map_err(|_| zx::Status::INTERNAL)?
         .map_err(zx::Status::err_from_raw)?;
     Ok(())
+}
+
+async fn handle_set_configuration(
+    device_desc: peripheral::DeviceDescriptor,
+    config_descriptors: Vec<Vec<peripheral::FunctionDescriptor>>,
+    serial_number: String,
+) -> Result<(), zx::Status> {
+    handle_set_configuration_with_device(
+        device_desc,
+        config_descriptors,
+        serial_number,
+        get_peripheral_device,
+    )
+    .await
 }
 
 /// Records a late `WakeAlarms` wait failure and attempts a best-effort cable reconnect.
@@ -6975,5 +7012,163 @@ mod tests {
         // Reconnecting with the same role restores active_role on the fast path.
         shared_state.policy_inspect().record_role_if_changed(DataRole::Device);
         assert_eq!(shared_state.policy_inspect().active_role(), Some(DataRole::Device));
+    }
+
+    fn test_device_descriptor() -> peripheral::DeviceDescriptor {
+        peripheral::DeviceDescriptor {
+            bcd_usb: 0x0200,
+            b_device_class: 0,
+            b_device_sub_class: 0,
+            b_device_protocol: 0,
+            b_max_packet_size0: 64,
+            id_vendor: 0x18d1,
+            id_product: 0xa020,
+            bcd_device: 0x0100,
+            manufacturer: "Google Inc.".to_string(),
+            product: "CDC Ethernet".to_string(),
+            serial: "SER-HW-999".to_string(),
+            b_num_configurations: 1,
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_empty_configuration_only_clears_functions() -> Result<(), anyhow::Error> {
+        let (periph_proxy, mut periph_stream) =
+            create_proxy_and_stream::<peripheral::DeviceMarker>();
+        let events: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_for_mock = events.clone();
+
+        let scope = fasync::Scope::new();
+        let _mock_periph = scope.spawn_local(async move {
+            while let Some(Ok(req)) = periph_stream.next().await {
+                match req {
+                    peripheral::DeviceRequest::ClearFunctions { responder } => {
+                        events_for_mock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("clear_functions");
+                        let _ = responder.send();
+                    }
+                    peripheral::DeviceRequest::SetConfiguration { responder, .. } => {
+                        events_for_mock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("set_configuration");
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        handle_set_configuration_with_device(
+            test_device_descriptor(),
+            Vec::new(),
+            "SER-BOOT".to_string(),
+            || async { Ok(periph_proxy) },
+        )
+        .await
+        .map_err(|s| format_err!("empty handle_set_configuration failed: {s}"))?;
+
+        assert_eq!(*events.lock().unwrap_or_else(|e| e.into_inner()), vec!["clear_functions"]);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_set_configuration_rejects_empty_inner_function_list() {
+        let res = handle_set_configuration_with_device(
+            test_device_descriptor(),
+            vec![Vec::new()],
+            "SER-BOOT".to_string(),
+            || async { panic!("connect_device must not be called for invalid config") },
+        )
+        .await;
+        assert_eq!(res, Err(zx::Status::INVALID_ARGS));
+    }
+
+    #[fuchsia::test]
+    async fn test_set_configuration_fills_serial_and_config_count() -> Result<(), anyhow::Error> {
+        let (periph_proxy, mut periph_stream) =
+            create_proxy_and_stream::<peripheral::DeviceMarker>();
+        let recorded: Arc<std::sync::Mutex<Option<(peripheral::DeviceDescriptor, usize)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let recorded_for_mock = recorded.clone();
+
+        let scope = fasync::Scope::new();
+        let _mock_periph = scope.spawn_local(async move {
+            while let Some(Ok(req)) = periph_stream.next().await {
+                match req {
+                    peripheral::DeviceRequest::ClearFunctions { responder } => {
+                        let _ = responder.send();
+                    }
+                    peripheral::DeviceRequest::SetConfiguration {
+                        device_desc,
+                        config_descriptors,
+                        responder,
+                    } => {
+                        *recorded_for_mock.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((device_desc, config_descriptors.len()));
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut req_desc = test_device_descriptor();
+        req_desc.serial.clear();
+        req_desc.b_num_configurations = 0;
+        let cdc_fn = peripheral::FunctionDescriptor {
+            interface_class: USB_CLASS_COMMUNICATIONS,
+            interface_subclass: 0x06,
+            interface_protocol: 0x00,
+        };
+        handle_set_configuration_with_device(
+            req_desc,
+            vec![vec![cdc_fn]],
+            "SER-BOOT".to_string(),
+            || async { Ok(periph_proxy) },
+        )
+        .await
+        .map_err(|s| format_err!("handle_set_configuration failed: {s}"))?;
+
+        let (sent_desc, sent_cfgs) = recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| format_err!("peripheral SetConfiguration was not called"))?;
+        assert_eq!(sent_cfgs, 1);
+        assert_eq!(sent_desc.serial, "SER-BOOT");
+        assert_eq!(sent_desc.b_num_configurations, 1);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_empty_configuration_marks_functions_disabled() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let mut unconfigured_desc = test_device_descriptor();
+        unconfigured_desc.id_product = 0;
+        unconfigured_desc.product.clear();
+        unconfigured_desc.b_num_configurations = 0;
+
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async { Vec::new() },
+            || async move { Ok((unconfigured_desc, Vec::new())) },
+        )
+        .await;
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.adb.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.cdc_ethernet.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.vsock.as_ref()).and_then(|h| h.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
     }
 }

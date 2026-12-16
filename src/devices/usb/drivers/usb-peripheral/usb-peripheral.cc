@@ -795,6 +795,9 @@ void UsbPeripheral::FinishInit(const usb_peripheral_config::Config& config) {
     return;
   }
 
+  device_desc_.bcd_usb = htole16(USB_2_0);
+  device_desc_.b_max_packet_size0 = 64;
+  device_desc_.bcd_device = htole16(0x0100);
   device_desc_.id_vendor = peripheral_config.vid();
   device_desc_.id_product = peripheral_config.pid();
 
@@ -3007,7 +3010,25 @@ void UsbPeripheral::CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunct
     }
     ClearAllStalledEps();
     ClearAllEnabledEps();
-    strings_.clear();
+    // Drop function-owned strings. Keep the device identity (VID, manufacturer, serial and the
+    // other base fields) so GetConfiguration() can still report it while unconfigured, but reset
+    // the PID, product string and configuration count, which describe the cleared functions.
+    for (StringDescriptor& str : strings_) {
+      if (str.function_index.has_value()) {
+        str = {};
+      }
+    }
+    if (device_desc_.i_product != 0 && device_desc_.i_product <= strings_.size()) {
+      strings_[device_desc_.i_product - 1] = {};
+    }
+    device_desc_.b_length = 0;
+    device_desc_.b_descriptor_type = 0;
+    device_desc_.i_product = 0;
+    device_desc_.id_product = 0;
+    device_desc_.b_num_configurations = 0;
+    while (!strings_.empty() && !strings_.back().allocated) {
+      strings_.pop_back();
+    }
 
     if (canceled_completer) {
       canceled_completer(ZX_ERR_CANCELED);
@@ -3673,7 +3694,19 @@ void UsbPeripheral::SetConfiguration(SetConfigurationRequestView request,
     return;
   }
 
-  ZX_ASSERT(!request->config_descriptors.empty());
+  if (request->config_descriptors.empty()) {
+    fdf::error("Cannot set configuration with no configurations");
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  for (const auto& func_descs : request->config_descriptors) {
+    if (func_descs.empty()) {
+      fdf::error("Cannot set configuration with no functions");
+      completer.ReplyError(ZX_ERR_INVALID_ARGS);
+      return;
+    }
+  }
+
   zx_status_t status = SetDeviceDescriptor(request->device_desc);
   if (status != ZX_OK) {
     fdf::error("Failed to set device descriptor: {}", status);
@@ -3684,12 +3717,6 @@ void UsbPeripheral::SetConfiguration(SetConfigurationRequestView request,
   uint8_t index = 0;
   for (auto& func_descs : request->config_descriptors) {
     auto& descriptor = configurations_.emplace_back(index);
-    if (func_descs.size() == 0) {
-      fdf::error("Cannot set configuration with no functions");
-      completer.ReplyError(ZX_ERR_INVALID_ARGS);
-      return;
-    }
-
     for (auto func_desc : func_descs) {
       auto result = AddFunction(descriptor, func_desc);
       if (result.is_error()) {
@@ -3735,6 +3762,16 @@ zx_status_t UsbPeripheral::SetDeviceDescriptor(DeviceDescriptor desc) {
     device_desc_.id_vendor = desc.id_vendor;
     device_desc_.id_product = desc.id_product;
     device_desc_.bcd_device = desc.bcd_device;
+
+    // Release the previous device strings, which are kept across ClearFunctions().
+    for (StringDescriptor& str : strings_) {
+      if (str.allocated && !str.function_index.has_value()) {
+        str = {};
+      }
+    }
+    while (!strings_.empty() && !strings_.back().allocated) {
+      strings_.pop_back();
+    }
     zx_status_t status = AllocStringDesc(
         std::nullopt, std::string(desc.manufacturer.data(), desc.manufacturer.size()),
         &device_desc_.i_manufacturer);
@@ -3767,11 +3804,8 @@ void UsbPeripheral::ClearFunctions(ClearFunctionsCompleter::Sync& completer) {
 void UsbPeripheral::GetConfiguration(GetConfigurationCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);
 
-  if (configurations_.empty()) {
-    completer.ReplyError(ZX_ERR_BAD_STATE);
-    return;
-  }
-
+  // While no configuration is active (for example after ClearFunctions()), this reports the kept
+  // device identity with PID 0, no product string and an empty configuration list.
   fidl::Arena arena;
 
   fperipheral::wire::DeviceDescriptor dev_desc{
@@ -3868,12 +3902,6 @@ void UsbPeripheral::SetDefaultConfig(const std::vector<FunctionDescriptor>& func
   auto& descriptor = configurations_.emplace_back(static_cast<uint8_t>(0));
   device_desc_.b_length = sizeof(usb_device_descriptor_info_t);
   device_desc_.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
-  device_desc_.bcd_usb = htole16(USB_2_0);
-  device_desc_.b_device_class = 0;
-  device_desc_.b_device_sub_class = 0;
-  device_desc_.b_device_protocol = 0;
-  device_desc_.b_max_packet_size0 = 64;
-  device_desc_.bcd_device = htole16(0x0100);
   device_desc_.b_num_configurations = 1;
 
   for (const auto& function : functions) {

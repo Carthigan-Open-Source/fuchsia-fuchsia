@@ -11,6 +11,7 @@
 #include <atomic>
 #include <future>
 
+#include "src/devices/usb/drivers/usb-peripheral/config-parser.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral-test-harness.h"
 
 namespace usb_peripheral::test {
@@ -882,12 +883,18 @@ TEST_F(UnmanagedUsbPeripheralTest, GetConfiguration) {
 
   auto client = this->Client();
 
-  // Test GetConfiguration before configuration is set returns ZX_ERR_BAD_STATE.
+  // Before any configuration is set, GetConfiguration returns the default device descriptor with
+  // an empty configuration list.
   {
     auto res = client->GetConfiguration();
     ASSERT_TRUE(res.ok()) << res.FormatDescription();
-    ASSERT_TRUE(res->is_error());
-    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_TRUE(res->value()->config_descriptors.empty());
+    const auto& dev_desc = res->value()->device_desc;
+    EXPECT_EQ(dev_desc.bcd_usb, USB_2_0);
+    EXPECT_EQ(dev_desc.b_max_packet_size0, 64);
+    EXPECT_EQ(dev_desc.bcd_device, 0x0100);
+    EXPECT_EQ(dev_desc.b_num_configurations, 0);
   }
 
   // Set device descriptor and configuration.
@@ -935,6 +942,140 @@ TEST_F(UnmanagedUsbPeripheralTest, GetConfiguration) {
     EXPECT_EQ(std::string_view(dev_desc.product.data(), dev_desc.product.size()), "Fuchsia");
     EXPECT_EQ(std::string_view(dev_desc.serial.data(), dev_desc.serial.size()), "12345678");
   }
+}
+
+TEST_F(UnmanagedUsbPeripheralTest, SetConfigurationRejectsEmptyConfigurations) {
+  StartDriverWithConfig(usb_peripheral_config::Config{});
+
+  auto client = this->Client();
+  fperipheral::wire::DeviceDescriptor dev_desc = {
+      .bcd_usb = 0x0200,
+      .b_max_packet_size0 = 64,
+      .id_vendor = 0x18d1,
+      .id_product = 0xa001,
+      .bcd_device = 0x0100,
+      .manufacturer = fidl::StringView::FromExternal("Google"),
+      .product = fidl::StringView::FromExternal("Fuchsia"),
+      .serial = fidl::StringView::FromExternal("12345678"),
+      .b_num_configurations = 1,
+  };
+
+  // Empty outer config_descriptors vector returns ZX_ERR_INVALID_ARGS without crashing.
+  {
+    fidl::Arena arena;
+    fidl::VectorView<fidl::VectorView<fperipheral::wire::FunctionDescriptor>> empty_configs(arena,
+                                                                                            0);
+    auto res = client->SetConfiguration(dev_desc, empty_configs);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Empty inner function descriptor list returns ZX_ERR_INVALID_ARGS and leaves no partial
+  // configuration behind.
+  {
+    fidl::Arena arena;
+    fidl::VectorView<fperipheral::wire::FunctionDescriptor> empty_funcs(arena, 0);
+    fidl::VectorView<fidl::VectorView<fperipheral::wire::FunctionDescriptor>> configs(arena, 1);
+    configs[0] = empty_funcs;
+    auto res = client->SetConfiguration(dev_desc, configs);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_INVALID_ARGS);
+
+    auto get_res = client->GetConfiguration();
+    ASSERT_TRUE(get_res.ok()) << get_res.FormatDescription();
+    ASSERT_TRUE(get_res->is_ok());
+    EXPECT_TRUE(get_res->value()->config_descriptors.empty());
+    const auto& desc = get_res->value()->device_desc;
+    EXPECT_EQ(desc.b_num_configurations, 0);
+    // The rejected request did not touch the boot-time device strings.
+    EXPECT_EQ(std::string_view(desc.manufacturer.data(), desc.manufacturer.size()), kManufacturer);
+    EXPECT_EQ(std::string_view(desc.serial.data(), desc.serial.size()), kSerialNumber);
+  }
+}
+
+TEST_F(UnmanagedUsbPeripheralTest, GetConfigurationKeepsDeviceDescriptorAfterClearFunctions) {
+  StartDriverWithConfig(usb_peripheral_config::Config{});
+
+  auto client = this->Client();
+
+  zx::result endpoints = fidl::CreateEndpoints<fperipheral::Events>();
+  ASSERT_OK(endpoints);
+  FakeEvents fake_events;
+  fake_events.Bind(std::move(endpoints->server));
+  auto set_listener_res = client->SetStateChangeListener(std::move(endpoints->client));
+  ASSERT_TRUE(set_listener_res.ok()) << set_listener_res.FormatDescription();
+
+  fperipheral::wire::DeviceDescriptor dev_desc = {
+      .bcd_usb = 0x0200,
+      .b_max_packet_size0 = 64,
+      .id_vendor = 0x18d1,
+      .id_product = 0xa001,
+      .bcd_device = 0x0100,
+      .manufacturer = fidl::StringView::FromExternal("Google"),
+      .product = fidl::StringView::FromExternal("Fuchsia"),
+      .serial = fidl::StringView::FromExternal("12345678"),
+      .b_num_configurations = 1,
+  };
+  fidl::Arena arena;
+  fidl::VectorView<fperipheral::wire::FunctionDescriptor> functions(arena, 1);
+  functions[0] = fperipheral::wire::FunctionDescriptor{
+      .interface_class = 0xff,
+      .interface_subclass = 0x00,
+      .interface_protocol = 0x00,
+  };
+  fidl::VectorView<fidl::VectorView<fperipheral::wire::FunctionDescriptor>> configs(arena, 1);
+  configs[0] = functions;
+
+  auto set_res = client->SetConfiguration(dev_desc, configs);
+  ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+  ASSERT_TRUE(set_res->is_ok());
+
+  auto clear_res = client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  fake_events.WaitUntilCleared(this->dut().runtime());
+
+  // ClearFunctions() keeps the device identity (VID, manufacturer, serial) and resets the
+  // function-derived PID, product string and configuration count.
+  {
+    auto res = client->GetConfiguration();
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_TRUE(res->value()->config_descriptors.empty());
+    const auto& desc = res->value()->device_desc;
+    EXPECT_EQ(desc.b_num_configurations, 0);
+    EXPECT_EQ(desc.id_vendor, 0x18d1);
+    EXPECT_EQ(desc.id_product, 0);
+    EXPECT_EQ(std::string_view(desc.manufacturer.data(), desc.manufacturer.size()), "Google");
+    EXPECT_TRUE(desc.product.empty());
+    EXPECT_EQ(std::string_view(desc.serial.data(), desc.serial.size()), "12345678");
+  }
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 2u); });
+
+  // Applying a new configuration replaces the retained device strings instead of adding to them.
+  dev_desc.manufacturer = fidl::StringView::FromExternal("Other");
+  auto reset_res = client->SetConfiguration(dev_desc, configs);
+  ASSERT_TRUE(reset_res.ok()) << reset_res.FormatDescription();
+  ASSERT_TRUE(reset_res->is_ok());
+  {
+    auto res = client->GetConfiguration();
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_EQ(res->value()->config_descriptors.size(), 1u);
+    const auto& desc = res->value()->device_desc;
+    EXPECT_EQ(desc.b_num_configurations, 1);
+    EXPECT_EQ(desc.id_product, 0xa001);
+    EXPECT_EQ(std::string_view(desc.manufacturer.data(), desc.manufacturer.size()), "Other");
+    EXPECT_EQ(std::string_view(desc.product.data(), desc.product.size()), "Fuchsia");
+    EXPECT_EQ(std::string_view(desc.serial.data(), desc.serial.size()), "12345678");
+  }
+  // Only the three device strings remain allocated; nothing accumulated across reconfiguration.
+  this->dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_EQ(driver.allocated_strings_count_for_testing(), 3u); });
+
+  fake_events.Unbind();
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsDoubleCallIsNoOp) {
@@ -6857,9 +6998,10 @@ TEST_F(UsbPeripheralLiveDestroyTest, DriverStopWaitsForInFlightDisconnectEndpoin
       [&](fidl::WireUnownedResult<fperipheral::Device::GetConfiguration>& res) {
         EXPECT_TRUE(res.ok()) << res.FormatDescription();
         if (res.ok()) {
-          EXPECT_TRUE(res->is_error());
-          if (res->is_error()) {
-            EXPECT_STATUS(res->error_value(), ZX_ERR_BAD_STATE);
+          EXPECT_TRUE(res->is_ok());
+          if (res->is_ok()) {
+            EXPECT_TRUE(res->value()->config_descriptors.empty());
+            EXPECT_EQ(res->value()->device_desc.b_num_configurations, 0);
           }
         }
         cfg_cleared = true;

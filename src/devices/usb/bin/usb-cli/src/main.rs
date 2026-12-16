@@ -104,11 +104,15 @@ struct GetConfigArgs {}
 ///   - JSON configuration string:
 ///       usb-cli set-config '{"configurations": [["sourcesink"]]}'
 ///       usb-cli set-config '{"configurations": [["cdc", "sourcesink"], ["loopback"]]}'
+///       usb-cli set-config '{"configurations": []}'
+///   - Clear all USB peripheral functions (empty configuration):
+///       usb-cli set-config ""
+///       usb-cli set-config "none"
 ///   - JSON configuration file path:
 ///       usb-cli set-config /path/to/usb_config.json
 #[argh(subcommand, name = "set-config")]
 struct SetConfigArgs {
-    /// configuration string (e.g. "cdc,adb", "cdc;vsock", "sourcesink;loopback"), inline JSON, or JSON file path
+    /// configuration string (e.g. "cdc,adb", "cdc;vsock", "none", ""), inline JSON, or JSON file path
     #[argh(positional)]
     config: String,
 }
@@ -164,10 +168,12 @@ async fn run_get_config(_args: GetConfigArgs) -> Result<(), Error> {
     Ok(())
 }
 
-async fn run_set_config(args: SetConfigArgs) -> Result<(), Error> {
+async fn execute_set_config(
+    config_client: &usb_policy::ConfigurationProxy,
+    args: &SetConfigArgs,
+) -> Result<(), Error> {
     let parsed_config = config::load_config_input(&args.config)?;
     let config_descriptors = config::resolve_config_descriptors(&parsed_config)?;
-    let config_client = get_configuration_client().await?;
 
     let (device_desc, _) = config_client
         .get_configuration()
@@ -181,7 +187,9 @@ async fn run_set_config(args: SetConfigArgs) -> Result<(), Error> {
     let (device_desc, standard_derived) =
         config::update_device_descriptor(&parsed_config, device_desc, num_configurations);
 
-    if standard_derived {
+    if config_descriptors.is_empty() {
+        println!("Clearing all USB peripheral functions (0 configurations)...");
+    } else if standard_derived {
         println!(
             "Using standard USB identifiers: VID 0x{:04x}, PID 0x{:04x} ('{}')",
             device_desc.id_vendor, device_desc.id_product, device_desc.product
@@ -235,6 +243,11 @@ async fn run_set_config(args: SetConfigArgs) -> Result<(), Error> {
         active_configurations
     );
     Ok(())
+}
+
+async fn run_set_config(args: SetConfigArgs) -> Result<(), Error> {
+    let config_client = get_configuration_client().await?;
+    execute_set_config(&config_client, &args).await
 }
 
 async fn get_health_report() -> Result<usb_policy::HealthReport, Error> {
@@ -866,6 +879,98 @@ mod tests {
             UsbCliArgs {
                 subcommand: SubCommand::SetConfig(SetConfigArgs { config: json_input.to_string() }),
             }
+        );
+
+        let empty_args = UsbCliArgs::from_args(&["usb-cli"], &["set-config", ""]).unwrap();
+        assert_eq!(
+            empty_args,
+            UsbCliArgs {
+                subcommand: SubCommand::SetConfig(SetConfigArgs { config: String::new() }),
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_execute_set_empty_config() {
+        let (config_proxy, mut config_stream) =
+            fidl::endpoints::create_proxy_and_stream::<usb_policy::ConfigurationMarker>();
+        let scope = fuchsia_async::Scope::new();
+        let server_task = scope.compute_local(async move {
+            let mut events = Vec::new();
+            let mut active_cfgs =
+                vec![vec![fidl_fuchsia_hardware_usb_peripheral::FunctionDescriptor {
+                    interface_class: 0x02,
+                    interface_subclass: 0x06,
+                    interface_protocol: 0x00,
+                }]];
+            let mut active_desc = fidl_fuchsia_hardware_usb_peripheral::DeviceDescriptor {
+                bcd_usb: 0x0200,
+                b_device_class: 0,
+                b_device_sub_class: 0,
+                b_device_protocol: 0,
+                b_max_packet_size0: 64,
+                id_vendor: 0x18d1,
+                id_product: 0xa020,
+                bcd_device: 0x0100,
+                manufacturer: "Google".to_string(),
+                product: "CDC Ethernet".to_string(),
+                serial: "SER-1".to_string(),
+                b_num_configurations: 1,
+            };
+            while let Some(Ok(req)) = config_stream.next().await {
+                match req {
+                    usb_policy::ConfigurationRequest::GetConfiguration { responder } => {
+                        events.push(format!("get:{}", active_cfgs.len()));
+                        responder.send(Ok((&active_desc, &active_cfgs))).unwrap();
+                    }
+                    usb_policy::ConfigurationRequest::SetConfiguration {
+                        device_desc,
+                        config_descriptors,
+                        responder,
+                    } => {
+                        events.push(format!(
+                            "set:cfgs={}:bnum={}:pid=0x{:04x}:mfg={}",
+                            config_descriptors.len(),
+                            device_desc.b_num_configurations,
+                            device_desc.id_product,
+                            device_desc.manufacturer
+                        ));
+                        if config_descriptors.is_empty() {
+                            // Like usb-policy + usb-peripheral: the descriptor is ignored, the
+                            // identity is kept, and the function-derived PID/product reset.
+                            active_desc.id_product = 0;
+                            active_desc.product = String::new();
+                            active_desc.b_num_configurations = 0;
+                        } else {
+                            active_desc = device_desc;
+                        }
+                        active_cfgs = config_descriptors;
+                        responder.send(Ok(())).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            events
+        });
+
+        execute_set_config(&config_proxy, &SetConfigArgs { config: String::new() })
+            .await
+            .expect("empty set-config should succeed");
+        execute_set_config(&config_proxy, &SetConfigArgs { config: "cdc".to_string() })
+            .await
+            .expect("restore set-config should succeed");
+        drop(config_proxy);
+
+        assert_eq!(
+            server_task.await,
+            vec![
+                "get:1",
+                "set:cfgs=0:bnum=0:pid=0xa020:mfg=Google",
+                "get:0",
+                "get:0",
+                "set:cfgs=1:bnum=1:pid=0xa020:mfg=Google",
+                "get:1",
+            ]
         );
     }
 

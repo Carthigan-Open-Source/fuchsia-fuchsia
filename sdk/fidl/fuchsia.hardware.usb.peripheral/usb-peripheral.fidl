@@ -52,10 +52,13 @@ open protocol Device {
     /// Retrieves the current device descriptor and active configuration descriptors.
     ///
     /// Returns the active USB device descriptor and all associated configuration
-    /// descriptors registered with the peripheral device manager.
-    ///
-    /// * error:
-    ///   * `ZX_ERR_BAD_STATE`: The peripheral device has not been configured.
+    /// descriptors registered with the peripheral device manager. When no
+    /// configuration is active (before the first configuration is set, or after
+    /// `ClearFunctions`), returns the current device identity (the vendor ID,
+    /// manufacturer and serial strings, and other base fields from the boot
+    /// configuration or the last `SetConfiguration`) with `id_product` set to 0,
+    /// an empty product string, `b_num_configurations` set to 0, and an empty
+    /// `config_descriptors`.
     flexible GetConfiguration() -> (struct {
         device_desc DeviceDescriptor;
         config_descriptors vector<ConfigurationDescriptor>:MAX_CONFIG_DESCRIPTORS;
@@ -70,8 +73,11 @@ open protocol Device {
     }) -> () error zx.Status;
 
     /// Tells the device to remove the child devices for the configuration's interfaces
-    /// and reset the list of functions to empty.
-    /// The caller should wait for the `FunctionsCleared` event.
+    /// and reset the list of functions to empty. The device identity (vendor ID,
+    /// manufacturer and serial strings) is kept until the next `SetConfiguration`;
+    /// the product ID and product string, which describe the functions, are reset.
+    /// Returns once all functions have been cleared, after the `FunctionsCleared`
+    /// event is sent to the state change listener.
     flexible ClearFunctions() -> ();
 
     /// Adds a state change listener that is invoked when a state change completes.
