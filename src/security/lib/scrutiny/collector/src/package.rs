@@ -16,7 +16,7 @@ use fidl::unpersist;
 use fidl_fuchsia_component_decl_common as fdecl;
 use fuchsia_merkle::Hash;
 use fuchsia_url::fuchsia_pkg::{AbsoluteComponentUrl, AbsolutePackageUrl};
-use fuchsia_url::{PackageName, PackageVariant};
+use fuchsia_url::{PackageName, PackageVariant, RelativePackageUrl};
 use log::{info, warn};
 use scrutiny_collection::core::{
     Component, ComponentSource, Components, CoreDataDeps, Manifest, ManifestData, Manifests,
@@ -36,6 +36,29 @@ use url::Url;
 // The root v2 component manifest.
 pub const ROOT_RESOURCE: &str = "meta/root.cm";
 
+fn extract_config_values(
+    cm_decl: &fdecl::Component,
+    cvfs: &HashMap<String, Vec<u8>>,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(schema) = &cm_decl.config else {
+        return Ok(None);
+    };
+    match schema
+        .value_source
+        .as_ref()
+        .with_context(|| format!("getting value source from config schema for {label}"))?
+    {
+        fdecl::ConfigValueSource::PackagePath(pkg_path) => Ok(Some(
+            cvfs.get(pkg_path)
+                .with_context(|| format!("getting config values {pkg_path:?} for {label}"))?
+                .clone(),
+        )),
+        fdecl::ConfigValueSource::Capabilities(_) => Ok(None),
+        other => anyhow::bail!("Unsupported config value source {:?} for {}", other, label),
+    }
+}
+
 fn extract_manifest_data(
     cm: &ComponentManifest,
     cvfs: &HashMap<String, Vec<u8>>,
@@ -48,26 +71,8 @@ fn extract_manifest_data(
         if let Ok(cm_decl) = unpersist::<fdecl::Component>(decl_bytes) {
             if let Err(err) = cm_fidl_validator::validate(&cm_decl, &mut DirectedGraph::new()) {
                 warn!(err:%, url = label; "Invalid cm");
-            } else if let Some(schema) = cm_decl.config {
-                match schema
-                    .value_source
-                    .as_ref()
-                    .context("getting value source from config schema")?
-                {
-                    fdecl::ConfigValueSource::PackagePath(pkg_path) => {
-                        cvf_bytes = Some(
-                            cvfs.get(pkg_path)
-                                .with_context(|| {
-                                    format!("getting config values {pkg_path:?} for {label}")
-                                })?
-                                .clone(),
-                        );
-                    }
-                    fdecl::ConfigValueSource::Capabilities(_) => {}
-                    other => {
-                        warn!("unsupported config value source {:?}", other)
-                    }
-                }
+            } else {
+                cvf_bytes = extract_config_values(&cm_decl, cvfs, label)?;
             }
         } else {
             warn!(url = label; "cm failed to be decoded");
@@ -76,6 +81,23 @@ fn extract_manifest_data(
     } else {
         Ok(ManifestData { cm_base64: String::from(""), cvf_bytes: None })
     }
+}
+
+fn extract_subpackage_manifest_data(
+    cm: &ComponentManifest,
+    cvfs: &HashMap<String, Vec<u8>>,
+    label: &str,
+) -> Result<ManifestData> {
+    let ComponentManifest::Version2(decl_bytes) = cm else {
+        anyhow::bail!("Subpackages only support V2 component manifests: {label}");
+    };
+    let cm_decl = unpersist::<fdecl::Component>(decl_bytes)
+        .with_context(|| format!("decoding subpackage component manifest for {label}"))?;
+    cm_fidl_validator::validate(&cm_decl, &mut DirectedGraph::new())
+        .map_err(|err| anyhow!("validating subpackage component manifest for {label}: {err}"))?;
+    let cvf_bytes = extract_config_values(&cm_decl, cvfs, label)?;
+    let cm_base64 = BASE64_STANDARD.encode(decl_bytes);
+    Ok(ManifestData { cm_base64, cvf_bytes })
 }
 
 struct StaticPackageDescription<'a> {
@@ -294,7 +316,7 @@ impl PackageDataCollector {
                     )
                 })?;
                 let label = format!("subpackage:{}#{}", merkle, path_str);
-                let manifest_data = extract_manifest_data(cm, &partial.cvfs, &label)?;
+                let manifest_data = extract_subpackage_manifest_data(cm, &partial.cvfs, &label)?;
                 manifests.insert(path_str.to_string(), manifest_data);
             }
 
@@ -320,9 +342,10 @@ impl PackageDataCollector {
         component_id: &mut i32,
         components: &mut HashMap<Url, Component>,
         manifests: &mut Vec<Manifest>,
+        subpackages: &mut Subpackages,
         zbi: &Zbi,
     ) -> Result<()> {
-        Self::extract_bootfs_packaged_data(component_id, components, manifests, zbi)?;
+        Self::extract_bootfs_packaged_data(component_id, components, manifests, subpackages, zbi)?;
 
         for (file_name, file_data) in &zbi.bootfs_files.bootfs_files {
             if file_name.ends_with(".cm") {
@@ -376,9 +399,11 @@ impl PackageDataCollector {
         component_id: &mut i32,
         components: &mut HashMap<Url, Component>,
         manifests: &mut Vec<Manifest>,
+        subpackages: &mut Subpackages,
         zbi: &Zbi,
     ) -> Result<()> {
         if let Some(package_index) = &zbi.bootfs_packages.bootfs_pkgs {
+            let mut subpkg_queue: VecDeque<(String, RelativePackageUrl, Hash)> = VecDeque::new();
             // TODO(https://fxbug.dev/326308365): Delete package variant concept.
             // We leave the `variant` out of the component URL that is used in the manifest because
             // SWD is in the long, slow process of deleting the variant concept, and as part of that
@@ -391,6 +416,20 @@ impl PackageDataCollector {
                         || anyhow!("Zbi does not contain meta.far at path: {:?}", package_path),
                     )?);
                 let partial_package_def = read_partial_package_definition(far_cursor)?;
+
+                if !partial_package_def.subpackages.is_empty() {
+                    let parent_label = format!("bootfs package {} ({})", name, merkle);
+                    for (subpkg_name, &subpkg_merkle) in &partial_package_def.subpackages {
+                        subpkg_queue.push_back((
+                            parent_label.clone(),
+                            subpkg_name.clone(),
+                            subpkg_merkle,
+                        ));
+                    }
+                    subpackages
+                        .bootfs_package_subpackages
+                        .insert(*merkle, partial_package_def.subpackages.clone());
+                }
 
                 for (path, cm) in &partial_package_def.cms {
                     let path_str = path.to_str().ok_or_else(|| {
@@ -430,6 +469,95 @@ impl PackageDataCollector {
                     }
                 }
             }
+
+            // Recursively collect all bootfs subpackages (and nested sub-subpackages)
+            // directly from `zbi.bootfs_files["blob/<merkle>"]`. Even when a hash was
+            // already collected from a non-bootfs package, still verify that its
+            // `meta.far` blob exists in bootfs, matches its expected merkle root, and
+            // has all transitive subpackage blobs present and verified in bootfs.
+            let mut visited_bootfs: HashSet<Hash> = HashSet::new();
+            while let Some((parent_label, subpkg_name, subpkg_merkle)) = subpkg_queue.pop_front() {
+                if !visited_bootfs.insert(subpkg_merkle) {
+                    continue;
+                }
+                let package_path = format!("blob/{}", subpkg_merkle);
+                let far_bytes =
+                    zbi.bootfs_files.bootfs_files.get(&package_path).ok_or_else(|| {
+                        anyhow!(
+                            "Zbi does not contain subpackage meta.far at path {:?} \
+                             (registered as {:?} by {})",
+                            package_path,
+                            subpkg_name,
+                            parent_label,
+                        )
+                    })?;
+                let actual_merkle = fuchsia_merkle::root_from_slice(far_bytes);
+                if actual_merkle != subpkg_merkle {
+                    anyhow::bail!(
+                        "Zbi subpackage meta.far at path {:?} (registered as {:?} by {}) \
+                         has merkle root {}, expected {}",
+                        package_path,
+                        subpkg_name,
+                        parent_label,
+                        actual_merkle,
+                        subpkg_merkle,
+                    );
+                }
+
+                let child_parent_label = format!("bootfs subpackage {}", subpkg_merkle);
+                if let Some(existing) = subpackages.entries.get(&subpkg_merkle) {
+                    for (child_name, &child_merkle) in &existing.subpackages {
+                        subpkg_queue.push_back((
+                            child_parent_label.clone(),
+                            child_name.clone(),
+                            child_merkle,
+                        ));
+                    }
+                    continue;
+                }
+
+                let partial = read_partial_package_definition(Cursor::new(far_bytes))
+                    .with_context(|| {
+                        format!(
+                            "Failed to read bootfs subpackage meta.far at path {:?} \
+                             (registered as {:?} by {})",
+                            package_path, subpkg_name, parent_label,
+                        )
+                    })?;
+                let mut subpkg_manifests = HashMap::new();
+                for (path, cm) in &partial.cms {
+                    if !is_cf_v2_manifest(path) {
+                        continue;
+                    }
+                    let path_str = path.to_str().ok_or_else(|| {
+                        anyhow!(
+                            "Cannot format bootfs subpackage component manifest path as string: {:?}",
+                            path
+                        )
+                    })?;
+                    let label = format!("bootfs-subpackage:{}#{}", subpkg_merkle, path_str);
+                    let manifest_data =
+                        extract_subpackage_manifest_data(cm, &partial.cvfs, &label)?;
+                    subpkg_manifests.insert(path_str.to_string(), manifest_data);
+                }
+                for (child_name, &child_merkle) in &partial.subpackages {
+                    subpkg_queue.push_back((
+                        child_parent_label.clone(),
+                        child_name.clone(),
+                        child_merkle,
+                    ));
+                }
+                subpackages.entries.insert(
+                    subpkg_merkle,
+                    Subpackage {
+                        merkle: subpkg_merkle,
+                        contents: partial.contents,
+                        meta: partial.meta,
+                        subpackages: partial.subpackages,
+                        manifests: subpkg_manifests,
+                    },
+                );
+            }
         }
 
         Ok(())
@@ -452,23 +580,7 @@ impl PackageDataCollector {
                 warn!(file_name:%, err:%; "Invalid cm");
             } else {
                 // Retrieve this component's config values, if any.
-                let cvf_bytes = if let Some(schema) = cm_decl.config {
-                    match schema
-                        .value_source
-                        .as_ref()
-                        .context("getting value source from config schema")?
-                    {
-                        fdecl::ConfigValueSource::PackagePath(pkg_path) => {
-                            cvf_source.get(pkg_path).cloned()
-                        }
-                        fdecl::ConfigValueSource::Capabilities(_) => None,
-                        other => {
-                            anyhow::bail!("Unsupported config value source {:?}.", other);
-                        }
-                    }
-                } else {
-                    None
-                };
+                let cvf_bytes = extract_config_values(&cm_decl, cvf_source, url.as_str())?;
 
                 // Add the components directly from the ZBI.
                 *component_id += 1;
@@ -495,6 +607,7 @@ impl PackageDataCollector {
     fn extract<'a>(
         fuchsia_packages: Vec<PackageDefinition>,
         static_pkgs: &'a Option<Vec<StaticPackageDescription<'a>>>,
+        subpackages: &mut Subpackages,
         model: Arc<DataModel>,
     ) -> Result<PackageDataResponse> {
         let mut components: HashMap<Url, Component> = HashMap::new();
@@ -531,7 +644,13 @@ impl PackageDataCollector {
 
         match model.get() {
             Ok(zbi) => {
-                Self::extract_zbi_data(&mut component_id, &mut components, &mut manifests, &zbi)?;
+                Self::extract_zbi_data(
+                    &mut component_id,
+                    &mut components,
+                    &mut manifests,
+                    subpackages,
+                    &zbi,
+                )?;
             }
             Err(err) => {
                 warn!("{err}");
@@ -554,10 +673,16 @@ impl PackageDataCollector {
 
         let static_pkgs_result = model.get();
         let static_pkgs = Self::get_static_pkgs(&static_pkgs_result);
-        let subpackages =
+        let subpackage_entries =
             Self::collect_non_bootfs_subpackages(&mut package_reader, &served_packages)
                 .context("Failed to collect non-bootfs subpackages")?;
-        let response = PackageDataCollector::extract(served_packages, &static_pkgs, model.clone())?;
+        let mut subpackages = Subpackages::new(subpackage_entries, HashMap::new());
+        let response = PackageDataCollector::extract(
+            served_packages,
+            &static_pkgs,
+            &mut subpackages,
+            model.clone(),
+        )?;
 
         let mut model_comps = vec![];
         for (_, val) in response.components.into_iter() {
@@ -567,9 +692,7 @@ impl PackageDataCollector {
         // TODO: Collections need to forward deps to controllers.
         model.set(Components::new(model_comps)).context("Failed to store components in model")?;
         model.set(Packages::new(response.packages)).context("Failed to store packages in model")?;
-        model
-            .set(Subpackages::new(subpackages, HashMap::new()))
-            .context("Failed to store subpackages in model")?;
+        model.set(subpackages).context("Failed to store subpackages in model")?;
         model
             .set(Manifests::new(response.manifests))
             .context("Failed to store manifests in model")?;
@@ -773,7 +896,9 @@ pub mod tests {
             })
             .unwrap();
 
-        let response = PackageDataCollector::extract(served, &None, model).unwrap();
+        let response =
+            PackageDataCollector::extract(served, &None, &mut Subpackages::default(), model)
+                .unwrap();
 
         assert_eq!(0, response.components.len());
         assert_eq!(0, response.manifests.len());
@@ -798,7 +923,9 @@ pub mod tests {
             })
             .unwrap();
 
-        let response = PackageDataCollector::extract(served, &None, model).unwrap();
+        let response =
+            PackageDataCollector::extract(served, &None, &mut Subpackages::default(), model)
+                .unwrap();
 
         assert_eq!(1, response.components.len());
         assert_eq!(1, response.manifests.len());
@@ -879,7 +1006,7 @@ pub mod tests {
             })
             .unwrap();
 
-        PackageDataCollector::extract(served, &None, model).unwrap();
+        PackageDataCollector::extract(served, &None, &mut Subpackages::default(), model).unwrap();
     }
 
     #[fuchsia::test]
@@ -1008,6 +1135,8 @@ pub mod tests {
         let sub1_alias_b = RelativePackageUrl::parse("alias-b").unwrap();
         let sub2_alias = RelativePackageUrl::parse("nested-sub").unwrap();
 
+        let empty_cm_bytes = persist(&ComponentDecl::default().native_into_fidl()).unwrap();
+
         mock_pkg_reader.append_pkg_def(PackageDefinition {
             url: parent_a_url.clone(),
             meta: hashmap! {},
@@ -1029,7 +1158,10 @@ pub mod tests {
             PartialPackageDefinition {
                 meta: hashmap! {},
                 contents: hashmap! {},
-                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub1.cm"), vec![])]),
+                cms: create_test_cm_map(vec![(
+                    PathBuf::from("meta/sub1.cm"),
+                    empty_cm_bytes.clone(),
+                )]),
                 cvfs: hashmap! {},
                 subpackages: hashmap! { sub2_alias.clone() => sub2_hash },
             },
@@ -1039,7 +1171,7 @@ pub mod tests {
             PartialPackageDefinition {
                 meta: hashmap! {},
                 contents: hashmap! {},
-                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub2.cm"), vec![])]),
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub2.cm"), empty_cm_bytes)]),
                 cvfs: hashmap! {},
                 subpackages: hashmap! {},
             },
@@ -1101,6 +1233,616 @@ pub mod tests {
         });
         mock_pkg_reader
             .append_update_package(vec![parent_url.pinned().unwrap()], empty_update_pkg());
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        assert!(result.is_err());
+    }
+
+    fn build_test_far(entries: Vec<(&str, &[u8])>) -> (Hash, Vec<u8>) {
+        let mut path_content_map: std::collections::BTreeMap<&str, (u64, Box<dyn std::io::Read>)> =
+            std::collections::BTreeMap::new();
+        for (path, bytes) in entries {
+            path_content_map.insert(path, (bytes.len() as u64, Box::new(bytes)));
+        }
+        let mut target = std::io::Cursor::new(Vec::new());
+        fuchsia_archive::write(&mut target, path_content_map).unwrap();
+        let far_bytes = target.into_inner();
+        let hash = fuchsia_merkle::root_from_slice(&far_bytes);
+        (hash, far_bytes)
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_nested_and_shared() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+
+        let empty_cm_bytes = persist(&ComponentDecl::default().native_into_fidl()).unwrap();
+
+        let (inner_hash, inner_far) =
+            build_test_far(vec![("meta/contents", b""), ("meta/inner.cm", &empty_cm_bytes)]);
+
+        let mut outer_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("inner").unwrap(),
+            inner_hash,
+        )])
+        .serialize(&mut outer_subpkgs_bytes)
+        .unwrap();
+        let (outer_hash, outer_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/outer.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &outer_subpkgs_bytes),
+        ]);
+
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("outer").unwrap(),
+            outer_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/boot.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        // Also expose `outer` through a non-bootfs package so bootfs collection
+        // exercises traversing an already-collected hash and verifying its
+        // transitive bootfs blobs.
+        let non_bootfs_parent_hash = Hash::from([7u8; HASH_SIZE]);
+        let non_bootfs_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/non-bootfs/0?hash={}",
+            non_bootfs_parent_hash
+        ))
+        .unwrap();
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: non_bootfs_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: create_test_cm_map(vec![(PathBuf::from("meta/non_bootfs.cm"), vec![])]),
+            cvfs: hashmap! {},
+            subpackages: hashmap! {
+                RelativePackageUrl::parse("outer").unwrap() => outer_hash,
+            },
+        });
+        mock_pkg_reader.append_subpkg_def(
+            outer_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(
+                    PathBuf::from("meta/outer.cm"),
+                    empty_cm_bytes.clone(),
+                )]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {
+                    RelativePackageUrl::parse("inner").unwrap() => inner_hash,
+                },
+            },
+        );
+        mock_pkg_reader.append_subpkg_def(
+            inner_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/inner.cm"), empty_cm_bytes)]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {},
+            },
+        );
+        mock_pkg_reader
+            .append_update_package(vec![non_bootfs_url.pinned().unwrap()], empty_update_pkg());
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                        format!("blob/{outer_hash}") => outer_far,
+                        format!("blob/{inner_hash}") => inner_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        )
+        .unwrap();
+
+        // Top-level Components contains only `non_bootfs.cm` and `boot.cm` (not subpackages).
+        let components = &model.get::<Components>().unwrap().entries;
+        assert_eq!(components.len(), 2);
+
+        let subpackages = model.get::<Subpackages>().unwrap();
+        assert_eq!(
+            subpackages
+                .bootfs_package_subpackages
+                .get(&boot_pkg_hash)
+                .and_then(|m| m.get(&RelativePackageUrl::parse("outer").unwrap())),
+            Some(&outer_hash),
+        );
+        let outer = subpackages.entries.get(&outer_hash).expect("outer subpackage collected");
+        assert_eq!(outer.merkle, outer_hash);
+        assert!(outer.manifests.contains_key("meta/outer.cm"));
+
+        let inner = subpackages.entries.get(&inner_hash).expect("inner subpackage collected");
+        assert_eq!(inner.merkle, inner_hash);
+        assert!(inner.manifests.contains_key("meta/inner.cm"));
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_shared_hash_missing_nested_bootfs_blob_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+
+        let empty_cm_bytes = persist(&ComponentDecl::default().native_into_fidl()).unwrap();
+
+        let (inner_hash, _inner_far) =
+            build_test_far(vec![("meta/contents", b""), ("meta/inner.cm", &empty_cm_bytes)]);
+
+        let mut outer_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("inner").unwrap(),
+            inner_hash,
+        )])
+        .serialize(&mut outer_subpkgs_bytes)
+        .unwrap();
+        let (outer_hash, outer_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/outer.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &outer_subpkgs_bytes),
+        ]);
+
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("outer").unwrap(),
+            outer_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/boot.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        // Both `outer` and `inner` exist in non-bootfs storage, so `outer` is
+        // already in `subpackages` when bootfs collection runs.
+        let non_bootfs_parent_hash = Hash::from([8u8; HASH_SIZE]);
+        let non_bootfs_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/non-bootfs/0?hash={}",
+            non_bootfs_parent_hash
+        ))
+        .unwrap();
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: non_bootfs_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: hashmap! {},
+            cvfs: hashmap! {},
+            subpackages: hashmap! {
+                RelativePackageUrl::parse("outer").unwrap() => outer_hash,
+            },
+        });
+        mock_pkg_reader.append_subpkg_def(
+            outer_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(
+                    PathBuf::from("meta/outer.cm"),
+                    empty_cm_bytes.clone(),
+                )]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {
+                    RelativePackageUrl::parse("inner").unwrap() => inner_hash,
+                },
+            },
+        );
+        mock_pkg_reader.append_subpkg_def(
+            inner_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/inner.cm"), empty_cm_bytes)]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {},
+            },
+        );
+        mock_pkg_reader
+            .append_update_package(vec![non_bootfs_url.pinned().unwrap()], empty_update_pkg());
+
+        // Omit `blob/{inner_hash}` from bootfs_files: bootfs collection must
+        // still traverse `outer.subpackages` and fail closed on missing `inner`.
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                        format!("blob/{outer_hash}") => outer_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        assert!(result.is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_missing_blob_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+        mock_pkg_reader.append_update_package(vec![], empty_update_pkg());
+
+        let missing_sub_hash = Hash::from([0xaa; HASH_SIZE]);
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("missing").unwrap(),
+            missing_sub_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        let err = result.unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("boot-pkg") && err_msg.contains("missing"),
+            "expected error to name registering package and subpackage alias, got: {err_msg}"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_only() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+        mock_pkg_reader.append_update_package(vec![], empty_update_pkg());
+
+        let empty_cm_bytes = persist(&ComponentDecl::default().native_into_fidl()).unwrap();
+
+        let inner_cvf_bytes = b"fake-cvf-bytes".to_vec();
+        let inner_cm_fidl = fdecl::Component {
+            config: Some(fdecl::ConfigSchema {
+                fields: Some(vec![fdecl::ConfigField {
+                    key: Some("flag".to_string()),
+                    type_: Some(fdecl::ConfigType {
+                        layout: fdecl::ConfigTypeLayout::Bool,
+                        parameters: Some(vec![]),
+                        constraints: vec![],
+                    }),
+                    ..Default::default()
+                }]),
+                checksum: Some(fdecl::ConfigChecksum::Sha256([0u8; 32])),
+                value_source: Some(fdecl::ConfigValueSource::PackagePath(
+                    "meta/inner.cvf".to_string(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let inner_cm_bytes = persist(&inner_cm_fidl).unwrap();
+        let (inner_hash, inner_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/inner.cm", &inner_cm_bytes),
+            ("meta/inner.cvf", &inner_cvf_bytes),
+        ]);
+
+        let mut outer_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("inner").unwrap(),
+            inner_hash,
+        )])
+        .serialize(&mut outer_subpkgs_bytes)
+        .unwrap();
+        let (outer_hash, outer_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/outer.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &outer_subpkgs_bytes),
+        ]);
+
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("outer").unwrap(),
+            outer_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/boot.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                        format!("blob/{outer_hash}") => outer_far,
+                        format!("blob/{inner_hash}") => inner_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        )
+        .unwrap();
+
+        // Top-level Components contains only `boot.cm` (not subpackages).
+        let components = &model.get::<Components>().unwrap().entries;
+        assert_eq!(components.len(), 1);
+
+        let subpackages = model.get::<Subpackages>().unwrap();
+        assert_eq!(
+            subpackages
+                .bootfs_package_subpackages
+                .get(&boot_pkg_hash)
+                .and_then(|m| m.get(&RelativePackageUrl::parse("outer").unwrap())),
+            Some(&outer_hash),
+        );
+        assert_eq!(subpackages.entries.len(), 2);
+
+        let outer = subpackages.entries.get(&outer_hash).expect("outer subpackage collected");
+        assert_eq!(outer.merkle, outer_hash);
+        assert!(outer.manifests.contains_key("meta/outer.cm"));
+        assert_eq!(
+            outer.subpackages.get(&RelativePackageUrl::parse("inner").unwrap()),
+            Some(&inner_hash),
+        );
+
+        let inner = subpackages.entries.get(&inner_hash).expect("inner subpackage collected");
+        assert_eq!(inner.merkle, inner_hash);
+        let inner_manifest =
+            inner.manifests.get("meta/inner.cm").expect("inner manifest collected");
+        assert_eq!(inner_manifest.cvf_bytes.as_deref(), Some(inner_cvf_bytes.as_slice()));
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_shared_hash_corrupt_bootfs_blob_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+
+        let empty_cm_bytes = persist(&ComponentDecl::default().native_into_fidl()).unwrap();
+        let (sub_hash, _sub_far) =
+            build_test_far(vec![("meta/contents", b""), ("meta/sub.cm", &empty_cm_bytes)]);
+
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("sub").unwrap(),
+            sub_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            ("meta/boot.cm", &empty_cm_bytes),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        // Pre-populate `sub_hash` via non-bootfs collection so bootfs collection hits
+        // the deduplication path; tamper with the bootfs blob bytes and confirm
+        // merkle root verification still fails closed.
+        let non_bootfs_parent_hash = Hash::from([9u8; HASH_SIZE]);
+        let non_bootfs_url = AbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://test.fuchsia.com/non-bootfs/0?hash={}",
+            non_bootfs_parent_hash
+        ))
+        .unwrap();
+        mock_pkg_reader.append_pkg_def(PackageDefinition {
+            url: non_bootfs_url.clone(),
+            meta: hashmap! {},
+            contents: hashmap! {},
+            cms: hashmap! {},
+            cvfs: hashmap! {},
+            subpackages: hashmap! {
+                RelativePackageUrl::parse("sub").unwrap() => sub_hash,
+            },
+        });
+        mock_pkg_reader.append_subpkg_def(
+            sub_hash,
+            PartialPackageDefinition {
+                meta: hashmap! {},
+                contents: hashmap! {},
+                cms: create_test_cm_map(vec![(PathBuf::from("meta/sub.cm"), empty_cm_bytes)]),
+                cvfs: hashmap! {},
+                subpackages: hashmap! {},
+            },
+        );
+        mock_pkg_reader
+            .append_update_package(vec![non_bootfs_url.pinned().unwrap()], empty_update_pkg());
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                        format!("blob/{sub_hash}") => b"corrupt-bootfs-subpackage-bytes".to_vec(),
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        let err = result.unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("merkle root") && err_msg.contains("boot-pkg"),
+            "expected merkle root mismatch error naming boot-pkg, got: {err_msg}"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_subpackages_invalid_manifest_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+        mock_pkg_reader.append_update_package(vec![], empty_update_pkg());
+
+        let (sub_hash, sub_far) =
+            build_test_far(vec![("meta/contents", b""), ("meta/corrupt.cm", b"not-valid-fidl")]);
+        let mut boot_subpkgs_bytes = Vec::new();
+        fuchsia_pkg::MetaSubpackages::from_iter([(
+            RelativePackageUrl::parse("sub").unwrap(),
+            sub_hash,
+        )])
+        .serialize(&mut boot_subpkgs_bytes)
+        .unwrap();
+        let (boot_pkg_hash, boot_pkg_far) = build_test_far(vec![
+            ("meta/contents", b""),
+            (fuchsia_pkg::MetaSubpackages::PATH, &boot_subpkgs_bytes),
+        ]);
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                        format!("blob/{sub_hash}") => sub_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
+
+        let result = PackageDataCollector::collect_with_reader(
+            mock_pkg_reader,
+            Box::new(MockArtifactReader::new()),
+            Arc::clone(&model),
+        );
+        assert!(result.is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_collect_bootfs_missing_cvf_fails_closed() {
+        let mut mock_pkg_reader = Box::new(MockPackageReader::new());
+        let model = create_model();
+        mock_pkg_reader.append_update_package(vec![], empty_update_pkg());
+
+        let cm_fidl = fdecl::Component {
+            config: Some(fdecl::ConfigSchema {
+                fields: Some(vec![fdecl::ConfigField {
+                    key: Some("flag".to_string()),
+                    type_: Some(fdecl::ConfigType {
+                        layout: fdecl::ConfigTypeLayout::Bool,
+                        parameters: Some(vec![]),
+                        constraints: vec![],
+                    }),
+                    ..Default::default()
+                }]),
+                checksum: Some(fdecl::ConfigChecksum::Sha256([0u8; 32])),
+                value_source: Some(fdecl::ConfigValueSource::PackagePath(
+                    "meta/missing.cvf".to_string(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cm_bytes = persist(&cm_fidl).unwrap();
+        let (boot_pkg_hash, boot_pkg_far) =
+            build_test_far(vec![("meta/contents", b""), ("meta/boot.cm", &cm_bytes)]);
+
+        model
+            .set(Zbi {
+                deps: HashSet::default(),
+                sections: vec![],
+                bootfs_files: BootfsFileIndex {
+                    bootfs_files: hashmap! {
+                        format!("blob/{boot_pkg_hash}") => boot_pkg_far,
+                    },
+                },
+                bootfs_packages: BootfsPackageIndex {
+                    bootfs_pkgs: Some(hashmap! {
+                        (PackageName::from_str("boot-pkg").unwrap(), Some(PackageVariant::zero())) => boot_pkg_hash,
+                    }),
+                },
+                cmdline: vec![],
+            })
+            .unwrap();
 
         let result = PackageDataCollector::collect_with_reader(
             mock_pkg_reader,
