@@ -968,6 +968,13 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
                                   GetConfigurationDescriptorCompleter::Sync& completer) override {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetStringDescriptor(GetStringDescriptorRequest& request,
+                           GetStringDescriptorCompleter::Sync& completer) override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
   void GetConfiguration(GetConfigurationCompleter::Sync& completer) override {
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
@@ -988,6 +995,13 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
   void ResetEndpoint(ResetEndpointRequest& request,
                      ResetEndpointCompleter::Sync& completer) override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
+  void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+  void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                          GetMaxTransferSizeCompleter::Sync& completer) override {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fusb::Usb> metadata,

@@ -2668,6 +2668,14 @@ class TestUsbBusDevice : public fidl::Server<fuchsia_hardware_usb::Usb> {
     completer.Reply(fit::ok(
         fuchsia_hardware_usb::UsbGetConfigurationDescriptorResponse{{.descriptor = config_desc_}}));
   }
+  void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
+    completer.Reply(
+        fit::ok(fuchsia_hardware_usb::UsbGetDescriptorsResponse{{.descriptors = config_desc_}}));
+  }
+  void GetStringDescriptor(GetStringDescriptorRequest& request,
+                           GetStringDescriptorCompleter::Sync& completer) override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
   void GetConfiguration(GetConfigurationCompleter::Sync& completer) override {
     completer.Reply({{.configuration = 1}});
   }
@@ -2707,6 +2715,18 @@ class TestUsbBusDevice : public fidl::Server<fuchsia_hardware_usb::Usb> {
       return;
     }
     completer.Reply(fit::ok());
+  }
+  void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override {
+    completer.Reply({{.frame = hci_banjo_.GetCurrentFrame()}});
+  }
+  void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
+                          GetMaxTransferSizeCompleter::Sync& completer) override {
+    const size_t size = hci_banjo_.GetMaxTransferSize(device_id_, request.ep_address());
+    if (size == 0) {
+      completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+      return;
+    }
+    completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetMaxTransferSizeResponse{{.size = size}}));
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}

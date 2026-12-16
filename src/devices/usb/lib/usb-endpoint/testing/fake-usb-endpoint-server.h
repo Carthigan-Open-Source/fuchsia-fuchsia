@@ -570,6 +570,19 @@ class FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, FakeEndpointType>
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
 
+  void GetDescriptors(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetDescriptors>::Sync& completer)
+      override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
+
+  void GetStringDescriptor(
+      fidl::Request<fuchsia_hardware_usb::Usb::GetStringDescriptor>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetStringDescriptor>::Sync&
+          completer) override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
+
   void GetConfiguration(
       fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetConfiguration>::Sync&
           completer) override {
@@ -607,6 +620,19 @@ class FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, FakeEndpointType>
       fidl::Request<fuchsia_hardware_usb::Usb::ResetEndpoint>& request,
       fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ResetEndpoint>::Sync& completer)
       override {
+    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+  }
+
+  void GetCurrentFrame(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetCurrentFrame>::Sync& completer)
+      override {
+    completer.Reply(0);
+  }
+
+  void GetMaxTransferSize(
+      fidl::Request<fuchsia_hardware_usb::Usb::GetMaxTransferSize>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetMaxTransferSize>::Sync&
+          completer) override {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
 

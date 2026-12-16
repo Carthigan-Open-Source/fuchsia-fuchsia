@@ -4,6 +4,7 @@
 
 #include "src/devices/usb/drivers/usb-bus/usb-device.h"
 
+#include <endian.h>
 #include <fidl/fuchsia.hardware.usb.device/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
@@ -18,6 +19,9 @@
 #include <lib/zx/time.h>
 #include <zircon/compiler.h>
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -752,6 +756,212 @@ TEST_F(DeviceTest, UsbServiceGetConfigurationDescriptorInvalid) {
   EXPECT_EQ(bad_cfg_res->error_value(), ZX_ERR_INVALID_ARGS);
 }
 
+TEST_F(DeviceTest, UsbServiceGetDescriptors) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+
+  const size_t queued_before = hci().request_queue_count();
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetDescriptors> desc_res = usb_fidl->GetDescriptors();
+  ASSERT_TRUE(desc_res.ok());
+  ASSERT_TRUE(desc_res->is_ok());
+  EXPECT_EQ(hci().request_queue_count(), queued_before);
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetConfigurationDescriptor> cfg1_res =
+      usb_fidl->GetConfigurationDescriptor(1);
+  ASSERT_TRUE(cfg1_res.ok());
+  ASSERT_TRUE(cfg1_res->is_ok());
+  ASSERT_EQ(desc_res->value()->descriptors.size(), cfg1_res->value()->descriptor.size());
+  EXPECT_BYTES_EQ(desc_res->value()->descriptors.data(), cfg1_res->value()->descriptor.data(),
+                  cfg1_res->value()->descriptor.size());
+
+  // Switching the active configuration updates the bytes returned by GetDescriptors.
+  fidl::WireResult<fuchsia_hardware_usb::Usb::SetConfiguration> set_cfg_res =
+      usb_fidl->SetConfiguration(2);
+  ASSERT_TRUE(set_cfg_res.ok());
+  ASSERT_TRUE(set_cfg_res->is_ok());
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetDescriptors> desc2_res =
+      usb_fidl->GetDescriptors();
+  ASSERT_TRUE(desc2_res.ok());
+  ASSERT_TRUE(desc2_res->is_ok());
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetConfigurationDescriptor> cfg2_res =
+      usb_fidl->GetConfigurationDescriptor(2);
+  ASSERT_TRUE(cfg2_res.ok());
+  ASSERT_TRUE(cfg2_res->is_ok());
+  ASSERT_EQ(desc2_res->value()->descriptors.size(), cfg2_res->value()->descriptor.size());
+  EXPECT_BYTES_EQ(desc2_res->value()->descriptors.data(), cfg2_res->value()->descriptor.data(),
+                  cfg2_res->value()->descriptor.size());
+}
+
+TEST_F(DeviceTest, UsbServiceGetStringDescriptorZeroRejectedWithoutTransfer) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+
+  const size_t queued_before = hci().request_queue_count();
+  for (uint16_t lang_id : {uint16_t{0}, MakeConstant<uint16_t, 2>("EN")}) {
+    fidl::WireResult<fuchsia_hardware_usb::Usb::GetStringDescriptor> res =
+        usb_fidl->GetStringDescriptor(0, lang_id);
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+  EXPECT_EQ(hci().request_queue_count(), queued_before);
+}
+
+TEST_F(DeviceTest, UsbServiceGetStringDescriptor) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+  constexpr uint16_t kLangEn = MakeConstant<uint16_t, 2>("EN");
+  constexpr uint16_t kLangEs = MakeConstant<uint16_t, 2>("ES");
+  constexpr uint16_t kLangFr = MakeConstant<uint16_t, 2>("FR");
+
+  struct Case {
+    uint8_t desc_id;
+    uint16_t requested_lang_id;
+    uint16_t expected_lang_id;
+    std::string_view expected_text;
+  };
+  constexpr Case kCases[] = {
+      {.desc_id = 1,
+       .requested_lang_id = kLangEn,
+       .expected_lang_id = kLangEn,
+       .expected_text = "Fuchsia"},
+      {.desc_id = 1,
+       .requested_lang_id = kLangEs,
+       .expected_lang_id = kLangEs,
+       .expected_text = "Fucsia"},
+      {.desc_id = 2,
+       .requested_lang_id = kLangEs,
+       .expected_lang_id = kLangEs,
+       .expected_text = "Dispositivo"},
+      // Unlisted language ID and 0 both fall back to the first supported language ("EN").
+      {.desc_id = 1,
+       .requested_lang_id = kLangFr,
+       .expected_lang_id = kLangEn,
+       .expected_text = "Fuchsia"},
+      {.desc_id = 1,
+       .requested_lang_id = 0,
+       .expected_lang_id = kLangEn,
+       .expected_text = "Fuchsia"},
+  };
+  for (const Case& tc : kCases) {
+    fidl::WireResult<fuchsia_hardware_usb::Usb::GetStringDescriptor> res =
+        usb_fidl->GetStringDescriptor(tc.desc_id, tc.requested_lang_id);
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_EQ(res->value()->actual_lang_id, tc.expected_lang_id);
+    EXPECT_EQ(std::string_view(res->value()->descriptor.data(), res->value()->descriptor.size()),
+              tc.expected_text);
+  }
+}
+
+TEST_F(DeviceTest, UsbServiceGetStringDescriptorEncoding) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+  constexpr uint16_t kLangEn = MakeConstant<uint16_t, 2>("EN");
+  constexpr uint8_t kStringType = fidl::ToUnderlying(fdescriptor::DescriptorType::kString);
+
+  // Populate the cached language ID table before intercepting EP0 control transfers.
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetStringDescriptor> warm =
+      usb_fidl->GetStringDescriptor(1, kLangEn);
+  ASSERT_TRUE(warm.ok());
+  ASSERT_TRUE(warm->is_ok());
+
+  set_custom_control_handling(true);
+  auto restore_control = fit::defer([&] {
+    set_timeout_handler(nullptr);
+    set_custom_control_handling(false);
+  });
+
+  auto fetch_raw = [&](const std::vector<uint8_t>& raw) {
+    set_timeout_handler([&](sync_completion_t* completion, zx_duration_t) {
+      std::optional<usb::BorrowedRequest<void>> req = hci().pop_pending_request();
+      EXPECT_TRUE(req.has_value());
+      if (req.has_value()) {
+        if (raw.size() > req->request()->header.length) {
+          EXPECT_LE(raw.size(), req->request()->header.length);
+          std::move(*req).Complete(ZX_ERR_BUFFER_TOO_SMALL, 0);
+        } else {
+          void* mapped = nullptr;
+          if (zx_status_t status = req->Mmap(&mapped); status == ZX_OK) {
+            memcpy(mapped, raw.data(), raw.size());
+            std::move(*req).Complete(ZX_OK, raw.size());
+          } else {
+            std::move(*req).Complete(status, 0);
+          }
+        }
+      }
+      return sync_completion_wait(completion, ZX_TIME_INFINITE);
+    });
+    return usb_fidl->GetStringDescriptor(1, kLangEn);
+  };
+
+  // Empty string (bLength == 2).
+  {
+    auto res = fetch_raw({2, kStringType});
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_EQ(res->value()->actual_lang_id, kLangEn);
+    EXPECT_TRUE(res->value()->descriptor.empty());
+  }
+
+  // Max-length 3-byte UTF-8 expansion: 126 * U+4E2D (254 raw bytes) -> 378 UTF-8 bytes.
+  {
+    constexpr size_t kMaxCodeUnits = 126;
+    std::vector<uint8_t> raw;
+    raw.reserve(2 + (kMaxCodeUnits * 2));
+    raw.push_back(static_cast<uint8_t>(2 + (kMaxCodeUnits * 2)));
+    raw.push_back(kStringType);
+    std::string expected;
+    expected.reserve(kMaxCodeUnits * 3);
+    for (size_t i = 0; i < kMaxCodeUnits; ++i) {
+      raw.push_back(0x2D);
+      raw.push_back(0x4E);
+      expected.append("\xE4\xB8\xAD", 3);
+    }
+    auto res = fetch_raw(raw);
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_EQ(res->value()->actual_lang_id, kLangEn);
+    EXPECT_EQ(res->value()->descriptor.size(), 378u);
+    EXPECT_LE(res->value()->descriptor.size(), fuchsia_hardware_usb::kMaxStringDescLen);
+    EXPECT_EQ(std::string_view(res->value()->descriptor.data(), res->value()->descriptor.size()),
+              std::string_view(expected));
+  }
+
+  // Unpaired UTF-16 surrogate (0xD800) is replaced with U+FFFD so FIDL encoding succeeds and the
+  // channel remains usable.
+  {
+    auto res = fetch_raw({8, kStringType, 'A', 0x00, 0x00, 0xD8, 'B', 0x00});
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_ok());
+    EXPECT_EQ(res->value()->actual_lang_id, kLangEn);
+    EXPECT_EQ(std::string_view(res->value()->descriptor.data(), res->value()->descriptor.size()),
+              std::string_view("A\xEF\xBF\xBD"
+                               "B",
+                               5));
+
+    fidl::WireResult<fuchsia_hardware_usb::Usb::GetDeviceId> ping = usb_fidl->GetDeviceId();
+    ASSERT_TRUE(ping.ok());
+    EXPECT_EQ(ping.value().device_id, kDeviceId);
+  }
+}
+
+TEST_F(DeviceTest, UsbServiceGetStringDescriptorErrors) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+  constexpr uint16_t kLangEn = MakeConstant<uint16_t, 2>("EN");
+
+  // Warm up the cached language ID table so the error check exercises string descriptor fetch.
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetStringDescriptor> warm =
+      usb_fidl->GetStringDescriptor(1, kLangEn);
+  ASSERT_TRUE(warm.ok());
+  ASSERT_TRUE(warm->is_ok());
+
+  SetErrorState(ZX_ERR_IO_REFUSED);
+  auto res = usb_fidl->GetStringDescriptor(2, kLangEn);
+  SetErrorState(ZX_OK);
+  ASSERT_TRUE(res.ok());
+  ASSERT_TRUE(res->is_error());
+  EXPECT_EQ(res->error_value(), ZX_ERR_IO_REFUSED);
+}
+
 TEST_F(DeviceTest, UsbServiceGetConfiguration) {
   fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
 
@@ -784,6 +994,43 @@ TEST_F(DeviceTest, UsbServiceResetEndpoint) {
   ASSERT_TRUE(reset_ep_res.ok());
   EXPECT_TRUE(reset_ep_res->is_ok());
   EXPECT_EQ(get_reset_endpoint(), 0x81);
+}
+
+TEST_F(DeviceTest, UsbServiceGetCurrentFrame) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetCurrentFrame> frame_res =
+      usb_fidl->GetCurrentFrame();
+  ASSERT_TRUE(frame_res.ok());
+  EXPECT_EQ(frame_res.value().frame, kCurrentFrame);
+}
+
+TEST_F(DeviceTest, UsbServiceGetMaxTransferSize) {
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb>& usb_fidl = get_usb_fidl();
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetMaxTransferSize> ep_res =
+      usb_fidl->GetMaxTransferSize(kTransferSizeEndpoint);
+  ASSERT_TRUE(ep_res.ok());
+  ASSERT_TRUE(ep_res->is_ok());
+  EXPECT_EQ(ep_res->value()->size, kMaxTransferSize);
+
+  // Valid EP0 (0x00) where FakeHci reports 0 capacity returns ZX_ERR_IO_NOT_PRESENT.
+  {
+    fidl::WireResult<fuchsia_hardware_usb::Usb::GetMaxTransferSize> res =
+        usb_fidl->GetMaxTransferSize(0x00);
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  // 0x80 and an address with reserved bits (0x70) set are rejected with ZX_ERR_INVALID_ARGS.
+  for (uint8_t bad_ep : {uint8_t{0x80}, uint8_t{0x10}}) {
+    fidl::WireResult<fuchsia_hardware_usb::Usb::GetMaxTransferSize> res =
+        usb_fidl->GetMaxTransferSize(bad_ep);
+    ASSERT_TRUE(res.ok(), "GetMaxTransferSize(0x%02x) transport failed", bad_ep);
+    ASSERT_TRUE(res->is_error(), "GetMaxTransferSize(0x%02x) unexpectedly succeeded", bad_ep);
+    EXPECT_EQ(res->error_value(), ZX_ERR_INVALID_ARGS);
+  }
 }
 
 TEST_F(DeviceTest, UsbServiceSetInterface) {
@@ -2131,9 +2378,10 @@ struct StandaloneUsbDevice {
   fidl::ClientEnd<fuchsia_hardware_usb_device::Device> dev_client_end;
   bool released = false;
 
-  void Init(async_dispatcher_t* disp) {
+  void Init(async_dispatcher_t* disp, std::unique_ptr<FakeHci> custom_hci = nullptr,
+            bool init_device = true) {
     dispatcher = disp;
-    hci = std::make_unique<FakeHci>(dispatcher);
+    hci = custom_hci ? std::move(custom_hci) : std::make_unique<FakeHci>(dispatcher);
     timer = fbl::MakeRefCounted<FakeTimer>();
 
     auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
@@ -2144,12 +2392,22 @@ struct StandaloneUsbDevice {
       dev = fbl::MakeRefCounted<UsbDevice>(ddk::UsbHciProtocolClient(hci->proto()),
                                            std::move(hci_endpoints.client), kDeviceId, kHubId,
                                            kDeviceSpeed, timer, dispatcher);
-      ASSERT_OK(dev->Init());
+      if (init_device) {
+        ASSERT_OK(dev->Init());
+      }
       dev_binding.emplace(dispatcher, std::move(dev_endpoints.server), dev.get(),
                           fidl::kIgnoreBindingClosure);
     });
     ASSERT_TRUE(init_res.is_ok());
     ASSERT_NE(dev.get(), nullptr);
+  }
+
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb> BindUsbClient() {
+    auto usb_endpoints = fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
+    zx::result res = fdf::RunOnDispatcherSync(
+        dispatcher, [&] { dev->BindUsbServer(dispatcher, std::move(usb_endpoints.server)); });
+    EXPECT_OK(res);
+    return fidl::WireSyncClient<fuchsia_hardware_usb::Usb>(std::move(usb_endpoints.client));
   }
 
   ddk::UsbProtocolClient usb_protocol() { return DeviceTest::GetUsbProtocol(*dev); }
@@ -3218,6 +3476,106 @@ TEST_F(StandaloneDeviceTest, AbandonedControlCompletesAfterDeviceDestruction) {
   fixture.Release();
   EXPECT_EQ(fixture.hci->cancel_all_count(), cancel_before_release + 1u);
   ASSERT_NO_FATAL_FAILURE(CompleteHeldRequest(*fixture.hci, ZX_ERR_CANCELED));
+}
+
+class CustomConfigFakeHci : public FakeHci {
+ public:
+  CustomConfigFakeHci(async_dispatcher_t* dispatcher, std::vector<uint8_t> config1,
+                      std::vector<uint8_t> config2)
+      : FakeHci(dispatcher), configs_{std::move(config1), std::move(config2)} {}
+
+  void UsbHciRequestQueue(usb_request_t* usb_request,
+                          const usb_request_complete_callback_t* complete_cb) override {
+    if (usb_request->header.ep_address == 0 &&
+        usb_request->setup.bm_request_type == kStandardDeviceIn &&
+        usb_request->setup.b_request ==
+            fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor) &&
+        usb_descriptor_type_from_w_value(usb_request->setup.w_value) ==
+            fdescriptor::DescriptorType::kConfiguration) {
+      const uint8_t index = usb_descriptor_index_from_w_value(usb_request->setup.w_value);
+      if (index < configs_.size()) {
+        usb::BorrowedRequest<void> request(usb_request, *complete_cb, sizeof(usb_request_t));
+        const std::vector<uint8_t>& cfg = configs_[index];
+        void* mapped = nullptr;
+        if (zx_status_t status = request.Mmap(&mapped); status != ZX_OK) {
+          request.Complete(status, 0);
+          return;
+        }
+        const size_t copy_len = std::min<size_t>(request.request()->header.length, cfg.size());
+        memcpy(mapped, cfg.data(), copy_len);
+        request.Complete(ZX_OK, copy_len);
+        return;
+      }
+    }
+    FakeHci::UsbHciRequestQueue(usb_request, complete_cb);
+  }
+
+ private:
+  std::array<std::vector<uint8_t>, 2> configs_;
+};
+
+TEST_F(StandaloneDeviceTest, UsbServiceGetDescriptorsSizeBounds) {
+  static_assert(fuchsia_hardware_usb::kMaxDescriptorLen + 1 <= UINT16_MAX);
+  auto make_config = [](uint8_t config_value, uint16_t total_len) {
+    std::vector<uint8_t> buf(total_len, 0);
+    const usb_configuration_descriptor_t header = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = htole16(total_len),
+        .b_num_interfaces = 0,
+        .b_configuration_value = config_value,
+        .i_configuration = 0,
+        .bm_attributes = 0x80,
+        .b_max_power = 50,
+    };
+    memcpy(buf.data(), &header, sizeof(header));
+    for (size_t i = sizeof(header); i < buf.size(); ++i) {
+      buf[i] = static_cast<uint8_t>(((i * 31u) + config_value) & 0xffu);
+    }
+    return buf;
+  };
+
+  const std::vector<uint8_t> max_config =
+      make_config(1, static_cast<uint16_t>(fuchsia_hardware_usb::kMaxDescriptorLen));
+  const std::vector<uint8_t> oversize_config =
+      make_config(2, static_cast<uint16_t>(fuchsia_hardware_usb::kMaxDescriptorLen + 1));
+
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.Init(
+      dispatcher(),
+      std::make_unique<CustomConfigFakeHci>(dispatcher(), max_config, oversize_config)));
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb> client = fixture.BindUsbClient();
+
+  // Config 1 matches kMaxDescriptorLen exactly and is returned intact.
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetDescriptors> max_res = client->GetDescriptors();
+  ASSERT_TRUE(max_res.ok());
+  ASSERT_TRUE(max_res->is_ok());
+  ASSERT_EQ(max_res->value()->descriptors.size(), max_config.size());
+  EXPECT_BYTES_EQ(max_res->value()->descriptors.data(), max_config.data(), max_config.size());
+
+  // Switching to config 2 (kMaxDescriptorLen + 1 bytes) causes GetDescriptors to fail cleanly.
+  fidl::WireResult<fuchsia_hardware_usb::Usb::SetConfiguration> set_cfg_res =
+      client->SetConfiguration(2);
+  ASSERT_TRUE(set_cfg_res.ok());
+  ASSERT_TRUE(set_cfg_res->is_ok());
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetDescriptors> oversize_res =
+      client->GetDescriptors();
+  ASSERT_TRUE(oversize_res.ok());
+  ASSERT_TRUE(oversize_res->is_error());
+  EXPECT_EQ(oversize_res->error_value(), ZX_ERR_OUT_OF_RANGE);
+}
+
+TEST_F(StandaloneDeviceTest, UsbServiceGetDescriptorsBeforeInitReturnsBadState) {
+  StandaloneUsbDevice fixture;
+  ASSERT_NO_FATAL_FAILURE(
+      fixture.Init(dispatcher(), /*custom_hci=*/nullptr, /*init_device=*/false));
+  fidl::WireSyncClient<fuchsia_hardware_usb::Usb> client = fixture.BindUsbClient();
+
+  fidl::WireResult<fuchsia_hardware_usb::Usb::GetDescriptors> desc_res = client->GetDescriptors();
+  ASSERT_TRUE(desc_res.ok());
+  ASSERT_TRUE(desc_res->is_error());
+  EXPECT_EQ(desc_res->error_value(), ZX_ERR_BAD_STATE);
 }
 
 TEST_F(DeviceTest, StopCallbackDispatcherCancelsAbandonedControlTransfer) {
