@@ -28,6 +28,9 @@ _FASTBOOT_PATH_ENV_VAR = "HONEYDEW_FASTBOOT_OVERRIDE"
 # Hold power off long enough for power rails and supply capacitors to discharge
 # so the target performs a clean cold reset before serial fastboot entry.
 _POWER_OFF_SLEEP_SECS = 15.0
+# Duration to keep sending the serial fastboot keystroke ("f") after powering
+# on the target so the bootloader catches it during early boot.
+_SERIAL_BOOT_KEYSTROKE_DURATION_SECS = 10.0
 
 _FASTBOOT_CMDS: dict[str, list[str]] = {
     "REBOOT_TO_FUCHSIA_MODE": ["reboot"],
@@ -151,10 +154,10 @@ class Fastboot(transport.Transport):
             timeout: Maximum time in seconds for the whole operation. Must be
                 positive and not NaN. If None (default) or positive infinity,
                 no time limit is applied. Note that when `use_serial` is True,
-                `power_switch` and `serial_transport.send` calls are not
-                individually bounded by this timeout, and power cycling waits
-                15s between power_off and power_on (so positive timeouts <= 15s
-                fail immediately with `HoneydewTimeoutError`).
+                `power_switch` calls are not individually bounded by this
+                timeout, and power cycling waits 15s between power_off and
+                power_on (so positive timeouts <= 15s fail immediately with
+                `HoneydewTimeoutError`).
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`, or required serial args
@@ -480,8 +483,8 @@ class Fastboot(transport.Transport):
 
         Raises:
             ValueError: Invalid args sent (including NaN or `timeout <= 0`).
-            HoneydewTimeoutError: If timeout is set and expires before sending
-                the serial boot keystrokes.
+            HoneydewTimeoutError: If timeout is set and expires before or while
+                sending the serial boot keystrokes.
         """
         if power_switch is None or serial_transport is None:
             raise ValueError(
@@ -533,16 +536,20 @@ class Fastboot(transport.Transport):
             self._device_name,
         )
 
-        send_duration: float = 10
+        now = time.monotonic()
         if deadline is not None:
-            remaining = _remaining_timeout(deadline, timeout_message)
-            assert remaining is not None
-            send_duration = min(send_duration, remaining)
+            if deadline <= now:
+                raise errors.HoneydewTimeoutError(timeout_message)
+            send_end_time = min(
+                now + _SERIAL_BOOT_KEYSTROKE_DURATION_SECS, deadline
+            )
+        else:
+            send_end_time = now + _SERIAL_BOOT_KEYSTROKE_DURATION_SECS
 
-        start_time: float = time.time()
-        end_time: float = start_time + send_duration
-
-        while time.time() < end_time:
-            serial_transport.send(cmd="f")
+        while (now := time.monotonic()) < send_end_time:
+            serial_transport.send(
+                cmd="f",
+                timeout=None if deadline is None else deadline - now,
+            )
             # Do not send continuously, it will fill buffers very quickly
             time.sleep(0.2)
