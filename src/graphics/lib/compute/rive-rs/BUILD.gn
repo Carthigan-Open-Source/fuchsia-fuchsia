@@ -148,7 +148,6 @@ rustc_library("rive-rs") {
     "//src/graphics/lib/compute:*",
     "//src/lib/ui/carnelian:*",
     "//src/recovery/lib/recovery-ui:*",
-    "//src/recovery/progress-ui:*",
     "//src/recovery/system/*",
   ]
   deps = [
