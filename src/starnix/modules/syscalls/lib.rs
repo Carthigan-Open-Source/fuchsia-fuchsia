@@ -6,13 +6,17 @@
 
 pub mod aio;
 pub mod eventfd;
+pub mod file;
 pub mod misc;
 pub mod mm;
+pub mod mount;
 pub mod pidfd;
 pub mod reboot;
 pub mod sched;
 pub mod signals;
 pub mod splice;
+pub mod stat;
+pub mod sync;
 pub mod task;
 pub mod time;
 pub mod xattr;

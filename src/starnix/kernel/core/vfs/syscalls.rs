@@ -5,45 +5,37 @@
 use crate::mm::{IOVecPtr, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::task::{
-    CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace,
-    confirm_fs_syscall_trace_if,
+    CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace_if,
 };
 use crate::time::{TimeSpecPtr, TimeValPtr};
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
-use crate::vfs::pipe::{PipeFileObject, new_pipe};
+use crate::vfs::pipe::new_pipe;
 use crate::vfs::{
-    AccessCheck, DirectoryMode, DirentSink64, EpollFileObject, FallocMode, FdFlags, FdNumber,
-    FileAsyncOwner, FileHandle, FileSystemOptions, FlockOperation, FsContext, FsStr, LookupContext,
-    Mount, NamespaceNode, PathWithReachability, RecordLockCommand, RenameFlags, SeekTarget,
-    StatxFlags, SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind,
-    WhatToMount, checked_add_offset_and_length, new_memfd,
+    AccessCheck, DirectoryMode, DirentSink64, EpollFileObject, FdFlags, FdNumber, FileAsyncOwner,
+    FileHandle, FlockOperation, FsStr, LookupContext, NamespaceNode, PathWithReachability,
+    RecordLockCommand, RenameFlags, SeekTarget, StatxFlags, SymlinkMode, SymlinkTarget,
+    TargetFdNumber, UnlinkKind, new_memfd,
 };
-use fs_args::MountParams;
-use fuchsia_rcu::RcuReadScope;
 use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::time::{
-    duration_from_poll_timeout, duration_from_timespec, time_from_timespec, timespec_from_duration,
+    duration_from_poll_timeout, duration_from_timespec, timespec_from_duration,
 };
 use starnix_types::user_buffer::UserBuffer;
-use starnix_uapi::arc_key::PtrKey;
 use starnix_uapi::auth::{
-    CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, CAP_SYS_ADMIN, Capabilities, Credentials,
-    SecureBits,
+    CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, Capabilities, Credentials, SecureBits,
 };
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{EFAULT, EINTR, ENAMETOOLONG, ETIMEDOUT, Errno, ErrnoResultExt};
 use starnix_uapi::file_lease::FileLeaseType;
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
-use starnix_uapi::mount_flags::MountFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::signals::SigSet;
-use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
@@ -56,17 +48,12 @@ use starnix_uapi::{
     F_SETOWN_EX, F_SETSIG, FIOCLEX, FIONCLEX, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC,
     MFD_HUGE_MASK, MFD_HUGE_SHIFT, MFD_HUGETLB, MFD_NOEXEC_SEAL, O_CLOEXEC, O_CREAT, O_NOFOLLOW,
     O_NOTIFICATION_PIPE, O_PATH, O_TMPFILE, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND,
-    POLLRDNORM, POLLWRBAND, POLLWRNORM, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE, POSIX_FADV_NORMAL,
-    POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED, RWF_SUPPORTED, errno, error,
-    iocb, off_t, pollfd, pselect6_sigmask, sigset_t, statx, timespec, uapi, uid_t,
+    POLLRDNORM, POLLWRBAND, POLLWRNORM, RWF_SUPPORTED, errno, error, iocb, off_t, pollfd,
+    pselect6_sigmask, sigset_t, uapi, uid_t,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
-
-// Constants from bionic/libc/include/sys/stat.h
-const UTIME_NOW: i64 = 0x3fffffff;
-const UTIME_OMIT: i64 = 0x3ffffffe;
 
 pub type OffsetPtr = UserRef<uapi::off_t>;
 pub type IocbPtr = UserRef<iocb>;
@@ -455,51 +442,6 @@ pub fn sys_pwritev2(
     do_writev(current_task, fd, iovec_addr, iovec_count, offset, flags)
 }
 
-type StatFsPtr = UserRef<uapi::statfs>;
-
-pub fn fstatfs(current_task: &CurrentTask, fd: FdNumber, user_buf: StatFsPtr) -> Result<(), Errno> {
-    // O_PATH allowed for:
-    //
-    //   fstatfs(2) (since Linux 3.12).
-    //
-    // See https://man7.org/linux/man-pages/man2/open.2.html
-    let file = current_task.get_file_allowing_opath(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    let mut stat = file.fs.statfs(current_task)?;
-    stat.f_flags |= file.name.mount.flags().bits() as i64;
-    current_task.write_object(user_buf, &stat)?;
-    Ok(())
-}
-
-pub fn sys_fstatfs(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    user_buf: StatFsPtr,
-) -> Result<(), Errno> {
-    fstatfs(current_task, fd, user_buf)
-}
-
-fn statfs(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    user_buf: StatFsPtr,
-) -> Result<(), Errno> {
-    let name = lookup_at(current_task, FdNumber::AT_FDCWD, user_path, LookupFlags::default())?;
-    let fs = name.entry.node.fs();
-    let mut stat = fs.statfs(current_task)?;
-    stat.f_flags |= name.mount.flags().bits() as i64;
-    current_task.write_object(user_buf, &stat)?;
-    Ok(())
-}
-
-pub fn sys_statfs(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    user_buf: StatFsPtr,
-) -> Result<(), Errno> {
-    statfs(current_task, user_path, user_buf)
-}
-
 /// A convenient wrapper for Task::open_file_at.
 ///
 /// Reads user_path from user memory and then calls through to Task::open_file_at.
@@ -580,14 +522,14 @@ impl LookupFlags {
     ///
     /// Implying it here also keeps the per-call `LookupFlags::automount` stub tracking off this
     /// hot path.
-    fn for_fstatat(flags: u32) -> Result<Self, Errno> {
+    pub fn for_fstatat(flags: u32) -> Result<Self, Errno> {
         Self::from_bits(
             flags | AT_NO_AUTOMOUNT,
             AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
         )
     }
 
-    fn from_bits(flags: u32, allowed_flags: u32) -> Result<Self, Errno> {
+    pub fn from_bits(flags: u32, allowed_flags: u32) -> Result<Self, Errno> {
         if flags & !allowed_flags != 0 {
             return error!(EINVAL);
         }
@@ -854,108 +796,6 @@ pub fn sys_fchdir(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno>
     current_task.fs().chdir(current_task, file.name.clone())
 }
 
-pub fn sys_fstat(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    buffer: UserRef<uapi::stat>,
-) -> Result<(), Errno> {
-    // O_PATH allowed for:
-    //
-    //   fstat(2) (since Linux 3.6).
-    //
-    // See https://man7.org/linux/man-pages/man2/open.2.html
-    let file = current_task.get_file_allowing_opath(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    let result = file.node().stat(current_task)?;
-    current_task.write_object(buffer, &result)?;
-    Ok(())
-}
-
-type StatPtr = UserRef<uapi::stat>;
-
-// TODO(https://fxbug.dev/485370648) remove when unnecessary
-fn get_fake_ion_stat() -> uapi::stat {
-    uapi::stat {
-        st_mode: uapi::S_IFCHR | 0o666,
-        st_rdev: DeviceId::new(10, 59).bits(),
-        st_nlink: 1,
-        st_blksize: 4096,
-        ..Default::default()
-    }
-}
-
-// TODO(https://fxbug.dev/485370648) remove when unnecessary
-fn get_fake_ion_statx() -> statx {
-    statx {
-        stx_mask: uapi::STATX_BASIC_STATS,
-        stx_mode: (uapi::S_IFCHR | 0o666) as u16,
-        stx_rdev_major: 10,
-        stx_rdev_minor: 59,
-        stx_nlink: 1,
-        stx_blksize: 4096,
-        ..Default::default()
-    }
-}
-
-pub fn sys_fstatat64(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    buffer: StatPtr,
-    flags: u32,
-) -> Result<(), Errno> {
-    let lookup_flags = LookupFlags::for_fstatat(flags)?;
-    let result = match lookup_at(current_task, dir_fd, user_path, lookup_flags) {
-        Ok(name) => name.entry.node.stat(current_task)?,
-        // TODO(https://fxbug.dev/485370648) remove when unnecessary
-        Err(e) if e == errno!(ENOENT) && current_task.kernel().features.fake_ion => {
-            let path = current_task.read_path(user_path)?;
-            if path == b"/dev/ion" {
-                get_fake_ion_stat()
-            } else {
-                return Err(e);
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    current_task.write_object(buffer, &result)?;
-    Ok(())
-}
-
-pub use sys_fstatat64 as sys_newfstatat;
-
-pub fn sys_statx(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    flags: u32,
-    mask: u32,
-    statxbuf: UserRef<statx>,
-) -> Result<(), Errno> {
-    let statx_flags = StatxFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
-    if statx_flags & (StatxFlags::AT_STATX_FORCE_SYNC | StatxFlags::AT_STATX_DONT_SYNC)
-        == (StatxFlags::AT_STATX_FORCE_SYNC | StatxFlags::AT_STATX_DONT_SYNC)
-    {
-        return error!(EINVAL);
-    }
-
-    let result = match lookup_at(current_task, dir_fd, user_path, LookupFlags::from(statx_flags)) {
-        Ok(name) => name.entry.node.statx(current_task, statx_flags, mask)?,
-        // TODO(https://fxbug.dev/485370648) remove when unnecessary
-        Err(e) if e == errno!(ENOENT) && current_task.kernel().features.fake_ion => {
-            let path = current_task.read_path(user_path)?;
-            if path == b"/dev/ion" {
-                get_fake_ion_statx()
-            } else {
-                return Err(e);
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    current_task.write_object(statxbuf, &result)?;
-    Ok(())
-}
-
 pub fn sys_readlinkat(
     current_task: &CurrentTask,
     dir_fd: FdNumber,
@@ -990,25 +830,6 @@ pub fn sys_readlinkat(
     let length = std::cmp::min(buffer_size, target.len());
     current_task.write_memory(buffer, &target[..length])?;
     Ok(length)
-}
-
-pub fn sys_truncate(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    length: off_t,
-) -> Result<(), Errno> {
-    let length = length.try_into().map_err(|_| errno!(EINVAL))?;
-    let name = lookup_at(current_task, FdNumber::AT_FDCWD, user_path, LookupFlags::default())?;
-    name.truncate(current_task, length)?;
-    Ok(())
-}
-
-pub fn sys_ftruncate(current_task: &CurrentTask, fd: FdNumber, length: off_t) -> Result<(), Errno> {
-    let length = length.try_into().map_err(|_| errno!(EINVAL))?;
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.ftruncate(current_task, length)?;
-    Ok(())
 }
 
 pub fn sys_mkdirat(
@@ -1407,263 +1228,6 @@ pub fn sys_memfd_create(
     }
     let fd = current_task.add_file(file, fd_flags)?;
     Ok(fd)
-}
-
-pub fn sys_mount(
-    current_task: &CurrentTask,
-    source_addr: UserCString,
-    target_addr: UserCString,
-    filesystemtype_addr: UserCString,
-    flags: u32,
-    data_addr: UserCString,
-) -> Result<(), Errno> {
-    security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
-
-    let flags = MountFlags::from_bits(flags).ok_or_else(|| {
-        track_stub!(
-            TODO("https://fxbug.dev/322875327"),
-            "mount unknown flags",
-            flags & !MountFlags::from_bits_truncate(flags).bits()
-        );
-        errno!(EINVAL)
-    })?;
-
-    let target = lookup_at(current_task, FdNumber::AT_FDCWD, target_addr, LookupFlags::default())?;
-
-    security::sb_mount(current_task, &target, flags)?;
-
-    if flags.contains(MountFlags::REMOUNT) {
-        do_mount_remount(current_task, target, flags, data_addr)
-    } else if flags.contains(MountFlags::BIND) {
-        do_mount_bind(current_task, source_addr, target, flags)
-    } else if flags.intersects(MountFlags::SHARED | MountFlags::PRIVATE | MountFlags::DOWNSTREAM) {
-        do_mount_change_propagation_type(current_task, target, flags)
-    } else if flags.contains(MountFlags::MOVE) {
-        do_mount_move(current_task, source_addr, target)
-    } else {
-        do_mount_create(current_task, source_addr, target, filesystemtype_addr, data_addr, flags)
-    }
-}
-
-fn do_mount_remount(
-    current_task: &CurrentTask,
-    target: NamespaceNode,
-    flags: MountFlags,
-    data_addr: UserCString,
-) -> Result<(), Errno> {
-    let mount = target.mount_if_root()?;
-    // Prevent a detached mount from being modified via any lingering file descriptors to it.
-    // Drop `mounts_lock()` immediately so the spinlock is not held across user-memory reads,
-    // LSM hooks, or filesystem reconfiguration.
-    if mount.is_detached(&current_task.kernel().mounts_lock()) {
-        return error!(EINVAL);
-    }
-
-    let data = current_task.read_path_if_non_null(data_addr)?;
-    let mut mount_params = MountParams::parse(data.as_ref())?;
-    let mount_options = security::sb_eat_lsm_opts(current_task.kernel(), &mut mount_params)?;
-
-    // From <https://man7.org/linux/man-pages/man2/mount.2.html>
-    //
-    //   Since Linux 2.6.26, the MS_REMOUNT flag can be used with MS_BIND
-    //   to modify only the per-mount-point flags.  This is particularly
-    //   useful for setting or clearing the "read-only" flag on a mount
-    //   without changing the underlying filesystem.
-    if flags.contains(MountFlags::BIND) {
-        mount.update_flags(flags.mountpoint_flags())?;
-    } else {
-        // Non-bind remounts update both the underlying filesystem and this mount's flags.
-        security::sb_remount(current_task, &mount, mount_options)?;
-        mount.reconfigure(current_task, flags, &mount_params)?;
-    }
-
-    Ok(())
-}
-
-fn do_mount_bind(
-    current_task: &CurrentTask,
-    source_addr: UserCString,
-    target: NamespaceNode,
-    flags: MountFlags,
-) -> Result<(), Errno> {
-    let source = lookup_at(current_task, FdNumber::AT_FDCWD, source_addr, LookupFlags::default())?;
-    log_trace!(
-        source:% = source.path(&current_task.fs()),
-        target:% = target.path(&current_task.fs()),
-        flags:?;
-        "do_mount_bind",
-    );
-    target.mount(WhatToMount::Bind(source), flags.mountpoint_flags())
-}
-
-fn do_mount_change_propagation_type(
-    current_task: &CurrentTask,
-    target: NamespaceNode,
-    flags: MountFlags,
-) -> Result<(), Errno> {
-    log_trace!(
-        target:% = target.path(&current_task.fs()),
-        flags:?;
-        "do_mount_change_propagation_type",
-    );
-
-    // Flag validation. Of the three propagation type flags, exactly one must be passed. The only
-    // valid flags other than propagation type are MS_SILENT and MS_REC.
-    //
-    // Use if statements to find the first propagation type flag, then check for valid flags using
-    // only the first propagation flag and MS_REC / MS_SILENT as valid flags.
-    let propagation_flag = if flags.contains(MountFlags::SHARED) {
-        MountFlags::SHARED
-    } else if flags.contains(MountFlags::PRIVATE) {
-        MountFlags::PRIVATE
-    } else if flags.contains(MountFlags::DOWNSTREAM) {
-        MountFlags::DOWNSTREAM
-    } else {
-        return error!(EINVAL);
-    };
-    if flags.intersects(!(propagation_flag | MountFlags::REC | MountFlags::SILENT)) {
-        return error!(EINVAL);
-    }
-
-    let mount = target.mount_if_root()?;
-    let mounts_guard = current_task.kernel().mounts_lock();
-    mount.change_propagation(&mounts_guard, propagation_flag, flags.contains(MountFlags::REC));
-    Ok(())
-}
-
-fn do_mount_move(
-    current_task: &CurrentTask,
-    source_addr: UserCString,
-    target: NamespaceNode,
-) -> Result<(), Errno> {
-    let source = lookup_at(current_task, FdNumber::AT_FDCWD, source_addr, LookupFlags::default())?;
-    let source_mount = source.mount_if_root()?;
-    // A target node may not have a mount point if it's an anonymous node. Modern Linux (6.15+)
-    // returns ENOENT in this case, rather than the more intuitive EINVAL.
-    let target_mount = target.mount.as_ref().ok_or_else(|| errno!(ENOENT))?;
-    Mount::move_mount(source_mount, target_mount, &target.entry)
-}
-
-fn do_mount_create(
-    current_task: &CurrentTask,
-    source_addr: UserCString,
-    target: NamespaceNode,
-    filesystemtype_addr: UserCString,
-    data_addr: UserCString,
-    flags: MountFlags,
-) -> Result<(), Errno> {
-    let source = current_task.read_path_if_non_null(source_addr)?;
-    let fs_type = current_task.read_path(filesystemtype_addr)?;
-    let data = current_task.read_path_if_non_null(data_addr)?;
-    log_trace!(
-        source:%,
-        target:% = target.path(&current_task.fs()),
-        fs_type:%,
-        data:%;
-        "do_mount_create",
-    );
-
-    let options = FileSystemOptions {
-        source: source.into(),
-        flags: flags.file_system_flags().into(),
-        params: MountParams::parse(data.as_ref())?,
-    };
-
-    let fs = current_task.create_filesystem(fs_type.as_ref(), options)?;
-    confirm_fs_syscall_trace_if(|| fs.is_storage_backed());
-
-    security::sb_kern_mount(current_task, &fs)?;
-    target.mount(WhatToMount::Fs(fs), flags.mountpoint_flags())
-}
-
-pub fn sys_umount2(
-    current_task: &CurrentTask,
-    target_addr: UserCString,
-    flags: u32,
-) -> Result<(), Errno> {
-    security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
-
-    let unmount_flags = UnmountFlags::from_bits(flags).ok_or_else(|| {
-        track_stub!(
-            TODO("https://fxbug.dev/322875327"),
-            "unmount unknown flags",
-            flags & !UnmountFlags::from_bits_truncate(flags).bits()
-        );
-        errno!(EINVAL)
-    })?;
-
-    if unmount_flags.contains(UnmountFlags::EXPIRE)
-        && (unmount_flags.contains(UnmountFlags::FORCE)
-            || unmount_flags.contains(UnmountFlags::DETACH))
-    {
-        return error!(EINVAL);
-    }
-
-    let lookup_flags = if unmount_flags.contains(UnmountFlags::NOFOLLOW) {
-        LookupFlags::no_follow()
-    } else {
-        LookupFlags::default()
-    };
-    // Enter any stacked mounts on `target` before resolving the concrete `Mount` and evaluating
-    // `sb_umount`, because components such as `.`, `..`, and `/` do not enter overmounts during
-    // `lookup_at()`. `NamespaceNode::unmount()` then unmounts that exact `Mount` without
-    // re-entering any mount stacked concurrently after the LSM check.
-    let target =
-        lookup_at(current_task, FdNumber::AT_FDCWD, target_addr, lookup_flags)?.enter_mount();
-    let mount = target.mount_if_root()?;
-
-    security::sb_umount(current_task, mount, unmount_flags)?;
-
-    target.unmount(unmount_flags)
-}
-
-pub fn sys_pivot_root(
-    current_task: &CurrentTask,
-    new_root_addr: UserCString,
-    put_old_addr: UserCString,
-) -> Result<(), Errno> {
-    security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
-
-    let new_root =
-        lookup_at(current_task, FdNumber::AT_FDCWD, new_root_addr, LookupFlags::directory())?;
-    let put_old =
-        lookup_at(current_task, FdNumber::AT_FDCWD, put_old_addr, LookupFlags::directory())?;
-
-    let old_root = current_task.fs().root();
-    let namespace = current_task.fs().namespace();
-
-    namespace.pivot_root(&old_root, &new_root, &put_old)?;
-
-    let mut seen_fs = HashSet::<PtrKey<FsContext>>::new();
-    let current_fs = current_task.fs();
-    current_fs.update_root_after_pivot(&old_root, &new_root);
-    seen_fs.insert(PtrKey::from(&*current_fs));
-
-    let mut target_fs = Vec::new();
-    let scope = RcuReadScope::new();
-    let thread_groups = current_task.kernel().pids.get_thread_groups(&scope);
-    // Note: There is a race condition here if another task forks without CLONE_FS
-    // concurrently with pivot_root. The child's FsContext may be initialized with
-    // `old_root` before being registered in `pids`, and if this loop does not observe
-    // the new task, its root will not be updated. Linux has a similar race condition
-    // when tasks are created concurrently with pivot_root.
-    for tg in thread_groups {
-        for task in tg.read().tasks() {
-            if let Ok(task_fs) = task.fs() {
-                if Arc::ptr_eq(&task_fs.namespace(), &namespace) {
-                    if seen_fs.insert(PtrKey::from(&*task_fs)) {
-                        target_fs.push(task_fs);
-                    }
-                }
-            }
-        }
-    }
-
-    for fs in target_fs {
-        fs.update_root_after_pivot(&old_root, &new_root);
-    }
-
-    Ok(())
 }
 
 pub fn deadline_after_timespec(
@@ -2392,245 +1956,18 @@ pub fn sys_flock(current_task: &CurrentTask, fd: FdNumber, operation: u32) -> Re
     file.flock(current_task, operation)
 }
 
-pub fn sys_sync(current_task: &CurrentTask) -> Result<(), Errno> {
-    confirm_fs_syscall_trace();
-    current_task.kernel().mounts.sync_all(current_task)
-}
-
-pub fn sys_syncfs(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.fs.sync(current_task)
-}
-
-pub fn sys_fsync(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.sync(current_task)
-}
-
-pub fn sys_fdatasync(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.data_sync(current_task)
-}
-
-pub fn sys_sync_file_range(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    offset: off_t,
-    length: off_t,
-    flags: u32,
-) -> Result<(), Errno> {
-    const KNOWN_FLAGS: u32 = uapi::SYNC_FILE_RANGE_WAIT_BEFORE
-        | uapi::SYNC_FILE_RANGE_WRITE
-        | uapi::SYNC_FILE_RANGE_WAIT_AFTER;
-    if flags & !KNOWN_FLAGS != 0 {
-        return error!(EINVAL);
-    }
-
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-
-    if offset < 0 || length < 0 {
-        return error!(EINVAL);
-    }
-
-    checked_add_offset_and_length(offset as usize, length as usize)?;
-
-    // From <https://linux.die.net/man/2/sync_file_range>:
-    //
-    //   fd refers to something other than a regular file, a block device, a directory, or a symbolic link.
-    let mode = file.node().info().mode;
-    if !mode.is_reg() && !mode.is_blk() && !mode.is_dir() && !mode.is_lnk() {
-        return error!(ESPIPE);
-    }
-
-    if flags == 0 {
-        return Ok(());
-    }
-
-    // Syncing the whole file is much more than we need for sync_file_range, which only needs to
-    // sync the specified data range.
-    file.data_sync(current_task)
-}
-
-pub fn sys_fadvise64(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    offset: off_t,
-    len: off_t,
-    advice: u32,
-) -> Result<(), Errno> {
-    match advice {
-        POSIX_FADV_NORMAL => track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_NORMAL"),
-        POSIX_FADV_RANDOM => track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_RANDOM"),
-        POSIX_FADV_SEQUENTIAL => {
-            track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_SEQUENTIAL")
-        }
-        POSIX_FADV_WILLNEED => {
-            track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_WILLNEED")
-        }
-        POSIX_FADV_DONTNEED => {
-            track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_DONTNEED")
-        }
-        POSIX_FADV_NOREUSE => {
-            track_stub!(TODO("https://fxbug.dev/297434181"), "POSIX_FADV_NOREUSE")
-        }
-        _ => {
-            track_stub!(TODO("https://fxbug.dev/322875684"), "fadvise64 unknown advice", advice);
-            return error!(EINVAL);
-        }
-    }
-
-    if offset < 0 || len < 0 {
-        return error!(EINVAL);
-    }
-
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    // fadvise does not work on pipes.
-    if file.downcast_file::<PipeFileObject>().is_some() {
-        return error!(ESPIPE);
-    }
-
-    // fadvise does not work on paths.
-    if file.flags().contains(OpenFlags::PATH) {
-        return error!(EBADF);
-    }
-
-    Ok(())
-}
-
-pub fn sys_fallocate(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    mode: u32,
-    offset: off_t,
-    len: off_t,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-
-    // Offset must not be less than 0.
-    // Length must not be less than or equal to 0.
-    // See https://man7.org/linux/man-pages/man2/fallocate.2.html#ERRORS
-    if offset < 0 || len <= 0 {
-        return error!(EINVAL);
-    }
-
-    let mode = FallocMode::from_bits(mode).ok_or_else(|| errno!(EINVAL))?;
-    file.fallocate(current_task, mode, offset as u64, len as u64)?;
-
-    Ok(())
-}
-
-pub fn sys_utimensat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    user_times: TimeSpecPtr,
-    flags: u32,
-) -> Result<(), Errno> {
-    let (atime, mtime) = if user_times.addr().is_null() {
-        // If user_times is null, the timestamps are updated to the current time.
-        (TimeUpdateType::Now, TimeUpdateType::Now)
-    } else {
-        let ts = current_task.read_objects_to_vec(user_times, 2)?;
-        let atime = ts[0];
-        let mtime = ts[1];
-        let parse_timespec = |spec: timespec| match spec.tv_nsec {
-            UTIME_NOW => Ok(TimeUpdateType::Now),
-            UTIME_OMIT => Ok(TimeUpdateType::Omit),
-            _ => time_from_timespec(spec).map(TimeUpdateType::Time),
-        };
-        (parse_timespec(atime)?, parse_timespec(mtime)?)
-    };
-
-    if let (TimeUpdateType::Omit, TimeUpdateType::Omit) = (atime, mtime) {
-        return Ok(());
-    };
-
-    // From `utimensat(2)`:
-    //
-    //   On Linux, futimens() is a library function implemented on top of
-    //   the utimensat() system call.  To support this, the Linux
-    //   utimensat() system call implements a nonstandard feature: if
-    //   pathname is NULL, then the call modifies the timestamps of the
-    //   file referred to by the file descriptor dirfd (which may refer to
-    //   any type of file).
-    //
-    //   EFAULT times pointed to an invalid address; or, dirfd was
-    //          AT_FDCWD, and pathname is NULL or an invalid address.
-    //
-    //   EINVAL Invalid value in flags.
-    //
-    //   EINVAL pathname is NULL, dirfd is not AT_FDCWD, and flags
-    //          contains AT_SYMLINK_NOFOLLOW.
-    //
-    // From `open(2)` (`O_PATH`):
-    //
-    //   The file itself is not opened, and other file operations (e.g.,
-    //   read(2), write(2), fchmod(2), fchown(2), fgetxattr(2), ioctl(2),
-    //   mmap(2)) fail with the error EBADF.
-    //
-    // Because a `NULL` pathname operates directly on the open file referred to by
-    // `dir_fd` rather than performing path resolution relative to `dir_fd`,
-    // look up `dir_fd` via `current_task.files().get` (which rejects `O_PATH` file descriptors
-    // with `EBADF`) instead of `CurrentTask::resolve_dir_fd` (which calls
-    // `get_allowing_opath`).
-    let name = if user_path.addr().is_null() {
-        if dir_fd == FdNumber::AT_FDCWD {
-            return error!(EFAULT);
-        }
-        if flags != 0 {
-            return error!(EINVAL);
-        }
-        let file = current_task.get_file(dir_fd)?;
-        confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-        file.name.clone()
-    } else {
-        let lookup_flags = LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?;
-        lookup_at(current_task, dir_fd, user_path, lookup_flags)?
-    };
-    name.entry.node.update_atime_mtime(current_task, &name.mount, atime, mtime)?;
-    let event_mask = match (atime, mtime) {
-        (_, TimeUpdateType::Omit) => InotifyMask::ACCESS,
-        (TimeUpdateType::Omit, _) => InotifyMask::MODIFY,
-        (_, _) => InotifyMask::ATTRIB,
-    };
-    name.entry.notify_ignoring_excl_unlink(event_mask);
-    Ok(())
-}
-
-pub fn sys_readahead(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    offset: off_t,
-    length: usize,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    // Allow only non-negative values of `offset`. Some versions of Linux allow it to be negative,
-    // but GVisor tests require `readahead()` to fail in this case.
-    let offset: usize = offset.try_into().map_err(|_| errno!(EINVAL))?;
-    file.readahead(current_task, offset, length)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::{KernelFeatures, WaitCanceler};
+    use crate::task::WaitCanceler;
     use crate::testing::*;
     use crate::vfs::{
         CloseFreeSafe, FileObject, FileOps, ProxyFileOps, fileops_impl_dataless,
         fileops_impl_nonseekable, fileops_impl_noop_sync,
     };
-    use starnix_types::vfs::default_statfs;
     use starnix_uapi::auth::CAP_DAC_OVERRIDE;
     use starnix_uapi::{O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zerocopy::IntoBytes;
 
     #[::fuchsia::test]
     async fn test_sys_lseek() -> Result<(), Errno> {
@@ -2752,55 +2089,6 @@ mod tests {
             Ok(())
         })
         .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_fstat_tmp_file() {
-        spawn_kernel_and_run(async |current_task| {
-            // Create the file that will be used to stat.
-            let file_path = "testfile.txt";
-            let _file_handle = current_task
-                .open_file_at(
-                    FdNumber::AT_FDCWD,
-                    file_path.into(),
-                    OpenFlags::RDWR | OpenFlags::CREAT,
-                    FileMode::ALLOW_ALL,
-                    ResolveFlags::empty(),
-                )
-                .unwrap();
-
-            // Write the path to user memory.
-            let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(path_addr, file_path.as_bytes())
-                .expect("failed to clear struct");
-
-            let memory_len = (path_addr + file_path.len()).expect("OOB memory allocation!");
-            let user_stat = UserRef::new(memory_len);
-            current_task
-                .write_object(user_stat, &default_statfs(0))
-                .expect("failed to clear struct");
-
-            let user_path = UserCString::new(path_addr);
-
-            assert_eq!(sys_statfs(current_task, user_path, user_stat.into()), Ok(()));
-
-            let returned_stat = current_task.read_object(user_stat).expect("failed to read struct");
-            let expected_stat = starnix_uapi::statfs {
-                f_blocks: 0x100000000,
-                f_bavail: 0x100000000,
-                f_bfree: 0x100000000,
-                f_flags: starnix_uapi::MS_RELATIME as i64,
-                ..default_statfs(starnix_uapi::TMPFS_MAGIC)
-            };
-            assert!(
-                returned_stat.as_bytes() == expected_stat.as_bytes(),
-                "Expected {:?}, got {:?}",
-                expected_stat,
-                returned_stat
-            );
-        })
-        .await;
     }
 
     #[::fuchsia::test]
@@ -3002,90 +2290,6 @@ mod tests {
         assert_eq!((access_creds.saved_uid, access_creds.saved_gid), (0, 1001));
         assert_eq!(access_creds.cap_permitted, Capabilities::all());
         assert_eq!(access_creds.groups, vec![3003]);
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_sync() -> Result<(), Errno> {
-        spawn_kernel_and_run(async |current_task| {
-            sys_sync(current_task)?;
-            Ok(())
-        })
-        .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_syncfs() -> Result<(), Errno> {
-        spawn_kernel_and_run(async |current_task| {
-            let file_handle = current_task.open_file(".".into(), OpenFlags::RDONLY)?;
-            let fd = current_task.add_file(file_handle, FdFlags::empty())?;
-            sys_syncfs(current_task, fd)?;
-            Ok(())
-        })
-        .await
-    }
-
-    // TODO(https://fxbug.dev/485370648) remove when unnecessary
-    #[::fuchsia::test]
-    async fn test_fake_ion_stat() {
-        // Test with fake_ion disabled (default).
-        spawn_kernel_and_run(async |current_task| {
-            let ion_path = b"/dev/ion\0";
-            let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task.write_memory(path_addr, ion_path).expect("failed to write path");
-            let user_path = UserCString::new(path_addr);
-
-            let stat_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let stat_ptr = StatPtr::new(stat_addr);
-
-            let error = sys_fstatat64(&current_task, FdNumber::AT_FDCWD, user_path, stat_ptr, 0)
-                .unwrap_err();
-            assert_eq!(error, errno!(ENOENT));
-        })
-        .await;
-
-        // Test with fake_ion enabled.
-        let mut features = KernelFeatures::default();
-        features.fake_ion = true;
-        spawn_kernel_with_features_and_run(
-            async |current_task| {
-                let ion_path = b"/dev/ion\0";
-                let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-                current_task.write_memory(path_addr, ion_path).expect("failed to write path");
-                let user_path = UserCString::new(path_addr);
-
-                let stat_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-                let stat_ptr = StatPtr::new(stat_addr);
-
-                sys_fstatat64(&current_task, FdNumber::AT_FDCWD, user_path, stat_ptr, 0)
-                    .expect("sys_fstatat64 should succeed with fake_ion");
-
-                let stat_result: uapi::stat =
-                    current_task.read_object(stat_addr.into()).expect("failed to read stat");
-                assert_eq!(stat_result.st_mode, uapi::S_IFCHR | 0o666);
-                assert_eq!(stat_result.st_rdev, DeviceId::new(10, 59).bits());
-
-                // Test statx as well.
-                let statx_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-                let statx_ptr = UserRef::new(statx_addr);
-                sys_statx(
-                    &current_task,
-                    FdNumber::AT_FDCWD,
-                    user_path,
-                    0,
-                    uapi::STATX_BASIC_STATS,
-                    statx_ptr,
-                )
-                .expect("sys_statx should succeed with fake_ion");
-
-                let statx_result: statx =
-                    current_task.read_object(statx_ptr).expect("failed to read statx");
-                assert_eq!(statx_result.stx_mode, (uapi::S_IFCHR | 0o666) as u16);
-                assert_eq!(statx_result.stx_rdev_major, 10);
-                assert_eq!(statx_result.stx_rdev_minor, 59);
-            },
-            features,
-        )
-        .await;
     }
 
     #[::fuchsia::test]

@@ -65,15 +65,12 @@ pub fn dispatch_syscall(
     use starnix_core::vfs::syscalls::{
         sys_chdir, sys_chroot, sys_close, sys_close_range, sys_dup, sys_dup3, sys_epoll_create1,
         sys_epoll_ctl, sys_epoll_pwait, sys_epoll_pwait2, sys_faccessat, sys_faccessat2,
-        sys_fadvise64, sys_fallocate, sys_fchdir, sys_fchmod, sys_fchmodat, sys_fchown,
-        sys_fchownat, sys_fcntl, sys_fdatasync, sys_flock, sys_fstat, sys_fstatfs, sys_fsync,
-        sys_ftruncate, sys_getcwd, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek,
-        sys_memfd_create, sys_mkdirat, sys_mknodat, sys_mount, sys_newfstatat, sys_openat,
-        sys_openat2, sys_pipe2, sys_pivot_root, sys_ppoll, sys_pread64, sys_preadv, sys_preadv2,
-        sys_pselect6, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read, sys_readahead,
-        sys_readlinkat, sys_readv, sys_renameat2, sys_statfs, sys_statx, sys_symlinkat, sys_sync,
-        sys_sync_file_range, sys_syncfs, sys_truncate, sys_umask, sys_umount2, sys_unlinkat,
-        sys_utimensat, sys_write, sys_writev,
+        sys_fchdir, sys_fchmod, sys_fchmodat, sys_fchown, sys_fchownat, sys_fcntl, sys_flock,
+        sys_getcwd, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek, sys_memfd_create,
+        sys_mkdirat, sys_mknodat, sys_openat, sys_openat2, sys_pipe2, sys_ppoll, sys_pread64,
+        sys_preadv, sys_preadv2, sys_pselect6, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read,
+        sys_readlinkat, sys_readv, sys_renameat2, sys_symlinkat, sys_umask, sys_unlinkat,
+        sys_write, sys_writev,
     };
     use starnix_modules_inotify::syscalls::{
         sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch,
@@ -87,6 +84,9 @@ pub fn dispatch_syscall(
         sys_io_cancel, sys_io_destroy, sys_io_getevents, sys_io_setup, sys_io_submit,
     };
     use starnix_modules_syscalls::eventfd::sys_eventfd2;
+    use starnix_modules_syscalls::file::{
+        sys_fadvise64, sys_fallocate, sys_ftruncate, sys_readahead, sys_truncate, sys_utimensat,
+    };
     use starnix_modules_syscalls::misc::{
         sys_delete_module, sys_getrandom, sys_personality, sys_sched_yield, sys_setdomainname,
         sys_sethostname, sys_sysinfo, sys_uname, sys_unknown,
@@ -97,6 +97,7 @@ pub fn dispatch_syscall(
         sys_munlock, sys_munlockall, sys_munmap, sys_process_madvise, sys_process_mrelease,
         sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
+    use starnix_modules_syscalls::mount::{sys_mount, sys_pivot_root, sys_umount2};
     use starnix_modules_syscalls::pidfd::{sys_pidfd_getfd, sys_pidfd_open};
     use starnix_modules_syscalls::reboot::sys_reboot;
     use starnix_modules_syscalls::sched::{
@@ -112,6 +113,12 @@ pub fn dispatch_syscall(
     };
     use starnix_modules_syscalls::splice::{
         sys_copy_file_range, sys_sendfile, sys_splice, sys_tee, sys_vmsplice,
+    };
+    use starnix_modules_syscalls::stat::{
+        sys_fstat, sys_fstatfs, sys_newfstatat, sys_statfs, sys_statx,
+    };
+    use starnix_modules_syscalls::sync::{
+        sys_fdatasync, sys_fsync, sys_sync, sys_sync_file_range, sys_syncfs,
     };
     use starnix_modules_syscalls::task::{
         sys_capget, sys_capset, sys_clone3, sys_execve, sys_execveat, sys_exit, sys_exit_group,
@@ -146,15 +153,15 @@ pub fn dispatch_syscall(
         pub use starnix_core::arch::syscalls::{
             sys_access, sys_alarm, sys_arch_prctl, sys_chmod, sys_chown, sys_creat, sys_dup2,
             sys_epoll_create, sys_epoll_wait, sys_fork, sys_getdents, sys_getpgrp, sys_lchown,
-            sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_open, sys_pipe, sys_poll, sys_readlink,
-            sys_rename, sys_renameat, sys_rmdir, sys_stat, sys_symlink, sys_time, sys_unlink,
-            sys_vfork,
+            sys_link, sys_mkdir, sys_mknod, sys_open, sys_pipe, sys_poll, sys_readlink, sys_rename,
+            sys_renameat, sys_rmdir, sys_symlink, sys_time, sys_unlink, sys_vfork,
         };
         pub use starnix_core::vfs::syscalls::sys_select;
         pub use starnix_modules_inotify::syscalls::sys_inotify_init;
         pub use starnix_modules_signalfd::syscalls::sys_signalfd;
         pub use starnix_modules_syscalls::eventfd::sys_eventfd;
         pub use starnix_modules_syscalls::signals::sys_pause;
+        pub use starnix_modules_syscalls::stat::{sys_lstat, sys_stat};
     }
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::wildcard_imports)]

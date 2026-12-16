@@ -8,8 +8,8 @@ use crate::task::syscalls::do_clone;
 use crate::time::utc;
 use crate::vfs::syscalls::{
     poll_with_restart, sys_dup3, sys_epoll_create1, sys_epoll_pwait, sys_faccessat, sys_fchmodat,
-    sys_fchownat, sys_linkat, sys_mkdirat, sys_mknodat, sys_newfstatat, sys_openat, sys_pipe2,
-    sys_readlinkat, sys_renameat2, sys_symlinkat, sys_unlinkat,
+    sys_fchownat, sys_linkat, sys_mkdirat, sys_mknodat, sys_openat, sys_pipe2, sys_readlinkat,
+    sys_renameat2, sys_symlinkat, sys_unlinkat,
 };
 use crate::vfs::{DirentSink32, FdNumber};
 use starnix_logging::track_stub;
@@ -240,18 +240,6 @@ pub fn sys_link(
     )
 }
 
-pub fn sys_lstat(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    buffer: UserRef<uapi::stat>,
-) -> Result<(), Errno> {
-    // `sys_newfstatat` always implies `AT_NO_AUTOMOUNT`. From
-    // https://man7.org/linux/man-pages/man2/stat.2.html:
-    //
-    //   AT_NO_AUTOMOUNT [...] Since Linux 4.11 this flag is implied.
-    sys_newfstatat(current_task, FdNumber::AT_FDCWD, user_path, buffer.into(), AT_SYMLINK_NOFOLLOW)
-}
-
 pub fn sys_mkdir(
     current_task: &CurrentTask,
     user_path: UserCString,
@@ -328,18 +316,6 @@ pub fn sys_renameat(
     new_user_path: UserCString,
 ) -> Result<(), Errno> {
     sys_renameat2(current_task, old_dir_fd, old_user_path, new_dir_fd, new_user_path, 0)
-}
-
-pub fn sys_stat(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    buffer: UserRef<uapi::stat>,
-) -> Result<(), Errno> {
-    // `sys_newfstatat` always implies `AT_NO_AUTOMOUNT`. From
-    // https://man7.org/linux/man-pages/man2/stat.2.html:
-    //
-    //   AT_NO_AUTOMOUNT [...] Since Linux 4.11 this flag is implied.
-    sys_newfstatat(current_task, FdNumber::AT_FDCWD, user_path, buffer.into(), 0)
 }
 
 // https://man7.org/linux/man-pages/man2/symlink.2.html
