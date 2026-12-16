@@ -23,6 +23,10 @@ _CARRIAGE_RETURN: bytes = b"\r\n\r\n"
 # timeout while allowing callers to override or disable it.
 _DEFAULT_READ_TIMEOUT_SECS = 1.0
 
+# Default overall and inactivity timeouts for `Serial.send_and_recv()`.
+_DEFAULT_SEND_AND_RECV_TIMEOUT_SECS = 60.0
+_DEFAULT_SEND_AND_RECV_INACTIVITY_TIMEOUT_SECS = 5.0
+
 
 def _format_timeout_message(action: str, timeout: float | None) -> str:
     if timeout is not None:
@@ -196,13 +200,13 @@ class Serial(transport.Transport):
                 f"Failed to send '{cmd}' command over the serial port of '{self._device_name}'"
             ) from e
 
-    @decorators.liveness_check
     def send_and_recv(
         self,
         cmd: str,
         stop_tokens: Sequence[str] = (),
-        timeout_sec: float = 60.0,
-        inactivity_timeout_sec: float = 5.0,
+        timeout_sec: float | None = _DEFAULT_SEND_AND_RECV_TIMEOUT_SECS,
+        inactivity_timeout_sec: float
+        | None = _DEFAULT_SEND_AND_RECV_INACTIVITY_TIMEOUT_SECS,
         recv_size: int = 4096,
         log_output: bool = True,
     ) -> str:
@@ -219,9 +223,13 @@ class Serial(transport.Transport):
                 that do not appear in `cmd` itself, as the serial console echoes
                 the command upon entry.
             timeout_sec: Maximum overall duration in seconds to wait for
-                command output.
+                command output (including connecting and sending). Must be
+                positive and not NaN. Defaults to 60.0 seconds. If None or
+                positive infinity, no overall time limit is applied.
             inactivity_timeout_sec: Inactivity timeout in seconds; reading stops
-                if no new data is received for this duration.
+                if no new data arrives for this duration. Must be positive and
+                not NaN. Defaults to 5.0 seconds. If None or positive infinity,
+                no inactivity time limit is applied.
             recv_size: Maximum number of bytes to read per recv call.
             log_output: When True, logs the output in DEBUG level. Callers
                 may set this to False when expecting particularly large
@@ -231,8 +239,47 @@ class Serial(transport.Transport):
             The accumulated output read from the serial port.
 
         Raises:
-            SerialError: In case of failure.
+            ValueError: If `timeout_sec` or `inactivity_timeout_sec` is NaN or
+                `<= 0`.
+            HoneydewTimeoutError: If connecting or sending the command over the
+                serial port times out.
+            SerialError: In case of other failure.
         """
+        overall_timeout = common.validate_timeout_arg(timeout=timeout_sec)
+        inactivity_timeout = common.validate_timeout_arg(
+            timeout=inactivity_timeout_sec
+        )
+        return self._send_and_recv(
+            cmd=cmd,
+            stop_tokens=stop_tokens,
+            overall_timeout=overall_timeout,
+            inactivity_timeout=inactivity_timeout,
+            recv_size=recv_size,
+            log_output=log_output,
+        )
+
+    @decorators.liveness_check
+    def _send_and_recv(
+        self,
+        cmd: str,
+        stop_tokens: Sequence[str],
+        overall_timeout: float | None,
+        inactivity_timeout: float | None,
+        recv_size: int,
+        log_output: bool,
+    ) -> str:
+        """Sends a command and reads serial output using validated timeouts."""
+        timeout_message = _format_timeout_message(
+            f"sending '{cmd}' command over the serial port of "
+            f"'{self._device_name}'",
+            overall_timeout,
+        )
+        overall_deadline = (
+            None
+            if overall_timeout is None
+            else time.monotonic() + overall_timeout
+        )
+
         _LOGGER.info(
             "Sending '%s' command and reading output over the serial port of '%s'",
             cmd,
@@ -241,23 +288,33 @@ class Serial(transport.Transport):
 
         output = ""
         decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
-        overall_deadline = time.monotonic() + timeout_sec
 
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(inactivity_timeout_sec)
+                s.settimeout(overall_timeout)
                 s.connect(self._socket_path)
+                if overall_deadline is not None:
+                    s.settimeout(
+                        _remaining_timeout(overall_deadline, timeout_message)
+                    )
                 s.sendall(
                     _CARRIAGE_RETURN + cmd.encode("utf-8") + _CARRIAGE_RETURN
                 )
 
+                if overall_deadline is None and inactivity_timeout is not None:
+                    s.settimeout(inactivity_timeout)
                 while True:
-                    remaining_overall = overall_deadline - time.monotonic()
-                    if remaining_overall <= 0:
-                        break
-                    # Time out if inactive for inactivity_timeout_sec, or if
-                    # overall deadline is reached.
-                    s.settimeout(min(inactivity_timeout_sec, remaining_overall))
+                    if overall_deadline is not None:
+                        remaining_overall = overall_deadline - time.monotonic()
+                        if remaining_overall <= 0:
+                            break
+                        # Time out if inactive for inactivity_timeout_sec, or if
+                        # overall deadline is reached.
+                        s.settimeout(
+                            remaining_overall
+                            if inactivity_timeout is None
+                            else min(inactivity_timeout, remaining_overall)
+                        )
                     try:
                         chunk_bytes = s.recv(recv_size)
                     except TimeoutError:
@@ -272,6 +329,8 @@ class Serial(transport.Transport):
                     ):
                         break
                 output += decoder.decode(b"", final=True)
+        except TimeoutError as e:
+            raise errors.HoneydewTimeoutError(timeout_message) from e
         except OSError as e:
             raise serial_errors.SerialError(
                 f"Failed to send '{cmd}' command over the serial port of '{self._device_name}'"

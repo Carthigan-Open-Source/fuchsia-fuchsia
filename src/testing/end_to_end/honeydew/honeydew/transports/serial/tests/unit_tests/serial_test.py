@@ -342,10 +342,11 @@ class SerialTests(unittest.TestCase):
 
         # Simulate monotonic time advancing past timeout_sec (10.0s):
         # 1. start: overall_deadline = 0.0 + 10.0 = 10.0
-        # 2. iteration 1: time = 1.0 (remaining = 9.0) -> reads chunk 1
-        # 3. iteration 2: time = 6.0 (remaining = 4.0) -> reads chunk 2
-        # 4. iteration 3: time = 10.0 (remaining <= 0) -> breaks
-        mock_monotonic.side_effect = [0.0, 1.0, 6.0, 10.0]
+        # 2. post-connect send check: time = 0.5 (remaining = 9.5)
+        # 3. iteration 1: time = 1.0 (remaining = 9.0) -> reads chunk 1
+        # 4. iteration 2: time = 6.0 (remaining = 4.0) -> reads chunk 2
+        # 5. iteration 3: time = 10.0 (remaining <= 0) -> breaks
+        mock_monotonic.side_effect = (0.0, 0.5, 1.0, 6.0, 10.0)
 
         output = self.serial_obj.send_and_recv(
             cmd="echo hello",
@@ -358,6 +359,169 @@ class SerialTests(unittest.TestCase):
             "streaming continuous data\r\nstreaming continuous data\r\n",
         )
         self.assertEqual(mock_ctx.recv.call_count, 2)
+
+    @parameterized.expand(
+        (
+            (
+                "default",
+                {},
+                (
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS,
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS - 0.25,
+                    serial._DEFAULT_SEND_AND_RECV_INACTIVITY_TIMEOUT_SECS,
+                    serial._DEFAULT_SEND_AND_RECV_INACTIVITY_TIMEOUT_SECS,
+                ),
+                4,
+            ),
+            (
+                "overall_shorter_than_inactivity",
+                {"timeout_sec": 2.0, "inactivity_timeout_sec": 5.0},
+                (2.0, 1.75, 1.5, 1.25),
+                4,
+            ),
+            (
+                "overall_none",
+                {"timeout_sec": None, "inactivity_timeout_sec": 5.0},
+                (None, 5.0),
+                0,
+            ),
+            (
+                "default_overall_inactivity_none",
+                {"inactivity_timeout_sec": None},
+                (
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS,
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS - 0.25,
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS - 0.5,
+                    serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS - 0.75,
+                ),
+                4,
+            ),
+            (
+                "both_none",
+                {"timeout_sec": None, "inactivity_timeout_sec": None},
+                (None,),
+                0,
+            ),
+        )
+    )
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_and_recv_timeout_modes(
+        self,
+        _name: str,
+        kwargs: Mapping[str, Any],
+        expected_timeouts: Sequence[float | None],
+        expected_monotonic_calls: int,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for send_and_recv() across overall/inactivity timeout modes."""
+        mock_time.monotonic.side_effect = (10.0, 10.25, 10.5, 10.75)
+        mock_ctx = _configure_socket_mock(mock_socket)
+        mock_ctx.recv.side_effect = (b"hello\r\n", b"[DONE]\r\n")
+
+        output = self.serial_obj.send_and_recv(
+            cmd="echo hello",
+            stop_tokens=("[DONE]",),
+            **kwargs,
+        )
+
+        self.assertEqual(output, "hello\r\n[DONE]\r\n")
+        self.assertSequenceEqual(
+            mock_ctx.settimeout.call_args_list,
+            tuple(mock.call(t) for t in expected_timeouts),
+        )
+        self.assertEqual(
+            mock_time.monotonic.call_count, expected_monotonic_calls
+        )
+
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_and_recv_deadline_expired_after_connect(
+        self, mock_socket: mock.Mock, mock_time: mock.Mock
+    ) -> None:
+        """Test case for send_and_recv() when connect exhausts timeout_sec."""
+        mock_time.monotonic.side_effect = (10.0, 12.0)
+        mock_ctx = _configure_socket_mock(mock_socket)
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
+            self.serial_obj.send_and_recv(
+                cmd="echo hello", timeout_sec=2.0, inactivity_timeout_sec=5.0
+            )
+
+        self.assertIn("after 2.0 seconds", str(ctx.exception))
+        mock_ctx.settimeout.assert_called_once_with(2.0)
+        mock_ctx.connect.assert_called_once_with("socket_path")
+        mock_ctx.sendall.assert_not_called()
+        mock_ctx.recv.assert_not_called()
+
+    @parameterized.expand(
+        (
+            ("overall", {"timeout_sec": 0.0}),
+            ("inactivity", {"inactivity_timeout_sec": 0.0}),
+        )
+    )
+    @mock.patch.object(decorators, "multiprocessing", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_and_recv_non_positive_timeout_fails_fast(
+        self,
+        _name: str,
+        kwargs: Mapping[str, Any],
+        mock_socket: mock.Mock,
+        mock_multiprocessing: mock.Mock,
+    ) -> None:
+        """Test case for send_and_recv() failing fast before liveness check."""
+        with self.assertRaises(ValueError):
+            self.serial_obj.send_and_recv(cmd="echo hello", **kwargs)
+
+        mock_socket.socket.assert_not_called()
+        mock_multiprocessing.Process.assert_not_called()
+
+    @parameterized.expand(
+        (
+            (
+                "default_connect",
+                "connect",
+                {},
+                f"after {serial._DEFAULT_SEND_AND_RECV_TIMEOUT_SECS} seconds",
+            ),
+            (
+                "custom_sendall",
+                "sendall",
+                {"timeout_sec": 3.0},
+                "after 3.0 seconds",
+            ),
+            (
+                "unbounded_connect",
+                "connect",
+                {"timeout_sec": None},
+                "Timed out while sending",
+            ),
+        )
+    )
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_and_recv_timeout_error(
+        self,
+        _name: str,
+        failing_method: str,
+        kwargs: Mapping[str, Any],
+        expected_msg_fragment: str,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for send_and_recv() raising HoneydewTimeoutError."""
+        mock_time.monotonic.side_effect = (10.0, 10.5)
+        mock_ctx = _configure_socket_mock(mock_socket)
+        getattr(mock_ctx, failing_method).side_effect = TimeoutError(
+            "timed out"
+        )
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
+            self.serial_obj.send_and_recv(cmd="echo hello", **kwargs)
+
+        self.assertIsInstance(ctx.exception.__cause__, TimeoutError)
+        self.assertIn(expected_msg_fragment, str(ctx.exception))
 
     @mock.patch.object(
         serial,
