@@ -487,7 +487,7 @@ mod tests {
         assert!(modules.is_enabled("hw_random"));
         assert!(modules.is_enabled("loop"));
         assert!(modules.is_enabled("rtc"));
-        assert!(modules.is_enabled("soc"));
+        assert!(!modules.is_enabled("soc"));
         assert!(modules.is_enabled("tun"));
         assert!(!modules.is_enabled("zram"));
         assert_eq!(modules.args("zram"), None);
@@ -631,7 +631,7 @@ mod tests {
     #[fuchsia::test]
     fn default_registry_default_modules() {
         const EXPECTED_DEFAULT_MODULES: &[&str] =
-            &["device_mapper", "hw_random", "loop", "rtc", "soc", "tun", "zram"];
+            &["device_mapper", "hw_random", "loop", "rtc", "tun", "zram"];
         let registry = starnix_modules::default_registry();
         let default_modules: Vec<&str> = registry.default_modules().collect();
         assert_eq!(default_modules, EXPECTED_DEFAULT_MODULES);

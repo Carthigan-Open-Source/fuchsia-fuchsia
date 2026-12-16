@@ -247,9 +247,7 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
             rtc_device_init(kernel)?;
             Ok(())
         }))
-        // TODO(https://fxbug.dev/572704645): Switch "soc" back to `.register(...)` once Android
-        // container manifests roll with explicit `"soc"` enabled.
-        .register_default(FnModule::with_args("soc", soc::validate_args, |kernel, args| {
+        .register(FnModule::with_args("soc", soc::validate_args, |kernel, args| {
             soc::module_init(kernel, args)
         }))
         .register(FnModule::no_args("system_mode", |kernel| {
