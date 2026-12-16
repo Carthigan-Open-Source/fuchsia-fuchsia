@@ -570,6 +570,12 @@ impl IoUringQueue {
         self.cq_overflow = next;
     }
 
+    /// Returns the number of submission queue entries currently available, clamped to the ring
+    /// capacity so an untrusted `sq_tail` cannot force more than `sq_entries` iterations.
+    fn pending_sq_entries(&self) -> u32 {
+        self.read_sq_tail().wrapping_sub(self.sq_head).min(self.metadata.sq_entries)
+    }
+
     /// Pop an entry off the submission queue and update the head to let userspace queue more
     /// entries.
     ///
@@ -760,6 +766,13 @@ impl IoUringFileObject {
         Ok(())
     }
 
+    fn should_interrupt_enter(current_task: &CurrentTask) -> bool {
+        current_task.is_exitted()
+            || current_task.is_work_cancelled()
+            || current_task.has_pending_kernel_signal()
+            || current_task.is_interrupt_pending()
+    }
+
     pub fn enter(
         &self,
         current_task: &CurrentTask,
@@ -767,15 +780,21 @@ impl IoUringFileObject {
         _min_complete: u32,
         _flags: u32,
     ) -> Result<u32, Errno> {
+        if to_submit == 0 || current_task.is_exitted() || current_task.is_work_cancelled() {
+            return Ok(0);
+        }
+        // Serialize ring pops and pushes under `IoUringStateLock`, releasing the lock across
+        // `self.execute(...)` because I/O syscalls acquire `FileObjectOffset` and
+        // `UninterruptibleLock` (which precede `IoUringStateLock` in LockDep) and re-enter
+        // `self.state` for registered buffers.
+        let (limit, mut next_entry) = {
+            let mut state = self.state.lock();
+            let limit = to_submit.min(state.queue.pending_sq_entries());
+            let next_entry = if limit > 0 { state.queue.pop_sq_entry() } else { None };
+            (limit, next_entry)
+        };
         let mut submitted = 0;
-        while submitted < to_submit {
-            // Serialize ring pops and pushes under `IoUringStateLock`, releasing the lock across
-            // `self.execute(...)` because I/O syscalls acquire `FileObjectOffset` and
-            // `UninterruptibleLock` (which precede `IoUringStateLock` in LockDep) and re-enter
-            // `self.state` for registered buffers.
-            let Some(sq_entry) = self.state.lock().queue.pop_sq_entry() else {
-                break;
-            };
+        while let Some(sq_entry) = next_entry {
             submitted += 1;
             // Entries execute sequentially within a single `enter()` call while
             // `IoUringStateLock` is released; concurrent `io_uring_enter(2)` calls can still
@@ -783,7 +802,14 @@ impl IoUringFileObject {
             let mut complete_flags: u32 = 0;
             let result = self.execute(current_task, &sq_entry, &mut complete_flags);
             let cq_entry = sq_entry.complete(result, complete_flags);
-            self.state.lock().queue.push_cq_entry(&cq_entry);
+            // Evaluate interruption outside `IoUringStateLock` to avoid nesting task locks inside
+            // `IoUringStateLock`.
+            let keep_going = submitted < limit && !Self::should_interrupt_enter(current_task);
+            next_entry = {
+                let mut state = self.state.lock();
+                state.queue.push_cq_entry(&cq_entry);
+                if keep_going { state.queue.pop_sq_entry() } else { None }
+            };
         }
         Ok(submitted)
     }
@@ -1173,6 +1199,12 @@ impl FileOps for IoUringFileObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use starnix_core::ptrace::StopState;
+    use starnix_core::signals::{KernelSignal, SignalInfo};
+    use starnix_core::task::{ExitStatus, TaskFlags, Waiter};
+    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::vfs::{FdFlags, InputBuffer, OutputBuffer, fileops_impl_seekless};
+    use starnix_uapi::signals::{SIGUSR1, SigSet};
 
     #[::fuchsia::test]
     fn test_uring_cmd_not_supported() {
@@ -1268,5 +1300,181 @@ mod tests {
         assert_eq!(read_ring_u32(std::mem::offset_of!(ControlHeader, cq_overflow)), 2);
         let first_cqe = read_ring_cqe(queue.metadata.cq_entry_offset(start_idx));
         assert_eq!(first_cqe.user_data, 200);
+    }
+
+    #[::fuchsia::test]
+    async fn test_enter_interruption_and_forward_progress() {
+        spawn_kernel_and_run(async |current_task| {
+            let mut params = io_uring_params::default();
+            let file = IoUringFileObject::new_file(current_task, 8, &mut params).expect("new_file");
+            let iouring = file.downcast_file::<IoUringFileObject>().expect("downcast IoUring");
+
+            let queue_sqes = |sqes: &[SqEntry]| {
+                let mut state = iouring.state.lock();
+                let queue = &mut state.queue;
+                let mut tail = queue.read_sq_tail();
+                let mask = queue.metadata.sq_entries - 1;
+                for sqe in sqes {
+                    let slot = tail & mask;
+                    let array_off = queue.metadata.array_entry_offset(tail);
+                    queue.ring_buffer_mapping.store_u32_release(array_off, slot).unwrap();
+                    let sqe_off = queue.metadata.sq_entry_offset(slot);
+                    queue.sq_entries_mapping.write_object_at(sqe_off, sqe).unwrap();
+                    tail = tail.wrapping_add(1);
+                }
+                queue
+                    .ring_buffer_mapping
+                    .store_u32_release(std::mem::offset_of!(ControlHeader, sq_tail), tail)
+                    .unwrap();
+            };
+            let queue_nops = |count: u32| {
+                let nops = vec![SqEntry::default(); count as usize];
+                queue_sqes(&nops);
+            };
+
+            let advance_cq = || {
+                let mut state = iouring.state.lock();
+                let queue = &mut state.queue;
+                let cq_tail = queue
+                    .ring_buffer_mapping
+                    .load_u32_acquire(std::mem::offset_of!(ControlHeader, cq_tail))
+                    .unwrap();
+                queue
+                    .ring_buffer_mapping
+                    .store_u32_release(std::mem::offset_of!(ControlHeader, cq_head), cq_tail)
+                    .unwrap();
+            };
+
+            // 1. Unmasked pending signal: executes 1 SQE for forward progress, then breaks.
+            queue_nops(4);
+            current_task.write().enqueue_signal(SignalInfo::kernel(SIGUSR1));
+            assert_eq!(iouring.enter(current_task, 4, 0, 0), Ok(1));
+            let taken = current_task.write().take_signal_with_mask(SigSet::default());
+            assert!(taken.is_some());
+            assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(3));
+            advance_cq();
+
+            // 2. Masked pending signals (task-directed and thread-group-directed): do not interrupt
+            // the submission loop.
+            queue_nops(4);
+            current_task.write().set_signal_mask(SigSet::from(SIGUSR1));
+            current_task.write().enqueue_signal(SignalInfo::kernel(SIGUSR1));
+            assert_eq!(iouring.enter(current_task, 4, 0, 0), Ok(4));
+            let taken = current_task.write().take_signal_with_mask(SigSet::default());
+            assert!(taken.is_some());
+            advance_cq();
+
+            queue_nops(4);
+            current_task.thread_group().write().send_signal(SignalInfo::kernel(SIGUSR1));
+            assert!(current_task.should_check_for_pending_signals());
+            assert!(!current_task.read().is_any_signal_pending());
+            assert_eq!(iouring.enter(current_task, 4, 0, 0), Ok(4));
+            let taken = current_task.write().take_signal_with_mask(SigSet::default());
+            assert!(taken.is_some());
+            current_task.write().set_signal_mask(SigSet::default());
+            advance_cq();
+
+            // 3. Pending kernel signal (e.g., cgroup freeze): breaks after forward progress.
+            queue_nops(4);
+            current_task.write().enqueue_kernel_signal(KernelSignal::Freeze(Waiter::new()));
+            assert_eq!(iouring.enter(current_task, 4, 0, 0), Ok(1));
+            assert!(current_task.write().take_kernel_signal().is_some());
+            assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(3));
+            advance_cq();
+
+            // 4. Stopped task and stopped thread group: each breaks after 1 SQE.
+            queue_nops(3);
+            current_task.write().set_stopped(StopState::GroupStopping, None, None, None);
+            assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(1));
+            current_task.write().set_stopped(StopState::Awake, None, None, None);
+            assert_eq!(iouring.enter(current_task, 2, 0, 0), Ok(2));
+            advance_cq();
+
+            queue_nops(3);
+            current_task.thread_group().set_stopped(StopState::GroupStopping, None);
+            assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(1));
+            current_task.thread_group().set_stopped(StopState::Awake, None);
+            assert_eq!(iouring.enter(current_task, 2, 0, 0), Ok(2));
+            advance_cq();
+
+            // 5. `WORK_CANCELLED` and `EXITED` terminate before executing when set at entry, and
+            // also halt a batch cleanly between SQEs when triggered mid-batch.
+            struct MidBatchInterruptFile {
+                cancel_work: bool,
+                exit_task: bool,
+            }
+            impl FileOps for MidBatchInterruptFile {
+                fileops_impl_seekless!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    Ok(0)
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    if self.cancel_work {
+                        current_task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
+                    }
+                    if self.exit_task {
+                        current_task.write().set_exiting(ExitStatus::Exit(0));
+                    }
+                    Ok(0)
+                }
+            }
+
+            queue_nops(2);
+            current_task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
+            assert_eq!(iouring.enter(current_task, 2, 0, 0), Ok(0));
+            current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
+            assert_eq!(iouring.enter(current_task, 2, 0, 0), Ok(2));
+            advance_cq();
+
+            let cancel_file = Anon::new_private_file(
+                current_task,
+                Box::new(MidBatchInterruptFile { cancel_work: true, exit_task: false }),
+                OpenFlags::WRONLY,
+                "[mid_batch_cancel]",
+            );
+            let cancel_fd =
+                current_task.add_file(cancel_file, FdFlags::empty()).expect("add cancel fd");
+            let write_sqe = |fd: FdNumber| SqEntry {
+                opcode: starnix_uapi::io_uring_op_IORING_OP_WRITE as u8,
+                raw_fd: fd.raw(),
+                field0: u64::MAX,
+                ..Default::default()
+            };
+            queue_sqes(&[write_sqe(cancel_fd), SqEntry::default(), SqEntry::default()]);
+            assert_eq!(iouring.enter(current_task, 3, 0, 0), Ok(1));
+            assert!(current_task.is_work_cancelled());
+            current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
+            assert_eq!(iouring.enter(current_task, 2, 0, 0), Ok(2));
+            advance_cq();
+
+            let exiting_task = current_task.clone_task_for_test(0, None);
+            let exit_file = Anon::new_private_file(
+                &exiting_task,
+                Box::new(MidBatchInterruptFile { cancel_work: false, exit_task: true }),
+                OpenFlags::WRONLY,
+                "[mid_batch_exit]",
+            );
+            let exit_fd = exiting_task.add_file(exit_file, FdFlags::empty()).expect("add exit fd");
+            queue_sqes(&[write_sqe(exit_fd), SqEntry::default(), SqEntry::default()]);
+            assert_eq!(iouring.enter(&exiting_task, 3, 0, 0), Ok(1));
+            assert!(exiting_task.is_exitted());
+            assert_eq!(iouring.enter(&exiting_task, 2, 0, 0), Ok(0));
+        })
+        .await;
     }
 }

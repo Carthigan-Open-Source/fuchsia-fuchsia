@@ -53,7 +53,8 @@ inline constexpr __u8 kOpRead = 22;
 inline constexpr __u8 kOpWrite = 23;
 
 int io_uring_setup(uint32_t entries, io_uring_params* params);
-int io_uring_enter(int fd, int to_submit, int min_complete, int flags, sigset_t* sigset);
+int io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                   sigset_t* sigset);
 int io_uring_register(int fd, unsigned int opcode, void* arg, unsigned int nr_args);
 
 // The sysroot that is used to build tests does not have an up-to-date definition of the

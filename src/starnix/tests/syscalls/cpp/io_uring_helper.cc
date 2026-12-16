@@ -14,7 +14,8 @@ int io_uring_setup(uint32_t entries, io_uring_params* params) {
   return static_cast<int>(syscall(__NR_io_uring_setup, entries, params));
 }
 
-int io_uring_enter(int fd, int to_submit, int min_complete, int flags, sigset_t* sigset) {
+int io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                   sigset_t* sigset) {
   return static_cast<int>(
       syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, sigset, sizeof(sigset_t)));
 }

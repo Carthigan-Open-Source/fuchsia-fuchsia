@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <latch>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -750,6 +751,125 @@ TEST(IoUringTest, CompletionQueueOverflow) {
     EXPECT_EQ(ring->cqes()[0].user_data, 30U);
     EXPECT_EQ(ring->cqes()[1].user_data, 31U);
   }
+}
+
+TEST(IoUringTest, EnterClampsToSubmitAndTailToSqEntries) {
+  auto io_uring_res = io_uring_helper::IoUring::Create(4);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+  const auto& params = ring->params();
+  ASSERT_EQ(params.sq_entries, 4U);
+
+  for (uint32_t i = 0; i < params.sq_entries; ++i) {
+    io_uring_sqe* sqe = &ring->sqes()[i];
+    memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = IORING_OP_NOP;
+    sqe->user_data = 100U + i;
+    ring->sq_array()[i] = i;
+  }
+
+  // `sq_tail = 6` exceeds `sq_entries = 4`; `io_uring_enter` clamps submissions to 4.
+  ASSERT_GE(params.cq_entries, 4U);
+  auto verify_cqes = [&](uint32_t cq_start, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      SCOPED_TRACE(testing::Message() << "cq_start=" << cq_start << ", i=" << i);
+      const io_uring_cqe& cqe = ring->cqes()[(cq_start + i) % params.cq_entries];
+      EXPECT_EQ(cqe.res, 0);
+      EXPECT_EQ(cqe.user_data, 100U + i);
+    }
+  };
+
+  ring->sq_tail_ptr()->store(6U, std::memory_order_release);
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/6, /*min_complete=*/0, /*flags=*/0, nullptr),
+              SyscallSucceedsWithValue(4));
+  EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), 4U);
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 4U);
+  ASSERT_NO_FATAL_FAILURE(verify_cqes(/*cq_start=*/0, /*count=*/4));
+  ring->cq_head_ptr()->store(4U, std::memory_order_release);
+
+  // Forged backward `sq_tail = 3` (`sq_head - 1`, wrapping delta `UINT32_MAX`) with
+  // `to_submit = UINT32_MAX` also clamps to `sq_entries`.
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  ring->sq_tail_ptr()->store(3U, std::memory_order_release);
+  ASSERT_THAT(
+      io_uring_enter(ring->fd(), /*to_submit=*/kMaxU32, /*min_complete=*/0, /*flags=*/0, nullptr),
+      SyscallSucceedsWithValue(4));
+  EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), 8U);
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 8U);
+  ASSERT_NO_FATAL_FAILURE(verify_cqes(/*cq_start=*/4, /*count=*/4));
+  ring->cq_head_ptr()->store(8U, std::memory_order_release);
+
+  // Fewer than `sq_entries` queued (`sq_tail` advances by 2 while `to_submit = 6`): submits 2.
+  ring->sq_tail_ptr()->store(10U, std::memory_order_release);
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/6, /*min_complete=*/0, /*flags=*/0, nullptr),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), 10U);
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 10U);
+  ASSERT_NO_FATAL_FAILURE(verify_cqes(/*cq_start=*/8, /*count=*/2));
+}
+
+TEST(IoUringTest, EnterRespondsToSigkill) {
+  test_helper::ScopedPipe ready_pipe;
+  ASSERT_TRUE(ready_pipe.ReadSide().is_valid()) << strerror(errno);
+  ASSERT_TRUE(ready_pipe.WriteSide().is_valid()) << strerror(errno);
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([&] {
+    ready_pipe.ReadSide().reset();
+    auto io_uring_res = io_uring_helper::IoUring::Create(4096);
+    ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+    auto ring = std::move(io_uring_res.value());
+    const uint32_t sq_entries = ring->params().sq_entries;
+
+    char ready_byte = 'R';
+    struct iovec ready_iov = {.iov_base = &ready_byte, .iov_len = 1};
+    for (uint32_t i = 0; i < sq_entries; ++i) {
+      io_uring_sqe* sqe = &ring->sqes()[i];
+      memset(sqe, 0, sizeof(*sqe));
+      sqe->opcode = IORING_OP_NOP;
+      sqe->user_data = i;
+      ring->sq_array()[i] = i;
+    }
+
+    // Emit the readiness byte from inside the first `io_uring_enter` call so `SIGKILL` is
+    // delivered only once `io_uring_enter` has begun executing the batch.
+    io_uring_sqe* sqe0 = &ring->sqes()[0];
+    sqe0->opcode = IORING_OP_WRITEV;
+    sqe0->fd = ready_pipe.WriteSide().get();
+    sqe0->addr = reinterpret_cast<uint64_t>(&ready_iov);
+    sqe0->len = 1;
+    sqe0->off = static_cast<uint64_t>(-1);
+
+    constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    ring->sq_tail_ptr()->store(sq_entries, std::memory_order_release);
+    ASSERT_THAT(
+        io_uring_enter(ring->fd(), /*to_submit=*/kMaxU32, /*min_complete=*/0, /*flags=*/0, nullptr),
+        SyscallSucceedsWithValue(static_cast<int>(sq_entries)));
+    ready_pipe.WriteSide().reset();
+    uint32_t cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+    ring->cq_head_ptr()->store(cq_tail, std::memory_order_release);
+
+    // Reset SQE 0 to `IORING_OP_NOP` and keep submitting full batches until `SIGKILL`.
+    memset(sqe0, 0, sizeof(*sqe0));
+    sqe0->opcode = IORING_OP_NOP;
+    while (true) {
+      uint32_t head = ring->sq_head_ptr()->load(std::memory_order_relaxed);
+      ring->sq_tail_ptr()->store(head - 1U, std::memory_order_release);
+      ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/kMaxU32, /*min_complete=*/0,
+                                 /*flags=*/0, nullptr),
+                  SyscallSucceedsWithValue(static_cast<int>(sq_entries)));
+      cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+      ring->cq_head_ptr()->store(cq_tail, std::memory_order_release);
+    }
+  });
+
+  ready_pipe.WriteSide().reset();
+  char ready = 0;
+  ASSERT_EQ(HANDLE_EINTR(read(ready_pipe.ReadSide().get(), &ready, 1)), 1);
+  ASSERT_EQ(ready, 'R');
+
+  ASSERT_TRUE(helper.KillChildren());
 }
 
 }  // namespace
