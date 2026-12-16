@@ -6,12 +6,11 @@
 
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
-#include <lib/fpromise/promise.h>
-#include <lib/fpromise/sequencer.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
 #include <optional>
+#include <ranges>
 #include <utility>
 
 #include "src/lib/fsl/handles/object_info.h"
@@ -55,9 +54,7 @@ void ScreenCapture::Configure(ConfigureRequestView request, ConfigureCompleter::
     return;
   }
 
-  fuchsia_ui_composition::wire::BufferCollectionImportToken import_token =
-      std::move(request->import_token());
-  const zx_koid_t global_collection_id = fsl::GetRelatedKoid(import_token.value.get());
+  const zx_koid_t global_collection_id = fsl::GetRelatedKoid(request->import_token().value.get());
 
   if (global_collection_id == ZX_KOID_INVALID) {
     FX_LOGS(WARNING) << "ScreenCapture::Configure: Event pair ID must be valid.";
@@ -76,11 +73,8 @@ void ScreenCapture::Configure(ConfigureRequestView request, ConfigureCompleter::
 
   BufferCount buffer_count = buffer_count_opt.value();
 
-  // Empty `available_buffers_` now rather than in the sequenced task below, so the buffers that are
-  // available at this point cannot be rendered into before that task releases their images.
-  // TODO(https://fxbug.dev/592727925): `HandleBufferRelease()` can still re-add a buffer of the
-  // previous configuration while that task is pending.
-  available_buffers_.clear();
+  // Release any existing buffers and reset |image_ids_| and |available_buffers_|.
+  ClearImages();
 
   // Create the associated metadata. Note that clients are responsible for ensuring reasonable
   // parameters.
@@ -89,54 +83,38 @@ void ScreenCapture::Configure(ConfigureRequestView request, ConfigureCompleter::
   metadata.width = request->image_size().width;
   metadata.height = request->image_size().height;
 
-  // Import buffers sequentially, stopping on the first failure, so buffer `i > 0` waits for
-  // buffer 0's async `ResetRenderTargetsForReadback()` fallback rather than racing it (or
-  // re-entering it after buffer 0 failed). Hold `import_token` in the task until all imports
-  // finish so `Allocator` does not see `ZX_EVENTPAIR_PEER_CLOSED` and release the collection while
-  // an async fallback import is still in flight.
-  //
-  // `configure_sequencer_` serializes pipelined `Configure()` calls, and `ClearImages()` runs
-  // inside the sequenced task, so a later call cannot clear or overwrite (and leak) `image_ids_`
-  // entries while an earlier call's imports are still writing them.
-  auto import_promise =
-      fpromise::make_promise([this, metadata, buffer_count, i = uint32_t{0}, cleared = false,
-                              import = fpromise::future<>(), completer = completer.ToAsync(),
-                              keepalive_import_token = std::move(import_token)](
-                                 fpromise::context& context) mutable -> fpromise::result<> {
-        if (!cleared) {
-          // Release any existing buffers and reset `image_ids_` and `available_buffers_`.
-          ClearImages();
-          image_ids_.reserve(buffer_count);
-          cleared = true;
-        }
-        while (i < buffer_count) {
-          if (!import) {
-            metadata.identifier = allocation::GenerateUniqueImageId();
-            metadata.vmo_index = i;
-            import = screen_capture_buffer_collection_importer_->ImportBufferImage(metadata);
-          }
-          if (!import(context)) {
-            return fpromise::pending();
-          }
-          if (import.take_result().is_error()) {
-            ClearImages();
-            FX_LOGS(WARNING) << "ScreenCapture::Configure: Failed to import BufferImage.";
-            completer.ReplyError(ScreenCaptureError::kInvalidArgs);
-            return fpromise::error();
-          }
+  std::vector<fpromise::promise<>> promises;
+  promises.reserve(buffer_count);
+  // For each buffer in the collection, add the image to the importer.
+  for (uint32_t i = 0; i < buffer_count; i++) {
+    metadata.identifier = allocation::GenerateUniqueImageId();
+    metadata.vmo_index = i;
+    auto promise = screen_capture_buffer_collection_importer_->ImportBufferImage(metadata).and_then(
+        [this, i, metadata] {
           image_ids_[i] = metadata;
-          ++i;
-        }
-        for (uint32_t j = 0; j < buffer_count; ++j) {
-          available_buffers_.push_front(j);
-        }
-        client_received_last_frame_ = false;
-        render_frame_in_progress_ = false;
-        current_completer_ = std::nullopt;
-        completer.ReplySuccess();
-        return fpromise::ok();
-      });
-  executor_.schedule_task(import_promise.wrap_with(configure_sequencer_));
+          available_buffers_.push_front(i);
+        });
+    promises.push_back(std::move(promise));
+  }
+  auto join_promise =
+      fpromise::join_promise_vector(std::move(promises))
+          .and_then([](std::vector<fpromise::result<>>& results) -> fpromise::result<> {
+            bool ok = std::ranges::all_of(results, [](auto& result) { return result.is_ok(); });
+            return ok ? fpromise::result(fpromise::ok()) : fpromise::result(fpromise::error());
+          })
+          .then([this, completer = completer.ToAsync()](fpromise::result<>& result) mutable {
+            if (result.is_error()) {
+              ClearImages();
+              FX_LOGS(WARNING) << "ScreenCapture::Configure: Failed to import BufferImage.";
+              completer.ReplyError(ScreenCaptureError::kInvalidArgs);
+              return;
+            }
+            client_received_last_frame_ = false;
+            render_frame_in_progress_ = false;
+            current_completer_ = std::nullopt;
+            completer.ReplySuccess();
+          });
+  executor_.schedule_task(std::move(join_promise));
 }
 
 void ScreenCapture::GetNextFrame(GetNextFrameCompleter::Sync& completer) {

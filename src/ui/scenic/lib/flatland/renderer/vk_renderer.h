@@ -55,10 +55,6 @@ class VkRenderer final : public Renderer {
 
   // `Renderer`:
   // Only called from the main thread.
-  //
-  // Registration happens when sysmem replies to `DuplicateSync()`, whether or not the caller has
-  // polled the promise by then. Destroying the promise before that reply cancels registration and
-  // releases the sysmem tokens.
   fpromise::promise<> ImportBufferCollection(
       GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,

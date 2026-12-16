@@ -20,8 +20,6 @@ fx_cc_library(
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-        "//sdk/lib/async",
-        "//sdk/lib/fit-promise",
         "//sdk/lib/syslog/cpp",
         "//src/ui/scenic/lib/allocation",
         "//zircon/system/ulib/zx",
