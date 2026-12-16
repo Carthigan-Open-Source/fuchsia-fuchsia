@@ -122,6 +122,39 @@ fn read_c_string_vector(
     }
 }
 
+/// Reads `argv` for `execve(2)` / `execveat(2)`, deducting its pointer and string byte cost from
+/// `total_limit`. When `argv` is empty (`NULL` or `{NULL}`), injects a single empty string `""`
+/// and accounts for its pointer and NUL byte (as well as the terminating `NULL` pointer when
+/// `user_argv` is `NULL`) so `argc >= 1` and `NULL`, `{NULL}`, and `{"", NULL}` consume the same
+/// budget.
+fn read_exec_argv(
+    mm: &CurrentTask,
+    user_argv: UserCStringPtr,
+    elem_limit: usize,
+    total_limit: &mut usize,
+) -> Result<Vec<CString>, Errno> {
+    let ptr_size = std::mem::size_of::<*const u8>();
+    let mut argv = if user_argv.is_null() {
+        // Account for the terminating NULL pointer of the argv array on the new stack.
+        *total_limit = total_limit.checked_sub(ptr_size).ok_or_else(|| errno!(E2BIG))?;
+        Vec::new()
+    } else {
+        read_c_string_vector(mm, user_argv, elem_limit, total_limit)?
+    };
+
+    // Match Linux behavior (see NOTES in `man 2 execve`): when `argv` is empty (`NULL` or
+    // `{NULL}`), inject a single empty string so `argc >= 1` and `argv[0]` is never `NULL`
+    // directly adjacent to `envp[0]`.
+    if argv.is_empty() {
+        let empty_arg = CString::default();
+        let injected_cost = ptr_size + empty_arg.as_bytes_with_nul().len();
+        *total_limit = total_limit.checked_sub(injected_cost).ok_or_else(|| errno!(E2BIG))?;
+        argv.push(empty_arg);
+    }
+
+    Ok(argv)
+}
+
 pub fn sys_execve(
     current_task: &mut CurrentTask,
     user_path: UserCString,
@@ -154,11 +187,7 @@ pub fn sys_execveat(
 
     // The limit per argument or environment variable is 32 pages.
     // See the Limits sections in https://man7.org/linux/man-pages/man2/execve.2.html
-    let argv = if user_argv.is_null() {
-        Vec::new()
-    } else {
-        read_c_string_vector(current_task, user_argv, page_limit_size, &mut argv_env_limit)?
-    };
+    let argv = read_exec_argv(current_task, user_argv, page_limit_size, &mut argv_env_limit)?;
 
     let environ = if user_environ.is_null() {
         Vec::new()
@@ -2466,6 +2495,213 @@ mod tests {
                 read_c_string_vector(&current_task, argv_addr, 100, &mut limit),
                 error!(E2BIG)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_read_exec_argv_empty_injection() {
+        spawn_kernel_and_run(async |current_task| {
+            let ptr_size = std::mem::size_of::<*const u8>();
+            let injected_budget = 2 * ptr_size + 1;
+
+            let empty_str_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(empty_str_addr, b"\0").expect("write empty string");
+            let non_empty_str_addr = (empty_str_addr + 16usize).unwrap();
+            current_task.write_memory(non_empty_str_addr, b"arg0\0").expect("write arg0");
+
+            let empty_argv_addr =
+                UserCStringPtr::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
+            current_task
+                .write_object(empty_argv_addr, &UserCString::default())
+                .expect("write {NULL}");
+
+            let empty_str_argv_addr =
+                UserCStringPtr::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
+            current_task
+                .write_object(empty_str_argv_addr, &UserCString::new(empty_str_addr))
+                .expect("write {\"\", NULL}[0]");
+            current_task
+                .write_object(empty_str_argv_addr.next().unwrap(), &UserCString::default())
+                .expect("write {\"\", NULL}[1]");
+
+            let non_empty_argv_addr =
+                UserCStringPtr::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
+            current_task
+                .write_object(non_empty_argv_addr, &UserCString::new(non_empty_str_addr))
+                .expect("write {\"arg0\", NULL}[0]");
+            current_task
+                .write_object(non_empty_argv_addr.next().unwrap(), &UserCString::default())
+                .expect("write {\"arg0\", NULL}[1]");
+
+            // `NULL`, `{NULL}`, and `{"", NULL}` all yield `[""]` and consume `2 * ptr_size + 1`.
+            for user_argv in [UserCStringPtr::default(), empty_argv_addr, empty_str_argv_addr] {
+                let mut limit = injected_budget;
+                assert_eq!(
+                    read_exec_argv(&current_task, user_argv, 100, &mut limit),
+                    Ok(vec![CString::default()])
+                );
+                assert_eq!(limit, 0);
+
+                let mut short_limit = injected_budget - 1;
+                assert_eq!(
+                    read_exec_argv(&current_task, user_argv, 100, &mut short_limit),
+                    error!(E2BIG)
+                );
+
+                let mut tiny_limit = ptr_size - 1;
+                assert_eq!(
+                    read_exec_argv(&current_task, user_argv, 100, &mut tiny_limit),
+                    error!(E2BIG)
+                );
+            }
+
+            // Non-empty `argv` is preserved without injecting an extra string.
+            let mut limit = 2 * ptr_size + b"arg0\0".len();
+            assert_eq!(
+                read_exec_argv(&current_task, non_empty_argv_addr, 100, &mut limit),
+                Ok(vec![CString::new("arg0").unwrap()])
+            );
+            assert_eq!(limit, 0);
+
+            // An unmapped non-null `user_argv` still fails with EFAULT.
+            let mut limit = 1024;
+            assert_eq!(
+                read_exec_argv(
+                    &current_task,
+                    UserCStringPtr::new(UserAddress::from(*PAGE_SIZE)),
+                    100,
+                    &mut limit,
+                ),
+                error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_execve_empty_argv_limit_accounting() {
+        spawn_kernel_and_run(async |current_task| {
+            // Set `RLIMIT_STACK` to 0 so `sys_execveat` uses the exact 32-page floor as
+            // `argv_env_limit`.
+            let limit_ref =
+                UserRef::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
+            let zero_soft_limit = uapi::rlimit { rlim_cur: 0, rlim_max: 16 * 1024 * 1024 };
+            current_task.write_object(limit_ref, &zero_soft_limit).expect("write rlimit");
+            sys_prlimit64(current_task, 0, uapi::RLIMIT_STACK, limit_ref, UserRef::default())
+                .expect("prlimit64 RLIMIT_STACK");
+
+            let page_size = *PAGE_SIZE as usize;
+            let total_budget = 32 * page_size;
+            let ptr_size = std::mem::size_of::<*const u8>();
+            let empty_argv_cost = 2 * ptr_size + 1;
+
+            // Construct two environment strings (each well under the 32-page per-element limit)
+            // whose total pointer + string cost fills the exact remaining budget after an empty
+            // `argv` (`NULL`, `{NULL}`, or `{"", NULL}`), plus a 1-byte-longer variant.
+            let env_strings_budget = total_budget - empty_argv_cost - 3 * ptr_size;
+            let env0_len = env_strings_budget / 2;
+            let env1_len = env_strings_budget - env0_len;
+            assert!(env0_len < total_budget && env1_len + 1 < total_budget);
+
+            let mut env0 = vec![b'a'; env0_len];
+            *env0.last_mut().unwrap() = 0;
+            let mut env1_exact = vec![b'b'; env1_len];
+            *env1_exact.last_mut().unwrap() = 0;
+            let mut env1_over = vec![b'c'; env1_len + 1];
+            *env1_over.last_mut().unwrap() = 0;
+
+            let env_mem_len = ((env0.len() + env1_exact.len() + env1_over.len() + page_size - 1)
+                / page_size)
+                * page_size;
+            let env_mem = map_memory(&current_task, UserAddress::default(), env_mem_len as u64);
+            let env0_addr = env_mem;
+            let env1_exact_addr = (env0_addr + env0.len()).unwrap();
+            let env1_over_addr = (env1_exact_addr + env1_exact.len()).unwrap();
+            current_task.write_memory(env0_addr, &env0).expect("write env0");
+            current_task.write_memory(env1_exact_addr, &env1_exact).expect("write env1_exact");
+            current_task.write_memory(env1_over_addr, &env1_over).expect("write env1_over");
+
+            let scratch = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let empty_path_addr = scratch;
+            current_task.write_memory(empty_path_addr, b"\0").expect("write empty path");
+            let empty_str_addr = (scratch + 16usize).unwrap();
+            current_task.write_memory(empty_str_addr, b"\0").expect("write empty string");
+
+            let argv_empty_array = UserCStringPtr::new((scratch + 32usize).unwrap());
+            current_task
+                .write_object(argv_empty_array, &UserCString::default())
+                .expect("write {NULL}");
+
+            let argv_empty_str_array = UserCStringPtr::new((scratch + 64usize).unwrap());
+            current_task
+                .write_object(argv_empty_str_array, &UserCString::new(empty_str_addr))
+                .expect("write {\"\", NULL}[0]");
+            current_task
+                .write_object(argv_empty_str_array.next().unwrap(), &UserCString::default())
+                .expect("write {\"\", NULL}[1]");
+
+            let env_exact_ptr = UserCStringPtr::new((scratch + 128usize).unwrap());
+            current_task
+                .write_object(env_exact_ptr, &UserCString::new(env0_addr))
+                .expect("write env_exact[0]");
+            current_task
+                .write_object(env_exact_ptr.next().unwrap(), &UserCString::new(env1_exact_addr))
+                .expect("write env_exact[1]");
+            current_task
+                .write_object(
+                    env_exact_ptr.next().unwrap().next().unwrap(),
+                    &UserCString::default(),
+                )
+                .expect("write env_exact[2]");
+
+            let env_over_ptr = UserCStringPtr::new((scratch + 192usize).unwrap());
+            current_task
+                .write_object(env_over_ptr, &UserCString::new(env0_addr))
+                .expect("write env_over[0]");
+            current_task
+                .write_object(env_over_ptr.next().unwrap(), &UserCString::new(env1_over_addr))
+                .expect("write env_over[1]");
+            current_task
+                .write_object(env_over_ptr.next().unwrap().next().unwrap(), &UserCString::default())
+                .expect("write env_over[2]");
+
+            let empty_path = UserCString::new(empty_path_addr);
+            for user_argv in [UserCStringPtr::default(), argv_empty_array, argv_empty_str_array] {
+                // Exact fit passes argv/environ limit validation and reaches empty-path ENOENT.
+                assert_eq!(
+                    sys_execve(current_task, empty_path, user_argv, env_exact_ptr),
+                    error!(ENOENT)
+                );
+                assert_eq!(
+                    sys_execveat(
+                        current_task,
+                        FdNumber::AT_FDCWD,
+                        empty_path,
+                        user_argv,
+                        env_exact_ptr,
+                        0,
+                    ),
+                    error!(ENOENT)
+                );
+
+                // 1 byte over the remaining budget fails with E2BIG before path lookup.
+                assert_eq!(
+                    sys_execve(current_task, empty_path, user_argv, env_over_ptr),
+                    error!(E2BIG)
+                );
+                assert_eq!(
+                    sys_execveat(
+                        current_task,
+                        FdNumber::AT_FDCWD,
+                        empty_path,
+                        user_argv,
+                        env_over_ptr,
+                        0,
+                    ),
+                    error!(E2BIG)
+                );
+            }
         })
         .await;
     }

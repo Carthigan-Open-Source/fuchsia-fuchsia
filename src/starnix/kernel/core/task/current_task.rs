@@ -1428,9 +1428,16 @@ impl CurrentTask {
         &mut self,
         executable: Arc<FileMapping>,
         path: CString,
-        argv: Vec<CString>,
+        mut argv: Vec<CString>,
         environ: Vec<CString>,
     ) -> Result<(), Errno> {
+        // Match Linux `execve(2)` behavior: ensure `argv` is non-empty so `argc >= 1` and
+        // `argv[0]` is never `NULL` directly adjacent to `envp[0]` on the initial user stack,
+        // even for non-syscall callers.
+        if argv.is_empty() {
+            argv.push(CString::default());
+        }
+
         // Declared before `writable_creds` so old address space mappings drop at `Unlocked` even
         // if `finish_exec` returns an error before committing credentials.
         let mut old_mappings = None;

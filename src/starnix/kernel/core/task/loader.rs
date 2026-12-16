@@ -810,8 +810,12 @@ pub fn load_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::MemoryAccessorExt;
     use crate::testing::spawn_kernel_and_run_with_pkgfs;
+    use crate::vfs::{FdFlags, FsString, VecInputBuffer, new_memfd};
     use assert_matches::assert_matches;
+    use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::user_address::{UserCString, UserRef};
     use std::mem::MaybeUninit;
 
     const TEST_STACK_ADDR: UserAddress = UserAddress::const_from(0x3000_0000);
@@ -974,6 +978,122 @@ mod tests {
             assert!(current_task.mm().unwrap().get_mapping_count() > 0);
             assert_eq!(current_task.command().as_bytes(), b"hello_starnix_with_long_argv0");
             assert_eq!(current_task.command().comm_name(), b"hello_starnix");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_empty_argv_injects_empty_string() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            let path = CString::new("data/tests/hello_starnix").unwrap();
+            let executable = current_task
+                .open_file_for_exec(FdNumber::AT_FDCWD, path.as_bytes().into(), OpenFlags::empty())
+                .expect("failed to open executable");
+            let environ = vec![CString::new("EXEC_TEST_MARKER=preserved").unwrap()];
+            current_task
+                .exec(executable, path, vec![], environ)
+                .expect("failed to exec with empty argv");
+
+            let (stack_start, argv_start, argv_end, environ_start, environ_end) = {
+                let mm = current_task.mm().unwrap();
+                let mm_state = mm.state.read();
+                (
+                    mm_state.stack_start,
+                    mm_state.argv_start,
+                    mm_state.argv_end,
+                    mm_state.environ_start,
+                    mm_state.environ_end,
+                )
+            };
+
+            // Initial stack layout:
+            //   [0]: argc == 1
+            //   [1]: argv[0] -> "" (non-NULL, points to argv_start)
+            //   [2]: argv[1] == NULL (terminates argv, must not alias envp[0])
+            //   [3]: envp[0] -> "EXEC_TEST_MARKER=preserved" (points to environ_start)
+            //   [4]: envp[1] == NULL
+            let words: [u64; 5] = current_task
+                .read_object(UserRef::new(stack_start))
+                .expect("read initial stack words");
+            assert_eq!(words[0], 1, "argc should be 1");
+            assert_ne!(words[1], 0, "argv[0] must be non-NULL");
+            assert_eq!(words[1], argv_start.ptr() as u64);
+            assert_eq!(argv_end - argv_start, 1);
+            assert_eq!(words[2], 0, "argv[1] must be NULL terminator");
+            assert_eq!(words[3], environ_start.ptr() as u64);
+            assert_eq!(environ_end - environ_start, b"EXEC_TEST_MARKER=preserved\0".len());
+            assert_eq!(words[4], 0, "envp[1] must be NULL terminator");
+
+            let argv0_str = current_task
+                .read_c_string_to_vec(UserCString::new(UserAddress::from(words[1])), 64)
+                .expect("read argv[0]");
+            assert_eq!(argv0_str.as_slice(), b"");
+
+            let envp0_str = current_task
+                .read_c_string_to_vec(UserCString::new(UserAddress::from(words[3])), 64)
+                .expect("read envp[0]");
+            assert_eq!(envp0_str.as_slice(), b"EXEC_TEST_MARKER=preserved");
+
+            assert_eq!(current_task.read_argv(64), Ok(vec![FsString::from("")]));
+            assert_eq!(current_task.read_argv0(), Ok(FsString::from("")));
+            assert_eq!(current_task.command().as_bytes(), b"hello_starnix");
+            assert_eq!(current_task.command().comm_name(), b"hello_starnix");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_exec_script_with_empty_argv() {
+        spawn_kernel_and_run_with_pkgfs(async |current_task| {
+            // Write a `#!` script into a memfd, then drop the writable handle so
+            // `open_file_for_exec` succeeds without `ETXTBSY`.
+            let script_ro = {
+                let rw = new_memfd(
+                    current_task,
+                    b"empty_argv_script".into(),
+                    SealFlags::empty(),
+                    OpenFlags::RDWR,
+                )
+                .expect("new_memfd");
+                let mut script_data = VecInputBuffer::new(b"#!data/tests/hello_starnix -opt\n");
+                rw.write(current_task, &mut script_data).expect("write script");
+                rw.name.open(current_task, OpenFlags::RDONLY).expect("reopen script read-only")
+            };
+            current_task.trigger_delayed_releaser();
+
+            let script_fd =
+                current_task.add_file(script_ro, FdFlags::empty()).expect("add script fd");
+            let executable = current_task
+                .open_file_for_exec(script_fd, "".into(), OpenFlags::empty())
+                .expect("open script for exec");
+            let script_path = CString::new("/tmp/test_script.sh").unwrap();
+            current_task
+                .exec(executable, script_path, vec![], vec![])
+                .expect("exec script with empty argv");
+
+            let stack_start = current_task.mm().unwrap().state.read().stack_start;
+            let words: [u64; 5] = current_task
+                .read_object(UserRef::new(stack_start))
+                .expect("read script initial stack words");
+            assert_eq!(words[0], 3, "argc should be [interpreter, opt, script_path]");
+            assert_eq!(words[4], 0, "argv[3] must be NULL terminator");
+
+            let read_arg = |addr: u64| {
+                current_task
+                    .read_c_string_to_vec(UserCString::new(UserAddress::from(addr)), 128)
+                    .expect("read script arg")
+            };
+            assert_eq!(read_arg(words[1]).as_slice(), b"data/tests/hello_starnix");
+            assert_eq!(read_arg(words[2]).as_slice(), b"-opt");
+            assert_eq!(read_arg(words[3]).as_slice(), b"/tmp/test_script.sh");
+            assert_eq!(
+                current_task.read_argv(256),
+                Ok(vec![
+                    FsString::from("data/tests/hello_starnix"),
+                    FsString::from("-opt"),
+                    FsString::from("/tmp/test_script.sh"),
+                ])
+            );
         })
         .await;
     }
