@@ -996,6 +996,10 @@ impl Kernel {
                 // wake up.
                 const GROUP_WAKEUP_SIGNAL: zx::Signals =
                     zx::Signals::from_bits(fnet_power::GROUP_WAKEUP_SIGNAL).unwrap();
+                // The signal the netstack raises when the wake group is idle,
+                // mutually exclusive with GROUP_WAKEUP_SIGNAL.
+                const GROUP_IDLE_SIGNAL: zx::Signals =
+                    zx::Signals::from_bits(fnet_power::GROUP_IDLE_SIGNAL).unwrap();
 
                 let provider = fuchsia_component::client::connect_to_protocol_sync::<
                     fnet_power::WakeGroupProviderMarker,
@@ -1026,9 +1030,11 @@ impl Kernel {
                     .duplicate_handle(zx::Rights::SAME_RIGHTS)
                     .expect("duplicate handle to token");
                 self.suspend_resume_manager
-                    .add_external_wake_source(
+                    .add_external_wake_source_with_inactive_signals(
+                        &self.kthreads,
                         wake_source.into(),
                         GROUP_WAKEUP_SIGNAL,
+                        GROUP_IDLE_SIGNAL,
                         "netstack-wake-group".into(),
                     )
                     .expect("add wake group as wake source");
