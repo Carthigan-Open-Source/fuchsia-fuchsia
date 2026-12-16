@@ -16,7 +16,7 @@ struct TopLevelArgs {
     #[argh(option, default = "10")]
     duration_secs: u64,
 
-    /// optional output path for 1 Hz per-worker time-series CSV
+    /// optional output path for 10 Hz (100 ms) per-worker time-series CSV
     #[argh(option)]
     timeseries_csv: Option<String>,
 

@@ -30,7 +30,7 @@ struct SuiteArgs {
     #[argh(option)]
     output_fuchsiaperf: Option<String>,
 
-    /// optional output path for 1 Hz per-worker time-series CSV
+    /// optional output path for 10 Hz (100 ms) per-worker time-series CSV
     #[argh(option)]
     timeseries_csv: Option<String>,
 }

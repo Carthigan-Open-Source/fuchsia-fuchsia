@@ -1042,7 +1042,7 @@ fn summarize_run(
 pub const TIMESERIES_HEADER: &str =
     "run,t_ms,worker,write_mibs,read_mibs,max_op_ms,max_fsync_ms,mem_pressure";
 
-const TIMESERIES_INTERVAL: Duration = Duration::from_secs(1);
+const TIMESERIES_INTERVAL: Duration = Duration::from_millis(100);
 
 pub fn compute_streaming_file_size(physmem_bytes: u64, free_bytes: u64) -> u64 {
     let target = physmem_bytes.saturating_mul(2);
@@ -1487,6 +1487,16 @@ mod tests {
             MemoryLevel::Normal,
         );
         assert_eq!(row, "streaming_max,1000,Download_1,8.00,2.00,12.000,8.000,Normal");
+
+        let row_100ms = format_timeseries_row(
+            "streaming_max",
+            100,
+            "Download_1",
+            0.1,
+            &window,
+            MemoryLevel::Normal,
+        );
+        assert_eq!(row_100ms, "streaming_max,100,Download_1,80.00,20.00,12.000,8.000,Normal");
     }
 
     #[test]
