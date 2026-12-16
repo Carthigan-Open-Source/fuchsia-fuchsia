@@ -14,6 +14,7 @@ import("$dir_pigweed/third_party/emboss/build_defs.gni")
 fuchsia_driver_dml("intel-dml") {
   dml = "meta/intel.dml"
   driver_name = "intel"
+  component_name = "bt-hci-intel"
 }
 
 driver_bind_rules("bt_hci_intel_bind") {
@@ -77,7 +78,6 @@ fuchsia_cc_driver("fuchsia_driver") {
 }
 
 fuchsia_driver_component("driver") {
-  component_name = "bt-hci-intel"
   dml_label = ":intel-dml"
   deps = [
     ":bt_hci_intel_bind",
