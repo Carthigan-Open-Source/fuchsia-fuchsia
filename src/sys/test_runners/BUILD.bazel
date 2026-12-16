@@ -47,6 +47,7 @@ exports_files(
         "//src/diagnostics/archivist:__pkg__",
         "//src/diagnostics/lib/sampler-config:__pkg__",
         "//src/diagnostics/log_listener:__pkg__",
+        "//src/diagnostics/persistence/tests:__pkg__",
         "//src/lib/files:__pkg__",
         "//src/lib/fxl:__pkg__",
         "//src/media/audio/lib/wav:__pkg__",
