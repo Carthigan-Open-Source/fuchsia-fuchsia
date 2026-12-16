@@ -7033,33 +7033,53 @@ impl MemoryManager {
     }
 
     /// Returns [`Ok`] if the entire range specified by `addr..(addr+length)` contains valid
-    /// mappings.
+    /// mappings with at least `perms` access flags.
+    ///
+    /// `perms` must contain only [`ProtectionFlags::ACCESS_FLAGS`] (`READ`, `WRITE`, `EXEC`).
+    /// Passing [`ProtectionFlags::empty`] checks mapping coverage only. A zero-length request
+    /// returns `Ok(())` without inspecting mappings (after validating alignment of `addr`).
     ///
     /// # Errors
     ///
     /// Returns [`Err(errno)`] where `errno` is:
     ///
-    ///   - `EINVAL`: `addr` is not page-aligned, or the range is too large,
-    ///   - `ENOMEM`: one or more pages in the range are not mapped.
-    pub fn ensure_mapped(&self, addr: UserAddress, length: usize) -> Result<(), Errno> {
+    ///   - `EINVAL`: `addr` is not page-aligned, or the range overflows / is too large,
+    ///   - `ENOMEM`: one or more pages in the range are not mapped (takes precedence over `EACCES`),
+    ///   - `EACCES`: the range is fully mapped, but one or more mappings lack `perms`.
+    pub fn ensure_mapped(
+        &self,
+        addr: UserAddress,
+        length: usize,
+        perms: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        debug_assert!(ProtectionFlags::ACCESS_FLAGS.contains(perms));
         if !addr.is_aligned(*PAGE_SIZE) {
             return error!(EINVAL);
+        }
+        if length == 0 {
+            return Ok(());
         }
 
         let length = round_up_to_system_page_size(length)?;
         let end_addr = addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?;
         let state = self.state.read();
         let mut last_end = addr;
-        for (range, _) in state.mappings.range(addr..end_addr) {
+        let mut access_denied = false;
+        for (range, mapping) in state.mappings.range(addr..end_addr) {
             if range.start > last_end {
                 // This mapping does not start immediately after the last.
                 return error!(ENOMEM);
+            }
+            if !mapping.flags().access_flags().contains(perms) {
+                access_denied = true;
             }
             last_end = range.end;
         }
         if last_end < end_addr {
             // There is a gap of no mappings at the end of the range.
             error!(ENOMEM)
+        } else if access_denied {
+            error!(EACCES)
         } else {
             Ok(())
         }
@@ -14962,6 +14982,168 @@ mod tests {
             }
 
             worker.join().unwrap();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ensure_mapped_errors_and_permissions() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let base = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    4 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .expect("map 4 pages");
+            let second_page = (base + page_size).unwrap();
+            let third_page = (base + 2 * page_size).unwrap();
+            let fourth_page = (base + 3 * page_size).unwrap();
+            // Guarantee an unmapped page immediately after the 3-page test range.
+            mm.unmap(fourth_page, page_size).expect("unmap trailing guard page");
+
+            // Unaligned start address (including zero-length) -> EINVAL.
+            assert_eq!(
+                mm.ensure_mapped((base + 1usize).unwrap(), page_size, ProtectionFlags::READ),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                mm.ensure_mapped((base + 1usize).unwrap(), 0, ProtectionFlags::READ),
+                error!(EINVAL)
+            );
+            // Zero-length aligned request returns Ok(()) even for unmapped addresses.
+            assert_eq!(mm.ensure_mapped(UserAddress::NULL, 0, ProtectionFlags::READ), Ok(()));
+            // `round_up_to_system_page_size()` overflow -> EINVAL.
+            assert_eq!(mm.ensure_mapped(base, usize::MAX, ProtectionFlags::READ), error!(EINVAL));
+            // Overflowing end address -> EINVAL.
+            assert_eq!(
+                mm.ensure_mapped(base, usize::MAX - page_size + 1, ProtectionFlags::READ),
+                error!(EINVAL)
+            );
+            // Sub-range strictly inside a larger mapping -> Ok(()).
+            assert_eq!(
+                mm.ensure_mapped(
+                    second_page,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                Ok(())
+            );
+
+            // Split permissions on the second page: page 0 RW, page 1 RO, page 2 RW.
+            mm.protect(current_task, second_page, page_size, ProtectionFlags::READ)
+                .expect("protect second page RO");
+            assert_eq!(
+                mm.ensure_mapped(base, page_size, ProtectionFlags::READ | ProtectionFlags::WRITE),
+                Ok(())
+            );
+            // Sub-page length rounds up to page boundary.
+            assert_eq!(mm.ensure_mapped(base, 1, ProtectionFlags::READ), Ok(()));
+            assert_eq!(
+                mm.ensure_mapped(
+                    base,
+                    page_size + 1,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(mm.ensure_mapped(second_page, 1, ProtectionFlags::WRITE), error!(EACCES));
+            // Single RO mapping lacking WRITE -> EACCES.
+            assert_eq!(
+                mm.ensure_mapped(
+                    second_page,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            // Single RO mapping lacking EXEC -> EACCES.
+            assert_eq!(
+                mm.ensure_mapped(second_page, page_size, ProtectionFlags::EXEC),
+                error!(EACCES)
+            );
+            // Multi-mapping span crossing from RW page into RO page -> EACCES.
+            assert_eq!(
+                mm.ensure_mapped(
+                    base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(mm.ensure_mapped(base, 3 * page_size, ProtectionFlags::READ), Ok(()));
+
+            // `PROT_NONE` mapping: `empty()` succeeds while `READ` returns `EACCES`.
+            mm.protect(current_task, base, page_size, ProtectionFlags::empty())
+                .expect("protect first page PROT_NONE");
+            assert_eq!(mm.ensure_mapped(base, page_size, ProtectionFlags::empty()), Ok(()));
+            assert_eq!(mm.ensure_mapped(base, page_size, ProtectionFlags::READ), error!(EACCES));
+            // `EXEC` permission succeeds on a readable executable mapping (including `READ` avoids
+            // execute-only `riscv64` rejection tracked in https://fxbug.dev/418975186).
+            mm.protect(
+                current_task,
+                third_page,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("protect third page RX");
+            assert_eq!(mm.ensure_mapped(third_page, page_size, ProtectionFlags::EXEC), Ok(()));
+            // Restore page 0 RW for the gap precedence checks below.
+            mm.protect(
+                current_task,
+                base,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+            )
+            .expect("restore first page RW");
+
+            // Unmap the middle page and probe unmapped gap, interior gap, leading gap, and
+            // trailing gap -> ENOMEM.
+            mm.unmap(second_page, page_size).expect("unmap middle page");
+            assert_eq!(
+                mm.ensure_mapped(second_page, page_size, ProtectionFlags::READ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.ensure_mapped(base, 2 * page_size, ProtectionFlags::READ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.ensure_mapped(base, 3 * page_size, ProtectionFlags::READ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.ensure_mapped(second_page, 2 * page_size, ProtectionFlags::READ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.ensure_mapped(third_page, 2 * page_size, ProtectionFlags::READ),
+                error!(ENOMEM)
+            );
+
+            // Mixed unmapped + insufficient-permission ranges return `ENOMEM` regardless of order.
+            assert_eq!(
+                mm.ensure_mapped(
+                    third_page,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.ensure_mapped(
+                    second_page,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(ENOMEM)
+            );
+
+            mm.unmap(base, 3 * page_size).expect("cleanup");
         })
         .await;
     }
