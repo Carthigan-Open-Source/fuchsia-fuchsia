@@ -585,7 +585,6 @@ decode_success("UnionEnvelopeInlining_UnknownHandleValue_Inlined") {
 // Tests decode of a value in a union that can be represented inline in the
 // envelope but is incorrectly using the out of line representation.
 decode_failure("UnionOutOfLineEnvelopeWhenInlineRequired") {
-    bindings_denylist = [rust_next],
     type = EnvelopeInliningTestUnionStruct,
     bytes = {
         v2 = [
@@ -603,7 +602,6 @@ decode_failure("UnionOutOfLineEnvelopeWhenInlineRequired") {
 // Tests decode of a value in a union that can be represented out of line in
 // the envelope but is incorrectly using the inline representation.
 decode_failure("UnionInlineEnvelopeWhenOutOfLineRequired") {
-    bindings_denylist = [rust_next],
     type = EnvelopeInliningTestUnionStruct,
     bytes = {
         v2 = [
