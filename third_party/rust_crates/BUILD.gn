@@ -958,11 +958,11 @@ group("hound-3.5.1") {
 }
 
 group("http") {
-  public_deps = [ ":http-v1_5_0" ]
+  public_deps = [ ":http-v1_6_0" ]
 }
 
-group("http-1.5.0") {
-  public_deps = [ ":http-v1_5_0" ]
+group("http-1.6.0") {
+  public_deps = [ ":http-v1_6_0" ]
 }
 
 group("http-body") {
@@ -11372,18 +11372,18 @@ rustc_library("hound-v3_5_1") {
   applicable_licenses = [ ":hound-v3_5_1.license" ]
 }
 
-license("http-v1_5_0.license") {
+license("http-v1_6_0.license") {
   public_package_name = "http"
   license_files = [
-    "//third_party/rust_crates/vendor/http-1.5.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/http-1.5.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/http-1.6.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/http-1.6.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("http-v1_5_0") {
+rustc_library("http-v1_6_0") {
   crate_name = "http"
-  source_root = "//third_party/rust_crates/vendor/http-1.5.0/src/lib.rs"
-  output_name = "http-959301f4d0a0a32a"
+  source_root = "//third_party/rust_crates/vendor/http-1.6.0/src/lib.rs"
+  output_name = "http-fad695f9dd889133"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -11397,15 +11397,15 @@ rustc_library("http-v1_5_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=959301f4d0a0a32a",
-    "-Cextra-filename=-959301f4d0a0a32a",
+    "-Cmetadata=fad695f9dd889133",
+    "-Cextra-filename=-fad695f9dd889133",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":http-v1_5_0.license" ]
+  applicable_licenses = [ ":http-v1_6_0.license" ]
 }
 
 license("http-body-v1_1_0.license") {
@@ -11424,7 +11424,7 @@ rustc_library("http-body-v1_1_0") {
 
   deps = []
   deps += [ ":bytes-v1_12_2" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
 
   rustenv = []
 
@@ -11459,7 +11459,7 @@ rustc_library("http-body-util-v0_1_5") {
   deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
 
   rustenv = []
@@ -11635,7 +11635,7 @@ rustc_library("hyper-v1_13_0") {
   deps += [ ":bytes-v1_12_2" ]
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":httparse-v1_10_1" ]
   deps += [ ":httpdate-v1_0_3" ]
   deps += [ ":itoa-v1_0_19" ]
@@ -11682,7 +11682,7 @@ rustc_library("hyper-rustls-v0_27_10") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_13_0" ]
   deps += [ ":rustls-v0_23_46" ]
@@ -11733,7 +11733,7 @@ rustc_library("hyper-util-v0_1_21") {
   deps += [ ":futures-channel-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":http-body-v1_1_0" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":httparse-v1_10_1" ]
   deps += [ ":hyper-v1_13_0" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
@@ -14871,7 +14871,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":hex-v0_4_3" ]
   deps += [ ":http-body-util-v0_1_5" ]
   deps += [ ":http-body-v1_1_0" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itertools-v0_14_0" ]
@@ -24041,7 +24041,7 @@ rustc_library("tuf-v0_3_0-beta14") {
   deps += [ ":futures-io-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":http-body-util-v0_1_5" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itoa-v1_0_19" ]
@@ -24095,7 +24095,7 @@ rustc_test("tuf-v0_3_0-beta14.test") {
   deps += [ ":futures-io-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
   deps += [ ":http-body-util-v0_1_5" ]
-  deps += [ ":http-v1_5_0" ]
+  deps += [ ":http-v1_6_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_13_0" ]
   deps += [ ":itoa-v1_0_19" ]

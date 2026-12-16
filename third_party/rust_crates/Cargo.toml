@@ -139,7 +139,7 @@ hkdf_0_12 = { package = "hkdf", version = "0.12.4" }
 hmac = "0.13.0"
 hmac-0_12 = { package = "hmac", version = "0.12.1", features = ["reset"] }
 hound = "3.5.1"
-http = "1"
+http = "1.6.0"
 http-body = "1"
 http-body-util = "0.1"
 humansize = "2.1.3"
