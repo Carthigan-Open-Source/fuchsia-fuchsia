@@ -10,7 +10,9 @@ use crate::vfs::with_iovec_segments;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use starnix_sync::{InflightVmsplicedPayloadsLock, LockDepMutex, VmspliceSegmentsLock};
+use starnix_sync::{
+    InflightVmsplicedPayloadsLock, LockDepGuard, LockDepMutex, LockGuarded, VmspliceSegmentsLock,
+};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::range_ext::RangeExt as _;
 use starnix_uapi::user_address::UserAddress;
@@ -98,7 +100,7 @@ pub struct VmsplicePayload {
     /// Tracks whether this payload is still registered in `inflight_payloads` so
     /// already-snapshotted and non-private payloads skip `InflightVmsplicedPayloadsLock`
     /// on `Drop` and reads.
-    registered: AtomicBool,
+    registered: LockGuarded<AtomicBool, InflightPayloadsMap>,
     segments: LockDepMutex<SmallVec<[VmsplicePayloadSegment; 1]>, VmspliceSegmentsLock>,
 }
 
@@ -140,13 +142,13 @@ impl VmsplicePayload {
     fn new_with_locked_payloads(
         inflight_payloads: Weak<InflightVmsplicedPayloads>,
         segments: SmallVec<[VmsplicePayloadSegment; 1]>,
-        payloads: Option<&mut FxHashMap<usize, Weak<Self>>>,
+        payloads: Option<&mut LockDepGuard<'_, InflightPayloadsMap>>,
     ) -> Arc<Self> {
         let payloads = payloads.filter(|_| segments.iter().any(|s| s.should_snapshot_on_unmap));
         let registered = payloads.is_some();
         let payload = Arc::new(Self {
             inflight_payloads: if registered { inflight_payloads } else { Weak::new() },
-            registered: AtomicBool::new(registered),
+            registered: LockGuarded::new(AtomicBool::new(registered)),
             segments: segments.into(),
         });
         if let Some(payloads) = payloads {
@@ -255,7 +257,7 @@ impl MessageData for Arc<VmsplicePayload> {
             Some(VmsplicePayload::new_with_locked_payloads(
                 self.inflight_payloads.clone(),
                 new_segments,
-                payloads.as_deref_mut(),
+                payloads.as_mut(),
             ))
         }
     }
@@ -322,7 +324,7 @@ impl MessageData for Arc<VmsplicePayload> {
         VmsplicePayload::new_with_locked_payloads(
             self.inflight_payloads.clone(),
             new_segments,
-            payloads.as_deref_mut(),
+            payloads.as_mut(),
         )
     }
 
@@ -390,6 +392,9 @@ impl MessageData for Arc<VmsplicePayload> {
 /// Maximum bucket capacity retained in [`InflightVmsplicedPayloads::payloads`] when idle.
 const MAX_IDLE_PAYLOADS_CAPACITY: usize = 64;
 
+/// Map of active in-flight vmsplice payloads, keyed by `Arc::as_ptr(&payload) as usize`.
+type InflightPayloadsMap = FxHashMap<usize, Weak<VmsplicePayload>>;
+
 /// Keeps track of inflight vmsplice-ed payloads.
 ///
 /// This is needed so that when a mapping is unmapped, inflight vmspliced payloads
@@ -404,11 +409,11 @@ pub struct InflightVmsplicedPayloads {
     /// pipe to be performed without taking the memory manager's lock exclusively,
     /// this is protected by its own `Mutex` instead of relying on the memory
     /// manager's `RwLock`.
-    payloads: LockDepMutex<FxHashMap<usize, Weak<VmsplicePayload>>, InflightVmsplicedPayloadsLock>,
+    payloads: LockDepMutex<InflightPayloadsMap, InflightVmsplicedPayloadsLock>,
 }
 
 impl InflightVmsplicedPayloads {
-    fn shrink_if_idle(payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>) {
+    fn shrink_if_idle(payloads: &mut InflightPayloadsMap) {
         if payloads.is_empty() && payloads.capacity() > MAX_IDLE_PAYLOADS_CAPACITY {
             payloads.shrink_to_fit();
         }
@@ -422,7 +427,7 @@ impl InflightVmsplicedPayloads {
     /// caller must declare before acquiring `self.payloads.lock()` so `VmsplicePayload::drop`
     /// never runs while `InflightVmsplicedPayloadsLock` is held.
     fn update_segments_in_range(
-        payloads: &mut FxHashMap<usize, Weak<VmsplicePayload>>,
+        payloads: &mut LockDepGuard<'_, InflightPayloadsMap>,
         deferred_drops: &mut Vec<Arc<VmsplicePayload>>,
         target_memory: &Arc<MemoryObject>,
         range: &Range<UserAddress>,
@@ -442,7 +447,7 @@ impl InflightVmsplicedPayloads {
             let mut segments = payload.segments.lock();
             if !segments.iter().any(|s| s.should_snapshot_on_unmap) {
                 std::mem::drop(segments);
-                payload.registered.store(false, Ordering::Release);
+                payload.registered.write(&*payloads).store(false, Ordering::Release);
                 to_remove.push(key);
                 continue;
             }
@@ -500,7 +505,7 @@ impl InflightVmsplicedPayloads {
             std::mem::drop(segments);
 
             if !has_unsnapshotted {
-                payload.registered.store(false, Ordering::Release);
+                payload.registered.write(&*payloads).store(false, Ordering::Release);
                 to_remove.push(key);
             }
         }
