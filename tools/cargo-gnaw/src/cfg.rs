@@ -148,6 +148,8 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String> {
         Ok(String::from("current_cpu == \"arm64\""))
     } else if cfg == "target_arch = \"x86_64\"" {
         Ok(String::from("current_cpu == \"x64\""))
+    } else if cfg == "target_arch = \"riscv64\"" {
+        Ok(String::from("current_cpu == \"riscv64\""))
     } else if cfg == "target_arch = \"wasm32\"" || cfg == "target_family = \"wasm\"" {
         Ok(String::from("current_cpu == \"wasm32\""))
     } else if cfg == "target_arch = \"riscv32i\"" {
@@ -160,7 +162,9 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String> {
         // don't support host builds on windows right now
         Ok(String::from("false"))
     } else if cfg == "target_pointer_width = \"64\"" {
-        Ok(String::from("(current_cpu == \"x64\" || current_cpu == \"arm64\")"))
+        Ok(String::from(
+            "(current_cpu == \"x64\" || current_cpu == \"arm64\" || current_cpu == \"riscv64\")",
+        ))
     } else if cfg == "target_pointer_width = \"32\"" {
         Ok(String::from("(current_cpu == \"riscv32\" || current_cpu == \"arm\")"))
     } else if cfg == "kernel" {
@@ -296,4 +300,32 @@ fn target_unknown_syntax() {
     let target_str = r#"fizzbuzz"#;
     let err = target_to_gn_conditional(target_str).unwrap_err();
     assert_eq!(err.to_string(), "Unknown platform-specific dependency target syntax: fizzbuzz");
+}
+
+#[test]
+fn target_arch_riscv64() {
+    let cfg_str = r#"cfg(target_arch = "riscv64")"#;
+    let output = cfg_to_gn_conditional(cfg_str).unwrap();
+    assert_eq!(output, "current_cpu == \"riscv64\"");
+}
+
+#[test]
+fn target_pointer_width_64() {
+    let cfg_str = r#"cfg(target_pointer_width = "64")"#;
+    let output = cfg_to_gn_conditional(cfg_str).unwrap();
+    assert_eq!(
+        output,
+        "(current_cpu == \"x64\" || current_cpu == \"arm64\" || current_cpu == \"riscv64\")"
+    );
+}
+
+#[test]
+fn nested_riscv64_any() {
+    let cfg_str =
+        r#"cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))"#;
+    let output = cfg_to_gn_conditional(cfg_str).unwrap();
+    assert_eq!(
+        output,
+        r#"(current_cpu == "x64" || current_cpu == "arm64" || current_cpu == "riscv64")"#
+    );
 }

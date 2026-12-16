@@ -19105,22 +19105,26 @@ rustc_library("rustix-v1_1_6") {
       (false || false ||
        !(current_os == "linux" && (true || (false || false)) &&
          (false || (current_cpu == "arm64" &&
-                    (current_cpu == "x64" || current_cpu == "arm64")) ||
-          false || (false && false) || (false && false) || (false && false) ||
+                    (current_cpu == "x64" || current_cpu == "arm64" ||
+                     current_cpu == "riscv64")) || current_cpu == "riscv64" ||
+          (false && false) || (false && false) || (false && false) ||
           (false && false) || (false && false) || (false && false) ||
           (false && false) || false ||
           (current_cpu == "x64" &&
-           (current_cpu == "x64" || current_cpu == "arm64")))))) {
+           (current_cpu == "x64" || current_cpu == "arm64" ||
+            current_cpu == "riscv64")))))) {
     deps += [ ":linux-raw-sys-v0_12_1" ]
   }
   if (!false && !false && current_os == "linux" && (true || (false || false)) &&
       (false || (current_cpu == "arm64" &&
-                 (current_cpu == "x64" || current_cpu == "arm64")) || false ||
+                 (current_cpu == "x64" || current_cpu == "arm64" ||
+                  current_cpu == "riscv64")) || current_cpu == "riscv64" ||
        (false && false) || (false && false) || (false && false) ||
        (false && false) || (false && false) || (false && false) ||
        (false && false) || false ||
        (current_cpu == "x64" &&
-        (current_cpu == "x64" || current_cpu == "arm64")))) {
+        (current_cpu == "x64" || current_cpu == "arm64" ||
+         current_cpu == "riscv64")))) {
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":errno-v0_3_15" ]
     deps += [ ":linux-raw-sys-v0_12_1" ]
@@ -19129,12 +19133,14 @@ rustc_library("rustix-v1_1_6") {
       (false || false ||
        !(current_os == "linux" && (true || (false || false)) &&
          (false || (current_cpu == "arm64" &&
-                    (current_cpu == "x64" || current_cpu == "arm64")) ||
-          false || (false && false) || (false && false) || (false && false) ||
+                    (current_cpu == "x64" || current_cpu == "arm64" ||
+                     current_cpu == "riscv64")) || current_cpu == "riscv64" ||
+          (false && false) || (false && false) || (false && false) ||
           (false && false) || (false && false) || (false && false) ||
           (false && false) || false ||
           (current_cpu == "x64" &&
-           (current_cpu == "x64" || current_cpu == "arm64")))))) {
+           (current_cpu == "x64" || current_cpu == "arm64" ||
+            current_cpu == "riscv64")))))) {
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":errno-v0_3_15" ]
   }
