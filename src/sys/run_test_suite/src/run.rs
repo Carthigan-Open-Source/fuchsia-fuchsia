@@ -631,7 +631,7 @@ mod test {
             ExtendedOutcome {
                 outcome: Outcome::Error { .. },
                 setup_succeeded: Some(true),
-                teardown_succeeded: Some(true)
+                teardown_succeeded: Some(false)
             }
         );
 
@@ -642,6 +642,8 @@ mod test {
             .find(|e| e.report.name == "fuchsia-pkg://fuchsia.com/invalid#meta/invalid.cm")
             .expect("find run report");
         assert_eq!(invalid_suite.report.outcome, Some(output::ReportedOutcome::Error));
+        assert_eq!(invalid_suite.report.setup_succeeded, Some(true));
+        assert_eq!(invalid_suite.report.teardown_succeeded, Some(false));
         assert!(invalid_suite.report.is_finished);
 
         // The results for the run should also be saved.

@@ -129,16 +129,12 @@ async fn run_test_inner(
         main_summary.exit_code = Some(exit_status.code().unwrap_or(-1));
 
         if !exit_status.success() && !is_fail_exit_status(exit_status) {
-            main_summary.setup_succeeded = Some(false);
-
             eprintln!(
                 "host test binary {0} returned bad exit status {1}",
                 test_config.host_test_binary.display(),
                 exit_status
             );
             eprintln!("see {0} for execution details", outdir.execution_log().display());
-        } else {
-            main_summary.setup_succeeded = Some(true);
         }
 
         // stdout_writer and stderr_writer are dropped here, closing and maybe deleting their
@@ -147,6 +143,11 @@ async fn run_test_inner(
     };
 
     let _merged = main_summary.maybe_merge_file(&outdir.test_summary())?;
+    let test_reported_setup = main_summary.setup_succeeded.is_some();
+    if !test_reported_setup {
+        main_summary.setup_succeeded =
+            Some(exit_status.success() || is_fail_exit_status(exit_status));
+    }
 
     if main_summary.setup_succeeded == Some(false) && main_summary.failure_reason.is_none() {
         main_summary.failure_reason = failure_reason_from_exit_status(exit_status);
@@ -224,9 +225,15 @@ async fn run_test_inner(
         }
     }
 
-    // If setup succeeded and neither the test nor any post-processors had an opinion about
-    // teardown, assume it succeeded.
-    if main_summary.setup_succeeded == Some(true) && main_summary.teardown_succeeded.is_none() {
+    // If the test did not report its own setup outcome, setup succeeded, and no
+    // post-processor set teardown, assume teardown succeeded. Preserve
+    // `teardown_succeeded == None` when the test explicitly reported
+    // `setup_succeeded` without `teardown_succeeded` (for example, an
+    // interrupted mid-case timeout).
+    if !test_reported_setup
+        && main_summary.setup_succeeded == Some(true)
+        && main_summary.teardown_succeeded.is_none()
+    {
         main_summary.teardown_succeeded = Some(true);
         main_summary.write(&outdir.main_summary())?;
     }
@@ -815,6 +822,105 @@ mod tests {
             fs::read(output_directory.postprocessor_invocation_stdout(&PathBuf::from("echo")))
                 .expect("read from post-processor stdout succeeds")
         );
+
+        temp_dir.close().expect("temp directory successfully closed");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_test_preserves_unknown_teardown_from_test_summary() {
+        let temp_dir = tempdir().expect("to create temporary directory");
+        let output_directory = OutputDirectory::new(temp_dir.path());
+        fs::create_dir_all(output_directory.test_subdir()).expect("create test subdir");
+        let summary_source = temp_dir.path().join("reported_summary.json");
+        fs::write(
+            &summary_source,
+            serde_json::to_string_pretty(&json!({
+                "setup_succeeded": true
+            }))
+            .unwrap(),
+        )
+        .expect("write reported summary");
+
+        let config = TestConfig {
+            host_test_binary: PathBuf::from("sh"),
+            host_test_args: vec![
+                String::from("-c"),
+                format!(
+                    "cp '{}' '{}' && exit 1",
+                    summary_source.display(),
+                    output_directory.test_summary().display()
+                ),
+            ],
+            output_directory: temp_dir.path().to_path_buf(),
+            output_processors: vec![],
+            unknown: HashMap::new(),
+        };
+
+        let path_env = std::env::var(ENV_PATH).unwrap_or_else(|_| String::from("/bin:/usr/bin"));
+        let fake_env = FakeEnv::from_parts(&[], &[(ENV_PATH, path_env.as_str())]);
+        let exit_status =
+            run_test(&config, &output_directory, &fake_env).await.expect("run_test should succeed");
+
+        assert_eq!(exit_status.code(), Some(1));
+
+        let mut summary_reader = std::io::BufReader::new(
+            fs::File::open(output_directory.main_summary()).expect("can open main summary"),
+        );
+        let summary: TestResult =
+            serde_json::from_reader(&mut summary_reader).expect("can parse main summary");
+        assert_eq!(summary.setup_succeeded, Some(true));
+        assert_eq!(summary.teardown_succeeded, None);
+        assert_eq!(summary.exit_code, Some(1));
+
+        temp_dir.close().expect("temp directory successfully closed");
+    }
+
+    #[fuchsia::test]
+    async fn test_run_test_preserves_explicit_teardown_from_test_summary() {
+        let temp_dir = tempdir().expect("to create temporary directory");
+        let output_directory = OutputDirectory::new(temp_dir.path());
+        fs::create_dir_all(output_directory.test_subdir()).expect("create test subdir");
+        let summary_source = temp_dir.path().join("reported_summary.json");
+        fs::write(
+            &summary_source,
+            serde_json::to_string_pretty(&json!({
+                "setup_succeeded": true,
+                "teardown_succeeded": true
+            }))
+            .unwrap(),
+        )
+        .expect("write reported summary");
+
+        let config = TestConfig {
+            host_test_binary: PathBuf::from("sh"),
+            host_test_args: vec![
+                String::from("-c"),
+                format!(
+                    "cp '{}' '{}' && exit 1",
+                    summary_source.display(),
+                    output_directory.test_summary().display()
+                ),
+            ],
+            output_directory: temp_dir.path().to_path_buf(),
+            output_processors: vec![],
+            unknown: HashMap::new(),
+        };
+
+        let path_env = std::env::var(ENV_PATH).unwrap_or_else(|_| String::from("/bin:/usr/bin"));
+        let fake_env = FakeEnv::from_parts(&[], &[(ENV_PATH, path_env.as_str())]);
+        let exit_status =
+            run_test(&config, &output_directory, &fake_env).await.expect("run_test should succeed");
+
+        assert_eq!(exit_status.code(), Some(1));
+
+        let mut summary_reader = std::io::BufReader::new(
+            fs::File::open(output_directory.main_summary()).expect("can open main summary"),
+        );
+        let summary: TestResult =
+            serde_json::from_reader(&mut summary_reader).expect("can parse main summary");
+        assert_eq!(summary.setup_succeeded, Some(true));
+        assert_eq!(summary.teardown_succeeded, Some(true));
+        assert_eq!(summary.exit_code, Some(1));
 
         temp_dir.close().expect("temp directory successfully closed");
     }
