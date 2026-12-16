@@ -887,15 +887,30 @@ impl DirEntry {
             child_to_unlink =
                 self_children.component_lookup(current_task, mount, name, &mut negative_purge)?;
 
-            // Check that this filesystem entry must be a directory. This can
-            // happen if the path terminates with a trailing slash.
-            //
-            // Example: If we're unlinking a symlink `/foo/bar/`, this would
-            // result in `ENOTDIR` because of the trailing slash, even if
-            // `UnlinkKind::NonDirectory` was used.
-            if directory_mode == DirectoryMode::MustBeDirectory && !child_to_unlink.node.is_dir() {
+            let _mount_write_guard = mount.try_add_writer()?;
+
+            if child_to_unlink.has_nokey_name()
+                && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
+            {
+                return error!(ENOENT);
+            }
+
+            // On Linux, a trailing slash on `unlink(2)` (without `AT_REMOVEDIR`) fails by entry
+            // type before parent-write and sticky-bit checks (`ENOTDIR` for non-directories
+            // including symlinks, `EISDIR` for directories), whereas `rmdir(2)` checks parent write
+            // and sticky bit first.
+            if kind == UnlinkKind::NonDirectory && directory_mode == DirectoryMode::MustBeDirectory
+            {
+                if child_to_unlink.node.is_dir() {
+                    return error!(EISDIR);
+                }
                 return error!(ENOTDIR);
             }
+
+            // Check parent write access (including its LSM permission check) and sticky-bit
+            // ownership before entry-type mismatches (`ENOTDIR`/`EISDIR`), mountpoint (`EBUSY`),
+            // and the unlink/rmdir LSM hooks in `unlink_checked`, matching Linux.
+            self.node.check_unlink_access(current_task, mount, name, &child_to_unlink.node)?;
 
             match kind {
                 UnlinkKind::Directory => {
@@ -908,12 +923,6 @@ impl DirEntry {
                         return error!(EISDIR);
                     }
                 }
-            }
-
-            if child_to_unlink.has_nokey_name()
-                && self.node.fail_if_locked(current_task, &self.node.info()).is_ok()
-            {
-                return error!(ENOENT);
             }
 
             child_to_unlink.require_no_mounts(mount)?;
@@ -936,8 +945,7 @@ impl DirEntry {
                     None
                 };
 
-            let _mount_write_guard = mount.try_add_writer()?;
-            self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
+            self.node.unlink_checked(current_task, name, &child_to_unlink.node)?;
             if child_to_unlink.node.is_dir() {
                 child_to_unlink.node.mark_dead_dir();
             }

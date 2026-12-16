@@ -879,6 +879,20 @@
             ]
         },
         {
+            "name": "FsTest.UnlinkMountpointAccessOrdering",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"testdirj2cJcy\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { write } for name=\"testdirj2cJcy\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { write } for name=\"testdirj2cJcy\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { write } for name=\"testdirj2cJcy\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { write } for name=\"testdirj2cJcy\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { remove_name } for name=\"plain_file\" dev=\"tmpfs\" ino=17 scontext=test_u:test_r:test_fs_tmpfile_write_search_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { remove_name } for name=\"plain_dir\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_fs_tmpfile_write_search_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { unlink } for name=\"plain_file\" dev=\"tmpfs\" ino=21 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=file permissive=0",
+                "avc:  denied  { rmdir } for name=\"plain_dir\" dev=\"tmpfs\" ino=22 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=0"
+            ]
+        },
+        {
             "name": "FsTest.UtimensatExplicitAndSingleNowRequiresSetattrNotWrite",
             "audit_expectations": [
                 "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",

@@ -2225,16 +2225,19 @@ impl FsNode {
         Ok(child.clone())
     }
 
-    pub fn unlink(
+    /// Checks parent write access (including its LSM permission check) and sticky-bit ownership
+    /// restrictions for removing `child` named `name` from this directory.
+    ///
+    /// Callers must have already verified search permission on `self` (when looking up `child`)
+    /// and acquired a mount write guard via [`MountInfo::try_add_writer`]. Both `self`'s and
+    /// `child`'s `FsNodeInfo` locks are released before returning.
+    pub(super) fn check_unlink_access(
         &self,
         current_task: &CurrentTask,
         mount: &MountInfo,
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
-        let _mount_write_guard = mount.try_add_writer()?;
-        // The user must be able to write to the directory; search permission was already
-        // verified when looking up `child`.
         self.check_access(
             current_task,
             mount,
@@ -2242,14 +2245,26 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Name(name),
         )?;
-        {
-            let parent_info = self.info();
-            // Safe because we acquire the parent directory lock first, and then the child lock
-            // inside check_sticky_bit. This parent -> child acquisition follows the
-            // hierarchical lock ordering.
-            let _token = allow_subclass();
-            self.check_sticky_bit(current_task, child, &parent_info)?;
-        }
+        let parent_info = self.info();
+        // Safe because we acquire the parent directory lock first, and then the child lock
+        // inside check_sticky_bit. This parent -> child acquisition follows the
+        // hierarchical lock ordering.
+        let _token = allow_subclass();
+        self.check_sticky_bit(current_task, child, &parent_info)
+    }
+
+    /// Runs the unlink/rmdir LSM hook, removes `child` named `name` from this directory via
+    /// [`FsNodeOps::unlink`], and updates `self`'s timestamps.
+    ///
+    /// Callers must hold a mount write guard from [`MountInfo::try_add_writer`], have passed
+    /// [`Self::check_unlink_access`], have validated the entry type against the requested
+    /// [`UnlinkKind`], and have verified that `child`'s directory entry is not a mountpoint.
+    pub(super) fn unlink_checked(
+        &self,
+        current_task: &CurrentTask,
+        name: &FsStr,
+        child: &FsNodeHandle,
+    ) -> Result<(), Errno> {
         if child.is_dir() {
             security::check_fs_node_rmdir_access(current_task, self, child, name)?;
         } else {

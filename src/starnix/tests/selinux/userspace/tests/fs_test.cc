@@ -147,6 +147,106 @@ TEST(FsTest, TmpfileDeniedWithoutWrite) {
   }));
 }
 
+// Verify that unlink(2) and rmdir(2) check read-only mount status and parent `dir { write }`
+// before entry-type mismatches and mountpoint `EBUSY` (except for a trailing slash on `unlink(2)`),
+// while the unlink/rmdir LSM hooks (`dir { remove_name }`, `file { unlink }`, `dir { rmdir }`) run
+// after `EBUSY`.
+TEST(FsTest, UnlinkMountpointAccessOrdering) {
+  if (!test_helper::HasSysAdmin()) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping test.";
+  }
+
+  auto parent_dir = ScopedTempDirWithLabel(kTmpfileDirLabel);
+  test_helper::ScopedTempDir tmpfs_parent;
+  test_helper::ScopedTempDir ro_parent;
+  test_helper::ScopedTempDir mount_src_dir;
+  test_helper::ScopedTempFD mount_src_file;
+  ASSERT_TRUE(mount_src_file.is_valid());
+
+  struct DirEntries {
+    std::string mounted_file;
+    std::string mounted_dir;
+    std::string plain_file;
+    std::string plain_dir;
+    test_helper::ScopedMount file_mount;
+    test_helper::ScopedMount dir_mount;
+  };
+  auto setup_entries = [&](const std::string& base, bool create_plain, DirEntries& out) {
+    out.mounted_file = base + "/mounted_file";
+    out.mounted_dir = base + "/mounted_dir";
+    ASSERT_THAT(fbl::unique_fd(open(out.mounted_file.c_str(), O_CREAT | O_RDWR, 0600)).get(),
+                SyscallSucceeds());
+    ASSERT_THAT(mkdir(out.mounted_dir.c_str(), 0700), SyscallSucceeds());
+    if (create_plain) {
+      out.plain_file = base + "/plain_file";
+      out.plain_dir = base + "/plain_dir";
+      ASSERT_THAT(fbl::unique_fd(open(out.plain_file.c_str(), O_CREAT | O_RDWR, 0600)).get(),
+                  SyscallSucceeds());
+      ASSERT_THAT(mkdir(out.plain_dir.c_str(), 0700), SyscallSucceeds());
+    }
+    out.file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount(mount_src_file.name(), out.mounted_file, "", MS_BIND));
+    out.dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount(mount_src_dir.path(), out.mounted_dir, "", MS_BIND));
+  };
+
+  DirEntries labeled;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(parent_dir.path(), /* create_plain = */ true, labeled));
+
+  DirEntries tmpfs;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(tmpfs_parent.path(), /* create_plain = */ true, tmpfs));
+
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("", ro_parent.path(), "tmpfs"));
+  DirEntries ro;
+  ASSERT_NO_FATAL_FAILURE(setup_entries(ro_parent.path(), /* create_plain = */ false, ro));
+  ASSERT_THAT(mount(nullptr, ro_parent.path().c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  // Parent `dir { write }` denied (has `dir { search }` only): fails with EACCES before EBUSY,
+  // entry-type mismatches, and `rmdir` trailing slash, but after `unlink` trailing slash.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_search_only_t:s0", [&]() {
+    EXPECT_THAT(unlink(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlink(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir((labeled.mounted_file + "/").c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlink((labeled.mounted_file + "/").c_str()), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlink((labeled.mounted_dir + "/").c_str()), SyscallFailsWithErrno(EISDIR));
+  }));
+
+  // Parent has `dir { write search }`, lacks `dir { remove_name }`: mountpoints return EBUSY
+  // (and type mismatches return EISDIR/ENOTDIR) without emitting a `remove_name` denial, while
+  // unmounted entries fail with EACCES.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_write_search_t:s0", [&]() {
+    EXPECT_THAT(unlink(labeled.mounted_file.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(rmdir(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlink(labeled.mounted_dir.c_str()), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(rmdir(labeled.mounted_file.c_str()), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlink(labeled.plain_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(labeled.plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Parent has `tmpfs_t:dir { search write remove_name }`, lacks `file { unlink }` and
+  // `dir { rmdir }`: mountpoints return EBUSY without invoking the unlink/rmdir LSM hooks, while
+  // unmounted entries fail with EACCES.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_rename_no_reparent_t:s0", [&]() {
+    EXPECT_THAT(unlink(tmpfs.mounted_file.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(rmdir(tmpfs.mounted_dir.c_str()), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlink(tmpfs.plain_file.c_str()), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rmdir(tmpfs.plain_dir.c_str()), SyscallFailsWithErrno(EACCES));
+  }));
+
+  // Read-only parent mount returns EROFS without checking parent `dir { write }`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&]() {
+    EXPECT_THAT(unlink(ro.mounted_file.c_str()), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(rmdir(ro.mounted_dir.c_str()), SyscallFailsWithErrno(EROFS));
+  }));
+}
+
 // Verify that fallocate succeeds for a domain with write permission.
 TEST(FsTest, FallocateAllowed) {
   auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);

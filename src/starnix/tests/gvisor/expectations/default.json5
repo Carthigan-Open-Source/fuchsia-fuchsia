@@ -1380,9 +1380,6 @@
                 // TODO(https://fxbug.dev/593481610): Check RENAME_EXCHANGE ancestor cycles before parent write permissions.
                 "Renameat2Test.ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks",
 
-                // TODO(https://fxbug.dev/593482859): Check sticky bit permissions before EISDIR/ENOTDIR in unlinkat.
-                "StickyTest.StickyBitPermDeniedPrecedesTypeErrors",
-
                 // TODO(https://fxbug.dev/594424690): Re-run seccomp filters after ptrace syscall-enter and seccomp stops.
                 "SeccompTest.FilterRechecksAfterTraceStop",
                 "SeccompTest.RecheckAllowsSecondTrace",

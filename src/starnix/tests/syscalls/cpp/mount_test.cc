@@ -926,6 +926,204 @@ TEST_F(MountTest, ReadOnlyErrnoPrecedence) {
               SyscallFailsWithErrno(::testing::AnyOf(ENOTSUP, ENOTTY)));
 }
 
+TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
+  constexpr uid_t kNonOwnerUid = 1000;
+  constexpr gid_t kNonOwnerGid = 1000;
+
+  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("bind_src_root_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_root_dir"), SyscallSucceeds());
+
+  // Read-only parent superblock: EROFS takes precedence over EBUSY, entry-type mismatches,
+  // trailing-slash checks, parent-write EACCES, and sticky-bit EPERM, while missing parent search
+  // still fails with EACCES.
+  auto ro_sb_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount("", TestPath("ro_sb"), "tmpfs"));
+  ASSERT_THAT(chmod(TestPath("ro_sb").c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/sticky"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("ro_sb/sticky").c_str(), S_ISVTX | 0777), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/nosearch"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("ro_sb/nosearch").c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/sticky/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_sb/sticky/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_sb/nosearch/mounted_file").get(), SyscallSucceeds());
+  auto ro_sb_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/mounted_file"), "", MS_BIND));
+  auto ro_sb_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_sb/mounted_dir"), "", MS_BIND));
+  auto ro_sb_sticky_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/sticky/mounted_file"), "", MS_BIND));
+  auto ro_sb_sticky_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_sb/sticky/mounted_dir"), "", MS_BIND));
+  auto ro_sb_nosearch_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_sb/nosearch/mounted_file"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_sb", MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_file/").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_sb/mounted_file/").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(unlink(TestPath("ro_sb/mounted_dir/").c_str()), SyscallFailsWithErrno(EROFS));
+
+  // Read-only bind mount over a writable mount also rejects unlinking a mountpoint with EROFS.
+  auto rw_base_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount("", TestPath("rw_base"), "tmpfs"));
+  ASSERT_THAT(MakeFile("rw_base/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("rw_base/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("ro_bind"), SyscallSucceeds());
+  auto ro_bind_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(TestPath("rw_base"), TestPath("ro_bind"), "", MS_BIND));
+  auto ro_bind_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_bind/mounted_file"), "", MS_BIND));
+  auto ro_bind_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_bind/mounted_dir"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_bind", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  EXPECT_THAT(unlink(TestPath("ro_bind/mounted_file").c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(rmdir(TestPath("ro_bind/mounted_dir").c_str()), SyscallFailsWithErrno(EROFS));
+
+  // Writable parent mount with a read-only child mount returns EBUSY, not EROFS.
+  ASSERT_THAT(MakeDir("ro_child_dir"), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("ro_child_file").get(), SyscallSucceeds());
+  auto ro_child_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("ro_child_dir"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_child_dir", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  auto ro_child_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("ro_child_file"), "", MS_BIND));
+  ASSERT_THAT(Mount(nullptr, "ro_child_file", MS_BIND | MS_REMOUNT | MS_RDONLY), SyscallSucceeds());
+  EXPECT_THAT(rmdir(TestPath("ro_child_dir").c_str()), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(unlink(TestPath("ro_child_file").c_str()), SyscallFailsWithErrno(EBUSY));
+
+  if (!test_helper::CanSwitchUids(kNonOwnerUid)) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "Cannot switch UIDs in this environment.";
+  }
+
+  // Non-writable, non-writable-sticky, and sticky directories on a writable mount.
+  ASSERT_THAT(MakeDir("nowrite"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("nowrite").c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("nowrite/mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("nowrite/mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(symlink("mounted_dir", TestPath("nowrite/link_to_dir").c_str()), SyscallSucceeds());
+  ASSERT_THAT(symlink("mounted_file", TestPath("nowrite/link_to_file").c_str()), SyscallSucceeds());
+  auto nw_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("nowrite/mounted_file"), "", MS_BIND));
+  auto nw_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("nowrite/mounted_dir"), "", MS_BIND));
+
+  ASSERT_THAT(MakeDir("nowrite_sticky"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("nowrite_sticky").c_str(), S_ISVTX | 0555), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("nowrite_sticky/mounted_file").get(), SyscallSucceeds());
+  auto nws_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("nowrite_sticky/mounted_file"), "", MS_BIND));
+
+  ASSERT_THAT(MakeDir("sticky_dir"), SyscallSucceeds());
+  ASSERT_THAT(chmod(TestPath("sticky_dir").c_str(), S_ISVTX | 0777), SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky_dir/root_mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(MakeDir("sticky_dir/root_mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(symlink("root_mounted_dir", TestPath("sticky_dir/root_link_to_dir").c_str()),
+              SyscallSucceeds());
+  ASSERT_THAT(symlink("root_mounted_file", TestPath("sticky_dir/root_link_to_file").c_str()),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeFile("sticky_dir/user_mounted_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("sticky_dir/user_mounted_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("sticky_dir/user_mounted_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("sticky_dir/user_mounted_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  // Mount user-owned sources on root-owned mountpoints and root-owned sources on user-owned
+  // mountpoints to confirm ownership is checked against the mountpoint node itself.
+  auto st_root_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_file"), TestPath("sticky_dir/root_mounted_file"), "", MS_BIND));
+  auto st_root_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_dir"), TestPath("sticky_dir/root_mounted_dir"), "", MS_BIND));
+  auto st_user_file_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_file"), TestPath("sticky_dir/user_mounted_file"), "", MS_BIND));
+  auto st_user_dir_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      TestPath("bind_src_root_dir"), TestPath("sticky_dir/user_mounted_dir"), "", MS_BIND));
+
+  fbl::unique_fd ro_sb_fd(open(TestPath("ro_sb").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_sb_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_sticky_fd(open(TestPath("ro_sb/sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_sticky_fd.get(), SyscallSucceeds());
+  fbl::unique_fd ro_nosearch_fd(open(TestPath("ro_sb/nosearch").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(ro_nosearch_fd.get(), SyscallSucceeds());
+  fbl::unique_fd nowrite_fd(open(TestPath("nowrite").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(nowrite_fd.get(), SyscallSucceeds());
+  fbl::unique_fd nowrite_sticky_fd(
+      open(TestPath("nowrite_sticky").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(nowrite_sticky_fd.get(), SyscallSucceeds());
+  fbl::unique_fd sticky_fd(open(TestPath("sticky_dir").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(sticky_fd.get(), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kNonOwnerUid, kNonOwnerGid));
+
+    // Read-only mount beats parent-write EACCES and sticky-bit EPERM, but missing search
+    // permission on the parent directory returns EACCES first.
+    EXPECT_THAT(unlinkat(ro_sb_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sb_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sticky_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_sticky_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(unlinkat(ro_nosearch_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EACCES));
+
+    // Non-writable parent directory on writable mount: EACCES beats EBUSY and entry-type
+    // mismatches, while a trailing slash on `unlink` (without `AT_REMOVEDIR`) returns
+    // ENOTDIR/EISDIR first and a missing entry returns ENOENT first.
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file", 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir", 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "mounted_dir/", 0), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_dir/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "link_to_dir/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(unlinkat(nowrite_fd.get(), "missing", 0), SyscallFailsWithErrno(ENOENT));
+
+    // Non-writable sticky directory: parent-write EACCES beats sticky-bit EPERM.
+    EXPECT_THAT(unlinkat(nowrite_sticky_fd.get(), "mounted_file", 0),
+                SyscallFailsWithErrno(EACCES));
+
+    // Sticky directory on writable mount: EPERM beats EBUSY and entry-type mismatches, while a
+    // trailing slash on `unlink` (without `AT_REMOVEDIR`) returns ENOTDIR/EISDIR first.
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file", 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir", 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_mounted_dir/", 0), SyscallFailsWithErrno(EISDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_file/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_dir/", 0), SyscallFailsWithErrno(ENOTDIR));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "root_link_to_dir/", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "user_mounted_file", 0), SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(unlinkat(sticky_fd.get(), "user_mounted_dir", AT_REMOVEDIR),
+                SyscallFailsWithErrno(EBUSY));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 TEST_F(MountTest, ConcurrentRemountReadOnlyAndWriters) {
   ASSERT_SUCCESS(MakeDir("a"));
   ASSERT_SUCCESS(MakeDir("b"));
