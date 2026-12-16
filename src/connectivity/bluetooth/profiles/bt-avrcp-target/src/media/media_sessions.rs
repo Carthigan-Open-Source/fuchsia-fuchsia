@@ -9,12 +9,12 @@ use fidl_fuchsia_media_sessions2::{
     DiscoveryMarker, DiscoveryProxy, SessionControlProxy, SessionInfoDelta, SessionsWatcherRequest,
     SessionsWatcherRequestStream, WatchOptions,
 };
-use fuchsia_async::{self as fasync, TimeoutExt};
+use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::RwLock;
-use futures::{Future, TryStreamExt, future};
+use futures::{Future, TryStreamExt};
 use log::{trace, warn};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -37,9 +37,9 @@ pub(crate) struct MediaSessionId(pub u64);
 /// Outcome of handling a `WatchNotification` registration request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NotificationRegistration {
-    /// Responder was queued (with an optional `TrackPosChanged` response deadline) or
-    /// intentionally dropped without shutdown (`AddressedPlayerChanged`).
-    Accepted(Option<fasync::MonotonicInstant>),
+    /// Responder was queued, resolved immediately, or intentionally dropped without shutdown
+    /// (`AddressedPlayerChanged`).
+    Accepted,
     /// Responder was immediately answered with a `TargetAvcError`.
     Rejected,
 }
@@ -126,7 +126,8 @@ impl MediaSessions {
     /// Registers a notification identified by the `event_id`.
     ///
     /// Returns whether the registration was accepted or immediately rejected with a
-    /// `TargetAvcError`.
+    /// `TargetAvcError`. Callers must drive a timer for [`Self::next_notification_deadline`] and
+    /// invoke [`Self::update_notification_responders`] when it elapses.
     pub fn register_notification(
         &self,
         event_id: fidl_avrcp::NotificationEvent,
@@ -135,21 +136,17 @@ impl MediaSessions {
         responder: fidl_avrcp::TargetHandlerWatchNotificationResponder,
     ) -> Result<NotificationRegistration, fidl::Error> {
         trace!(current:?, pos_change_interval:%; "Registering notification for {event_id:?}");
-        let outcome = {
-            let mut write = self.inner.write();
-            write.register_notification(event_id, current, pos_change_interval, responder)?
-        };
+        self.inner.write().register_notification(event_id, current, pos_change_interval, responder)
+    }
 
-        // If `register_notification` returned a timeout, spawn a task to update any
-        // outstanding notifications at the deadline.
-        if let NotificationRegistration::Accepted(Some(deadline)) = outcome {
-            let media_sessions = self.clone();
-            let update_fut = future::pending().on_timeout(deadline, move || {
-                media_sessions.inner.write().update_notification_responders();
-            });
-            fasync::Task::spawn(update_fut).detach();
-        }
-        Ok(outcome)
+    /// Returns the earliest deadline among outstanding notifications when an active session exists.
+    pub fn next_notification_deadline(&self) -> Option<fasync::MonotonicInstant> {
+        self.inner.read().next_notification_deadline()
+    }
+
+    /// Updates outstanding notification responders for the active session.
+    pub fn update_notification_responders(&self) {
+        self.inner.write().update_notification_responders();
     }
 
     pub(crate) async fn watch_media_sessions(
@@ -332,6 +329,21 @@ impl MediaSessionsInner {
         prev
     }
 
+    /// Returns the earliest deadline among outstanding notifications when an active session exists.
+    ///
+    /// `NotificationData::notification_value_changed` checks `expected_response_time` only for
+    /// `TrackPosChanged`, so other events must keep it `None` to avoid spinning the caller loop.
+    pub fn next_notification_deadline(&self) -> Option<fasync::MonotonicInstant> {
+        if !self.active_session_id.as_ref().is_some_and(|id| self.map.contains_key(id)) {
+            return None;
+        }
+        self.notifications
+            .values()
+            .flat_map(BoundedQueue::iter)
+            .filter_map(NotificationData::expected_response_time)
+            .min()
+    }
+
     /// Update outstanding notification responders for the active session.
     pub fn update_notification_responders(&mut self) {
         let Some(state) = self.get_active_session() else { return };
@@ -384,9 +396,9 @@ impl MediaSessionsInner {
     }
 
     /// Registers a notification watcher for the provided `event_id`.
-    /// Returns [`NotificationRegistration::Accepted`] with an optional response deadline, or
-    /// [`NotificationRegistration::Rejected`] if the request was answered immediately with an
-    /// error.
+    /// Returns [`NotificationRegistration::Accepted`] if the request was queued, resolved, or
+    /// intentionally dropped, or [`NotificationRegistration::Rejected`] if it was answered
+    /// immediately with an error.
     pub fn register_notification(
         &mut self,
         event_id: fidl_avrcp::NotificationEvent,
@@ -431,7 +443,7 @@ impl MediaSessionsInner {
             }
             (fidl_avrcp::NotificationEvent::AddressedPlayerChanged, _) => {
                 responder.drop_without_shutdown();
-                return Ok(NotificationRegistration::Accepted(None));
+                return Ok(NotificationRegistration::Accepted);
             }
             (_, _) => (current, None),
         };
@@ -461,7 +473,7 @@ impl MediaSessionsInner {
         // Update outstanding responders with potentially new session data.
         self.update_notification_responders();
 
-        Ok(NotificationRegistration::Accepted(response_deadline))
+        Ok(NotificationRegistration::Accepted)
     }
 
     /// Sets the active addressed player to the provided `player_id`.
@@ -580,16 +592,8 @@ pub(crate) mod tests {
             let current =
                 fidl_avrcp::Notification { track_id: Some(u64::MAX), ..Default::default() };
             let res = inner.register_notification(supported_id, current.into(), 0, responder);
-            assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
-            assert!(inner.notifications.contains_key(&supported_id));
-            assert_eq!(
-                1,
-                inner
-                    .notifications
-                    .get(&supported_id)
-                    .expect("Notification should be registered for this ID")
-                    .len()
-            );
+            assert_matches!(res, Ok(NotificationRegistration::Accepted));
+            assert_single_notification_without_deadline(&inner, supported_id);
         }
 
         // Drop is impl'd for NotificationData, so when `inner` is dropped when
@@ -602,8 +606,8 @@ pub(crate) mod tests {
     }
 
     #[fuchsia::test]
-    /// Test the insertion of a TrackPosChangedNotification.
-    /// It should be successfully inserted, and a timeout duration should be returned.
+    /// Test the insertion of a TrackPosChanged notification while playback is stopped.
+    /// It should be queued without a response deadline.
     async fn test_register_notification_track_pos_changed() {
         let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
         let (mut proxy, mut stream) = create_proxy_and_stream::<TargetHandlerMarker>();
@@ -626,17 +630,9 @@ pub(crate) mod tests {
             let res =
                 inner.register_notification(supported_id, ignored_current.into(), 2, responder);
             // Even though we provide a pos_change_interval of 2, playback is currently stopped,
-            // so there is no deadline returned from `register_notification(..)`.
-            assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
-            assert!(inner.notifications.contains_key(&supported_id));
-            assert_eq!(
-                1,
-                inner
-                    .notifications
-                    .get(&supported_id)
-                    .expect("Notification should be registered for this ID")
-                    .len()
-            );
+            // so there is no response deadline on the queued notification.
+            assert_matches!(res, Ok(NotificationRegistration::Accepted));
+            assert_single_notification_without_deadline(&inner, supported_id);
         }
 
         // `watch_notification` should return the current value stored because no
@@ -646,6 +642,156 @@ pub(crate) mod tests {
             result,
             Ok(fidl_avrcp::Notification { pos: Some(u32::MAX), ..Default::default() }),
         );
+    }
+
+    fn assert_single_notification_without_deadline(
+        inner: &MediaSessionsInner,
+        event_id: NotificationEvent,
+    ) {
+        let queue = inner
+            .notifications
+            .get(&event_id)
+            .expect("Notification should be registered for this ID");
+        assert_eq!(1, queue.len());
+        assert_eq!(None, queue.iter().next().expect("entry exists").expected_response_time());
+        assert_eq!(None, inner.next_notification_deadline());
+    }
+
+    fn register_track_pos(
+        exec: &mut fasync::TestExecutor,
+        sessions: &MediaSessions,
+        proxy: &mut fidl_avrcp::TargetHandlerProxy,
+        stream: &mut fidl_avrcp::TargetHandlerRequestStream,
+        interval: u32,
+    ) -> fidl::client::QueryResponseFut<fidl_avrcp::TargetHandlerWatchNotificationResult> {
+        let Poll::Ready(Ok((result_fut, responder))) =
+            exec.run_until_stalled(&mut pin!(generate_empty_watch_notification(proxy, stream)))
+        else {
+            panic!("expected ready watch notification");
+        };
+        assert_matches!(
+            sessions.register_notification(
+                NotificationEvent::TrackPosChanged,
+                fidl_avrcp::Notification::default().into(),
+                interval,
+                responder,
+            ),
+            Ok(NotificationRegistration::Accepted)
+        );
+        result_fut
+    }
+
+    fn create_playing_sessions(discovery: DiscoveryProxy, id: MediaSessionId) -> MediaSessions {
+        let sessions = MediaSessions::create();
+        {
+            let mut inner = sessions.inner.write();
+            let _ = inner.update_target_session_id(Some(id));
+            let delta = fidl_media::SessionInfoDelta {
+                player_status: Some(create_player_status()),
+                ..Default::default()
+            };
+            assert_matches!(
+                inner.create_or_update_session(discovery, id, delta, &create_session_control_proxy),
+                Ok(())
+            );
+        }
+        sessions
+    }
+
+    #[fuchsia::test]
+    fn test_next_notification_deadline() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let mut now = fasync::MonotonicInstant::from_nanos(555_555_555);
+        exec.set_fake_time(now);
+
+        let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
+        let (mut proxy, mut stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        assert_eq!(None, MediaSessions::create().next_notification_deadline());
+
+        let id = MediaSessionId(1234);
+        let sessions = create_playing_sessions(discovery.clone(), id);
+        let max_interval = zx::MonotonicDuration::from_seconds(i64::from(u32::MAX));
+        assert_eq!(None, sessions.next_notification_deadline());
+
+        // Returns the earliest deadline without spawning tasks or registering timers.
+        let mut long_fut =
+            register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, u32::MAX);
+        assert_eq!(sessions.next_notification_deadline(), Some(now + max_interval));
+        let mut short_fut = register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, 10);
+        assert_eq!(
+            sessions.next_notification_deadline(),
+            Some(now + zx::MonotonicDuration::from_seconds(10))
+        );
+        assert_eq!(1, Arc::strong_count(&sessions.inner));
+        assert_eq!(0, Arc::weak_count(&sessions.inner));
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+
+        // Resolving via position advance clears the deadline.
+        now += zx::MonotonicDuration::from_millis(1);
+        exec.set_fake_time(now);
+        sessions.update_notification_responders();
+        assert_matches!(exec.run_until_stalled(&mut long_fut), Poll::Ready(Ok(Ok(_))));
+        assert_matches!(exec.run_until_stalled(&mut short_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(None, sessions.next_notification_deadline());
+
+        // Evicting the earliest entry advances the deadline to the remaining queue entries.
+        let mut evicted_fut = register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, 10);
+        let mut queued_futs: Vec<_> = (0..MAX_NOTIFICATION_EVENT_QUEUE_SIZE)
+            .map(|_| register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, u32::MAX))
+            .collect();
+        assert_matches!(exec.run_until_stalled(&mut evicted_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(sessions.next_notification_deadline(), Some(now + max_interval));
+
+        // Clearing notifications on an active session change clears the deadline.
+        let _ = sessions.inner.write().update_target_session_id(Some(MediaSessionId(5678)));
+        for fut in &mut queued_futs {
+            assert_matches!(
+                exec.run_until_stalled(fut),
+                Poll::Ready(Ok(Err(fidl_avrcp::TargetAvcError::RejectedAddressedPlayerChanged)))
+            );
+        }
+        assert_eq!(None, sessions.next_notification_deadline());
+
+        // A zero-deadline registration resolves immediately and leaves no deadline queued.
+        let _ = sessions.inner.write().update_target_session_id(Some(id));
+        let fast_delta = fidl_media::SessionInfoDelta {
+            player_status: Some(fidl_media::PlayerStatus {
+                player_state: Some(fidl_media::PlayerState::Playing),
+                timeline_function: Some(fidl_media_types::TimelineFunction {
+                    subject_time: 0,
+                    reference_time: now.into_nanos(),
+                    subject_delta: u32::MAX,
+                    reference_delta: 1,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_matches!(
+            sessions.inner.write().create_or_update_session(
+                discovery,
+                id,
+                fast_delta,
+                &create_session_control_proxy,
+            ),
+            Ok(())
+        );
+        let mut immediate_fut =
+            register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, 1);
+        assert_eq!(1, Arc::strong_count(&sessions.inner));
+        assert_eq!(0, Arc::weak_count(&sessions.inner));
+        assert_eq!(None, fasync::TestExecutor::next_timer());
+        assert_matches!(exec.run_until_stalled(&mut immediate_fut), Poll::Ready(Ok(Ok(_))));
+        assert_eq!(None, sessions.next_notification_deadline());
+
+        // Returns `None` if `active_session_id` has no entry in `map` while a notification remains.
+        let mut orphan_fut =
+            register_track_pos(&mut exec, &sessions, &mut proxy, &mut stream, u32::MAX);
+        assert!(sessions.next_notification_deadline().is_some());
+        let _ = sessions.inner.write().map.remove(&id);
+        assert_eq!(None, sessions.next_notification_deadline());
+        drop(sessions);
+        assert_matches!(exec.run_until_stalled(&mut orphan_fut), Poll::Ready(Ok(Ok(_))));
     }
 
     #[fuchsia::test]
@@ -671,7 +817,7 @@ pub(crate) mod tests {
             2,
             responder,
         );
-        assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+        assert_matches!(res, Ok(NotificationRegistration::Accepted));
         assert!(!inner.notifications.contains_key(&supported_id));
 
         // Should not be resolved.
@@ -861,7 +1007,7 @@ pub(crate) mod tests {
             let current =
                 fidl_avrcp::Notification { track_id: Some(u64::MAX), ..Default::default() };
             let res = sessions.register_notification(supported_id, current.into(), 0, responder);
-            assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+            assert_matches!(res, Ok(NotificationRegistration::Accepted));
             assert_eq!(
                 1,
                 sessions
@@ -959,17 +1105,10 @@ pub(crate) mod tests {
                 let res =
                     sessions.register_notification(event_id, current_val.into(), 10, responder);
                 // None of the notifications in `requested_event_ids` requires a response deadline.
-                assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+                assert_matches!(res, Ok(NotificationRegistration::Accepted));
                 // The notification should be registered and there should only be one of each - no
                 // duplicates provided in `requested_event_ids`.
-                assert_eq!(
-                    1,
-                    sessions
-                        .notifications
-                        .get(&event_id)
-                        .expect("The outstanding notification should exist in the map")
-                        .len()
-                );
+                assert_single_notification_without_deadline(&sessions, event_id);
             }
         }
         let delta = fidl_media::SessionInfoDelta {
@@ -1051,7 +1190,8 @@ pub(crate) mod tests {
             responder,
         );
         // No response deadline for TrackChanged.
-        assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+        assert_matches!(res, Ok(NotificationRegistration::Accepted));
+        assert_single_notification_without_deadline(&sessions, NotificationEvent::TrackChanged);
 
         let delta = fidl_media::SessionInfoDelta {
             metadata: Some(create_metadata_title("Hello".to_string())),
@@ -1110,7 +1250,7 @@ pub(crate) mod tests {
             0,
             responder,
         );
-        assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+        assert_matches!(res, Ok(NotificationRegistration::Accepted));
 
         let result =
             result_fut.await.expect("FIDL call should have returned").expect("valid notification");
@@ -1164,7 +1304,7 @@ pub(crate) mod tests {
             0,
             responder,
         );
-        assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+        assert_matches!(res, Ok(NotificationRegistration::Accepted));
 
         let result =
             result_fut.await.expect("FIDL call should have returned").expect("valid notification");
@@ -1199,9 +1339,9 @@ pub(crate) mod tests {
         // Register the notification event with responder.
         let res = sessions.register_notification(event_id, current_val.into(), 10, responder);
         // Shouldn't require a response deadline.
-        assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
-        // The notification should be registered.
-        assert_eq!(1, sessions.notifications.get(&event_id).expect("Exists in map").len());
+        assert_matches!(res, Ok(NotificationRegistration::Accepted));
+        // The notification should be registered without a deadline.
+        assert_single_notification_without_deadline(&sessions, event_id);
 
         // Updating the current state with the same battery status should not result in a
         // notification response.
@@ -1278,7 +1418,7 @@ pub(crate) mod tests {
                 // Register the notification event with responder.
                 let res =
                     sessions.register_notification(event_id, current_val.into(), 0, responder);
-                assert_matches!(res, Ok(NotificationRegistration::Accepted(None)));
+                assert_matches!(res, Ok(NotificationRegistration::Accepted));
                 assert_eq!(
                     exp_size,
                     sessions
@@ -1671,7 +1811,7 @@ pub(crate) mod tests {
                 0,
                 resp_track,
             ),
-            Ok(NotificationRegistration::Accepted(None))
+            Ok(NotificationRegistration::Accepted)
         );
         let pas_current = fidl_avrcp::Notification {
             application_settings: Some(fidl_avrcp::PlayerApplicationSettings {
@@ -1688,7 +1828,7 @@ pub(crate) mod tests {
                 0,
                 resp_pas1,
             ),
-            Ok(NotificationRegistration::Accepted(None))
+            Ok(NotificationRegistration::Accepted)
         );
         assert_matches!(
             sessions.register_notification(
@@ -1697,7 +1837,7 @@ pub(crate) mod tests {
                 0,
                 resp_pas2,
             ),
-            Ok(NotificationRegistration::Accepted(None))
+            Ok(NotificationRegistration::Accepted)
         );
         assert_matches!(
             sessions.register_notification(
@@ -1710,7 +1850,7 @@ pub(crate) mod tests {
                 0,
                 resp_batt,
             ),
-            Ok(NotificationRegistration::Accepted(None))
+            Ok(NotificationRegistration::Accepted)
         );
 
         assert_data_tree!(inspector, root: {

@@ -71,6 +71,11 @@ impl<T> BoundedQueue<T> {
         })
     }
 
+    /// Return an `Iterator` over references to elements ordered from oldest to newest.
+    pub fn iter(&self) -> vec_deque::Iter<'_, T> {
+        self.inner.iter()
+    }
+
     /// Return an `Iterator` over mutable references to elements ordered from oldest to newest.
     #[cfg(test)]
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
