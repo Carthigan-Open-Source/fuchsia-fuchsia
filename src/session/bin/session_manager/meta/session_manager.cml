@@ -70,7 +70,6 @@
                 "fuchsia.hardware.power.statecontrol.Admin",
 
                 // System power level controls.
-                "fuchsia.power.broker.Topology",
                 "fuchsia.power.system.ActivityGovernor",
                 "fuchsia.power.system.BootControl",
 

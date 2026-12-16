@@ -8,7 +8,7 @@ use fidl::endpoints::{ServerEnd, create_proxy};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_power_broker as fbroker;
+use fidl_fuchsia_power_system as fsystem;
 use fidl_fuchsia_session as fsession;
 use fidl_fuchsia_session_power as fpower;
 use fuchsia_component::server::{ServiceFs, ServiceObjLocal};
@@ -129,7 +129,7 @@ impl PowerState {
         };
     }
 
-    pub async fn take_power_lease(&self) -> Result<fbroker::LeaseToken, fpower::HandoffError> {
+    pub async fn take_power_lease(&self) -> Result<fsystem::LeaseToken, fpower::HandoffError> {
         if !self.suspend_enabled {
             log::warn!(
                 "Session component wants to take our power lease, but the platform is \
@@ -262,7 +262,7 @@ impl SessionManagerState {
         Ok(())
     }
 
-    async fn take_power_lease(&self) -> Result<fbroker::LeaseToken, fpower::HandoffError> {
+    async fn take_power_lease(&self) -> Result<fsystem::LeaseToken, fpower::HandoffError> {
         let lease = self.power.take_power_lease().await?;
         Ok(lease)
     }
@@ -546,7 +546,7 @@ impl SessionManager {
     /// Handles a `Handoff.Take()` request.
     async fn handle_handoff_take_request(
         &mut self,
-    ) -> Result<fbroker::LeaseToken, fpower::HandoffError> {
+    ) -> Result<fsystem::LeaseToken, fpower::HandoffError> {
         self.state.take_power_lease().await
     }
 }

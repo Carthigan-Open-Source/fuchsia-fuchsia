@@ -9,7 +9,6 @@ use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_hardware_power_suspend as fhsuspend;
 use fidl_fuchsia_io as fio;
-use fidl_fuchsia_power_broker as fbroker;
 use fidl_fuchsia_power_suspend as fsuspend;
 use fidl_fuchsia_power_system as fsystem;
 use fidl_fuchsia_session as fsession;
@@ -237,18 +236,10 @@ impl SessionManagerPowerTest {
         .await?;
 
         // Route power protocols to `session-manager` using a proxying local child.
-        let sag_realm_1 = sag_realm.clone();
         let sag_realm_2 = sag_realm.clone();
         let sag_realm_3 = sag_realm.clone();
         let mut fs = ServiceFs::new();
         fs.dir("svc")
-            .add_service_connector(move |server_end: ServerEnd<fbroker::TopologyMarker>| {
-                let sag_realm_1 = sag_realm_1.clone();
-                fasync::Task::spawn(async move {
-                    sag_realm_1.connect_server_end_to_protocol(server_end).await.unwrap()
-                })
-                .detach();
-            })
             .add_service_connector(move |server_end: ServerEnd<fsystem::ActivityGovernorMarker>| {
                 let sag_realm_2 = sag_realm_2.clone();
                 fasync::Task::spawn(async move {
@@ -284,7 +275,6 @@ impl SessionManagerPowerTest {
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::protocol_by_name("fuchsia.power.broker.Topology"))
                     .capability(Capability::protocol_by_name(
                         "fuchsia.power.system.ActivityGovernor",
                     ))
