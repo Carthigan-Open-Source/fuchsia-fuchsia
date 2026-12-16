@@ -2,6 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest", "fx_test_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -10,4 +16,52 @@ exports_files(
         "qemu_input_device_configuration.json",
         "qemu_light_hardware_configuration.json",
     ],
+)
+
+resource(
+    name = "test_jsons",
+    srcs = [
+        "workstation_eng_agent_configuration.json",
+        "workstation_eng_interface_configuration.json",
+    ],
+    outputs = ["data/{{source_file_part}}"],
+)
+
+fx_packaged_binary(
+    name = "setui_config_test_packaged_bin",
+    testonly = True,
+    binary = "//src/settings/service:setui-config-test",
+    binary_name = "setui_config_test",
+)
+
+fx_component_manifest(
+    name = "config_test_manifest",
+    testonly = True,
+    component_name = "config_test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/config_test.cml",
+)
+
+fx_test_component(
+    name = "config_test_component",
+    compiled_manifest = ":config_test_manifest",
+    deps = [":setui_config_test_packaged_bin"],
+)
+
+fx_package(
+    name = "config_test_package",
+    package_name = "config_test",
+    resources = [
+        ":test_jsons",
+        "//src/lib/icu:icudtl",
+    ],
+    test_components = [":config_test_component"],
+)
+
+fx_test(
+    name = "config_test",
+    package = ":config_test_package",
 )

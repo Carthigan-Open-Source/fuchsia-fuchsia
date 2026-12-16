@@ -8,7 +8,6 @@ group("settings") {
   testonly = true
   deps = [
     ":tests",
-    "config",
     "inspect_utils",
     "service",
     "storage",
@@ -28,7 +27,6 @@ group("tests") {
     "camera:tests",
     "camera_watcher_agent:tests",
     "common:tests",
-    "config:tests",
     "display:tests",
     "do_not_disturb:tests",
     "factory_reset:tests",
