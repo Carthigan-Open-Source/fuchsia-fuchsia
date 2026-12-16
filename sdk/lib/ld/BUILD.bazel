@@ -42,6 +42,106 @@ fx_cc_library_headers(
     deps = ["//src/lib/elfldltl:headers"],
 )
 
+fx_cc_library_headers(
+    name = "ld-log-posix.headers",
+    hdrs = ["include/lib/ld/log-posix.h"],
+    visibility = ["//:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "ld-log-posix",
+    srcs = ["log-posix.cc"],
+    visibility = ["//:__subpackages__"],
+    deps = [":ld-log-posix.headers"],
+)
+
+# Preserve GN `$_headers_dep` suffix (`:headers` in `zircon_toolchain`) so
+# header-only consumers do not transitively pull `libzircon`. Bazel
+# `//zircon/system/ulib/zx` has no `:headers` subtarget.
+# @bazel2gn:raw_attribute:public_deps = [ "//zircon/system/ulib/zx$_headers_dep" ]
+fx_cc_library_headers(
+    name = "ld-log-zircon.headers",
+    hdrs = ["include/lib/ld/log-zircon.h"],
+    visibility = ["//:__subpackages__"],
+    # Emitted with `$_headers_dep` in GN via raw_attribute above.
+    # @bazel2gn:skip
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Compiles Fuchsia-only Zircon syscalls (zx::debuglog, zx::socket).
+# TODO(https://fxbug.dev/592360908): Verify whether ld-log-zircon should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "ld-log-zircon",
+    srcs = ["log-zircon.cc"],
+    implementation_deps = [
+        "//zircon/system/public",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":ld-log-zircon.headers"],
+)
+
+# This provides the __tls_get_addr ABI symbol used by TLS GD accesses when
+# TLSDESC is not in use.  This implementation uses the passive ABI to resolve
+# references in the initial exec set's static TLS layout.  A different
+# implementation would be required to also support post-startup modules.
+fx_cc_library(
+    name = "static-tls-get-addr",
+    srcs = ["static-tls-get-addr.cc"],
+    implementation_deps = [
+        ":ld",
+        "//zircon/system/public",
+    ],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "abi",
+    srcs = ["mutable-abi.cc"],
+    hdrs = ["mutable-abi.h"],
+    implementation_deps = [
+        ":headers",
+        "//zircon/system/public",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [":abi-headers"],
+    alwayslink = True,
+)
+
+fx_cc_library_headers(
+    name = "fuchsia-debugdata.headers",
+    hdrs = ["include/lib/ld/fuchsia-debugdata.h"],
+    visibility = ["//:__subpackages__"],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Compiles Fuchsia-only Zircon syscalls (zx::channel, zx::eventpair, zx::vmo).
+# TODO(https://fxbug.dev/592360908): Verify whether fuchsia-debugdata should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "fuchsia-debugdata",
+    srcs = ["fuchsia-debugdata.cc"],
+    implementation_deps = [
+        "//sdk/lib/fidl_base",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":fuchsia-debugdata.headers"],
+)
+
+fx_cc_library_headers(
+    name = "processargs",
+    hdrs = ["include/lib/ld/processargs.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fdio:constants",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
 # Hand-maintained Bazel targets below correspond to the subset of //sdk/lib/ld
 # needed by userland Fuchsia and host consumers (such as driver_loader and
 # driver-host-passive-abi). Their GN counterparts above the bazel2gn sentinel in
@@ -153,8 +253,6 @@ fx_cc_library_headers(
 fx_cc_binary(
     name = "ld-stub.so",
     srcs = [
-        "mutable-abi.cc",
-        "mutable-abi.h",
         "tlsdesc-runtime-static.S",
         "tlsdesc-runtime-undefined-weak.S",
     ],
@@ -168,6 +266,7 @@ fx_cc_binary(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        ":abi",
         ":headers",
         "//zircon/kernel/lib/arch",
     ],
