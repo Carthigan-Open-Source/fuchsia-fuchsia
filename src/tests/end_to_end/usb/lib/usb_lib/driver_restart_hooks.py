@@ -41,7 +41,13 @@ import time
 from collections.abc import AsyncIterator
 from typing import IO, Any, Protocol
 
-from mobly import signals
+from mobly import asserts, signals
+
+from .kernel_memory import (
+    KernelMemorySnapshot,
+    take_kernel_memory_snapshot,
+    used_bytes_growth_per_cycle,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -64,6 +70,34 @@ class RestartContext(Protocol):
     @property
     def num_iterations(self) -> int:
         ...
+
+
+def _check_int(name: str, value: object, minimum: int) -> int:
+    """Returns `value` if it's an integer of at least `minimum`, else raises.
+
+    Hook args come from JSON5, so this also rejects floats, and bools, which
+    would pass as 0 and 1.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"{name} must be an integer of {minimum} or more, not {value!r}."
+        )
+    return value
+
+
+def _mib(num_bytes: float) -> str:
+    return f"{num_bytes / (1024 * 1024):.2f} MiB"
+
+
+def _is_periodic(ctx: RestartContext, every_n: int) -> bool:
+    """Whether a check that runs every `every_n` restarts runs in this one.
+
+    The first and last restarts always run it, so that a check that can't run
+    at all fails early, and the end state is checked.
+    """
+    return ctx.iteration in (1, ctx.num_iterations) or (
+        ctx.iteration % every_n == 0
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -363,3 +397,76 @@ class CdcLoad:
                     "[%s] %s Starting it again.", ctx.phase, e.details
                 )
         raise AssertionError("unreachable")
+
+
+class KernelMemoryGrowth:
+    """Fails a run whose used kernel memory grows too fast across restarts.
+
+    Restarting a driver host frees whatever the old driver host process held,
+    so a leak across restarts shows up as kernel memory that keeps growing,
+    e.g. kernel objects that outlive the process. Samples kernel memory before
+    the first restart, and in the first and last restarts and every `every_n`
+    restarts. At the end, fits used memory growth per restart with least
+    squares, logs it, and fails if it's over `max_growth_bytes_per_restart`.
+
+    Args:
+        every_n: Sample every this many restarts.
+        max_growth_bytes_per_restart: The most used memory may grow per
+            restart. None only reports the growth.
+    """
+
+    def __init__(
+        self,
+        every_n: int = 10,
+        max_growth_bytes_per_restart: float | None = None,
+    ) -> None:
+        self._every_n = _check_int("every_n", every_n, 1)
+        max_growth = max_growth_bytes_per_restart
+        if max_growth is not None and (
+            isinstance(max_growth, bool)
+            or not isinstance(max_growth, (int, float))
+            or not math.isfinite(max_growth)
+            or max_growth < 0
+        ):
+            raise ValueError(
+                "max_growth_bytes_per_restart must be a finite number of 0 or "
+                f"more, or None, not {max_growth!r}."
+            )
+        self._max_growth = float(max_growth) if max_growth is not None else None
+        # (restarts so far, snapshot), across all of the group's drivers.
+        self._samples: list[tuple[int, KernelMemorySnapshot]] = []
+        self._restarts = 0
+
+    async def setup_class(self, dut: Any) -> None:
+        self._samples.append((0, await take_kernel_memory_snapshot(dut)))
+
+    async def after_restart(self, ctx: RestartContext) -> None:
+        self._restarts += 1
+        if not _is_periodic(ctx, self._every_n):
+            return
+        snapshot = await take_kernel_memory_snapshot(ctx.dut)
+        self._samples.append((self._restarts, snapshot))
+        _LOGGER.info(
+            "[%s] Used kernel memory: %d bytes", ctx.phase, snapshot.used_bytes
+        )
+
+    async def teardown_class(self, dut: Any) -> None:
+        if len(self._samples) < 2:
+            return
+        growth = used_bytes_growth_per_cycle(self._samples)
+        (_, first), (restarts, last) = self._samples[0], self._samples[-1]
+        summary = (
+            f"{growth:.0f} bytes ({_mib(growth)}) per restart, from "
+            f"{_mib(first.used_bytes)} before the first restart to "
+            f"{_mib(last.used_bytes)} after {restarts} restarts"
+        )
+        _LOGGER.info(
+            "Used kernel memory grew %s. Samples (restarts, used bytes): %s",
+            summary,
+            [(n, s.used_bytes) for n, s in self._samples],
+        )
+        if self._max_growth is not None and growth > self._max_growth:
+            asserts.fail(
+                f"Used kernel memory grew {summary}, over the limit of "
+                f"{self._max_growth:.0f} bytes per restart."
+            )
