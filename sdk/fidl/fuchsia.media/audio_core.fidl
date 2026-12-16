@@ -9,8 +9,9 @@ using fuchsia.media.audio;
 /// An AudioRenderer's usage cannot be changed after creation. The
 /// AudioRenderUsage is used by audio policy to dictate how audio streams
 /// interact with each other.
-// TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
+// TODO(https://fxbug.dev/384934089): remove |AudioRenderUsage|
 @strict_audit(bug="https://fxbug.dev/467128527", state="PENDING_REVIEW")
+@available(deprecated=NEXT, note="Use AudioRenderUsage2")
 type AudioRenderUsage = strict enum {
     /// Stream is intended to be used for ambient or background sound. Streams
     /// that can be interrupted without consequence should use this.
@@ -33,6 +34,7 @@ type AudioRenderUsage = strict enum {
     /// communication. Voice/Video chat should use this.
     COMMUNICATION = 4;
 };
+@available(deprecated=NEXT, note="Use RENDER_USAGE2_COUNT")
 const RENDER_USAGE_COUNT uint8 = 5;
 
 /// Usage annotating the purpose of the stream being used to render audio. An AudioRenderer's
@@ -70,8 +72,9 @@ const RENDER_USAGE2_COUNT uint8 = 6;
 /// Usages annotating the purpose of the stream being used to capture audio. The
 /// AudioCaptureUsage is used by audio policy to dictate how audio streams
 /// interact with each other.
-// TODO(https://fxbug.dev/384934089): deprecate and remove |AudioCaptureUsage|
+// TODO(https://fxbug.dev/384934089): remove |AudioCaptureUsage|
 @strict_audit(bug="https://fxbug.dev/467128527", state="PENDING_REVIEW")
+@available(deprecated=NEXT, note="Use AudioCaptureUsage2")
 type AudioCaptureUsage = strict enum {
     /// Stream is used to capture audio while in the background. These streams
     /// may be active at any the time and are considered privileged.
@@ -94,6 +97,7 @@ type AudioCaptureUsage = strict enum {
     /// communication. Voice/Video chat should use this.
     COMMUNICATION = 3;
 };
+@available(deprecated=NEXT, note="Use CAPTURE_USAGE2_COUNT")
 const CAPTURE_USAGE_COUNT uint8 = 4;
 
 /// Usages annotating the purpose of the stream being used to capture audio. The
@@ -140,8 +144,9 @@ type Behavior = flexible enum : uint32 {
 @available(added=32)
 const BEHAVIOR_COUNT uint8 = 3;
 
-// TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage| (and |Usage|)
+// TODO(https://fxbug.dev/384934089): remove |AudioRenderUsage| (and |Usage|)
 @strict_audit(bug="https://fxbug.dev/467128527", state="PENDING_REVIEW")
+@available(deprecated=NEXT, note="Use Usage2")
 type Usage = strict union {
     1: render_usage AudioRenderUsage;
     2: capture_usage AudioCaptureUsage;
