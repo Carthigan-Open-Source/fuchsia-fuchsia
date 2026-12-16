@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import logging
 import re
@@ -38,6 +39,22 @@ _FACTORY_RESET_PROBE_TIMEOUT_SEC = 2.0
 # emulators such as picocom hide these automatically, while pyserial returns
 # the raw bytes.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+_PING_STATS_RE = re.compile(
+    r"(?P<tx>\d+)\s+packets\s+transmitted,\s+(?P<rx>\d+)\s+packets\s+received\."
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class PingResult:
+    """Parsed packet counts from the OpenThread `ping` command.
+
+    Only `transmitted` and `received` are exposed today; other OpenThread
+    summary fields (such as packet loss percentage and min/avg/max RTT in ms)
+    can be parsed and added here if future tests need them.
+    """
+
+    transmitted: int
+    received: int
 
 
 def _parse_ipaddrs(
@@ -54,6 +71,21 @@ def _parse_ipaddrs(
             continue
         addrs.append(addr)
     return tuple(addrs)
+
+
+def _parse_ping(command: str, raw_output: str) -> PingResult:
+    """Parses `ping` output into a `PingResult` structure."""
+    lines = ot_cli.parse_response(command, raw_output)
+    for line in reversed(lines):
+        if (match := _PING_STATS_RE.search(line)) is not None:
+            return PingResult(
+                transmitted=int(match.group("tx")),
+                received=int(match.group("rx")),
+            )
+
+    raise HoneydewThreadError(
+        f"Failed to parse ping statistics from '{command}': {raw_output!r}"
+    )
 
 
 class Nrf52840Device:
@@ -431,3 +463,46 @@ class Nrf52840Device:
                 continue
             omr_addrs.append(addr)
         return tuple(omr_addrs)
+
+    def ping(
+        self,
+        target_ip: ipaddress.IPv6Address,
+        size: int = 64,
+        count: int = 1,
+        interval: float = 1.0,
+        timeout: float = 3.0,
+    ) -> PingResult:
+        """Sends ICMPv6 Echo Requests from the nRF52840 using OpenThread CLI `ping`.
+
+        Args:
+            target_ip: Destination IPv6 address.
+            size: Non-negative ICMPv6 payload size in bytes.
+            count: Number of echo requests to send (must be >= 1).
+            interval: Positive interval between requests in seconds.
+            timeout: Positive reply timeout in seconds.
+
+        Returns:
+            Parsed `PingResult` statistics.
+
+        Raises:
+            ValueError: If `target_ip` has a scope ID or numeric parameters are
+                out of range.
+            ThreadCommandError: If the CLI reports a command error.
+            HoneydewThreadError: If the CLI output cannot be parsed or times out.
+        """
+        if target_ip.scope_id is not None:
+            raise ValueError(
+                f"ping target_ip must not include a scope ID: {target_ip!r}"
+            )
+        if size < 0:
+            raise ValueError(f"ping size must be non-negative, got {size}")
+        if count < 1:
+            raise ValueError(f"ping count must be >= 1, got {count}")
+        if interval <= 0:
+            raise ValueError(f"ping interval must be > 0, got {interval}")
+        if timeout <= 0:
+            raise ValueError(f"ping timeout must be > 0, got {timeout}")
+        cmd = f"ping {target_ip} {size} {count} {interval} 64 {timeout}"
+        wait_timeout = max(self.timeout, (count - 1) * interval + timeout + 5.0)
+        output = self.send_ot_cli_command(cmd, timeout=wait_timeout)
+        return _parse_ping(cmd, output)

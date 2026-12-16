@@ -631,6 +631,87 @@ class Nrf52840DeviceTests(unittest.TestCase):
         with self.assertRaises(_FakeAbortSignal):
             self.device.get_omr_addresses()
 
+    def test_ping_success_loss_timeout_and_validation(self) -> None:
+        target_ip = ipaddress.IPv6Address("fd00::1")
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "16 bytes from fd00::1: icmp_seq=1 hlim=64 time=12ms\r\n"
+                "10 packets transmitted, 10 packets received. Packet loss = 0.0%. "
+                "Round-trip min/avg/max = 10/12.500/15 ms.\r\n"
+                "Done\r\n"
+            ),
+        ) as mock_send:
+            res = self.device.ping(
+                target_ip, size=32, count=10, interval=0.5, timeout=3.0
+            )
+            self.assertEqual(
+                res,
+                nrf52840_device.PingResult(transmitted=10, received=10),
+            )
+            # (10 - 1) * 0.5 + 3.0 + 5.0 = 12.5s
+            mock_send.assert_called_once_with(
+                "ping fd00::1 32 10 0.5 64 3.0", timeout=12.5
+            )
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "1 packets transmitted, 0 packets received. Packet loss = 100.0%.\r\n"
+                "Done\r\n"
+            ),
+        ):
+            loss_res = self.device.ping(target_ip)
+            self.assertEqual(
+                loss_res,
+                nrf52840_device.PingResult(transmitted=1, received=0),
+            )
+
+        # Multicast or duplicate replies omit packet loss and can have rx > tx.
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value=(
+                "1 packets transmitted, 2 packets received. "
+                "Round-trip min/avg/max = 5/7.500/10 ms.\r\n"
+                "Done\r\n"
+            ),
+        ):
+            multicast_res = self.device.ping(ipaddress.IPv6Address("ff03::1"))
+            self.assertEqual(
+                multicast_res,
+                nrf52840_device.PingResult(transmitted=1, received=2),
+            )
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            return_value="unexpected output\r\nDone\r\n",
+        ):
+            with self.assertRaises(HoneydewThreadError):
+                self.device.ping(target_ip)
+
+        with mock.patch.object(
+            self.device,
+            "send_ot_cli_command",
+            side_effect=ThreadCommandError("ping", "Error 7: InvalidArgs"),
+        ):
+            with self.assertRaises(ThreadCommandError):
+                self.device.ping(target_ip)
+
+        with self.assertRaises(ValueError):
+            self.device.ping(ipaddress.IPv6Address("fe80::1%eth0"))
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, size=-1)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, count=0)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, interval=0.0)
+        with self.assertRaises(ValueError):
+            self.device.ping(target_ip, timeout=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
