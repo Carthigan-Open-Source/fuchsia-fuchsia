@@ -134,27 +134,46 @@ class Serial(transport.Transport):
                 if deadline is not None:
                     s.settimeout(_remaining_timeout(deadline, timeout_message))
                 return s.recv(size).decode("utf-8", errors="ignore")
-        except socket.timeout as e:
+        except TimeoutError as e:
             raise errors.HoneydewTimeoutError(timeout_message) from e
-        except socket.error as e:
+        except OSError as e:
             raise serial_errors.SerialError(
                 f"Failed to read from the serial port of '{self._device_name}'"
             ) from e
 
-    @decorators.liveness_check
     def send(
         self,
         cmd: str,
+        timeout: float | None = None,
     ) -> None:
         """Send command over serial port and immediately returns without any
         further checking if it ran successfully or not.
 
         Args:
             cmd: Command to run over serial port.
+            timeout: Maximum time in seconds to wait for the send (including
+                connecting to the serial socket). Must be positive and not NaN.
+                If None (default) or positive infinity, no time limit is
+                applied.
 
         Raises:
-            SerialError: In case of failure.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            HoneydewTimeoutError: If sending over the serial port times out.
+            SerialError: In case of other failure.
         """
+        validated_timeout = common.validate_timeout_arg(timeout=timeout)
+        self._send(cmd=cmd, timeout=validated_timeout)
+
+    @decorators.liveness_check
+    def _send(self, cmd: str, timeout: float | None) -> None:
+        """Sends a command over the serial port using a validated timeout."""
+        timeout_message = _format_timeout_message(
+            f"sending '{cmd}' command over the serial port of "
+            f"'{self._device_name}'",
+            timeout,
+        )
+        deadline = None if timeout is None else time.monotonic() + timeout
+
         _LOGGER.info(
             "Sending '%s' command over the serial port of '%s'",
             cmd,
@@ -163,11 +182,16 @@ class Serial(transport.Transport):
 
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
                 s.connect(self._socket_path)
+                if deadline is not None:
+                    s.settimeout(_remaining_timeout(deadline, timeout_message))
                 s.sendall(
                     _CARRIAGE_RETURN + cmd.encode("utf-8") + _CARRIAGE_RETURN
                 )
-        except socket.error as e:
+        except TimeoutError as e:
+            raise errors.HoneydewTimeoutError(timeout_message) from e
+        except OSError as e:
             raise serial_errors.SerialError(
                 f"Failed to send '{cmd}' command over the serial port of '{self._device_name}'"
             ) from e
@@ -236,7 +260,7 @@ class Serial(transport.Transport):
                     s.settimeout(min(inactivity_timeout_sec, remaining_overall))
                     try:
                         chunk_bytes = s.recv(recv_size)
-                    except socket.timeout:
+                    except TimeoutError:
                         break
 
                     if not chunk_bytes:
@@ -248,7 +272,7 @@ class Serial(transport.Transport):
                     ):
                         break
                 output += decoder.decode(b"", final=True)
-        except socket.error as e:
+        except OSError as e:
             raise serial_errors.SerialError(
                 f"Failed to send '{cmd}' command over the serial port of '{self._device_name}'"
             ) from e

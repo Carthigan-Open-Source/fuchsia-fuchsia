@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.transports.serial.serial."""
 
-import socket
 import time
 import typing
 import unittest
@@ -19,8 +18,6 @@ from parameterized import parameterized
 
 
 def _configure_socket_mock(mock_socket: mock.Mock) -> mock.Mock:
-    mock_socket.timeout = socket.timeout
-    mock_socket.error = socket.error
     socket_instance = typing.cast(mock.Mock, mock_socket.socket.return_value)
     socket_instance.__enter__.return_value = socket_instance
     return socket_instance
@@ -144,14 +141,14 @@ class SerialTests(unittest.TestCase):
         """Test case for serial.Serial.read() raising HoneydewTimeoutError."""
         mock_time.monotonic.side_effect = (10.0, 10.5)
         mock_ctx = _configure_socket_mock(mock_socket)
-        getattr(mock_ctx, failing_method).side_effect = socket.timeout(
+        getattr(mock_ctx, failing_method).side_effect = TimeoutError(
             "timed out"
         )
 
         with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
             self.serial_obj.read(**kwargs)
 
-        self.assertIsInstance(ctx.exception.__cause__, socket.timeout)
+        self.assertIsInstance(ctx.exception.__cause__, TimeoutError)
         self.assertIn(expected_msg_fragment, str(ctx.exception))
 
     @mock.patch.object(
@@ -161,22 +158,112 @@ class SerialTests(unittest.TestCase):
     )
     def test_read_error(self, mock_socket: mock.Mock) -> None:
         """Test case for serial.Serial.read() raising exception"""
-        mock_socket.timeout = socket.timeout
-        mock_socket.error = socket.error
-        mock_socket.socket.side_effect = socket.error
+        mock_socket.socket.side_effect = OSError
         with self.assertRaises(serial_errors.SerialError):
             self.serial_obj.read()
         mock_socket.socket.assert_called()
 
-    @mock.patch.object(
-        serial,
-        "socket",
-        autospec=True,
+    @parameterized.expand(
+        (
+            ("default_timeout", {}, (mock.call(None),), 0),
+            (
+                "custom_timeout",
+                {"timeout": 5.5},
+                (mock.call(5.5), mock.call(4.5)),
+                2,
+            ),
+        )
     )
-    def test_send(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial.Serial.send()"""
-        self.serial_obj.send(cmd="echo hello")
-        mock_socket.socket.assert_called()
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send(
+        self,
+        _name: str,
+        kwargs: Mapping[str, Any],
+        expected_settimeout_calls: Sequence[Any],
+        expected_monotonic_calls: int,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for serial.Serial.send() across timeout modes."""
+        mock_time.monotonic.side_effect = (50.0, 51.0)
+        mock_ctx = _configure_socket_mock(mock_socket)
+
+        self.serial_obj.send(cmd="echo hello", **kwargs)
+
+        mock_socket.socket.assert_called_once()
+        self.assertSequenceEqual(
+            mock_ctx.settimeout.call_args_list, expected_settimeout_calls
+        )
+        mock_ctx.connect.assert_called_once_with("socket_path")
+        mock_ctx.sendall.assert_called_once()
+        self.assertEqual(
+            mock_time.monotonic.call_count, expected_monotonic_calls
+        )
+
+    @mock.patch.object(decorators, "multiprocessing", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_non_positive_timeout_fails_fast(
+        self, mock_socket: mock.Mock, mock_multiprocessing: mock.Mock
+    ) -> None:
+        """Test case for serial.Serial.send() failing fast before liveness check."""
+        with self.assertRaises(ValueError):
+            self.serial_obj.send(cmd="echo hello", timeout=0)
+
+        mock_socket.socket.assert_not_called()
+        mock_multiprocessing.Process.assert_not_called()
+
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_deadline_expired_after_connect(
+        self, mock_socket: mock.Mock, mock_time: mock.Mock
+    ) -> None:
+        """Test case for serial.Serial.send() when connect exhausts timeout."""
+        mock_time.monotonic.side_effect = (10.0, 13.0)
+        mock_ctx = _configure_socket_mock(mock_socket)
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
+            self.serial_obj.send(cmd="echo hello", timeout=3.0)
+
+        self.assertIn("after 3.0 seconds", str(ctx.exception))
+        mock_ctx.settimeout.assert_called_once_with(3.0)
+        mock_ctx.connect.assert_called_once_with("socket_path")
+        mock_ctx.sendall.assert_not_called()
+
+    @parameterized.expand(
+        (
+            ("default_connect", "connect", {}, "Timed out while sending"),
+            (
+                "custom_sendall",
+                "sendall",
+                {"timeout": 3.0},
+                "after 3.0 seconds",
+            ),
+        )
+    )
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_send_timeout_error(
+        self,
+        _name: str,
+        failing_method: str,
+        kwargs: Mapping[str, Any],
+        expected_msg_fragment: str,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for serial.Serial.send() raising HoneydewTimeoutError."""
+        mock_time.monotonic.side_effect = (10.0, 10.5)
+        mock_ctx = _configure_socket_mock(mock_socket)
+        getattr(mock_ctx, failing_method).side_effect = TimeoutError(
+            "timed out"
+        )
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
+            self.serial_obj.send(cmd="echo hello", **kwargs)
+
+        self.assertIsInstance(ctx.exception.__cause__, TimeoutError)
+        self.assertIn(expected_msg_fragment, str(ctx.exception))
 
     @mock.patch.object(
         serial,
@@ -185,8 +272,7 @@ class SerialTests(unittest.TestCase):
     )
     def test_send_error(self, mock_socket: mock.Mock) -> None:
         """Test case for serial.Serial.send() raising exception"""
-        mock_socket.error = socket.error
-        mock_socket.socket.side_effect = socket.error
+        mock_socket.socket.side_effect = OSError
         with self.assertRaises(serial_errors.SerialError):
             self.serial_obj.send(cmd="echo hello")
         mock_socket.socket.assert_called()
@@ -198,7 +284,6 @@ class SerialTests(unittest.TestCase):
     )
     def test_send_and_recv(self, mock_socket: mock.Mock) -> None:
         """Test case for serial.Serial.send_and_recv()."""
-        mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         mock_ctx.recv.side_effect = [
             b"$ echo hello\r\n",
@@ -226,13 +311,11 @@ class SerialTests(unittest.TestCase):
         self, mock_socket: mock.Mock
     ) -> None:
         """Test case for send_and_recv() handling split UTF-8 and timeout."""
-        mock_socket.timeout = socket.timeout
-        mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         mock_ctx.recv.side_effect = [
             b"$ echo caf\xc3",
             b"\xa9\r\n",
-            socket.timeout,
+            TimeoutError,
         ]
 
         output = self.serial_obj.send_and_recv(
@@ -253,7 +336,6 @@ class SerialTests(unittest.TestCase):
         self, mock_socket: mock.Mock, mock_monotonic: mock.Mock
     ) -> None:
         """Test case for send_and_recv() stopping on timeout."""
-        mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         # Continuously return data so inactivity timeout doesn't fire.
         mock_ctx.recv.return_value = b"streaming continuous data\r\n"
@@ -284,8 +366,7 @@ class SerialTests(unittest.TestCase):
     )
     def test_send_and_recv_error(self, mock_socket: mock.Mock) -> None:
         """Test case for send_and_recv() raising exception on socket error."""
-        mock_socket.error = socket.error
-        mock_socket.socket.side_effect = socket.error
+        mock_socket.socket.side_effect = OSError
         with self.assertRaises(serial_errors.SerialError):
             self.serial_obj.send_and_recv(cmd="echo hello")
         mock_socket.socket.assert_called()
@@ -297,12 +378,10 @@ class SerialTests(unittest.TestCase):
     )
     def test_send_and_recv_recv_error(self, mock_socket: mock.Mock) -> None:
         """Test case for send_and_recv() raising SerialError on recv error."""
-        mock_socket.timeout = socket.timeout
-        mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         mock_ctx.recv.side_effect = [
             b"partial output",
-            socket.error("Connection reset"),
+            OSError("Connection reset"),
         ]
 
         with self.assertRaises(serial_errors.SerialError):
@@ -323,7 +402,6 @@ class SerialTests(unittest.TestCase):
         self, mock_socket: mock.Mock, mock_logger_debug: mock.Mock
     ) -> None:
         """Test case for send_and_recv() log_output parameter."""
-        mock_socket.error = socket.error
         mock_ctx = mock_socket.socket.return_value.__enter__.return_value
         mock_ctx.recv.side_effect = [
             b"$ echo hello\r\n",
