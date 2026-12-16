@@ -158,6 +158,7 @@ _COMPONENT_MANAGER_DEPS = [
     ":dispatcher_config",
     ":measure_tape_for_events",
     ":measure_tape_for_instance",
+    ":measure_tape_for_route_report",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
     "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
@@ -621,4 +622,14 @@ measure_tape(
     fidls = ["//sdk/fidl/fuchsia.sys2"],
     target_binding = "rust",
     target_types = ["fuchsia.sys2/Instance"],
+)
+
+measure_tape(
+    name = "measure_tape_for_route_report",
+    fidls = [
+        "//sdk/fidl/fuchsia.sys2",
+        "//sdk/fidl/fuchsia.component.decl",
+    ],
+    target_binding = "rust",
+    target_types = ["fuchsia.sys2/RouteReport"],
 )

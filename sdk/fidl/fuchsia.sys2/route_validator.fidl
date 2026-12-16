@@ -143,6 +143,21 @@ closed protocol RouteValidator {
         reports vector<RouteReport>:MAX;
     }) error fuchsia.component.Error;
 
+    /// Routes all incoming and exposed capabilities of a component identified by the given
+    /// moniker. If the routing failed, an error is returned in the response.
+    /// This function may cause components to be resolved.
+    ///
+    /// Errors:
+    /// * INVALID_ARGUMENTS: The given moniker is not valid.
+    /// * INSTANCE_NOT_FOUND: No instance was found matching the given moniker.
+    /// * INSTANCE_CANNOT_RESOLVE: The component instance could not be resolved.
+    @available(added=NEXT)
+    strict ValidateRoutes(struct {
+        moniker string:fuchsia.component.MAX_MONIKER_LENGTH;
+    }) -> (resource struct {
+        iterator client_end:RouteReportIterator;
+    }) error fuchsia.component.Error;
+
     /// Routes a component's used or exposed capabilities, and returns
     /// information about them.
     ///
@@ -167,4 +182,34 @@ closed protocol RouteValidator {
     }) -> (struct {
         reports vector<RouteReport>:MAX;
     }) error RouteValidatorError;
+
+    /// Routes a component's used or exposed capabilities, and returns
+    /// information about them.
+    ///
+    /// If `targets` is empty, returns results for all the component's used and
+    /// exposed capabilities. Otherwise, returns only results for capabilities
+    /// specified in `targets`.
+    ///
+    /// Errors:
+    /// * INVALID_ARGUMENTS: The given moniker is not valid.
+    /// * INSTANCE_NOT_FOUND: No instance was found matching the given moniker.
+    /// * INSTANCE_NOT_RESOLVED: The component instance could not be resolved.
+    @available(added=NEXT)
+    strict RouteCapabilities(struct {
+        /// The target component with the capability to route.
+        moniker string:fuchsia.component.MAX_MONIKER_LENGTH;
+        /// The target capabilities to route (i.e., uses or exposes)
+        targets vector<RouteTarget>:MAX;
+    }) -> (resource struct {
+        iterator client_end:RouteReportIterator;
+    }) error RouteValidatorError;
+};
+
+/// An iterator over route reports.
+@available(added=NEXT)
+closed protocol RouteReportIterator {
+    @available(added=NEXT)
+    strict Next() -> (struct {
+        reports vector<RouteReport>:MAX;
+    });
 };

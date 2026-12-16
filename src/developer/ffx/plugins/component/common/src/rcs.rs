@@ -6,6 +6,8 @@ use anyhow::Result;
 use errors::ffx_error;
 use fdomain_fuchsia_developer_remotecontrol as rc;
 use fdomain_fuchsia_sys2 as fsys;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 
 /// Obtain the root LifecycleController protocol using the RemoteControl protocol.
 pub async fn connect_to_lifecycle_controller(
@@ -46,4 +48,16 @@ pub async fn connect_to_route_validator(
         .await
         .map_err(|err| ffx_error!("Could not open LifecycleController: {err}"))?;
     Ok(route_validator)
+}
+
+/// Returns a function that obtains a new connection to the root RouteValidator protocol using the
+/// RemoteControl protocol each time it's called.
+pub fn route_validator_factory(
+    rcs_proxy: &rc::RemoteControlProxy,
+) -> impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>> + use<> {
+    let rcs_proxy = rcs_proxy.clone();
+    move || {
+        let rcs_proxy = rcs_proxy.clone();
+        async move { connect_to_route_validator(&rcs_proxy).await }.boxed()
+    }
 }

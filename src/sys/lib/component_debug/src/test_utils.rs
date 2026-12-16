@@ -7,10 +7,12 @@ use fidl_fuchsia_component_decl as fcdecl;
 use flex_fuchsia_io as fio;
 use flex_fuchsia_sys2 as fsys;
 use fuchsia_async::Task;
-use futures::{StreamExt, TryStreamExt};
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use moniker::Moniker;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, write};
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 #[derive(Clone)]
@@ -240,6 +242,22 @@ pub fn serve_lifecycle_controller(
     })
     .detach();
     lifecycle_controller
+}
+
+/// Returns a factory that hands out `route_validators` in order. Panics if it's called more times
+/// than there are `route_validators`.
+pub fn route_validator_factory(
+    route_validators: Vec<fsys::RouteValidatorProxy>,
+) -> impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>> {
+    let route_validators = Mutex::new(VecDeque::from(route_validators));
+    move || {
+        let route_validator = route_validators
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected attempt to connect to RouteValidator");
+        async move { Ok(route_validator) }.boxed()
+    }
 }
 
 // Converts a vector of Files to a vector of SeedPaths.

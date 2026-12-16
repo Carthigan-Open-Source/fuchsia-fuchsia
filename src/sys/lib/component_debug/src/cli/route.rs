@@ -4,13 +4,14 @@
 
 use crate::query::get_cml_moniker_from_query;
 use crate::route::{self, RouteReport};
-use anyhow::{format_err, Result};
+use anyhow::{Result, format_err};
 use flex_fuchsia_sys2 as fsys;
+use futures::future::BoxFuture;
 
 pub async fn route_cmd_print<W: std::io::Write>(
     target_moniker: String,
     filter: Option<String>,
-    route_validator: fsys::RouteValidatorProxy,
+    route_validator_factory: impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>>,
     realm_query: fsys::RealmQueryProxy,
     mut writer: W,
 ) -> Result<()> {
@@ -19,7 +20,7 @@ pub async fn route_cmd_print<W: std::io::Write>(
     writeln!(writer, "Moniker: {}", moniker)?;
 
     let targets = route_targets_from_filter(filter)?;
-    let reports = route::route(&route_validator, moniker, targets).await?;
+    let reports = route::route(route_validator_factory, moniker, targets).await?;
 
     let table = route::create_table(reports);
     table.print(&mut writer)?;
@@ -31,12 +32,12 @@ pub async fn route_cmd_print<W: std::io::Write>(
 pub async fn route_cmd_serialized(
     target_moniker: String,
     filter: Option<String>,
-    route_validator: fsys::RouteValidatorProxy,
+    route_validator_factory: impl Fn() -> BoxFuture<'static, Result<fsys::RouteValidatorProxy>>,
     realm_query: fsys::RealmQueryProxy,
 ) -> Result<Vec<RouteReport>> {
     let moniker = get_cml_moniker_from_query(&target_moniker, &realm_query).await?;
     let targets = route_targets_from_filter(filter)?;
-    route::route(&route_validator, moniker, targets).await
+    route::route(route_validator_factory, moniker, targets).await
 }
 
 fn route_targets_from_filter(filter: Option<String>) -> Result<Vec<fsys::RouteTarget>> {

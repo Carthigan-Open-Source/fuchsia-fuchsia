@@ -13,8 +13,15 @@ use component_debug::route::{DeclType, RouteOutcome, RouteReport};
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_sys2 as fsys;
 use fuchsia_component::client::connect_to_protocol;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use moniker::Moniker;
 use std::str::FromStr;
+
+/// Connects to `fuchsia.sys2.RouteValidator`. Used as a `route_validator_factory`.
+fn connect_to_route_validator() -> BoxFuture<'static, anyhow::Result<fsys::RouteValidatorProxy>> {
+    async { connect_to_protocol::<fsys::RouteValidatorMarker>() }.boxed()
+}
 
 #[fuchsia::test]
 async fn list() {
@@ -122,12 +129,11 @@ async fn capability() {
 #[fuchsia::test]
 async fn route() {
     // Exact match, multiple filters
-    let route_validator = connect_to_protocol::<fsys::RouteValidatorMarker>().unwrap();
     let realm_query = connect_to_protocol::<fsys::RealmQueryMarker>().unwrap();
     let mut reports = route_cmd_serialized(
         "/".into(),
         Some("use:fuchsia.foo.Bar,expose:data".into()),
-        route_validator,
+        connect_to_route_validator,
         realm_query,
     )
     .await
@@ -164,12 +170,15 @@ async fn route() {
     );
 
     // Fuzzy match
-    let route_validator = connect_to_protocol::<fsys::RouteValidatorMarker>().unwrap();
     let realm_query = connect_to_protocol::<fsys::RealmQueryMarker>().unwrap();
-    let mut reports =
-        route_cmd_serialized("/".into(), Some("fuchsia.foo".into()), route_validator, realm_query)
-            .await
-            .unwrap();
+    let mut reports = route_cmd_serialized(
+        "/".into(),
+        Some("fuchsia.foo".into()),
+        connect_to_route_validator,
+        realm_query,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(reports.len(), 2);
 
@@ -202,10 +211,10 @@ async fn route() {
     );
 
     // No filter (match all)
-    let route_validator = connect_to_protocol::<fsys::RouteValidatorMarker>().unwrap();
     let realm_query = connect_to_protocol::<fsys::RealmQueryMarker>().unwrap();
-    let reports =
-        route_cmd_serialized("/".into(), None, route_validator, realm_query).await.unwrap();
+    let reports = route_cmd_serialized("/".into(), None, connect_to_route_validator, realm_query)
+        .await
+        .unwrap();
 
     // The expected incoming capabilities are:
     // fidl.examples.routing.echo.Echo
@@ -226,12 +235,11 @@ async fn route() {
 
 #[fuchsia::test]
 async fn route_void() {
-    let route_validator = connect_to_protocol::<fsys::RouteValidatorMarker>().unwrap();
     let realm_query = connect_to_protocol::<fsys::RealmQueryMarker>().unwrap();
     let mut reports = route_cmd_serialized(
         "/".into(),
         Some("use:void-protocol".into()),
-        route_validator,
+        connect_to_route_validator,
         realm_query,
     )
     .await
@@ -252,12 +260,11 @@ async fn route_void() {
         } if capability == "svc/void-protocol" && m == "foo"
     );
 
-    let route_validator = connect_to_protocol::<fsys::RouteValidatorMarker>().unwrap();
     let realm_query = connect_to_protocol::<fsys::RealmQueryMarker>().unwrap();
     let mut reports = route_cmd_serialized(
         "foo".into(),
         Some("expose:void-protocol".into()),
-        route_validator,
+        connect_to_route_validator,
         realm_query,
     )
     .await

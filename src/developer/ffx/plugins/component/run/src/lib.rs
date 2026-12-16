@@ -9,7 +9,7 @@ use component_debug_fdomain::config::resolve_raw_config_overrides;
 use component_debug_fdomain::doctor::validate_routes;
 use errors::ffx_error;
 use ffx_component::rcs::{
-    connect_to_lifecycle_controller, connect_to_realm_query, connect_to_route_validator,
+    connect_to_lifecycle_controller, connect_to_realm_query, route_validator_factory,
 };
 use ffx_component::server::{DefaultPackageServerRunner, maybe_start_server};
 use ffx_config::EnvironmentContext;
@@ -73,8 +73,8 @@ async fn cmd_impl(
     .map_err(|e| ffx_error!(e))?;
 
     // Run `doctor` on the new component to expose any routing problems.
-    let route_validator = connect_to_route_validator(&rcs_proxy).await?;
-    let mut route_report = validate_routes(&route_validator, &args.moniker.clone()).await?;
+    let mut route_report =
+        validate_routes(route_validator_factory(&rcs_proxy), &args.moniker.clone()).await?;
     // Broken routes are expected in case of transitional routes. Do not report those.
     route_report.retain(|r| match r.availability {
         Some(availability) => match availability {

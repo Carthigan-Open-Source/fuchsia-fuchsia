@@ -1132,6 +1132,30 @@
         "name": "fuchsia.sys2/RouteReport"
     },
     {
+        "kind": "protocol/member",
+        "name": "fuchsia.sys2/RouteReportIterator.Next",
+        "strictness": "strict",
+        "ordinal": "8614385266478806754",
+        "direction": "two_way",
+        "response": "fuchsia.sys2/RouteReportIteratorNextResponse"
+    },
+    {
+        "kind": "protocol",
+        "name": "fuchsia.sys2/RouteReportIterator",
+        "openness": "closed",
+        "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteReportIteratorNextResponse.reports",
+        "ordinal": "1",
+        "type": "vector<fuchsia.sys2/RouteReport>"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.sys2/RouteReportIteratorNextResponse"
+    },
+    {
         "kind": "struct/member",
         "name": "fuchsia.sys2/RouteTarget.decl_type",
         "ordinal": "2",
@@ -1159,12 +1183,32 @@
     },
     {
         "kind": "protocol/member",
+        "name": "fuchsia.sys2/RouteValidator.RouteCapabilities",
+        "strictness": "strict",
+        "ordinal": "9075418318158972086",
+        "direction": "two_way",
+        "request": "fuchsia.sys2/RouteValidatorRouteCapabilitiesRequest",
+        "response": "fuchsia.sys2/RouteValidator_RouteCapabilities_Response",
+        "error": "fuchsia.sys2/RouteValidatorError"
+    },
+    {
+        "kind": "protocol/member",
         "name": "fuchsia.sys2/RouteValidator.Validate",
         "strictness": "strict",
         "ordinal": "3702162773103791604",
         "direction": "two_way",
         "request": "fuchsia.sys2/RouteValidatorValidateRequest",
         "response": "fuchsia.sys2/RouteValidator_Validate_Response",
+        "error": "fuchsia.component/Error"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.sys2/RouteValidator.ValidateRoutes",
+        "strictness": "strict",
+        "ordinal": "8113314093838314754",
+        "direction": "two_way",
+        "request": "fuchsia.sys2/RouteValidatorValidateRoutesRequest",
+        "response": "fuchsia.sys2/RouteValidator_ValidateRoutes_Response",
         "error": "fuchsia.component/Error"
     },
     {
@@ -1206,6 +1250,22 @@
     },
     {
         "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteValidatorRouteCapabilitiesRequest.moniker",
+        "ordinal": "1",
+        "type": "string:4096"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteValidatorRouteCapabilitiesRequest.targets",
+        "ordinal": "2",
+        "type": "vector<fuchsia.sys2/RouteTarget>"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.sys2/RouteValidatorRouteCapabilitiesRequest"
+    },
+    {
+        "kind": "struct/member",
         "name": "fuchsia.sys2/RouteValidatorRouteRequest.moniker",
         "ordinal": "1",
         "type": "string:4096"
@@ -1232,6 +1292,27 @@
     },
     {
         "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteValidatorValidateRoutesRequest.moniker",
+        "ordinal": "1",
+        "type": "string:4096"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.sys2/RouteValidatorValidateRoutesRequest"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteValidator_RouteCapabilities_Response.iterator",
+        "ordinal": "1",
+        "type": "client_end:fuchsia.sys2/RouteReportIterator"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.sys2/RouteValidator_RouteCapabilities_Response",
+        "resourceness": "resource"
+    },
+    {
+        "kind": "struct/member",
         "name": "fuchsia.sys2/RouteValidator_Route_Response.reports",
         "ordinal": "1",
         "type": "vector<fuchsia.sys2/RouteReport>"
@@ -1239,6 +1320,17 @@
     {
         "kind": "struct",
         "name": "fuchsia.sys2/RouteValidator_Route_Response"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.sys2/RouteValidator_ValidateRoutes_Response.iterator",
+        "ordinal": "1",
+        "type": "client_end:fuchsia.sys2/RouteReportIterator"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.sys2/RouteValidator_ValidateRoutes_Response",
+        "resourceness": "resource"
     },
     {
         "kind": "struct/member",
