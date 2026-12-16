@@ -4,6 +4,7 @@
 
 use crate::BLOCK_SIZE;
 use anyhow::{Error, anyhow, ensure};
+use smallvec::SmallVec;
 use std::borrow::Borrow;
 use std::ops::Range;
 
@@ -152,6 +153,251 @@ impl ExtentEntry {
     }
 }
 
+// Inline storage avoids heap allocations for the common case of files with at most 4 extents.
+const INLINE_EXTENT_CAPACITY: usize = 4;
+
+fn encode_entries<'a>(
+    base_device_offset: u64,
+    entries: &'a [ExtentEntry],
+) -> impl Iterator<Item = u64> + 'a {
+    let mut prev_logical = 0u64;
+    entries.iter().map(move |entry| {
+        let length_blocks = (entry.end_logical_offset - prev_logical) / BLOCK_SIZE;
+        prev_logical = entry.end_logical_offset;
+        if entry.is_sparse() {
+            encode_sparse(length_blocks)
+        } else {
+            let relative_offset = entry.device_offset - base_device_offset;
+            if relative_offset % BLOCK_SIZE != 0 {
+                encode_inline_tail(relative_offset)
+            } else {
+                let target_block = (relative_offset / BLOCK_SIZE) as u32;
+                encode_regular(length_blocks as u32, target_block)
+            }
+        }
+    })
+}
+
+fn entry_at(base_device_offset: u64, entries: &[ExtentEntry], idx: usize) -> Extent {
+    let entry = &entries[idx];
+    let start_logical = if idx == 0 { 0 } else { entries[idx - 1].end_logical_offset };
+    let end_logical = entry.end_logical_offset;
+    let device_extent = if entry.is_sparse() {
+        DeviceExtent::Sparse
+    } else if (entry.device_offset - base_device_offset) % BLOCK_SIZE != 0 {
+        DeviceExtent::InlineTail(entry.device_offset)
+    } else {
+        DeviceExtent::Block(entry.device_offset)
+    };
+    Extent { logical_range: start_logical..end_logical, device_extent }
+}
+
+/// Incremental builder for validated, coalesced [`Extents`] that keeps up to 4 entries inline
+/// before spilling to the heap and can encode descriptors directly without allocating an
+/// intermediate [`Extents`] container.
+#[derive(Debug, Clone)]
+pub struct ExtentsBuilder {
+    base_device_offset: u64,
+    entries: SmallVec<[ExtentEntry; INLINE_EXTENT_CAPACITY]>,
+    has_sparse: bool,
+}
+
+impl ExtentsBuilder {
+    /// Creates an empty `ExtentsBuilder` relative to `base_device_offset`.
+    pub fn new(base_device_offset: u64) -> Self {
+        Self { base_device_offset, entries: SmallVec::new(), has_sparse: false }
+    }
+
+    /// Creates an empty `ExtentsBuilder` pre-sized for `capacity` entries.
+    pub fn with_capacity(base_device_offset: u64, capacity: usize) -> Self {
+        Self { base_device_offset, entries: SmallVec::with_capacity(capacity), has_sparse: false }
+    }
+
+    /// Returns the number of encoded extent entries accumulated so far.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no extent entries have been pushed yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the total logical length in bytes covered so far.
+    pub fn logical_len(&self) -> u64 {
+        self.entries.last().map_or(0, |e| e.end_logical_offset)
+    }
+
+    /// Validates and appends `extent`, coalescing physically contiguous `Block` extents (up to
+    /// `MAX_REGULAR_EXTENT_BLOCKS`) and adjacent `Sparse` extents (up to
+    /// `MAX_SPARSE_EXTENT_BLOCKS`). Leaves `self` unchanged if validation fails.
+    pub fn push(&mut self, extent: &Extent) -> Result<(), Error> {
+        let mut current_logical_offset = self.logical_len();
+        ensure!(
+            extent.logical_range.start == current_logical_offset,
+            "Extents must be contiguous and start at 0: expected start {}, got {}",
+            current_logical_offset,
+            extent.logical_range.start
+        );
+        ensure!(
+            extent.logical_range.start < extent.logical_range.end,
+            "Extent logical range must be non-empty, got {:?}",
+            extent.logical_range
+        );
+        ensure!(
+            extent.logical_range.start % BLOCK_SIZE == 0
+                && extent.logical_range.end % BLOCK_SIZE == 0,
+            "logical_range boundaries must be a multiple of BLOCK_SIZE ({BLOCK_SIZE} bytes), \
+             got {:?}",
+            extent.logical_range
+        );
+        let slice = self.entries.as_slice();
+        let prev_start_logical =
+            if slice.len() >= 2 { slice[slice.len() - 2].end_logical_offset } else { 0 };
+        let prev_len = current_logical_offset - prev_start_logical;
+        let prev_blocks = prev_len / BLOCK_SIZE;
+        let length_blocks = extent.len() / BLOCK_SIZE;
+
+        match extent.device_extent {
+            DeviceExtent::InlineTail(dev_offset) => {
+                ensure!(
+                    dev_offset >= self.base_device_offset,
+                    "device_offset ({dev_offset}) must be >= base_device_offset ({})",
+                    self.base_device_offset
+                );
+                ensure!(
+                    length_blocks == 1,
+                    "Inline tail extent must be exactly 1 block ({BLOCK_SIZE} bytes)"
+                );
+                let relative_offset = dev_offset - self.base_device_offset;
+                ensure!(
+                    relative_offset <= MAX_INLINE_TAIL_OFFSET,
+                    "Relative device byte offset exceeds 44-bit maximum"
+                );
+                current_logical_offset += BLOCK_SIZE;
+                self.entries.push(ExtentEntry {
+                    end_logical_offset: current_logical_offset,
+                    device_offset: dev_offset,
+                });
+            }
+            DeviceExtent::Block(dev_offset) => {
+                ensure!(
+                    dev_offset >= self.base_device_offset,
+                    "device_offset ({dev_offset}) must be >= base_device_offset ({})",
+                    self.base_device_offset
+                );
+                let relative_offset = dev_offset - self.base_device_offset;
+                ensure!(
+                    relative_offset % BLOCK_SIZE == 0,
+                    "Relative device offset ({dev_offset} - {} = \
+                     {relative_offset}) must be a multiple of BLOCK_SIZE ({BLOCK_SIZE} bytes)",
+                    self.base_device_offset
+                );
+                dev_offset
+                    .checked_add(extent.len())
+                    .ok_or_else(|| anyhow!("device_offset + extent length overflows u64"))?;
+
+                let merge_blocks = if prev_blocks < MAX_REGULAR_EXTENT_BLOCKS
+                    && let Some(last) = slice.last()
+                    && !last.is_sparse()
+                    && (last.device_offset - self.base_device_offset) % BLOCK_SIZE == 0
+                    && last.device_offset.checked_add(prev_len) == Some(dev_offset)
+                {
+                    std::cmp::min(length_blocks, MAX_REGULAR_EXTENT_BLOCKS - prev_blocks)
+                } else {
+                    0
+                };
+
+                // Validate the last emitted chunk's `target_block` before mutating `self` so a
+                // failing `push` leaves the builder unmodified.
+                let after_merge_blocks = length_blocks - merge_blocks;
+                if after_merge_blocks > 0 {
+                    let start_block = relative_offset / BLOCK_SIZE;
+                    let trailing_chunks = (after_merge_blocks - 1) / MAX_REGULAR_EXTENT_BLOCKS;
+                    let last_target_block =
+                        start_block + merge_blocks + trailing_chunks * MAX_REGULAR_EXTENT_BLOCKS;
+                    ensure!(
+                        last_target_block <= u32::MAX as u64,
+                        "Relative device offset block index exceeds u32::MAX"
+                    );
+                }
+
+                let mut remaining_blocks = length_blocks;
+                let mut current_dev_offset = dev_offset;
+                if merge_blocks > 0 {
+                    let merge_bytes = merge_blocks * BLOCK_SIZE;
+                    current_logical_offset += merge_bytes;
+                    current_dev_offset += merge_bytes;
+                    self.entries
+                        .last_mut()
+                        .expect("merge_blocks > 0 implies non-empty entries")
+                        .end_logical_offset = current_logical_offset;
+                    remaining_blocks -= merge_blocks;
+                }
+                while remaining_blocks > 0 {
+                    let entry_blocks = std::cmp::min(remaining_blocks, MAX_REGULAR_EXTENT_BLOCKS);
+                    let entry_bytes = entry_blocks * BLOCK_SIZE;
+                    current_logical_offset += entry_bytes;
+                    self.entries.push(ExtentEntry {
+                        end_logical_offset: current_logical_offset,
+                        device_offset: current_dev_offset,
+                    });
+                    current_dev_offset += entry_bytes;
+                    remaining_blocks -= entry_blocks;
+                }
+            }
+            DeviceExtent::Sparse => {
+                self.has_sparse = true;
+                let mut remaining_blocks = length_blocks;
+                if prev_blocks < MAX_SPARSE_EXTENT_BLOCKS
+                    && let Some(last) = self.entries.last_mut()
+                    && last.is_sparse()
+                {
+                    let merge_blocks =
+                        std::cmp::min(remaining_blocks, MAX_SPARSE_EXTENT_BLOCKS - prev_blocks);
+                    let merge_bytes = merge_blocks * BLOCK_SIZE;
+                    current_logical_offset += merge_bytes;
+                    last.end_logical_offset = current_logical_offset;
+                    remaining_blocks -= merge_blocks;
+                }
+                while remaining_blocks > 0 {
+                    let entry_blocks = std::cmp::min(remaining_blocks, MAX_SPARSE_EXTENT_BLOCKS);
+                    let entry_bytes = entry_blocks * BLOCK_SIZE;
+                    current_logical_offset += entry_bytes;
+                    self.entries.push(ExtentEntry {
+                        end_logical_offset: current_logical_offset,
+                        device_offset: ExtentEntry::SPARSE_DEVICE_OFFSET,
+                    });
+                    remaining_blocks -= entry_blocks;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes the accumulated extents into 64-bit mapping descriptors relative to
+    /// `base_device_offset`.
+    pub fn encode(&self) -> impl Iterator<Item = u64> + '_ {
+        encode_entries(self.base_device_offset, self.entries.as_slice())
+    }
+
+    /// Iterates over all accumulated extents in logical order.
+    pub fn iter(&self) -> impl Iterator<Item = Extent> + '_ {
+        let base_device_offset = self.base_device_offset;
+        let entries = self.entries.as_slice();
+        (0..entries.len()).map(move |i| entry_at(base_device_offset, entries, i))
+    }
+
+    /// Finalizes this builder into an immutable [`Extents`] container.
+    pub fn build(self) -> Extents {
+        Extents {
+            base_device_offset: self.base_device_offset,
+            entries: self.entries.into_boxed_slice(),
+            has_sparse: self.has_sparse,
+        }
+    }
+}
+
 fn encode_regular(length_blocks: u32, target_block: u32) -> u64 {
     REGULAR | ((length_blocks as u64 & MAX_REGULAR_EXTENT_BLOCKS) << 32) | (target_block as u64)
 }
@@ -233,164 +479,17 @@ impl Extents {
     ) -> Result<Self, Error> {
         let iter = extents.into_iter();
         let (lower_bound, _) = iter.size_hint();
-        let mut entries: Vec<ExtentEntry> = Vec::with_capacity(lower_bound);
-        let mut current_logical_offset = 0u64;
-        let mut has_sparse = false;
-
+        let mut builder = ExtentsBuilder::with_capacity(base_device_offset, lower_bound);
         for extent in iter {
-            let extent = extent.borrow();
-            ensure!(
-                extent.logical_range.start == current_logical_offset,
-                "Extents must be contiguous and start at 0: expected start \
-                 {current_logical_offset}, got {}",
-                extent.logical_range.start
-            );
-            ensure!(
-                extent.logical_range.start < extent.logical_range.end,
-                "Extent logical range must be non-empty, got {:?}",
-                extent.logical_range
-            );
-            ensure!(
-                extent.logical_range.start % BLOCK_SIZE == 0
-                    && extent.logical_range.end % BLOCK_SIZE == 0,
-                "logical_range boundaries must be a multiple of BLOCK_SIZE ({BLOCK_SIZE} bytes), \
-                 got {:?}",
-                extent.logical_range
-            );
-            let prev_start_logical =
-                if entries.len() >= 2 { entries[entries.len() - 2].end_logical_offset } else { 0 };
-            let prev_len = current_logical_offset - prev_start_logical;
-            let prev_blocks = prev_len / BLOCK_SIZE;
-
-            let length_blocks = extent.len() / BLOCK_SIZE;
-            match extent.device_extent {
-                DeviceExtent::InlineTail(dev_offset) => {
-                    ensure!(
-                        dev_offset >= base_device_offset,
-                        "device_offset ({dev_offset}) must be >= base_device_offset \
-                         ({base_device_offset})"
-                    );
-                    ensure!(
-                        length_blocks == 1,
-                        "Inline tail extent must be exactly 1 block ({BLOCK_SIZE} bytes)"
-                    );
-                    let relative_offset = dev_offset - base_device_offset;
-                    ensure!(
-                        relative_offset <= MAX_INLINE_TAIL_OFFSET,
-                        "Relative device byte offset exceeds 44-bit maximum"
-                    );
-                    current_logical_offset += BLOCK_SIZE;
-                    entries.push(ExtentEntry {
-                        end_logical_offset: current_logical_offset,
-                        device_offset: dev_offset,
-                    });
-                }
-                DeviceExtent::Block(dev_offset) => {
-                    ensure!(
-                        dev_offset >= base_device_offset,
-                        "device_offset ({dev_offset}) must be >= base_device_offset \
-                         ({base_device_offset})"
-                    );
-                    let relative_offset = dev_offset - base_device_offset;
-                    ensure!(
-                        relative_offset % BLOCK_SIZE == 0,
-                        "Relative device offset ({dev_offset} - {base_device_offset} = \
-                         {relative_offset}) must be a multiple of BLOCK_SIZE ({BLOCK_SIZE} bytes)"
-                    );
-                    let mut remaining_blocks = length_blocks;
-                    let mut current_dev_offset = dev_offset;
-                    if prev_blocks < MAX_REGULAR_EXTENT_BLOCKS
-                        && let Some(last) = entries.last_mut()
-                        && !last.is_sparse()
-                        && (last.device_offset - base_device_offset) % BLOCK_SIZE == 0
-                        && last.device_offset.checked_add(prev_len) == Some(current_dev_offset)
-                    {
-                        let merge_blocks = std::cmp::min(
-                            remaining_blocks,
-                            MAX_REGULAR_EXTENT_BLOCKS - prev_blocks,
-                        );
-                        let merge_bytes = merge_blocks * BLOCK_SIZE;
-                        current_logical_offset += merge_bytes;
-                        current_dev_offset =
-                            current_dev_offset.checked_add(merge_bytes).ok_or_else(|| {
-                                anyhow!("device_offset + extent length overflows u64")
-                            })?;
-                        last.end_logical_offset = current_logical_offset;
-                        remaining_blocks -= merge_blocks;
-                    }
-                    while remaining_blocks > 0 {
-                        let entry_blocks =
-                            std::cmp::min(remaining_blocks, MAX_REGULAR_EXTENT_BLOCKS);
-                        let entry_bytes = entry_blocks * BLOCK_SIZE;
-                        let entry_relative_offset = current_dev_offset - base_device_offset;
-                        let target_block = entry_relative_offset / BLOCK_SIZE;
-                        ensure!(
-                            target_block <= u32::MAX as u64,
-                            "Relative device offset block index exceeds u32::MAX"
-                        );
-                        current_logical_offset += entry_bytes;
-                        entries.push(ExtentEntry {
-                            end_logical_offset: current_logical_offset,
-                            device_offset: current_dev_offset,
-                        });
-                        current_dev_offset =
-                            current_dev_offset.checked_add(entry_bytes).ok_or_else(|| {
-                                anyhow!("device_offset + extent length overflows u64")
-                            })?;
-                        remaining_blocks -= entry_blocks;
-                    }
-                }
-                DeviceExtent::Sparse => {
-                    has_sparse = true;
-                    let mut remaining_blocks = length_blocks;
-                    if prev_blocks < MAX_SPARSE_EXTENT_BLOCKS
-                        && let Some(last) = entries.last_mut()
-                        && last.is_sparse()
-                    {
-                        let merge_blocks =
-                            std::cmp::min(remaining_blocks, MAX_SPARSE_EXTENT_BLOCKS - prev_blocks);
-                        let merge_bytes = merge_blocks * BLOCK_SIZE;
-                        current_logical_offset += merge_bytes;
-                        last.end_logical_offset = current_logical_offset;
-                        remaining_blocks -= merge_blocks;
-                    }
-                    while remaining_blocks > 0 {
-                        let entry_blocks =
-                            std::cmp::min(remaining_blocks, MAX_SPARSE_EXTENT_BLOCKS);
-                        let entry_bytes = entry_blocks * BLOCK_SIZE;
-                        current_logical_offset += entry_bytes;
-                        entries.push(ExtentEntry {
-                            end_logical_offset: current_logical_offset,
-                            device_offset: ExtentEntry::SPARSE_DEVICE_OFFSET,
-                        });
-                        remaining_blocks -= entry_blocks;
-                    }
-                }
-            }
+            builder.push(extent.borrow())?;
         }
-
-        Ok(Self { base_device_offset, entries: entries.into_boxed_slice(), has_sparse })
+        Ok(builder.build())
     }
 
     /// Encodes this `Extents` container into 64-bit mapping descriptors relative to its base
     /// device offset.
     pub fn encode(&self) -> impl Iterator<Item = u64> + '_ {
-        let mut prev_logical = 0u64;
-        self.entries.iter().map(move |entry| {
-            let length_blocks = (entry.end_logical_offset - prev_logical) / BLOCK_SIZE;
-            prev_logical = entry.end_logical_offset;
-            if entry.is_sparse() {
-                encode_sparse(length_blocks)
-            } else {
-                let relative_offset = entry.device_offset - self.base_device_offset;
-                if relative_offset % BLOCK_SIZE != 0 {
-                    encode_inline_tail(relative_offset)
-                } else {
-                    let target_block = (relative_offset / BLOCK_SIZE) as u32;
-                    encode_regular(length_blocks as u32, target_block)
-                }
-            }
-        })
+        encode_entries(self.base_device_offset, &self.entries)
     }
 
     /// Encodes an `Extents` container into 64-bit mapping descriptors.
@@ -511,17 +610,7 @@ impl Extents {
     }
 
     fn entry_to_result(&self, idx: usize) -> Extent {
-        let entry = &self.entries[idx];
-        let start_logical = self.entry_start_offset(idx);
-        let end_logical = entry.end_logical_offset;
-        let device_extent = if entry.is_sparse() {
-            DeviceExtent::Sparse
-        } else if (entry.device_offset - self.base_device_offset) % BLOCK_SIZE != 0 {
-            DeviceExtent::InlineTail(entry.device_offset)
-        } else {
-            DeviceExtent::Block(entry.device_offset)
-        };
-        Extent { logical_range: start_logical..end_logical, device_extent }
+        entry_at(self.base_device_offset, &self.entries, idx)
     }
 }
 
@@ -1003,5 +1092,136 @@ mod tests {
                 .to_string()
                 .contains("Relative device offset block index exceeds u32::MAX")
         );
+    }
+
+    #[test]
+    fn test_extents_builder_inline_spill_and_failed_push_preserves_state() {
+        let mut builder = ExtentsBuilder::new(0);
+        assert!(builder.is_empty());
+        assert_eq!(builder.len(), 0);
+        assert_eq!(builder.logical_len(), 0);
+
+        // Push 4 discontiguous extents (stays inline).
+        let mut all_extents = Vec::new();
+        for i in 0..INLINE_EXTENT_CAPACITY as u64 {
+            let ext = Extent::new(
+                (i * BLOCK_SIZE)..((i + 1) * BLOCK_SIZE),
+                Some(((i * 3) + 1) * BLOCK_SIZE),
+            );
+            builder.push(&ext).expect("inline push failed");
+            all_extents.push(ext);
+        }
+        assert!(!builder.is_empty());
+        assert!(!builder.entries.spilled());
+        assert_eq!(builder.len(), INLINE_EXTENT_CAPACITY);
+        let expected_inline = Extents::try_new(&all_extents, 0).expect("inline Extents::try_new");
+        assert_eq!(
+            builder.encode().collect::<Vec<_>>(),
+            expected_inline.encode().collect::<Vec<_>>()
+        );
+
+        // A failing push (gap in logical offset) must leave builder state intact.
+        let bad_gap = Extent::new(
+            ((INLINE_EXTENT_CAPACITY as u64 + 1) * BLOCK_SIZE)
+                ..((INLINE_EXTENT_CAPACITY as u64 + 2) * BLOCK_SIZE),
+            Some(100 * BLOCK_SIZE),
+        );
+        let gap_err = builder.push(&bad_gap).expect_err("gap push should fail");
+        assert!(
+            gap_err.to_string().contains("Extents must be contiguous"),
+            "unexpected gap error: {gap_err}"
+        );
+        assert_eq!(builder.len(), INLINE_EXTENT_CAPACITY);
+        assert_eq!(builder.logical_len(), INLINE_EXTENT_CAPACITY as u64 * BLOCK_SIZE);
+
+        // Push a 5th discontiguous extent to trigger spilling to the heap, then verify
+        // `encode()` and `iter()` match `Extents::try_new`.
+        let ext5 = Extent::new(
+            (INLINE_EXTENT_CAPACITY as u64 * BLOCK_SIZE)
+                ..((INLINE_EXTENT_CAPACITY as u64 + 1) * BLOCK_SIZE),
+            Some(50 * BLOCK_SIZE),
+        );
+        builder.push(&ext5).expect("spill push failed");
+        all_extents.push(ext5);
+        assert!(builder.entries.spilled());
+        assert_eq!(builder.len(), INLINE_EXTENT_CAPACITY + 1);
+
+        let expected = Extents::try_new(&all_extents, 0).expect("Extents::try_new failed");
+        assert_eq!(builder.encode().collect::<Vec<_>>(), expected.encode().collect::<Vec<_>>());
+        assert_eq!(builder.iter().collect::<Vec<_>>(), expected.mappings());
+        assert_eq!(builder.build(), expected);
+
+        // Exact-multiple length `MAX_REGULAR_EXTENT_BLOCKS` starting at `target_block == u32::MAX`
+        // fits in a single regular descriptor and must be accepted.
+        let mut exact_boundary = ExtentsBuilder::new(0);
+        let exact_ext = Extent::new(
+            0..(MAX_REGULAR_EXTENT_BLOCKS * BLOCK_SIZE),
+            Some((u32::MAX as u64) * BLOCK_SIZE),
+        );
+        exact_boundary.push(&exact_ext).expect("exact u32::MAX boundary extent should succeed");
+        assert_eq!(exact_boundary.len(), 1);
+
+        // A failing merge where `second` starts at `u32::MAX - 1` (`<= u32::MAX`) and overflows
+        // `u32::MAX` only after adding `merge_blocks = 2` must reject atomically without mutating
+        // `first`.
+        let first_blocks = MAX_REGULAR_EXTENT_BLOCKS - 2;
+        let first_len = first_blocks * BLOCK_SIZE;
+        let first_dev_block = (u32::MAX as u64 - 1) - first_blocks;
+        let second_start_block = u32::MAX as u64 - 1;
+        let second_len = 5 * BLOCK_SIZE;
+        let mut atomic_builder = ExtentsBuilder::new(0);
+        let first = Extent::new(0..first_len, Some(first_dev_block * BLOCK_SIZE));
+        atomic_builder.push(&first).expect("first push failed");
+        let second =
+            Extent::new(first_len..(first_len + second_len), Some(second_start_block * BLOCK_SIZE));
+        let merge_err = atomic_builder.push(&second).expect_err("overflow merge should fail");
+        assert!(
+            merge_err.to_string().contains("Relative device offset block index exceeds u32::MAX"),
+            "unexpected merge error: {merge_err}"
+        );
+        assert_eq!(atomic_builder.len(), 1);
+        assert_eq!(atomic_builder.logical_len(), first_len);
+        assert_eq!(atomic_builder.iter().collect::<Vec<_>>(), vec![first]);
+
+        // A multi-chunk split where chunk 0 fits (`<= u32::MAX`) and chunk 1 overflows must roll
+        // back atomically without pushing chunk 0.
+        let mut split_builder = ExtentsBuilder::new(0);
+        let base_ext = Extent::new(0..BLOCK_SIZE, Some(10 * BLOCK_SIZE));
+        split_builder.push(&base_ext).expect("base push failed");
+        let split_overflow = Extent::new(
+            BLOCK_SIZE..(BLOCK_SIZE + (MAX_REGULAR_EXTENT_BLOCKS + 1) * BLOCK_SIZE),
+            Some((u32::MAX as u64 - 5) * BLOCK_SIZE),
+        );
+        let split_err =
+            split_builder.push(&split_overflow).expect_err("multi-chunk overflow should fail");
+        assert!(
+            split_err.to_string().contains("Relative device offset block index exceeds u32::MAX"),
+            "unexpected split error: {split_err}"
+        );
+        assert_eq!(split_builder.len(), 1);
+        assert_eq!(split_builder.logical_len(), BLOCK_SIZE);
+        assert_eq!(split_builder.iter().collect::<Vec<_>>(), vec![base_ext]);
+
+        // Verify `encode()` and `iter()` with a non-zero, non-block-aligned `base_device_offset`
+        // across regular, sparse, and inline-tail extents, decoding independently via
+        // `Extents::from_encoded`.
+        let base_offset = 17408u64; // 4 * 4096 + 1024 (non-block-aligned)
+        let block_ext = Extent::new(0..(2 * BLOCK_SIZE), Some(base_offset + 3 * BLOCK_SIZE));
+        let sparse_ext = Extent::new((2 * BLOCK_SIZE)..(3 * BLOCK_SIZE), None);
+        let inline_ext = Extent::new(
+            (3 * BLOCK_SIZE)..(4 * BLOCK_SIZE),
+            DeviceExtent::InlineTail(base_offset + 5 * BLOCK_SIZE + 128),
+        );
+        let mut offset_builder = ExtentsBuilder::new(base_offset);
+        offset_builder.push(&block_ext).expect("push block_ext failed");
+        offset_builder.push(&sparse_ext).expect("push sparse_ext failed");
+        offset_builder.push(&inline_ext).expect("push inline_ext failed");
+        assert_eq!(
+            offset_builder.iter().collect::<Vec<_>>(),
+            vec![block_ext.clone(), sparse_ext.clone(), inline_ext.clone()]
+        );
+        let decoded = Extents::from_encoded(offset_builder.encode(), base_offset)
+            .expect("from_encoded failed");
+        assert_eq!(decoded.mappings(), vec![block_ext, sparse_ext, inline_ext]);
     }
 }
