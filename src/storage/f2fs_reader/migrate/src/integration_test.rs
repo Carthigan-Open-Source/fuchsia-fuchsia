@@ -554,6 +554,33 @@ async fn test_fxfs_verify_encrypted_data() {
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
 
+    let (mut dir_id, _, _) =
+        root_directory.lookup("a").await.expect("lookup").expect("missing dir");
+    let mut dir = Directory::open(&vol, dir_id).await.expect("open dir");
+    for name in ["b", "c"] {
+        (dir_id, _, _) = dir.lookup(name).await.expect("lookup").expect("missing dir");
+        dir = Directory::open(&vol, dir_id).await.expect("open dir");
+    }
+    let (projected_id, _, _) = dir.lookup("projected").await.expect("lookup").expect("projected");
+    assert_eq!(
+        vol.get_project_for_node(projected_id).await.expect("get_project_for_node"),
+        ProjectId::new(123)
+    );
+    assert_eq!(
+        vol.project_info(ProjectId::new(123).unwrap()).await.expect("project_info"),
+        (None, Some((FXFS_BLOCK_SIZE.get(), 1)))
+    );
+    let (projected_dir_id, _, _) =
+        dir.lookup("projected_dir").await.expect("lookup").expect("projected_dir");
+    assert_eq!(
+        vol.get_project_for_node(projected_dir_id).await.expect("get_project_for_node"),
+        ProjectId::new(456)
+    );
+    assert_eq!(
+        vol.project_info(ProjectId::new(456).unwrap()).await.expect("project_info"),
+        (None, Some((0, 1)))
+    );
+
     Box::pin(verify(
         offset,
         fxfs.device(),
@@ -686,6 +713,22 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
     assert_ne!(expected_attrs.access_time, Timestamp::zero());
     assert_ne!(expected_attrs.change_time, Timestamp::zero());
     assert!(expected_attrs.posix_attributes.is_some());
+
+    // Symlinks carrying an inherited F2FS project ID must not have project_id set in Fxfs.
+    let mut symlink_with_project = f2fs.read_inode(symlink_ino).await.expect("read inode");
+    symlink_with_project.extra = Some(InodeExtraAttr {
+        extra_size: 8,
+        inline_xattr_size: 0,
+        project_id: 123,
+        inode_checksum: 0,
+        creation_time: 0,
+        creation_time_nanos: 0,
+        compressed_blocks: 0,
+        compression_algorithm: 0,
+        log_cluster_size: 0,
+        compression_flags: 0,
+    });
+    assert_eq!(inode_to_object_attributes(&symlink_with_project).project_id, None);
 
     let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
     let (crypt_client_end, crypt_proxy) = fidl::endpoints::create_endpoints::<CryptMarker>();
