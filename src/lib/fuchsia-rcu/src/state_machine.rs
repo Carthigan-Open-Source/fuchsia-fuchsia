@@ -45,6 +45,10 @@ struct RcuControlBlock {
     advancer_thread_state: zx::Futex,
 
     /// Callbacks that are ready to run after the next grace period.
+    ///
+    /// The mutex also serializes concurrent `rcu_run_callbacks()` calls across both grace periods
+    /// and callback execution so callers do not return while previously drained callbacks are still
+    /// running.
     waiting_callbacks: Mutex<AtomicListIterator<RcuCallback>>,
 }
 
@@ -340,8 +344,11 @@ pub(crate) fn rcu_replace_pointer<T>(ptr: &AtomicPtr<T>, new_ptr: *mut T) -> *mu
 /// `rcu_synchronize()` requires an advancer thread or a thread calling `rcu_run_callbacks()` to
 /// make progress and invoke callbacks. The callback might be called from an arbitrary thread.
 ///
-/// NOTE: The order in which callbacks are called is not guaranteed since they can be called
-/// concurrently from multiple threads.
+/// NOTE: Callbacks are serialized by `rcu_run_callbacks()` and will not run concurrently with each
+/// other, but their execution order is not guaranteed because they are queued on a LIFO stack and
+/// may span grace periods. Callbacks run while the serialization lock is held, so they may
+/// call `rcu_call()` or `rcu_drop()`, but must not call `rcu_run_callbacks()`,
+/// `rcu_synchronize()`, or `rcu_advancer_wait_for_work()`.
 pub(crate) fn rcu_call(callback: impl FnOnce() + Send + Sync + 'static) {
     #[cfg(not(feature = "rseq_backend"))]
     {
@@ -440,35 +447,28 @@ fn rcu_advancer_wait_for_readers(generation: usize) {
 ///
 /// This function blocks until all in-flight read operations have completed for the current
 /// generation and all callbacks have been run.
-fn rcu_grace_period() {
-    let callbacks = {
-        let mut waiting_callbacks = RCU_CONTROL_BLOCK.waiting_callbacks.lock();
+fn rcu_grace_period(waiting_callbacks: &mut AtomicListIterator<RcuCallback>) {
+    // We are in the *Idle* state.
 
-        // We are in the *Idle* state.
+    // Swap out the callbacks that we can run when this grace period has passed with the
+    // callbacks that can run after the next period.
+    // Synchronization point [H] (see design.md)
+    let callbacks = std::mem::replace(waiting_callbacks, RCU_CONTROL_BLOCK.callback_chain.take());
 
-        // Swap out the callbacks that we can run when this grace period has passed with the
-        // callbacks that can run after the next period.
-        // Synchronization point [H] (see design.md)
-        let callbacks =
-            std::mem::replace(&mut *waiting_callbacks, RCU_CONTROL_BLOCK.callback_chain.take());
-
-        // Issue an IPI to all CPUs to force them to serialize their execution.
-        // This ensures that all prior stores by all writers are visible to
-        // any thread that subsequently enters an RCU read-side critical section.
-        #[cfg(feature = "rseq_backend")]
-        unsafe {
-            zx::sys::zx_membarrier_sync_process_data()
-        };
-
-        let generation = RCU_CONTROL_BLOCK.generation.fetch_add(1, Ordering::Relaxed);
-
-        // Enter the *Waiting* state
-        rcu_advancer_wait_for_readers(generation);
-
-        // Return to the *Idle* state.
-        callbacks
+    // Issue an IPI to all CPUs to force them to serialize their execution.
+    // This ensures that all prior stores by all writers are visible to
+    // any thread that subsequently enters an RCU read-side critical section.
+    #[cfg(feature = "rseq_backend")]
+    unsafe {
+        zx::sys::zx_membarrier_sync_process_data()
     };
 
+    let generation = RCU_CONTROL_BLOCK.generation.fetch_add(1, Ordering::Relaxed);
+
+    // Enter the *Waiting* state
+    rcu_advancer_wait_for_readers(generation);
+
+    // Return to the *Idle* state.
     for callback in callbacks {
         callback.invoke();
     }
@@ -532,6 +532,8 @@ pub fn rcu_advancer_wait_for_work() {
 /// Advances the RCU state machine if work is pending and runs ready callbacks.
 ///
 /// If callbacks are pending, this runs two grace periods and invokes any ready callbacks.
+/// Concurrent calls are serialized so a caller does not return while previously drained callbacks
+/// are still running.
 ///
 /// Returns `true` if callbacks were processed, or `false` if no work was pending.
 pub fn rcu_run_callbacks() -> bool {
@@ -539,12 +541,10 @@ pub fn rcu_run_callbacks() -> bool {
         assert!(!block.holding_read_lock());
     });
 
-    let thread_state = &RCU_CONTROL_BLOCK.advancer_thread_state;
-    thread_state.store(ADVANCER_THREAD_ACTIVE, Ordering::Relaxed);
-
-    if has_pending_work() {
-        rcu_grace_period();
-        rcu_grace_period();
+    let mut waiting_callbacks = RCU_CONTROL_BLOCK.waiting_callbacks.lock();
+    if !RCU_CONTROL_BLOCK.callback_chain.is_empty() || !waiting_callbacks.is_empty() {
+        rcu_grace_period(&mut waiting_callbacks);
+        rcu_grace_period(&mut waiting_callbacks);
         true
     } else {
         false
@@ -554,8 +554,8 @@ pub fn rcu_run_callbacks() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
 
     static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -569,14 +569,15 @@ mod tests {
             moved_flag.store(true, Ordering::SeqCst);
         });
 
-        rcu_grace_period();
+        let mut waiting_callbacks = RCU_CONTROL_BLOCK.waiting_callbacks.lock();
+        rcu_grace_period(&mut waiting_callbacks);
 
         assert!(
             !flag.load(Ordering::SeqCst),
             "Callback executed too early! RCU requires 2 grace periods delay."
         );
 
-        rcu_grace_period();
+        rcu_grace_period(&mut waiting_callbacks);
         assert!(flag.load(Ordering::SeqCst), "Callback should have executed after 2 grace periods");
     }
 
@@ -707,5 +708,219 @@ mod tests {
             assert_eq!(try_current_cpu(), None);
         }
         assert_eq!(try_current_cpu(), None);
+    }
+
+    #[test]
+    fn test_rcu_run_callbacks_serializes_concurrent_callers() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let callback_finished = Arc::new(AtomicBool::new(false));
+
+        let entered_clone = Arc::clone(&entered);
+        let release_clone = Arc::clone(&release);
+        let callback_finished_clone = Arc::clone(&callback_finished);
+        rcu_call(move || {
+            entered_clone.wait();
+            release_clone.wait();
+            callback_finished_clone.store(true, Ordering::SeqCst);
+        });
+
+        let first_advancer = std::thread::spawn(rcu_run_callbacks);
+
+        // Wait until `first_advancer` has drained the callback queues and is actively invoking the
+        // callback.
+        entered.wait();
+
+        let second_started = Arc::new(Barrier::new(2));
+        let second_started_clone = Arc::clone(&second_started);
+        let callback_finished_for_second = Arc::clone(&callback_finished);
+        let second_advancer = std::thread::spawn(move || {
+            second_started_clone.wait();
+            let ran = rcu_run_callbacks();
+            assert!(
+                callback_finished_for_second.load(Ordering::SeqCst),
+                "concurrent rcu_run_callbacks() returned before in-flight callback finished"
+            );
+            ran
+        });
+
+        second_started.wait();
+        // Give `second_advancer` a chance to enter `rcu_run_callbacks()` before releasing.
+        const YIELD_ATTEMPTS: usize = 32;
+        for _ in 0..YIELD_ATTEMPTS {
+            std::thread::yield_now();
+        }
+        release.wait();
+        assert!(first_advancer.join().unwrap());
+        assert!(!second_advancer.join().unwrap());
+        assert!(callback_finished.load(Ordering::SeqCst));
+
+        RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_rcu_run_callbacks_allows_nested_rcu_call() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        let outer_ran = Arc::new(AtomicBool::new(false));
+        let inner_ran = Arc::new(AtomicBool::new(false));
+
+        let outer_ran_clone = Arc::clone(&outer_ran);
+        let inner_ran_clone = Arc::clone(&inner_ran);
+        rcu_call(move || {
+            outer_ran_clone.store(true, Ordering::SeqCst);
+            // Mirrors dropping nested `RcuDroppable` types (such as `RcuBox<RcuBox<T>>`),
+            // which enqueue a follow-up callback while `rcu_run_callbacks()` holds
+            // `waiting_callbacks`.
+            rcu_call(move || {
+                inner_ran_clone.store(true, Ordering::SeqCst);
+            });
+        });
+
+        assert!(rcu_run_callbacks());
+        assert!(outer_ran.load(Ordering::SeqCst));
+        assert!(!inner_ran.load(Ordering::SeqCst));
+
+        assert!(rcu_run_callbacks());
+        assert!(inner_ran.load(Ordering::SeqCst));
+        assert!(!rcu_run_callbacks());
+
+        RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_rcu_run_callbacks_concurrent_caller_runs_newly_queued_callback() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let first_finished = Arc::new(AtomicBool::new(false));
+
+        let entered_clone = Arc::clone(&entered);
+        let release_clone = Arc::clone(&release);
+        let first_finished_clone = Arc::clone(&first_finished);
+        rcu_call(move || {
+            entered_clone.wait();
+            release_clone.wait();
+            first_finished_clone.store(true, Ordering::SeqCst);
+        });
+
+        let first_advancer = std::thread::spawn(rcu_run_callbacks);
+
+        // Wait until `first_advancer` has drained the callback queues and is actively invoking the
+        // first callback.
+        entered.wait();
+
+        let second_callback_ran = Arc::new(AtomicBool::new(false));
+        let second_callback_ran_clone = Arc::clone(&second_callback_ran);
+        let second_started = Arc::new(Barrier::new(2));
+        let second_started_clone = Arc::clone(&second_started);
+        let first_finished_for_second_cb = Arc::clone(&first_finished);
+        let first_finished_for_second = Arc::clone(&first_finished);
+        let second_callback_ran_for_second = Arc::clone(&second_callback_ran);
+        let second_advancer = std::thread::spawn(move || {
+            rcu_call(move || {
+                assert!(
+                    first_finished_for_second_cb.load(Ordering::SeqCst),
+                    "second callback ran before first callback finished"
+                );
+                second_callback_ran_clone.store(true, Ordering::SeqCst);
+            });
+            second_started_clone.wait();
+            let ran = rcu_run_callbacks();
+            assert!(
+                first_finished_for_second.load(Ordering::SeqCst),
+                "concurrent rcu_run_callbacks() returned before in-flight callback finished"
+            );
+            assert!(
+                second_callback_ran_for_second.load(Ordering::SeqCst),
+                "concurrent rcu_run_callbacks() did not run its newly queued callback"
+            );
+            ran
+        });
+
+        second_started.wait();
+        // Give `second_advancer` a chance to enter `rcu_run_callbacks()` before releasing.
+        const YIELD_ATTEMPTS: usize = 32;
+        for _ in 0..YIELD_ATTEMPTS {
+            std::thread::yield_now();
+        }
+        release.wait();
+        assert!(first_advancer.join().unwrap());
+        assert!(second_advancer.join().unwrap());
+        assert!(first_finished.load(Ordering::SeqCst));
+        assert!(second_callback_ran.load(Ordering::SeqCst));
+        assert!(!rcu_run_callbacks());
+
+        RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_rcu_run_callbacks_preserves_sleeping_advancer_state() {
+        struct AdvancerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for AdvancerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                rcu_advancer_wake();
+                RCU_CONTROL_BLOCK.advancer_thread_state.wake(1);
+                if let Some(handle) = self.handle.take() {
+                    let result = handle.join();
+                    if !std::thread::panicking() {
+                        result.unwrap();
+                    }
+                }
+                while rcu_run_callbacks() {}
+                RCU_CONTROL_BLOCK
+                    .advancer_thread_state
+                    .store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
+            }
+        }
+
+        let _lock = TEST_MUTEX.lock().unwrap();
+        while rcu_run_callbacks() {}
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        // Start from ACTIVE so observing SLEEPING proves the advancer thread entered
+        // `rcu_advancer_wait_for_work()`.
+        RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_ACTIVE, Ordering::SeqCst);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                rcu_advancer_wait_for_work();
+                rcu_run_callbacks();
+            }
+            rcu_run_callbacks();
+        });
+        let advancer_guard = AdvancerGuard { stop, handle: Some(handle) };
+
+        let start = std::time::Instant::now();
+        while RCU_CONTROL_BLOCK.advancer_thread_state.load(Ordering::SeqCst)
+            != ADVANCER_THREAD_SLEEPING
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "Timed out waiting for advancer thread to enter sleeping state"
+            );
+            std::thread::yield_now();
+        }
+
+        // Calling `rcu_run_callbacks()` while the advancer is sleeping must not overwrite
+        // `ADVANCER_THREAD_SLEEPING` without waking the futex.
+        assert!(!rcu_run_callbacks());
+        assert_eq!(
+            RCU_CONTROL_BLOCK.advancer_thread_state.load(Ordering::SeqCst),
+            ADVANCER_THREAD_SLEEPING,
+            "rcu_run_callbacks() must not overwrite ADVANCER_THREAD_SLEEPING"
+        );
+
+        // `rcu_synchronize()` must still wake the sleeping advancer and complete cleanly.
+        rcu_synchronize();
+
+        drop(advancer_guard);
     }
 }
