@@ -1486,6 +1486,955 @@ class AnalyzeMigrationDagTest(unittest.TestCase):
             statuses["//src/example/shadow:kern_name"][0], "HARD_BLOCKER"
         )
 
+    def test_mapped_template_requires_backing_bzl_file_existence(self) -> None:
+        _write_build_file(
+            self.root,
+            "build/tools/bazel2gn/constants.go",
+            """
+            package bazel2gn
+
+            var bazelRuleToGNTemplate = map[string]string{
+                "aidl":      "aidl",
+                "aidl_cpp":  "aidl_cpp",
+                "aidl_ndk":  "aidl_ndk",
+                "aidl_rust": "aidl_rust",
+            }
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/aidl_pkg/BUILD.gn",
+            """
+            aidl("iface") {}
+            aidl_cpp("iface_cpp") {}
+            aidl_ndk("iface_ndk") {}
+            aidl_rust("iface_rust") {}
+            """,
+        )
+        labels = [
+            "//src/example/aidl_pkg:iface",
+            "//src/example/aidl_pkg:iface_cpp",
+            "//src/example/aidl_pkg:iface_ndk",
+            "//src/example/aidl_pkg:iface_rust",
+        ]
+
+        # When build/bazel/rules/aidl/aidl.bzl is missing on disk, mapped aidl*
+        # templates must be classified as HARD_BLOCKER rather than UNMIGRATED_IN_SCOPE.
+        (
+            _edges,
+            _gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(self.root, labels)
+        for lbl in labels:
+            self.assertEqual(statuses[lbl][0], "HARD_BLOCKER", lbl)
+            self.assertIn("build/bazel/rules/aidl/aidl.bzl", statuses[lbl][1])
+
+        # Once the backing .bzl rule file exists on disk, the templates become migratable.
+        _write_build_file(
+            self.root,
+            "build/bazel/rules/aidl/aidl.bzl",
+            "# Placeholder AIDL rules.\n",
+        )
+        amd.load_known_bazel2gn_gn_templates.cache_clear()
+        (
+            _edges,
+            _gn_info,
+            statuses_after,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(self.root, labels)
+        for lbl in labels:
+            self.assertEqual(statuses_after[lbl][0], "UNMIGRATED_IN_SCOPE", lbl)
+
+    def test_extended_gn_dep_attrs_and_cross_package_main_source(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/py_dep/BUILD.gn",
+            'python_library("py_dep") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/py_entry/BUILD.gn",
+            'python_library("py_entry") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/data/BUILD.gn",
+            'host_test_data("td") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/subpkg/BUILD.gn",
+            'fuchsia_package("subpkg") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/pkgdep/BUILD.gn",
+            'fuchsia_package("pkgdep") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/non_go/BUILD.gn",
+            'source_set("non_go") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/consumer/BUILD.gn",
+            """
+            python_library("py_lib") {
+              library_deps = [ "//src/example/py_dep" ]
+            }
+            python_binary("py_bin") {
+              main_source = "local_main.py"
+              library_deps = [ ":py_lib" ]
+            }
+            install_python_tool("install_py") {
+              binary = ":py_bin"
+            }
+            python_mobly_test("mobly_test") {
+              main_source = "//src/example/py_entry/entry.py"
+              library_deps = [ ":py_lib" ]
+              test_data_deps = [ "//src/example/data:td" ]
+            }
+            python_host_test("local_subdir_test") {
+              main_source = "tests/local_test.py"
+              library_deps = [ ":py_lib" ]
+            }
+            fuchsia_component("comp") {}
+            fuchsia_test_component("tcomp") {}
+            fuchsia_package("pkg") {
+              subpackages = [ "//src/example/subpkg" ]
+              package_deps = [ "//src/example/pkgdep" ]
+            }
+            fuchsia_test_package("tpkg") {
+              test_components = [ ":tcomp" ]
+            }
+            go_library("go_lib") {
+              non_go_deps = [ "//src/example/non_go" ]
+            }
+            fuchsia_driver_component("drv_comp") {}
+            fuchsia_driver_package("drv_pkg") {
+              driver_components = [ ":drv_comp" ]
+            }
+            """,
+        )
+
+        (
+            edges,
+            _gn_info,
+            _statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/consumer:install_py",
+                "//src/example/consumer:mobly_test",
+                "//src/example/consumer:local_subdir_test",
+                "//src/example/consumer:pkg",
+                "//src/example/consumer:tpkg",
+                "//src/example/consumer:go_lib",
+                "//src/example/consumer:drv_pkg",
+            ],
+        )
+
+        self.assertEqual(
+            edges["//src/example/consumer:install_py"],
+            {"//src/example/consumer:py_bin"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:py_bin"],
+            {"//src/example/consumer:py_lib"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:py_lib"],
+            {"//src/example/py_dep:py_dep"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:mobly_test"],
+            {
+                "//src/example/consumer:py_lib",
+                "//src/example/data:td",
+                "//src/example/py_entry:entry.py",
+            },
+        )
+        # Same-package main_source in a subdirectory without its own BUILD.gn
+        # must NOT produce a cross-package dependency.
+        self.assertEqual(
+            edges["//src/example/consumer:local_subdir_test"],
+            {"//src/example/consumer:py_lib"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:pkg"],
+            {
+                "//src/example/subpkg:subpkg",
+                "//src/example/pkgdep:pkgdep",
+            },
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:tpkg"],
+            {"//src/example/consumer:tcomp"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:go_lib"],
+            {"//src/example/non_go:non_go"},
+        )
+        self.assertEqual(
+            edges["//src/example/consumer:drv_pkg"],
+            {"//src/example/consumer:drv_comp"},
+        )
+
+    def test_bazel_driver_package_expands_driver_components(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/drv/BUILD.gn",
+            """
+            fuchsia_driver_component("comp_bridge") {}
+            fuchsia_driver_package("pkg_bridge") {
+              driver_components = [ ":comp_bridge" ]
+            }
+            fuchsia_driver_component("comp_sdk") {}
+            fuchsia_driver_package("pkg_sdk") {
+              driver_components = [ ":comp_sdk" ]
+            }
+            fuchsia_driver_component("comp_plat") {}
+            fuchsia_driver_package("pkg_plat") {
+              driver_components = [ ":comp_plat" ]
+            }
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/drv/BUILD.bazel",
+            """
+            load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+            load("//build/bazel/rules/packages:fx_package.bzl", "fuchsia_driver_package")
+
+            bazel_input(
+                name = "comp_bridge",
+                src = "@gn_targets//src/example/drv:comp_bridge",
+            )
+
+            fuchsia_driver_package(
+                name = "pkg_bridge",
+                driver_components = [":comp_bridge"],
+            )
+
+            driver_component(
+                name = "comp_sdk",
+                deps = ["@fuchsia_sdk//pkg/driver_component_cpp"],
+            )
+
+            fuchsia_driver_package(
+                name = "pkg_sdk",
+                driver_components = [":comp_sdk"],
+            )
+
+            driver_component(
+                name = "comp_plat",
+                deps = ["//sdk/lib/driver/component/cpp"],
+            )
+
+            fuchsia_driver_package(
+                name = "pkg_plat",
+                driver_components = [":comp_plat"],
+            )
+            """,
+        )
+
+        (
+            edges,
+            _gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/drv:pkg_bridge",
+                "//src/example/drv:pkg_sdk",
+                "//src/example/drv:pkg_plat",
+            ],
+        )
+
+        self.assertEqual(
+            statuses["//src/example/drv:pkg_bridge"][0], "SDK_BRIDGE_BLOCKER"
+        )
+        self.assertIn(
+            "//src/example/drv:comp_bridge",
+            edges["//src/example/drv:pkg_bridge"],
+        )
+        self.assertEqual(
+            statuses["//src/example/drv:pkg_sdk"][0], "SDK_BRIDGE_BLOCKER"
+        )
+        self.assertEqual(
+            statuses["//src/example/drv:pkg_plat"][0], "MIGRATED_READY"
+        )
+
+    def test_foreach_block_extraction_static_and_dynamic(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/dep/BUILD.gn",
+            'source_set("dep") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/shared_py/BUILD.gn",
+            'python_library("shared_py") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/static_loop/BUILD.gn",
+            """
+            python_library("lib") {}
+
+            _test_files = [
+              "tests/test_alpha.py",
+              "tests/test_beta.py",
+            ]
+            foreach(test_src, _test_files) {
+              _tname = get_path_info(test_src, "name")
+              python_host_test(_tname) {
+                main_source = test_src
+                libraries = [ ":lib" ]
+              }
+            }
+
+            _scope_cases = [
+              {
+                name = "mobly_one"
+                entry = "//src/example/shared_py/one.py"
+                extra_deps = [ "//src/example/dep:dep" ]
+              },
+            ]
+            foreach(case, _scope_cases) {
+              python_mobly_test(case.name) {
+                main_source = case.entry
+                library_deps = [ ":lib" ] + case.extra_deps
+              }
+            }
+
+            group("tests") {
+              testonly = true
+              deps = []
+              foreach(test_src, _test_files) {
+                _tname = get_path_info(test_src, "name")
+                deps += [ ":$_tname" ]
+              }
+            }
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/dynamic_loop/BUILD.gn",
+            """
+            foreach(item, imported_custom_cases) {
+              custom_loop_template(item.name) {
+                deps = [ "//src/example/dep:dep" ]
+              }
+            }
+            group("tests") {
+              testonly = true
+              deps = []
+            }
+            """,
+        )
+
+        static_targets = amd.parse_build_gn_targets_and_tests(
+            self.root, "//src/example/static_loop"
+        )
+        self.assertIn("//src/example/static_loop:test_alpha", static_targets)
+        self.assertIn("//src/example/static_loop:test_beta", static_targets)
+        self.assertTrue(
+            static_targets["//src/example/static_loop:test_alpha"]["is_test"]
+        )
+        self.assertEqual(
+            static_targets["//src/example/static_loop:tests"]["deps"],
+            {
+                "//src/example/static_loop:test_alpha",
+                "//src/example/static_loop:test_beta",
+            },
+        )
+        self.assertIn("//src/example/static_loop:mobly_one", static_targets)
+        self.assertEqual(
+            static_targets["//src/example/static_loop:mobly_one"]["deps"],
+            {
+                "//src/example/static_loop:lib",
+                "//src/example/dep:dep",
+                "//src/example/shared_py:one.py",
+            },
+        )
+
+        # Dynamic foreach over an unresolvable imported variable must still
+        # extract the inner custom template and its static deps.
+        dyn_targets = amd.parse_build_gn_targets_and_tests(
+            self.root, "//src/example/dynamic_loop"
+        )
+        dyn_custom_labels = [
+            lbl
+            for lbl, info in dyn_targets.items()
+            if info["rule_type"] == "custom_loop_template"
+        ]
+        self.assertEqual(len(dyn_custom_labels), 1)
+        self.assertEqual(
+            dyn_targets[dyn_custom_labels[0]]["deps"],
+            {"//src/example/dep:dep"},
+        )
+
+        script_path = pathlib.Path(amd.__file__).resolve()
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "//src/example/dynamic_loop/BUILD.gn",
+                "--fuchsia-dir",
+                str(self.root),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("`HARD_BLOCKER`", completed.stdout)
+        self.assertIn("custom_loop_template", completed.stdout)
+        self.assertIn("//src/example/dep:dep", completed.stdout)
+
+    def test_gn_var_interpolation_resolves_unambiguous_and_surfaces_unresolved(
+        self,
+    ) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/base/BUILD.gn",
+            """
+            source_set("lib") {}
+            python_binary("bin") {}
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/base/sub/BUILD.gn",
+            'source_set("tool") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/interp/BUILD.gn",
+            """
+            _base_dir = "//src/example/base"
+            _sub_dir = "$_base_dir/sub"
+
+            if (is_host) {
+              _branch_dir = "//src/example/host_impl"
+            } else {
+              _branch_dir = "//src/example/target_impl"
+            }
+
+            source_set("resolved") {
+              deps = [
+                "$_base_dir:lib",
+                "${_sub_dir}:tool($host_toolchain)",
+              ]
+            }
+
+            install_python_tool("resolved_tool") {
+              binary = "$_base_dir:bin"
+            }
+
+            source_set("unresolved") {
+              deps = [
+                "$_base_dir:lib",
+                "$_branch_dir:ambig",
+                "$external_root/foo:bar($host_toolchain)",
+              ]
+            }
+            """,
+        )
+
+        (
+            edges,
+            gn_info,
+            _statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/interp:resolved",
+                "//src/example/interp:resolved_tool",
+                "//src/example/interp:unresolved",
+            ],
+        )
+
+        self.assertEqual(
+            edges["//src/example/interp:resolved"],
+            {
+                "//src/example/base:lib",
+                "//src/example/base/sub:tool",
+            },
+        )
+        self.assertEqual(
+            gn_info["//src/example/interp:resolved"]["unresolved_deps"],
+            set(),
+        )
+        self.assertEqual(
+            edges["//src/example/interp:resolved_tool"],
+            {"//src/example/base:bin"},
+        )
+        # Ambiguous and unknown variables must not be silently guessed or dropped.
+        self.assertEqual(
+            edges["//src/example/interp:unresolved"],
+            {"//src/example/base:lib"},
+        )
+        self.assertEqual(
+            gn_info["//src/example/interp:unresolved"]["unresolved_deps"],
+            {"$_branch_dir:ambig", "$external_root/foo:bar"},
+        )
+
+        script_path = pathlib.Path(amd.__file__).resolve()
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "//src/example/interp:unresolved",
+                "--fuchsia-dir",
+                str(self.root),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn(
+            "Unresolved Interpolated GN Dependencies", completed.stdout
+        )
+        self.assertIn("$_branch_dir:ambig", completed.stdout)
+        self.assertIn("$external_root/foo:bar", completed.stdout)
+
+    def test_sdk_host_tool_and_sdk_molecule_are_sdk_bridge_blockers(
+        self,
+    ) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/extra/BUILD.gn",
+            'source_set("extra") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/idk/BUILD.gn",
+            """
+            executable("my_tool") {}
+            sdk_host_tool("my_tool_sdk") {
+              category = "partner"
+              binary = "$root_out_dir/my_tool"
+              deps = [ ":my_tool" ]
+            }
+            sdk_molecule("my_molecule") {
+              deps = [ ":my_tool_sdk" ]
+              non_sdk_deps = [ "//src/example/extra:extra" ]
+            }
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/migrated_idk/BUILD.gn",
+            'sdk_molecule("ready_molecule") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/migrated_idk/BUILD.bazel",
+            """
+            load("//build/bazel/rules/idk:idk_molecule.bzl", "idk_molecule")
+
+            idk_molecule(
+                name = "ready_molecule",
+                deps = [],
+            )
+            """,
+        )
+
+        (
+            edges,
+            gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/idk:my_molecule",
+                "//src/example/migrated_idk:ready_molecule",
+            ],
+        )
+
+        self.assertEqual(
+            statuses["//src/example/idk:my_molecule"][0], "SDK_BRIDGE_BLOCKER"
+        )
+        self.assertEqual(
+            statuses["//src/example/idk:my_tool_sdk"][0], "SDK_BRIDGE_BLOCKER"
+        )
+        # sdk_host_tool's file-path `binary` must not be parsed as a GN dep or unresolved dep.
+        self.assertEqual(
+            gn_info["//src/example/idk:my_tool_sdk"]["unresolved_deps"],
+            set(),
+        )
+        # Upstream production deps behind IDK templates are still expanded.
+        self.assertIn(
+            "//src/example/idk:my_tool",
+            edges["//src/example/idk:my_tool_sdk"],
+        )
+        self.assertIn(
+            "//src/example/extra:extra",
+            edges["//src/example/idk:my_molecule"],
+        )
+        self.assertEqual(
+            statuses["//src/example/idk:my_tool"][0], "UNMIGRATED_IN_SCOPE"
+        )
+        self.assertEqual(
+            statuses["//src/example/extra:extra"][0], "UNMIGRATED_IN_SCOPE"
+        )
+        # Already-migrated platform idk_molecule targets remain MIGRATED_READY.
+        self.assertEqual(
+            statuses["//src/example/migrated_idk:ready_molecule"][0],
+            "MIGRATED_READY",
+        )
+
+    def test_builtin_target_calls_via_gn_ast(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/target_call/BUILD.gn",
+            """
+            source_set("dep") {}
+            _rule_kind = "rustc_library"
+            _var_name = "var_target"
+
+            target("source_set", "lit_target") {
+              deps = [
+                # inline comment inside list
+                ":dep",
+              ]
+            }
+
+            target(_rule_kind, _var_name) {
+              deps = [ ":dep" ]
+            }
+
+            target(unknown_rule_var, "dyn_rule_target") {
+              deps = [ ":dep" ]
+            }
+            """,
+        )
+
+        (
+            edges,
+            gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/target_call:lit_target",
+                "//src/example/target_call:var_target",
+                "//src/example/target_call:dyn_rule_target",
+            ],
+        )
+
+        self.assertEqual(
+            gn_info["//src/example/target_call:lit_target"]["rule_type"],
+            "source_set",
+        )
+        self.assertEqual(
+            gn_info["//src/example/target_call:var_target"]["rule_type"],
+            "rustc_library",
+        )
+        self.assertEqual(
+            statuses["//src/example/target_call:lit_target"][0],
+            "UNMIGRATED_IN_SCOPE",
+        )
+        self.assertEqual(
+            statuses["//src/example/target_call:var_target"][0],
+            "UNMIGRATED_IN_SCOPE",
+        )
+        self.assertEqual(
+            statuses["//src/example/target_call:dyn_rule_target"][0],
+            "HARD_BLOCKER",
+        )
+        for lbl in (
+            "//src/example/target_call:lit_target",
+            "//src/example/target_call:var_target",
+            "//src/example/target_call:dyn_rule_target",
+        ):
+            self.assertEqual(edges[lbl], {"//src/example/target_call:dep"}, lbl)
+
+    def test_label_shape_rejects_interpolated_file_paths_generally(
+        self,
+    ) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/label_shape/BUILD.gn",
+            """
+            executable("real_bin") {}
+            fuchsia_driver_component("real_drv") {}
+
+            custom_tool_wrapper("build_dir_path") {
+              binary = "$root_out_dir/my_tool"
+            }
+            custom_tool_wrapper("rel_interp_path") {
+              binary = "bin/$tool_name"
+            }
+            custom_tool_wrapper("label_binary") {
+              binary = ":real_bin"
+            }
+            custom_tool_wrapper("interp_label_binary") {
+              binary = "$dynamic_dir:real_bin"
+            }
+            custom_bundle("bundle_with_manifest_path") {
+              driver_components = [
+                "meta/$driver_name.cm",
+                ":real_drv",
+              ]
+            }
+            """,
+        )
+
+        pkg_targets = amd.parse_build_gn_targets_and_tests(
+            self.root, "//src/example/label_shape"
+        )
+
+        # Build-dir and relative interpolated file paths must not leak into
+        # deps or unresolved_deps on any template (without special-casing).
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:build_dir_path"]["deps"],
+            set(),
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:build_dir_path"][
+                "unresolved_deps"
+            ],
+            set(),
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:rel_interp_path"]["deps"],
+            set(),
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:rel_interp_path"][
+                "unresolved_deps"
+            ],
+            set(),
+        )
+        # Actual GN labels and label-shaped interpolations are preserved.
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:label_binary"]["deps"],
+            {"//src/example/label_shape:real_bin"},
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:interp_label_binary"][
+                "unresolved_deps"
+            ],
+            {"$dynamic_dir:real_bin"},
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:bundle_with_manifest_path"][
+                "deps"
+            ],
+            {"//src/example/label_shape:real_drv"},
+        )
+        self.assertEqual(
+            pkg_targets["//src/example/label_shape:bundle_with_manifest_path"][
+                "unresolved_deps"
+            ],
+            set(),
+        )
+
+    def test_cross_package_main_source_uses_file_label_and_exports_files(
+        self,
+    ) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/exported_pkg/BUILD.gn",
+            # Define a target sharing the file stem (`script`) to verify that
+            # `resolve_generated_subtarget` does not collapse `:script.py`.
+            'action("script") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/exported_pkg/BUILD.bazel",
+            """
+            _MORE_FILES = ["nested/entry.py"]
+
+            exports_files(
+                [
+                    "script.py",
+                ] + _MORE_FILES,
+                visibility = ["//visibility:public"],
+            )
+            """,
+        )
+        _write_build_file(
+            self.root,
+            "src/example/consumer_py/BUILD.gn",
+            """
+            python_binary("uses_exported") {
+              main_source = "//src/example/exported_pkg/script.py"
+            }
+            python_binary("uses_nested_exported") {
+              main_source = "//src/example/exported_pkg/nested/entry.py"
+            }
+            python_binary("uses_unexported") {
+              main_source = "//src/example/exported_pkg/unexported.py"
+            }
+            """,
+        )
+
+        (
+            edges,
+            _gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/consumer_py:uses_exported",
+                "//src/example/consumer_py:uses_nested_exported",
+                "//src/example/consumer_py:uses_unexported",
+            ],
+        )
+
+        self.assertEqual(
+            edges["//src/example/consumer_py:uses_exported"],
+            {"//src/example/exported_pkg:script.py"},
+        )
+        self.assertEqual(
+            statuses["//src/example/exported_pkg:script.py"][0],
+            "MIGRATED_READY",
+        )
+        self.assertIn(
+            "exports_files",
+            statuses["//src/example/exported_pkg:script.py"][1],
+        )
+        self.assertEqual(
+            edges["//src/example/consumer_py:uses_nested_exported"],
+            {"//src/example/exported_pkg:nested/entry.py"},
+        )
+        self.assertEqual(
+            statuses["//src/example/exported_pkg:nested/entry.py"][0],
+            "MIGRATED_READY",
+        )
+        self.assertEqual(
+            edges["//src/example/consumer_py:uses_unexported"],
+            {"//src/example/exported_pkg:unexported.py"},
+        )
+        self.assertEqual(
+            statuses["//src/example/exported_pkg:unexported.py"][0],
+            "UNMIGRATED_IN_SCOPE",
+        )
+
+    def test_dynamic_foreach_propagates_outer_list_appends(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/static_dep/BUILD.gn",
+            'source_set("static_dep") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/dyn_append/BUILD.gn",
+            """
+            roundtrip_test_deps = []
+            foreach(info, external_cases) {
+              validate_target = "validate.${info.name}"
+              action(validate_target) {
+                deps = [ "${info.target}($default_toolchain)" ]
+              }
+              roundtrip_test_deps += [
+                ":$validate_target",
+                "//src/example/static_dep:static_dep",
+              ]
+            }
+            group("roundtrip_tests") {
+              testonly = true
+              deps = roundtrip_test_deps
+            }
+            """,
+        )
+
+        (
+            edges,
+            gn_info,
+            _statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root, ["//src/example/dyn_append:roundtrip_tests"]
+        )
+
+        self.assertEqual(
+            edges["//src/example/dyn_append:roundtrip_tests"],
+            {"//src/example/static_dep:static_dep"},
+        )
+        self.assertEqual(
+            gn_info["//src/example/dyn_append:roundtrip_tests"][
+                "unresolved_deps"
+            ],
+            {":validate.${info.name}"},
+        )
+
+    def test_file_scope_vars_sharing_target_attr_names(self) -> None:
+        _write_build_file(
+            self.root,
+            "src/example/exp/BUILD.gn",
+            'source_set("comparer") {}\n',
+        )
+        _write_build_file(
+            self.root,
+            "src/example/file_scope_attrs/BUILD.gn",
+            """
+            host_test_data("tools") {}
+            host_test_data("extra_tool") {}
+
+            package_deps = [ "//src/example/exp:comparer" ]
+            non_go_deps = [ ":tools" ]
+            if (is_host) {
+              non_go_deps += [ ":extra_tool" ]
+            }
+
+            group("non_go_deps") {
+              testonly = true
+              deps = non_go_deps
+            }
+
+            fuchsia_test_with_expectations_package("pkg_test") {
+              deps = package_deps
+            }
+            """,
+        )
+
+        (
+            edges,
+            _gn_info,
+            _statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/example/file_scope_attrs:non_go_deps",
+                "//src/example/file_scope_attrs:pkg_test",
+            ],
+        )
+
+        self.assertEqual(
+            edges["//src/example/file_scope_attrs:non_go_deps"],
+            {
+                "//src/example/file_scope_attrs:tools",
+                "//src/example/file_scope_attrs:extra_tool",
+            },
+        )
+        self.assertEqual(
+            edges["//src/example/file_scope_attrs:pkg_test"],
+            {"//src/example/exp:comparer"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
