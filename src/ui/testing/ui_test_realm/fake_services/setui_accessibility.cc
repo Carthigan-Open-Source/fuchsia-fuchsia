@@ -2,56 +2,65 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/settings/cpp/fidl.h>
+#include <fidl/fuchsia.settings/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/sys/cpp/component_context.h>
+#include <lib/async/dispatcher.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <stdlib.h>
+#include <zircon/assert.h>
 
-#include <iostream>
-#include <utility>
+#include <vector>
 
-class SetUIAccessibility : public fuchsia::settings::Accessibility {
+class SetUIAccessibility : public fidl::Server<fuchsia_settings::Accessibility> {
  public:
-  SetUIAccessibility() = default;
+  explicit SetUIAccessibility(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
 
-  fidl::InterfaceRequestHandler<fuchsia::settings::Accessibility> GetHandler() {
-    return bindings_.GetHandler(this);
+  fidl::ProtocolHandler<fuchsia_settings::Accessibility> GetHandler() {
+    return bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure);
   }
 
   // |fuchsia.settings.Accessibility|
-  void Watch(WatchCallback callback) override {
+  void Watch(WatchCompleter::Sync& completer) override {
     // Watch() will response immediately for the first call, otherwise Watch()
     // will hang until AccessibilitySettings is updated. Because this fake
-    // setui service does not support Set(), just not call the callback.
+    // setui service does not support Set(), store the completer without
+    // replying so the channel stays open.
     if (!is_first_watch_call_) {
+      pending_watch_completers_.push_back(completer.ToAsync());
       return;
     }
 
     is_first_watch_call_ = false;
 
     // just return default settings.
-    fuchsia::settings::AccessibilitySettings settings;
-    callback(std::move(settings));
+    completer.Reply(fuchsia_settings::AccessibilitySettings{});
   }
 
   // |fuchsia.settings.Accessibility|
-  void Set(fuchsia::settings::AccessibilitySettings settings, SetCallback callback) override {
-    // Do nothing
+  void Set(SetRequest& request, SetCompleter::Sync& completer) override {
+    // Do nothing. Store the completer so the channel stays open.
+    pending_set_completers_.push_back(completer.ToAsync());
   }
 
  private:
+  async_dispatcher_t* dispatcher_;
   bool is_first_watch_call_ = true;
-  fidl::BindingSet<fuchsia::settings::Accessibility> bindings_;
+  std::vector<WatchCompleter::Async> pending_watch_completers_;
+  std::vector<SetCompleter::Async> pending_set_completers_;
+  fidl::ServerBindingGroup<fuchsia_settings::Accessibility> bindings_;
 };
 
 int main(int argc, const char** argv) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  auto context = sys::ComponentContext::CreateAndServeOutgoingDirectory();
+  SetUIAccessibility set_ui_accessibility(loop.dispatcher());
+  component::OutgoingDirectory outgoing(loop.dispatcher());
 
-  auto set_ui_accessibility = std::make_unique<SetUIAccessibility>();
-  context->outgoing()->AddPublicService(set_ui_accessibility->GetHandler());
+  ZX_ASSERT(
+      outgoing
+          .AddUnmanagedProtocol<fuchsia_settings::Accessibility>(set_ui_accessibility.GetHandler())
+          .is_ok());
+  ZX_ASSERT(outgoing.ServeFromStartupInfo().is_ok());
 
   loop.Run();
   return EXIT_SUCCESS;

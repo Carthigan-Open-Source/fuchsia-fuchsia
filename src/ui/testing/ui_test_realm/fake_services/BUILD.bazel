@@ -21,10 +21,10 @@ fx_cc_binary(
     gn_output_name = "setui_accessibility",
     tags = ["manual"],
     deps = [
-        "//sdk/fidl/fuchsia.settings:fuchsia.settings_hlcpp",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
-        "//sdk/lib/sys/cpp",
+        "//sdk/lib/component/outgoing/cpp",
     ],
 )
 
