@@ -3047,7 +3047,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/firmware/fastboot-usb:package",
+        "//src/firmware/fastboot-usb:fastboot-usb",
     ],
     core_shards = [
         "//src/firmware/fastboot-usb:meta/fastboot_usb.core_shard.cml",

@@ -848,7 +848,7 @@ group("usb_adb_function") {
 }
 
 group("fastbootd_usb_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/firmware/fastboot-usb:package" ]
+  deps = []
 }
 
 group("nanohub_support") {
