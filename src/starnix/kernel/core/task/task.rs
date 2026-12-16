@@ -72,15 +72,6 @@ atomic_bitflags! {
     }
 }
 
-impl starnix_sync::AtomicRead for AtomicTaskFlags {
-    type Value = TaskFlags;
-
-    #[inline(always)]
-    fn load(&self, order: Ordering) -> Self::Value {
-        Self::load(self, order)
-    }
-}
-
 /// This contains thread state that tracers can inspect and modify.  It is
 /// captured when a thread stops, and optionally copied back (if dirty) when a
 /// thread starts again.  An alternative implementation would involve the

@@ -6,6 +6,7 @@ use crate::{
     AtomicMonotonicInstant, LockDepGuard, LockDepWriteGuard, MappedLockDepGuard,
     MappedLockDepWriteGuard, MappedMutexGuard, MutexGuard, RwLockWriteGuard, RwSeqLockGuard,
 };
+use atomic_bitflags::{AtomicBitflags, AtomicFlags};
 use fuchsia_rcu::{
     RcuArc, RcuBox, RcuDroppable, RcuDroppableArc, RcuOptionArc, RcuOptionBox, RcuReadGuard,
     RcuReadScope, RcuWeak,
@@ -204,6 +205,15 @@ impl_atomic_read! {
     AtomicI64 => i64,
     AtomicIsize => isize,
     AtomicMonotonicInstant => zx::MonotonicInstant,
+}
+
+impl<F: AtomicFlags> AtomicRead for AtomicBitflags<F> {
+    type Value = F;
+
+    #[inline(always)]
+    fn load(&self, order: Ordering) -> Self::Value {
+        Self::load(self, order)
+    }
 }
 
 impl<T: AtomicRead, S> LockGuarded<T, S> {
@@ -468,5 +478,34 @@ mod tests {
         }
 
         assert_eq!(state.read().generation, 1);
+    }
+
+    #[::fuchsia::test]
+    fn test_lock_guarded_atomic_bitflags() {
+        atomic_bitflags::atomic_bitflags! {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            struct TestFlags: u32 {
+                const A = 1 << 0;
+                const B = 1 << 1;
+            }
+        }
+
+        struct State;
+
+        let state: LockDepRwLock<State, LevelA> = LockDepRwLock::new(State);
+        let flags_field: LockGuarded<AtomicTestFlags, State> =
+            LockGuarded::new(AtomicTestFlags::new(TestFlags::A));
+
+        assert_eq!(flags_field.load(Ordering::Relaxed), TestFlags::A);
+
+        {
+            let write_guard = state.write();
+            flags_field.write(&write_guard).store(TestFlags::B, Ordering::Relaxed);
+        }
+
+        assert_eq!(flags_field.load(Ordering::Relaxed), TestFlags::B);
+
+        let default_field: LockGuarded<AtomicTestFlags, State> = LockGuarded::default();
+        assert_eq!(default_field.load(Ordering::Relaxed), TestFlags::empty());
     }
 }
