@@ -2,58 +2,56 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::{
     CloseFreeSafe, DirEntry, DirEntryOps, DirectoryEntryType, DirentSink, FileObject, FileOps,
     FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-    RevalidateResult, SymlinkNode, emit_dotdot, fileops_impl_directory, fileops_impl_noop_sync,
-    fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+    RevalidateResult, SymlinkNode, WeakFsNodeHandle, emit_dotdot, fileops_impl_directory,
+    fileops_impl_noop_sync, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
 };
+use starnix_logging::log_warn;
 use starnix_rcu::RcuReadScope;
 use starnix_sync::{LockDepMutex, SimpleDirectoryEntriesLock, allow_subclass};
-use starnix_uapi::auth::FsCred;
+use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{errno, error};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// Helper used to populate a `SimpleDirectory` with nodes for a specific `FileSystem`.
+/// Helper used to populate a [`SimpleDirectory`] with nodes for a specific `FileSystem`.
 pub struct SimpleDirectoryMutator {
     fs: FileSystemHandle,
     pub directory: Arc<SimpleDirectory>,
+    creds: Arc<Credentials>,
+    error: OnceLock<Errno>,
 }
 
 impl SimpleDirectoryMutator {
     /// Creates a mutator that will allocate nodes in `fs` and insert them into `directory`.
     pub fn new(fs: FileSystemHandle, directory: Arc<SimpleDirectory>) -> Self {
-        Self { fs, directory }
+        Self { fs, directory, creds: Credentials::root(), error: OnceLock::new() }
+    }
+
+    fn run(&self, f: impl FnOnce() -> Result<(), Errno>) {
+        if self.error.get().is_none()
+            && let Err(err) = f()
+        {
+            let _ = self.error.set(err);
+        }
     }
 
     pub fn node(&self, name: FsString, node: FsNodeHandle) {
-        let mut state = self.directory.state.lock();
-        if state.removed {
-            return;
-        }
-        let child_dir_and_handler = state.not_found_handler.and_then(|handler| {
-            node.downcast_ops::<Arc<SimpleDirectory>>().cloned().map(|dir| (dir, handler))
-        });
-        state.entries.insert(name, node);
-        // Propagate the parent's handler after releasing `self.directory.state.lock()`, so that
-        // at most one `SimpleDirectoryEntriesLock` is held at a time.
-        std::mem::drop(state);
-        if let Some((child_dir, handler)) = child_dir_and_handler {
-            child_dir.set_not_found_handler(handler);
-        }
+        self.run(|| self.directory.insert_node(&self.creds, name, node));
     }
 
     pub fn entry(&self, name: &str, ops: impl Into<Box<dyn FsNodeOps>>, mode: FileMode) {
-        let name: FsString = name.into();
         let node =
             self.fs.create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, FsCred::root()));
-        self.node(name, node);
+        self.node(name.into(), node);
     }
 
     pub fn entry_etc(
@@ -83,14 +81,42 @@ impl SimpleDirectoryMutator {
 
     // TODO: Figure out a better way to overload this function for &str and &FsStr.
     pub fn subdir2(&self, name: &FsStr, mode: u32, build_subdir: impl FnOnce(&Self)) {
-        if let Ok(dir) = self.directory.get_or_create_subdir(&self.fs, name, mode) {
-            let mutator = SimpleDirectoryMutator::new(self.fs.clone(), dir);
+        self.run(|| {
+            let (directory, created) =
+                self.directory.get_or_create_subdir_inner(&self.creds, &self.fs, name, mode)?;
+            let mutator = SimpleDirectoryMutator {
+                fs: self.fs.clone(),
+                directory: directory.clone(),
+                creds: self.creds.clone(),
+                error: OnceLock::new(),
+            };
             build_subdir(&mutator);
-        }
+            if let Some(err) = mutator.error.into_inner() {
+                if created {
+                    let removed = {
+                        let mut state = self.directory.state.lock();
+                        let matches = state
+                            .entries
+                            .get(name)
+                            .and_then(|n| n.downcast_ops::<Arc<SimpleDirectory>>())
+                            .is_some_and(|d| Arc::ptr_eq(d, &directory));
+                        matches.then(|| state.entries.remove(name)).flatten()
+                    };
+                    if let Some(removed) = removed {
+                        SimpleDirectory::mark_removed(removed);
+                    }
+                }
+                return Err(err);
+            }
+            Ok(())
+        });
     }
 
     pub fn remove(&self, name: &FsStr) {
-        self.directory.remove(name);
+        self.run(|| {
+            self.directory.remove(name);
+            Ok(())
+        });
     }
 }
 
@@ -111,13 +137,40 @@ struct SimpleDirectoryState {
 }
 
 impl SimpleDirectoryState {
+    fn insert_node(
+        &mut self,
+        parent_node: Option<&FsNodeHandle>,
+        creds: &Credentials,
+        name: FsString,
+        node: FsNodeHandle,
+    ) -> Result<Option<(Arc<SimpleDirectory>, NotFoundHandler)>, Errno> {
+        if self.removed {
+            return error!(ENOENT);
+        }
+        if let Some(parent_node) = parent_node {
+            security::kernfs_init_security(creds, &node, parent_node, name.as_ref())?;
+        }
+        let child_dir_and_handler = if let Some(dir) = node.downcast_ops::<Arc<SimpleDirectory>>() {
+            if node.fs().is_kernfs() {
+                let _ = dir.enclosing_node.set(Arc::downgrade(&node));
+            }
+            self.not_found_handler.map(|handler| (dir.clone(), handler))
+        } else {
+            None
+        };
+        self.entries.insert(name, node);
+        Ok(child_dir_and_handler)
+    }
+
     fn try_insert(
         &mut self,
+        parent_node: Option<&FsNodeHandle>,
+        creds: &Credentials,
         fs: &FileSystemHandle,
         name: &FsStr,
         ops: impl Into<Box<dyn FsNodeOps>>,
         info: FsNodeInfo,
-    ) -> Result<FsNodeHandle, Errno> {
+    ) -> Result<(), Errno> {
         if self.removed {
             return error!(ENOENT);
         }
@@ -125,12 +178,14 @@ impl SimpleDirectoryState {
             return error!(EEXIST);
         }
         let node = fs.create_node_and_allocate_node_id(ops, info);
-        self.entries.insert(name.into(), node.clone());
-        Ok(node)
+        self.insert_node(parent_node, creds, name.into(), node)?;
+        Ok(())
     }
 
     fn create_subdir(
         &mut self,
+        parent_node: Option<&FsNodeHandle>,
+        creds: &Credentials,
         fs: &FileSystemHandle,
         name: &FsStr,
         mode: u32,
@@ -141,8 +196,11 @@ impl SimpleDirectoryState {
                 not_found_handler: self.not_found_handler,
                 removed: false,
             }),
+            enclosing_node: OnceLock::new(),
         });
         self.try_insert(
+            parent_node,
+            creds,
             fs,
             name,
             dir.clone(),
@@ -153,19 +211,21 @@ impl SimpleDirectoryState {
 
     fn get_or_create_subdir(
         &mut self,
+        parent_node: Option<&FsNodeHandle>,
+        creds: &Credentials,
         fs: &FileSystemHandle,
         name: &FsStr,
         mode: u32,
-    ) -> Result<Arc<SimpleDirectory>, Errno> {
+    ) -> Result<(Arc<SimpleDirectory>, bool), Errno> {
         if self.removed {
             return error!(ENOENT);
         }
         if let Some(node) = self.entries.get(name) {
             let dir = node.downcast_ops::<Arc<SimpleDirectory>>().ok_or_else(|| errno!(EEXIST))?;
             debug_assert!(node.info().mode.is_dir());
-            Ok(dir.clone())
+            Ok((dir.clone(), false))
         } else {
-            self.create_subdir(fs, name, mode)
+            Ok((self.create_subdir(parent_node, creds, fs, name, mode)?, true))
         }
     }
 }
@@ -182,6 +242,7 @@ fn default_not_found_handler(entry: &DirEntry, name: &FsStr) -> Errno {
 /// in the desired (usually kernel-internal, e.g. "sysfs", "proc", etc) filesystem.
 pub struct SimpleDirectory {
     state: LockDepMutex<SimpleDirectoryState, SimpleDirectoryEntriesLock>,
+    enclosing_node: OnceLock<WeakFsNodeHandle>,
 }
 
 impl SimpleDirectory {
@@ -194,7 +255,26 @@ impl SimpleDirectory {
                 not_found_handler: None,
                 removed: false,
             }),
+            enclosing_node: OnceLock::new(),
         })
+    }
+
+    fn enclosing_node(&self, fs: &FileSystemHandle) -> Option<FsNodeHandle> {
+        if !fs.is_kernfs() {
+            return None;
+        }
+        if let Some(weak) = self.enclosing_node.get() {
+            return weak.upgrade();
+        }
+        let root_node = &fs.maybe_root()?.node;
+        if root_node
+            .downcast_ops::<Arc<SimpleDirectory>>()
+            .is_some_and(|dir| std::ptr::eq(dir.as_ref(), self))
+        {
+            let _ = self.enclosing_node.set(Arc::downgrade(root_node));
+            return Some(root_node.clone());
+        }
+        None
     }
 
     /// Installs `not_found_handler` on this directory and recursively across all existing
@@ -272,25 +352,97 @@ impl SimpleDirectory {
         Some((parent, basename))
     }
 
+    fn edit_with_creds(
+        self: &Arc<Self>,
+        creds: Arc<Credentials>,
+        fs: &FileSystemHandle,
+        callback: impl FnOnce(&SimpleDirectoryMutator),
+    ) -> Result<(), Errno> {
+        if self.is_removed() {
+            return error!(ENOENT);
+        }
+        let mutator = SimpleDirectoryMutator {
+            fs: fs.clone(),
+            directory: self.clone(),
+            creds,
+            error: OnceLock::new(),
+        };
+        callback(&mutator);
+        mutator.error.into_inner().map_or(Ok(()), Err)
+    }
+
     pub fn edit(
         self: &Arc<Self>,
         fs: &FileSystemHandle,
         callback: impl FnOnce(&SimpleDirectoryMutator),
     ) {
-        if self.is_removed() {
-            return;
+        if let Err(err) = self.edit_with_creds(Credentials::root(), fs, callback)
+            && !self.is_removed()
+        {
+            log_warn!("SimpleDirectory::edit failed: {err:?}");
         }
-        let mutator = SimpleDirectoryMutator::new(fs.clone(), self.clone());
-        callback(&mutator);
     }
 
-    fn get_or_create_subdir(
+    pub(crate) fn try_edit(
+        self: &Arc<Self>,
+        fs: &FileSystemHandle,
+        callback: impl FnOnce(&SimpleDirectoryMutator),
+    ) -> Result<(), Errno> {
+        self.edit_with_creds(Credentials::root(), fs, callback)
+    }
+
+    /// Populates the directory in the context of `current_task`, initializing child nodes'
+    /// security state from this directory's `FsNode` via [`security::kernfs_init_security`].
+    ///
+    /// Returns `ENOENT` if this directory has been removed, or the first error returned by a
+    /// mutator operation (such as `kernfs_init_security` or `EEXIST` if a `subdir` collides with a
+    /// non-directory entry).
+    pub fn edit_with_task(
+        self: &Arc<Self>,
+        current_task: &CurrentTask,
+        fs: &FileSystemHandle,
+        callback: impl FnOnce(&SimpleDirectoryMutator),
+    ) -> Result<(), Errno> {
+        self.edit_with_creds(Arc::clone(&current_task.current_creds()), fs, callback)
+    }
+
+    fn insert_node(
+        &self,
+        creds: &Credentials,
+        name: FsString,
+        node: FsNodeHandle,
+    ) -> Result<(), Errno> {
+        let parent_node = self.enclosing_node(&node.fs());
+        let child_dir_and_handler = {
+            let mut state = self.state.lock();
+            state.insert_node(parent_node.as_ref(), creds, name, node)?
+        };
+        // Propagate the parent's handler after releasing `self.state.lock()`, so that at most one
+        // `SimpleDirectoryEntriesLock` is held at a time.
+        if let Some((child_dir, handler)) = child_dir_and_handler {
+            child_dir.set_not_found_handler(handler);
+        }
+        Ok(())
+    }
+
+    fn get_or_create_subdir_inner(
+        &self,
+        creds: &Credentials,
+        fs: &FileSystemHandle,
+        name: &FsStr,
+        mode: u32,
+    ) -> Result<(Arc<SimpleDirectory>, bool), Errno> {
+        let parent_node = self.enclosing_node(fs);
+        self.state.lock().get_or_create_subdir(parent_node.as_ref(), creds, fs, name, mode)
+    }
+
+    pub(crate) fn get_or_create_subdir(
         &self,
         fs: &FileSystemHandle,
         name: &FsStr,
         mode: u32,
     ) -> Result<Arc<SimpleDirectory>, Errno> {
-        self.state.lock().get_or_create_subdir(fs, name, mode)
+        Ok(self.get_or_create_subdir_inner(&Credentials::root(), fs, name, mode)?.0)
     }
 
     pub fn subdir(&self, fs: &FileSystemHandle, name: &FsStr, mode: u32) -> Arc<SimpleDirectory> {
@@ -305,7 +457,8 @@ impl SimpleDirectory {
         name: &FsStr,
         mode: u32,
     ) -> Result<Arc<SimpleDirectory>, Errno> {
-        self.state.lock().create_subdir(fs, name, mode)
+        let parent_node = self.enclosing_node(fs);
+        self.state.lock().create_subdir(parent_node.as_ref(), &Credentials::root(), fs, name, mode)
     }
 
     /// Creates or looks up `subdir_name`, and creates a new `child_name` subdirectory within it
@@ -322,9 +475,15 @@ impl SimpleDirectory {
         child_name: &FsStr,
         child_mode: u32,
     ) -> Result<Arc<SimpleDirectory>, Errno> {
+        let parent_node = self.enclosing_node(fs);
         let mut state = self.state.lock();
-        let was_created = !state.entries.contains_key(subdir_name);
-        let subdir = state.get_or_create_subdir(fs, subdir_name, subdir_mode)?;
+        let (subdir, was_created) = state.get_or_create_subdir(
+            parent_node.as_ref(),
+            &Credentials::root(),
+            fs,
+            subdir_name,
+            subdir_mode,
+        )?;
         // Safe because locking parent then child strictly follows the directory tree hierarchy.
         let _token = allow_subclass();
         subdir.create_subdir(fs, child_name, child_mode).inspect_err(|_| {
@@ -345,8 +504,15 @@ impl SimpleDirectory {
         target: &FsStr,
     ) -> Result<(), Errno> {
         let (ops, info) = SymlinkNode::new(target, FsCred::root());
-        self.state.lock().try_insert(fs, name, ops, info)?;
-        Ok(())
+        let parent_node = self.enclosing_node(fs);
+        self.state.lock().try_insert(
+            parent_node.as_ref(),
+            &Credentials::root(),
+            fs,
+            name,
+            ops,
+            info,
+        )
     }
 
     /// Removes `child_name` from `subdir_name`, and removes `subdir_name` itself if it becomes
@@ -402,7 +568,11 @@ impl SimpleDirectory {
 
     pub fn into_node(self: Arc<Self>, fs: &FileSystemHandle, mode: u32) -> FsNodeHandle {
         let info = FsNodeInfo::new(mode!(IFDIR, mode), FsCred::root());
-        fs.create_node_and_allocate_node_id(self, info)
+        let node = fs.create_node_and_allocate_node_id(self.clone(), info);
+        if fs.is_kernfs() {
+            let _ = self.enclosing_node.set(Arc::downgrade(&node));
+        }
+        node
     }
 }
 
@@ -497,9 +667,15 @@ impl FileOps for SimpleDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::{DirEntryHandle, FsNodeOps, MountInfo};
-    use starnix_uapi::errno;
+    use crate::fs::sysfs::get_sysfs;
+    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
+    use crate::vfs::pseudo::simple_file::BytesFile;
+    use crate::vfs::{
+        CacheMode, DirEntryHandle, FileSystem, FileSystemOps, FileSystemOptions, FsNodeOps,
+        MountInfo, ValueOrSize, XattrOp,
+    };
+    use starnix_types::vfs::default_statfs;
+    use starnix_uapi::{XATTR_NAME_SELINUX, errno, statfs};
 
     #[fuchsia::test]
     async fn test_default_not_found_handler() {
@@ -778,6 +954,137 @@ mod tests {
                 Some(errno!(EEXIST))
             );
             assert!(dir.lookup("link".into()).is_some());
+        })
+        .await;
+    }
+
+    fn set_selinux_label(task: &CurrentTask, node: &FsNodeHandle, ctx: &[u8]) {
+        let name = XATTR_NAME_SELINUX.to_bytes().into();
+        security::fs_node_setsecurity(task, node, name, ctx, XattrOp::Set).unwrap();
+    }
+
+    fn assert_selinux_label(task: &CurrentTask, node: &FsNodeHandle, expected: &[u8]) {
+        let name = XATTR_NAME_SELINUX.to_bytes().into();
+        let ValueOrSize::Value(got) = security::fs_node_getsecurity(task, node, name, 256).unwrap()
+        else {
+            panic!("unexpected Size");
+        };
+        assert_eq!(got.strip_suffix(b"\0"), Some(expected));
+    }
+
+    #[fuchsia::test]
+    async fn test_kernfs_init_security_labeling_and_errors() {
+        const POLICY: &[u8] =
+            include_bytes!("../../../../lib/selinux/testdata/micro_policies/hooks_tests_policy");
+        spawn_kernel_with_selinux_and_run(async |task, security_server| {
+            security::selinuxfs_load_policy(task, POLICY.to_vec()).unwrap();
+            let fs = get_sysfs(task.kernel());
+            let empty = || BytesFile::new_node(vec![]);
+            let parent_context = b"u:object_r:test_valid_t:s0";
+            let fscreate_context = b"u:object_r:test_different_valid_t:s0";
+
+            let mut creds = Credentials::clone(&task.current_creds());
+            creds.security_state.fscreate_sid =
+                Some(security_server.security_context_to_sid(fscreate_context.into()).unwrap());
+            let fscreate_creds = Arc::new(creds);
+
+            // Unlabeled parent leaves children unlabeled even with `fscreate_sid`.
+            let unlabeled_dir = SimpleDirectory::new();
+            let unlabeled_root =
+                DirEntry::new_unrooted(unlabeled_dir.clone().into_node(&fs, 0o755));
+            security::fs_node_init_with_dentry(task, &unlabeled_root).unwrap();
+            task.override_creds(fscreate_creds.clone(), || {
+                unlabeled_dir
+                    .edit_with_task(task, &fs, |dir| {
+                        dir.entry("f", empty(), mode!(IFREG, 0o644));
+                    })
+                    .unwrap();
+            });
+            let file =
+                unlabeled_root.component_lookup(task, &MountInfo::detached(), "f".into()).unwrap();
+            assert_selinux_label(task, &file.node, b"u:object_r:unlabeled_t:s0");
+
+            // Explicitly labeled parent: kernel creds inherit parent label, task creds use fscreate.
+            let dir = SimpleDirectory::new();
+            let dir_node = dir.clone().into_node(&fs, 0o755);
+            set_selinux_label(task, &dir_node, parent_context);
+
+            dir.create_subdir(&fs, "sub".into(), 0o755).unwrap();
+            dir.create_nested_subdir(&fs, "g".into(), 0o755, "n".into(), 0o755).unwrap();
+            dir.create_symlink(&fs, "link".into(), "sub".into()).unwrap();
+            dir.edit(&fs, |dir| dir.entry("f", empty(), mode!(IFREG, 0o644)));
+            task.override_creds(fscreate_creds, || {
+                dir.edit_with_task(task, &fs, |dir| {
+                    dir.subdir("t", 0o755, |subdir| {
+                        subdir.entry("f", empty(), mode!(IFREG, 0o644));
+                    });
+                })
+                .unwrap();
+            });
+            for (path, expected_context) in [
+                ("sub", parent_context.as_slice()),
+                ("g", parent_context),
+                ("g/n", parent_context),
+                ("link", parent_context),
+                ("f", parent_context),
+                ("t", fscreate_context),
+                ("t/f", fscreate_context),
+            ] {
+                assert_selinux_label(task, &dir.lookup(path.into()).unwrap(), expected_context);
+            }
+
+            // Labeling error aborts, skips remaining entries, rolls back new subdirs, and
+            // preserves pre-existing subdirs.
+            let invalid_mode = FileMode::from_bits(starnix_uapi::S_IFMT);
+            let err = dir.try_edit(&fs, |dir| {
+                dir.subdir("new", 0o755, |subdir| {
+                    subdir.entry("bad", empty(), invalid_mode);
+                    subdir.entry("skip", empty(), mode!(IFREG, 0o644));
+                });
+                dir.entry("skip2", empty(), mode!(IFREG, 0o644));
+            });
+            assert_eq!(err.unwrap_err(), errno!(EINVAL));
+            assert!(dir.lookup("new".into()).is_none() && dir.lookup("skip2".into()).is_none());
+
+            let existing_subdir = dir.get_or_create_subdir(&fs, "sub".into(), 0o755).unwrap();
+            let err = dir.try_edit(&fs, |dir| {
+                dir.subdir("sub", 0o755, |subdir| subdir.entry("bad", empty(), invalid_mode));
+            });
+            assert_eq!(err.unwrap_err(), errno!(EINVAL));
+            assert!(
+                !existing_subdir.is_removed() && existing_subdir.lookup("bad".into()).is_none()
+            );
+            assert_eq!(
+                dir.get_or_create_subdir(&fs, "link".into(), 0o755).err(),
+                Some(errno!(EEXIST))
+            );
+
+            // Non-kernfs filesystems do not invoke `kernfs_init_security()` even when explicitly
+            // labeled.
+            struct NonKernFs;
+            impl FileSystemOps for NonKernFs {
+                fn statfs(&self, _: &FileSystem, _: &CurrentTask) -> Result<statfs, Errno> {
+                    Ok(default_statfs(0))
+                }
+                fn name(&self) -> &'static FsStr {
+                    "tracefs".into()
+                }
+            }
+            let non_kernfs_dir = SimpleDirectory::new();
+            let non_kernfs_fs = FileSystem::new(
+                task.kernel(),
+                CacheMode::Uncached,
+                NonKernFs,
+                FileSystemOptions::default(),
+            )
+            .unwrap();
+            non_kernfs_fs.create_root(non_kernfs_fs.allocate_ino(), non_kernfs_dir.clone());
+            security::file_system_resolve_security(task, &non_kernfs_fs).unwrap();
+            assert!(!non_kernfs_fs.is_kernfs());
+            set_selinux_label(task, &non_kernfs_fs.root().node, parent_context);
+            non_kernfs_dir
+                .try_edit(&non_kernfs_fs, |dir| dir.entry("f", empty(), invalid_mode))
+                .unwrap();
         })
         .await;
     }

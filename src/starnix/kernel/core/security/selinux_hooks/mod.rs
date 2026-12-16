@@ -533,7 +533,7 @@ struct TaskBoundState {
 
 enum DecodedState<'a> {
     Uninitialized,
-    Inline { sid: Option<SecurityId>, class: FsNodeClass },
+    Inline { sid: Option<SecurityId>, class: FsNodeClass, explicit: bool },
     FromTask(&'a TaskBoundState),
 }
 
@@ -548,8 +548,9 @@ enum DecodedState<'a> {
 ///   - Bit 0 is `1`, bits 16..32 hold `FsNodeClass` (`u16`), bits 32..64 are `0`.
 ///   - Decodes to `(None, Some(class))`. `is_labeled()` is `false`.
 /// - **3. Inline SID and class** (`(raw & INLINE_TAG) == 1`, bits 32..64 are non-zero):
-///   - Bit 0 is `1`, bits 16..32 hold `FsNodeClass` (`u16`), bits 32..64 hold `SecurityId`
-///     (`NonZeroU32`).
+///   - Bit 0 is `1`, bit 1 (`EXPLICIT_LABEL_TAG`) indicates whether the label was explicitly
+///     assigned via `setxattr("security.selinux")` or inherited through `kernfs_init_security`,
+///     bits 16..32 hold `FsNodeClass` (`u16`), bits 32..64 hold `SecurityId` (`NonZeroU32`).
 ///   - Decodes to `(Some(sid), Some(class))`. `is_labeled()` is `true`.
 /// - **4. Task-bound pointer** (`(raw & INLINE_TAG) == 0` and `raw != 0`):
 ///   - Bit 0 is `0` because `raw` is an 8-byte-aligned `Box<TaskBoundState>` pointer.
@@ -558,20 +559,21 @@ enum DecodedState<'a> {
 /// State transitions are monotonic:
 /// - `class` is initialized on the first transition out of `UNINITIALIZED` (either to
 ///   `(None, Some(class))` via `ensure_class` or directly to `(Some(sid), Some(class))` via
-///   `set_sid_and_class`). `set_sid` and `set_from_task` preserve the existing `class`, whereas
-///   `set_sid_and_class` may refine `class` before the node is published (e.g., `new_memfd`
-///   refining `FileClass::File` to `FileClass::MemFdFile`).
+///   `set_sid_and_class`). `set_sid`, `set_explicit_sid`, and `set_from_task` preserve the
+///   existing `class`, whereas `set_sid_and_class` may refine `class` before the node is
+///   published (e.g., `new_memfd` refining `FileClass::File` to `FileClass::MemFdFile`).
 /// - A node is labeled either from a task (`set_from_task`) or with a `SecurityId` (`set_sid` /
-///   `set_sid_and_class`) and never switches between the two. Because a published
-///   `TaskBoundState` pointer is never replaced until [`Drop::drop`], readers can borrow it
-///   directly for `&self` without RCU.
+///   `set_explicit_sid` / `set_sid_and_class`) and never switches between the two. Because a
+///   published `TaskBoundState` pointer is never replaced until [`Drop::drop`], readers can
+///   borrow it directly for `&self` without RCU.
 #[derive(Debug, Default)]
 pub(super) struct FsNodeState(AtomicUsize);
 
 impl FsNodeState {
     const _LAYOUT_ASSERTIONS: () = {
         // Inline packing places the 32-bit `SecurityId` in bits 32..64, the 16-bit `FsNodeClass`
-        // in bits 16..32, and the inline tag in bit 0, requiring at least a 64-bit `AtomicUsize`.
+        // in bits 16..32, the explicit-label flag in bit 1, and the inline tag in bit 0,
+        // requiring at least a 64-bit `AtomicUsize`.
         assert!(std::mem::size_of::<AtomicUsize>() >= 8);
         // `TaskBoundState` is boxed and its raw pointer is stored in `self.0`; an alignment of at
         // least 2 guarantees bit 0 is `0`, distinguishing pointers from `INLINE_TAG` (`1`).
@@ -580,6 +582,7 @@ impl FsNodeState {
 
     const UNINITIALIZED: usize = 0;
     const INLINE_TAG: usize = 1;
+    const EXPLICIT_LABEL_TAG: usize = 1 << 1;
     const CLASS_SHIFT: u32 = 16;
     const SID_SHIFT: u32 = 32;
 
@@ -589,10 +592,12 @@ impl FsNodeState {
     }
 
     #[inline]
-    fn encode_inline(sid: Option<SecurityId>, class: FsNodeClass) -> usize {
+    fn encode_inline(sid: Option<SecurityId>, class: FsNodeClass, explicit: bool) -> usize {
+        debug_assert!(!explicit || sid.is_some());
         let sid_bits = sid.map_or(0, |security_id| security_id.0.get() as usize) << Self::SID_SHIFT;
         let raw_class: u16 = zerocopy::transmute!(class);
-        Self::INLINE_TAG | ((raw_class as usize) << Self::CLASS_SHIFT) | sid_bits
+        let explicit_bits = if explicit { Self::EXPLICIT_LABEL_TAG } else { 0 };
+        Self::INLINE_TAG | explicit_bits | ((raw_class as usize) << Self::CLASS_SHIFT) | sid_bits
     }
 
     #[inline]
@@ -604,7 +609,8 @@ impl FsNodeState {
             let class = unsafe {
                 std::mem::transmute::<u16, FsNodeClass>((raw >> Self::CLASS_SHIFT) as u16)
             };
-            DecodedState::Inline { sid, class }
+            let explicit = (raw & Self::EXPLICIT_LABEL_TAG) != 0;
+            DecodedState::Inline { sid, class, explicit }
         } else if raw != Self::UNINITIALIZED {
             // SAFETY: A non-zero value without `INLINE_TAG` is a write-once `TaskBoundState`
             // pointer that is only freed in `Drop::drop(&mut self)`, so the pointee remains valid
@@ -628,7 +634,7 @@ impl FsNodeState {
     pub(super) fn sid_and_class(&self) -> (Option<SecurityId>, Option<FsNodeClass>) {
         match self.decode(self.0.load(Ordering::Acquire)) {
             DecodedState::Uninitialized => (None, None),
-            DecodedState::Inline { sid, class } => (sid, Some(class)),
+            DecodedState::Inline { sid, class, .. } => (sid, Some(class)),
             DecodedState::FromTask(TaskBoundState { task_state, class }) => {
                 (Some(task_state.real_creds().security_state.current_sid), Some(*class))
             }
@@ -638,6 +644,16 @@ impl FsNodeState {
     #[inline]
     pub(super) fn sid(&self) -> Option<SecurityId> {
         self.sid_and_class().0
+    }
+
+    /// Returns the node's `SecurityId` if it was explicitly assigned (via
+    /// `setxattr("security.selinux")` or `kernfs_init_security`), or `None` otherwise.
+    #[inline]
+    pub(super) fn explicit_sid(&self) -> Option<SecurityId> {
+        match self.decode(self.0.load(Ordering::Acquire)) {
+            DecodedState::Inline { sid: Some(sid), explicit: true, .. } => Some(sid),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -663,14 +679,27 @@ impl FsNodeState {
     }
 
     pub(super) fn set_sid_and_class(&self, sid: SecurityId, class: FsNodeClass) {
-        let old_raw = self.0.swap(Self::encode_inline(Some(sid), class), Ordering::AcqRel);
+        let old_raw = self
+            .0
+            .swap(Self::encode_inline(Some(sid), class, /* explicit = */ false), Ordering::AcqRel);
+        assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
+    }
+
+    fn set_sid_internal(&self, sid: SecurityId, explicit: bool) {
+        let class = self.class().expect("Class must be set before updating FsNode label");
+        let old_raw =
+            self.0.swap(Self::encode_inline(Some(sid), class, explicit), Ordering::AcqRel);
         assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
     }
 
     pub(super) fn set_sid(&self, sid: SecurityId) {
-        let class = self.class().expect("Class must be set before updating FsNode label");
-        let old_raw = self.0.swap(Self::encode_inline(Some(sid), class), Ordering::AcqRel);
-        assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
+        self.set_sid_internal(sid, /* explicit = */ false);
+    }
+
+    /// Updates the node's SID and marks it as explicitly labeled (e.g. via
+    /// `setxattr("security.selinux")` or `kernfs_init_security`).
+    pub(super) fn set_explicit_sid(&self, sid: SecurityId) {
+        self.set_sid_internal(sid, /* explicit = */ true);
     }
 
     pub(super) fn set_from_task(&self, task_state: &TaskPersistentInfo) {
@@ -679,13 +708,13 @@ impl FsNodeState {
         let old_raw = self.0.swap(ptr as usize, Ordering::AcqRel);
         assert_eq!(
             old_raw,
-            Self::encode_inline(None, class),
+            Self::encode_inline(None, class, /* explicit = */ false),
             "FromTask transition requires an unlabeled node"
         );
     }
 
     pub(super) fn ensure_class(&self, fallback_class: FsNodeClass) -> FsNodeClass {
-        let new_raw = Self::encode_inline(None, fallback_class);
+        let new_raw = Self::encode_inline(None, fallback_class, /* explicit = */ false);
         match self.0.compare_exchange(
             Self::UNINITIALIZED,
             new_raw,
@@ -702,7 +731,8 @@ impl FsNodeState {
     #[cfg(test)]
     pub(super) fn clear_label_for_test(&self) {
         let class = self.class().expect("Class must be set before clearing FsNode label");
-        let old_raw = self.0.swap(Self::encode_inline(None, class), Ordering::AcqRel);
+        let old_raw =
+            self.0.swap(Self::encode_inline(None, class, /* explicit = */ false), Ordering::AcqRel);
         assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
     }
 }
@@ -835,6 +865,7 @@ mod tests {
             let state = FsNodeState::default();
             assert!(!state.is_labeled());
             assert_eq!(state.sid(), None);
+            assert_eq!(state.explicit_sid(), None);
             assert_eq!(state.class(), None);
             assert_eq!(state.sid_and_class(), (None, None));
             assert_eq!(state.task_state(), None);
@@ -850,6 +881,7 @@ mod tests {
             );
             assert!(!state.is_labeled());
             assert_eq!(state.sid(), None);
+            assert_eq!(state.explicit_sid(), None);
             assert_eq!(state.class(), Some(FsNodeClass::File(FileClass::Dir)));
             assert_eq!(state.sid_and_class(), (None, Some(FsNodeClass::File(FileClass::Dir))));
 
@@ -857,11 +889,24 @@ mod tests {
             state.set_sid(sid);
             assert!(state.is_labeled());
             assert_eq!(state.sid(), Some(sid));
+            assert_eq!(state.explicit_sid(), None);
             assert_eq!(state.class(), Some(FsNodeClass::File(FileClass::Dir)));
             assert_eq!(state.sid_and_class(), (Some(sid), Some(FsNodeClass::File(FileClass::Dir))));
 
+            let explicit_sid = SecurityId(NonZeroU32::new(9).unwrap());
+            state.set_explicit_sid(explicit_sid);
+            assert!(state.is_labeled());
+            assert_eq!(state.sid(), Some(explicit_sid));
+            assert_eq!(state.explicit_sid(), Some(explicit_sid));
+            assert_eq!(state.class(), Some(FsNodeClass::File(FileClass::Dir)));
+            assert_eq!(
+                state.sid_and_class(),
+                (Some(explicit_sid), Some(FsNodeClass::File(FileClass::Dir)))
+            );
+
             state.clear_label_for_test();
             assert!(!state.is_labeled());
+            assert_eq!(state.explicit_sid(), None);
             assert_eq!(state.sid_and_class(), (None, Some(FsNodeClass::File(FileClass::Dir))));
 
             // Round-trip `SecurityId` boundary values and both `FileClass` and `SocketClass`
@@ -903,6 +948,7 @@ mod tests {
                 // the `Arc`.
                 assert_eq!(task_state.task_state(), Some(&task_info));
                 assert_eq!(task_state.sid(), Some(task_sid));
+                assert_eq!(task_state.explicit_sid(), None);
                 assert_eq!(task_state.class(), Some(FsNodeClass::File(FileClass::LnkFile)));
                 assert_eq!(
                     task_state.sid_and_class(),

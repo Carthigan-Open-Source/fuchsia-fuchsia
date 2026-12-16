@@ -658,6 +658,32 @@ pub fn dentry_init_security(
     })
 }
 
+/// Initializes the security state of a newly created `kernfs`-style `FsNode` (`new_node`) when its
+/// `parent` has an explicit security label (set via `security.selinux` extended attribute or
+/// inherited from an ancestor).
+/// Corresponds to the `kernfs_init_security()` LSM hook.
+pub fn kernfs_init_security(
+    creds: &Credentials,
+    new_node: &FsNode,
+    parent: &FsNode,
+    name: &FsStr,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.kernfs_init_security");
+    let (Some(new_node), Some(parent)) =
+        (NonPrivateFsNode::assert_from(new_node), NonPrivateFsNode::assert_from(parent))
+    else {
+        return Ok(());
+    };
+    let Some(kernel) = parent.fs().kernel.upgrade() else {
+        return Ok(());
+    };
+    let Some(state) = kernel.security_state.state.as_ref().filter(|state| state.has_policy())
+    else {
+        return Ok(());
+    };
+    selinux_hooks::fs_node::kernfs_init_security(&state.server, creds, new_node, parent, name)
+}
+
 /// Called by specialist file-system implementations before creating a new `FsNode`, to obtain the
 /// SID with which the code will be labeled, in advance.
 ///

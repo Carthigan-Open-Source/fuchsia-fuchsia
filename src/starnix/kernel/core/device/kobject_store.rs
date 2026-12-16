@@ -204,13 +204,17 @@ impl KObjectStore {
         self.get_or_create_class("rtc".into())
     }
 
-    fn ensure_dir(&self, path: &[&FsStr]) -> Arc<SimpleDirectory> {
+    fn try_ensure_dir(&self, path: &[&FsStr]) -> Result<Arc<SimpleDirectory>, Errno> {
         let fs = self.fs();
         let mut dir = self.root.clone();
         for component in path {
-            dir = dir.subdir(fs, component, 0o755);
+            dir = dir.get_or_create_subdir(fs, component, 0o755)?;
         }
-        dir
+        Ok(dir)
+    }
+
+    fn ensure_dir(&self, path: &[&FsStr]) -> Arc<SimpleDirectory> {
+        self.try_ensure_dir(path).expect("sysfs directory creation failed")
     }
 
     fn lookup_dir(&self, path: &[&FsStr]) -> Option<Arc<SimpleDirectory>> {
@@ -272,7 +276,7 @@ impl KObjectStore {
         };
         let parent_dir = match parent.as_ref() {
             Some(parent) => parent.dir().ok_or_else(|| errno!(ENOENT))?,
-            None => self.ensure_dir(&[b"devices".into()]),
+            None => self.try_ensure_dir(&[b"devices".into()])?,
         };
         let dir = if let Some(glue_dir) =
             Device::glue_dir_name_for(parent.as_ref(), subsystem.as_ref())
@@ -289,14 +293,14 @@ impl KObjectStore {
                 }
                 self.remove_device_dir(&device);
             });
-        dir.edit(self.fs(), |mutator| {
+        dir.try_edit(self.fs(), |mutator| {
             if let Some(target) = device.subsystem_symlink_target() {
                 mutator.symlink("subsystem".into(), target.as_ref());
             }
             build_directory(&device, mutator);
-        });
+        })?;
         for (link_dir, link_name, target) in
-            self.device_symlinks(&device, /* create_dirs = */ true)
+            self.device_symlinks(&device, /* create_dirs = */ true)?
         {
             link_dir.create_symlink(self.fs(), link_name.as_ref(), target.as_ref())?;
             rollback.push((link_dir, link_name));
@@ -305,8 +309,12 @@ impl KObjectStore {
         Ok(device)
     }
 
-    fn symlink_dir(&self, path: &[&FsStr], create: bool) -> Option<Arc<SimpleDirectory>> {
-        if create { Some(self.ensure_dir(path)) } else { self.lookup_dir(path) }
+    fn symlink_dir(
+        &self,
+        path: &[&FsStr],
+        create: bool,
+    ) -> Result<Option<Arc<SimpleDirectory>>, Errno> {
+        if create { self.try_ensure_dir(path).map(Some) } else { Ok(self.lookup_dir(path)) }
     }
 
     /// Returns `(link_dir, link_name, target)` entries for `device` in the order they should be
@@ -315,7 +323,7 @@ impl KObjectStore {
         &self,
         device: &Device,
         create_dirs: bool,
-    ) -> Vec<(Arc<SimpleDirectory>, FsString, FsString)> {
+    ) -> Result<Vec<(Arc<SimpleDirectory>, FsString, FsString)>, Errno> {
         let mut links = Vec::with_capacity(3);
         let name = device.name().to_owned();
         match device.subsystem() {
@@ -330,18 +338,18 @@ impl KObjectStore {
         if let Some(metadata) = device.metadata() {
             let dev_subdir: &FsStr = match metadata.mode {
                 DeviceMode::Block => {
-                    if let Some(dir) = self.symlink_dir(&[b"block".into()], create_dirs) {
+                    if let Some(dir) = self.symlink_dir(&[b"block".into()], create_dirs)? {
                         links.push((dir, name, device.path_from_depth(1)));
                     }
                     b"block".into()
                 }
                 DeviceMode::Char => b"char".into(),
             };
-            if let Some(dir) = self.symlink_dir(&[b"dev".into(), dev_subdir], create_dirs) {
+            if let Some(dir) = self.symlink_dir(&[b"dev".into(), dev_subdir], create_dirs)? {
                 links.push((dir, metadata.devt.to_string().into(), device.path_from_depth(2)));
             }
         }
-        links
+        Ok(links)
     }
 
     fn remove_device_dir(&self, device: &Device) {
@@ -367,10 +375,10 @@ impl KObjectStore {
     /// Most clients hold weak references to KObjects, which means those references will become
     /// invalid shortly after this function is called.
     pub(super) fn remove(&self, device: &Device) {
-        for (link_dir, link_name, _) in
-            self.device_symlinks(device, /* create_dirs = */ false).into_iter().rev()
-        {
-            link_dir.remove(link_name.as_ref());
+        if let Ok(links) = self.device_symlinks(device, /* create_dirs = */ false) {
+            for (link_dir, link_name, _) in links.into_iter().rev() {
+                link_dir.remove(link_name.as_ref());
+            }
         }
         self.remove_device_dir(device);
     }

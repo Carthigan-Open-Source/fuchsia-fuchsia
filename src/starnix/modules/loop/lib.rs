@@ -201,12 +201,9 @@ impl LoopDevice {
         if self.backing_file.is_some() {
             return error!(EBUSY);
         }
-        state.size_limit = backing_size;
-        let prev = self.backing_file.write(&*state).swap(Some(backing_file));
-        debug_assert!(prev.is_none());
         if let Some(sysfs_dir) = state.k_device.as_ref().and_then(Device::dir) {
             let device_weak = Arc::downgrade(self);
-            sysfs_dir.edit(&get_sysfs(current_task.kernel()), |dir| {
+            sysfs_dir.edit_with_task(current_task, &get_sysfs(current_task.kernel()), |dir| {
                 dir.subdir("loop", 0o755, |dir| {
                     dir.entry(
                         "backing_file",
@@ -214,8 +211,11 @@ impl LoopDevice {
                         mode!(IFREG, 0o644),
                     );
                 });
-            });
+            })?;
         }
+        state.size_limit = backing_size;
+        let prev = self.backing_file.write(&*state).swap(Some(backing_file));
+        debug_assert!(prev.is_none());
         Ok(())
     }
 

@@ -481,6 +481,43 @@ pub(in crate::security) fn fs_node_init_on_create(
     Ok(xattr)
 }
 
+/// Initializes the security label of `new_node` from `parent` and `creds` when `parent` has an
+/// explicit security label (set via `setxattr("security.selinux")` or inherited from an ancestor),
+/// or leaves `new_node` unlabeled so it resolves its default `genfscon` label on first lookup.
+pub(in crate::security) fn kernfs_init_security(
+    security_server: &SecurityServer,
+    creds: &Credentials,
+    new_node: NonPrivateFsNode<'_>,
+    parent: NonPrivateFsNode<'_>,
+    name: &FsStr,
+) -> Result<(), Errno> {
+    if new_node.selinux_state().is_labeled() {
+        return Ok(());
+    }
+    let Some(parent_sid) = parent.selinux_state().explicit_sid() else {
+        return Ok(());
+    };
+
+    let new_node_class = fs_node_ensure_class(new_node)?;
+    let sid = if let Some(sid) = creds.security_state.fscreate_sid {
+        sid
+    } else {
+        let local_cache = Default::default();
+        security_server
+            .as_permission_check(&local_cache)
+            .compute_create_sid(
+                creds.security_state.current_sid,
+                parent_sid,
+                new_node_class.into(),
+                name.as_ref(),
+            )
+            .map_err(|_| errno!(EPERM))?
+    };
+
+    new_node.selinux_state().set_explicit_sid(sid);
+    Ok(())
+}
+
 pub(in crate::security) fn dentry_create_files_as(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
@@ -1354,10 +1391,12 @@ pub(in crate::security) fn fs_node_setsecurity(
         fs_node.ops().set_xattr(&fs_node, current_task, name, value, op)?;
     }
 
-    // Finally, update the label cached on the file node.
+    // Finally, update the label cached on the file node, marking it as explicitly labeled so
+    // `kernfs_init_security` can propagate it to newly created children in `genfscon`+`seclabel`
+    // filesystems that do not persist xattrs.
     let new_sid = security_server.security_context_to_sid(value.into()).ok();
     let effective_new_sid = new_sid.unwrap_or_else(|| InitialSid::Unlabeled.into());
-    set_cached_sid(fs_node, effective_new_sid);
+    fs_node.selinux_state().set_explicit_sid(effective_new_sid);
 
     Ok(Some(()))
 }

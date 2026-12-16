@@ -22,6 +22,9 @@ impl FileSystemOps for SysFs {
     fn name(&self) -> &'static FsStr {
         "sysfs".into()
     }
+    fn is_kernfs(&self) -> bool {
+        true
+    }
 }
 
 /// Reports lookups of missing `/sys` entries via `track_stub_log!`, to surface sysfs nodes that

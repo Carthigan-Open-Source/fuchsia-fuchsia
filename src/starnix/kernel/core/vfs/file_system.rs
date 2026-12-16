@@ -705,6 +705,10 @@ impl FileSystem {
         self.ops.is_storage_backed()
     }
 
+    pub fn is_kernfs(&self) -> bool {
+        self.ops.is_kernfs()
+    }
+
     /// Returns the filesystem-specific mount options for display in /proc/mounts and
     /// /proc/[pid]/mountinfo, each preceded by a comma: the LSM options followed by the remaining
     /// mount parameters.
@@ -957,6 +961,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Only return `true` for `CacheMode::Cached` filesystems with `DefaultDirEntryOps` whose
     /// directory contents cannot change out of band.
     fn can_cache_negative_dentries(&self) -> bool {
+        false
+    }
+
+    /// Returns whether this filesystem has Linux `kernfs` labeling semantics (e.g. `sysfs`),
+    /// invoking [`crate::security::kernfs_init_security`] when inserting child nodes.
+    fn is_kernfs(&self) -> bool {
         false
     }
 
