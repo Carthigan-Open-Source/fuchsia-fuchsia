@@ -7,6 +7,7 @@ import("//build/components.gni")
 import("//build/fuzz.gni")
 import("//build/test.gni")
 import("//build/testing/cc_test_executable.gni")
+import("//sdk/lib/c/experimental.gni")
 
 declare_args() {
   # Enables the tracing feature of mdns, which can be turned on using
@@ -38,6 +39,9 @@ executable("bin") {
   if (enable_mdns_trace) {
     defines = [ "MDNS_TRACE" ]
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 source_set("source_set") {
@@ -204,6 +208,9 @@ test("mdns_test") {
   if (enable_mdns_trace) {
     defines = [ "MDNS_TRACE" ]
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 fuchsia_component("component") {
@@ -215,6 +222,9 @@ fuchsia_component("component") {
 
 fuchsia_package("mdns") {
   deps = [ ":component" ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 config_data_for_assembly("mdns_fuchsia_udp_config") {
@@ -239,6 +249,9 @@ fuchsia_unittest_package("mdns-tests") {
       max_severity = "ERROR"
     }
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_library_fuzzer("packet_reader_fuzzer") {
