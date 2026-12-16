@@ -323,6 +323,10 @@ impl Encodable for PlaybackStatusChangedNotificationResponse {
     }
 }
 
+/// Track identifier indicating no track is currently selected.
+/// Defined in AVRCP 1.6.2 Section 6.7.2, Table 6.32.
+pub const NO_TRACK_SELECTED_ID: u64 = u64::MAX;
+
 #[derive(Debug)]
 /// AVRCP 1.6.1 section 6.7.2 RegisterNotification
 pub struct TrackChangedNotificationResponse {
@@ -343,7 +347,7 @@ impl TrackChangedNotificationResponse {
 
     #[cfg(test)]
     pub fn none() -> Self {
-        Self::new(u64::MAX)
+        Self::new(NO_TRACK_SELECTED_ID)
     }
 
     pub fn identifier(&self) -> u64 {

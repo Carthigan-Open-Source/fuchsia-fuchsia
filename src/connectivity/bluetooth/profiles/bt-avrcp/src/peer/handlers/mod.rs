@@ -4,7 +4,7 @@
 
 use bt_avctp::{AvcCommand, AvcOpCode, AvcPacketType, AvcResponseType};
 use fidl_fuchsia_bluetooth_avrcp::{
-    AddressedPlayerId, AvcPanelCommand, Notification, TargetPassthroughError,
+    self as fidl_avrcp, AddressedPlayerId, AvcPanelCommand, Notification, TargetPassthroughError,
 };
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
@@ -290,6 +290,29 @@ fn send_avc_reject(
     command.send_response(AvcResponseType::Rejected, &buf[..]).map_err(|e| Error::AvctpError(e))
 }
 
+/// Populates AVRCP 1.6.2 default values for unset fields of `notification`.
+///
+/// Called before sending `INTERIM` and forwarding `current` to `WatchNotification` so the target
+/// handler compares against the same value sent to the remote controller.
+fn notification_with_defaults(
+    mut notification: Notification,
+    notify_event_id: &NotificationEventId,
+) -> Notification {
+    match notify_event_id {
+        NotificationEventId::EventPlaybackStatusChanged => {
+            let _ = notification.status.get_or_insert(fidl_avrcp::PlaybackStatus::Stopped);
+        }
+        NotificationEventId::EventTrackChanged => {
+            let _ = notification.track_id.get_or_insert(NO_TRACK_SELECTED_ID);
+        }
+        NotificationEventId::EventPlaybackPosChanged => {
+            let _ = notification.pos.get_or_insert(SONG_POSITION_NOT_SUPPORTED);
+        }
+        _ => {}
+    }
+    notification
+}
+
 /// Parse a notification and return a response encoder impl
 fn notification_response(
     notification: &Notification,
@@ -305,17 +328,17 @@ fn notification_response(
     Ok(match notify_event_id {
         &NotificationEventId::EventPlaybackStatusChanged => {
             Box::new(PlaybackStatusChangedNotificationResponse::new(
-                notification.status.ok_or(StatusCode::InternalError)?.into(),
+                notification.status.map_or(PlaybackStatus::Stopped, Into::into),
             ))
         }
         &NotificationEventId::EventTrackChanged => {
-            let raw_track_id = notification.track_id.ok_or(StatusCode::InternalError)?;
+            let raw_track_id = notification.track_id.unwrap_or(NO_TRACK_SELECTED_ID);
             // According to AVRCP 1.6.2 Section 6.7.2, Table 6.32:
             // - u64::MAX indicates no track is currently selected.
             // - If browsing is not supported and a track is selected, 0x0 must be returned.
             // - If browsing is supported, 0x0 is not allowed; return a non-zero track UID.
             let track_id = match (is_browsing_supported, raw_track_id) {
-                (_, u64::MAX) => u64::MAX,
+                (_, NO_TRACK_SELECTED_ID) => NO_TRACK_SELECTED_ID,
                 (false, _) => 0,
                 (true, 0) => 1,
                 (true, id) => id,
@@ -331,7 +354,7 @@ fn notification_response(
         }
         &NotificationEventId::EventPlaybackPosChanged => {
             Box::new(PlaybackPosChangedNotificationResponse::new(
-                notification.pos.ok_or(StatusCode::InternalError)?,
+                notification.pos.unwrap_or(SONG_POSITION_NOT_SUPPORTED),
             ))
         }
         &NotificationEventId::EventVolumeChanged => Box::new(
@@ -349,29 +372,40 @@ fn notification_response(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NotificationSendResult {
+    Sent,
+    Rejected,
+}
+
 fn send_notification(
     command: &impl IncomingTargetCommand,
     notify_event_id: &NotificationEventId,
     notification: &Notification,
     success_response_type: AvcResponseType,
     is_browsing_supported: bool,
-) -> Result<(), Error> {
+) -> Result<NotificationSendResult, Error> {
     match notification_response(&notification, notify_event_id, is_browsing_supported) {
         Ok(encoder) => match encoder.encode_packet() {
-            Ok(packet) => command
-                .send_response(success_response_type, &packet[..])
-                .map_err(|e| Error::AvctpError(e)),
+            Ok(packet) => {
+                command
+                    .send_response(success_response_type, &packet[..])
+                    .map_err(|e| Error::AvctpError(e))?;
+                Ok(NotificationSendResult::Sent)
+            }
             Err(e) => {
                 warn!("Unable to encode target response packet: {:?}", e);
                 send_avc_reject(
                     command,
                     PduId::RegisterNotification as u8,
                     StatusCode::InternalError,
-                )
+                )?;
+                Ok(NotificationSendResult::Rejected)
             }
         },
         Err(status_code) => {
-            send_avc_reject(command, PduId::RegisterNotification as u8, status_code)
+            send_avc_reject(command, PduId::RegisterNotification as u8, status_code)?;
+            Ok(NotificationSendResult::Rejected)
         }
     }
 }
@@ -411,14 +445,18 @@ async fn handle_notify_command(
            }
         }
     };
+    let notification = notification_with_defaults(notification, notify_command.event_id());
     // send interim value
-    send_notification(
+    if send_notification(
         &command,
         notify_command.event_id(),
         &notification,
         AvcResponseType::Interim,
         is_browsing_supported,
-    )?;
+    )? == NotificationSendResult::Rejected
+    {
+        return Ok(());
+    }
 
     let notification = match delegate
         .send_watch_notification(
@@ -435,13 +473,14 @@ async fn handle_notify_command(
     };
 
     // send changed value
-    send_notification(
+    let _ = send_notification(
         &command,
         notify_command.event_id(),
         &notification,
         AvcResponseType::Changed,
         is_browsing_supported,
-    )
+    )?;
+    Ok(())
 }
 
 async fn handle_get_capabilities(
@@ -877,9 +916,9 @@ mod test {
     use bt_avctp::AvcCommandType;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_avrcp::{
-        self as fidl_avrcp, AbsoluteVolumeHandlerMarker, AbsoluteVolumeHandlerProxy,
-        AbsoluteVolumeHandlerRequest, MediaAttributes, TargetAvcError, TargetHandlerMarker,
-        TargetHandlerProxy, TargetHandlerRequest,
+        AbsoluteVolumeHandlerMarker, AbsoluteVolumeHandlerProxy, AbsoluteVolumeHandlerRequest,
+        MediaAttributes, TargetAvcError, TargetHandlerMarker, TargetHandlerProxy,
+        TargetHandlerRequest,
     };
     use fuchsia_bluetooth::profile::Psm;
     use futures::stream::StreamExt;
@@ -889,6 +928,7 @@ mod test {
     struct MockAvcCommandResponse {
         send_called: bool,
         data: Option<Vec<u8>>,
+        responses: Vec<(AvcResponseType, Vec<u8>)>,
     }
 
     #[derive(Debug)]
@@ -916,6 +956,7 @@ mod test {
                 response: Arc::new(Mutex::new(MockAvcCommandResponse {
                     send_called: false,
                     data: None,
+                    responses: vec![],
                 })),
             }
         }
@@ -995,6 +1036,7 @@ mod test {
 
             response_guard.send_called = true;
             response_guard.data = Some(body.to_vec());
+            response_guard.responses.push((response_type, body.to_vec()));
 
             Ok(())
         }
@@ -1933,9 +1975,11 @@ mod test {
 
     #[test_case(Some(42), false, 0 ; "selected_without_browsing")]
     #[test_case(Some(u64::MAX), false, u64::MAX ; "no_track_without_browsing")]
+    #[test_case(None, false, u64::MAX ; "unset_without_browsing")]
     #[test_case(Some(42), true, 42 ; "selected_with_browsing")]
     #[test_case(Some(0), true, 1 ; "zero_rewritten_with_browsing")]
     #[test_case(Some(u64::MAX), true, u64::MAX ; "no_track_with_browsing")]
+    #[test_case(None, true, u64::MAX ; "unset_with_browsing")]
     #[fuchsia::test]
     fn track_changed_notification_response_formats_track_id(
         input_track_id: Option<u64>,
@@ -1956,6 +2000,273 @@ mod test {
             .encode_packet()
             .expect("encode expected");
         assert_eq!(encoded, expected);
+    }
+
+    #[test_case(
+        NotificationEventId::EventPlaybackStatusChanged,
+        Notification { status: Some(fidl_avrcp::PlaybackStatus::Stopped), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x02, // param len, 2 bytes
+            0x01, // playback status changed event
+            0x00, // Stopped
+        ],
+        Notification { status: Some(fidl_avrcp::PlaybackStatus::Playing), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x02, // param len, 2 bytes
+            0x01, // playback status changed event
+            0x01, // Playing
+        ]
+        ; "playback_status_changed"
+    )]
+    #[test_case(
+        NotificationEventId::EventTrackChanged,
+        Notification { track_id: Some(NO_TRACK_SELECTED_ID), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x09, // param len, 9 bytes
+            0x02, // track changed event
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // NO_TRACK_SELECTED_ID
+        ],
+        Notification { track_id: Some(1), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x09, // param len, 9 bytes
+            0x02, // track changed event
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // track selected (no browsing)
+        ]
+        ; "track_changed"
+    )]
+    #[test_case(
+        NotificationEventId::EventPlaybackPosChanged,
+        Notification { pos: Some(SONG_POSITION_NOT_SUPPORTED), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x05, // param len, 5 bytes
+            0x05, // playback pos changed event
+            0xff, 0xff, 0xff, 0xff, // SONG_POSITION_NOT_SUPPORTED
+        ],
+        Notification { pos: Some(0x1234), ..Default::default() },
+        vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00, 0x05, // param len, 5 bytes
+            0x05, // playback pos changed event
+            0x00, 0x00, 0x12, 0x34,
+        ]
+        ; "playback_pos_changed"
+    )]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn handle_register_notification_defaults_unset_fields(
+        event_id: NotificationEventId,
+        expected_watch_current: Notification,
+        expected_interim_packet: Vec<u8>,
+        changed_notification: Notification,
+        expected_changed_packet: Vec<u8>,
+    ) {
+        let (target_proxy, mut target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let cmd_handler = create_command_handler(Some(target_proxy), None);
+
+        let expected_fidl_event = fidl_avrcp::NotificationEvent::from(&event_id);
+        let _target_task = fasync::Task::local(async move {
+            while let Some(Ok(request)) = target_stream.next().await {
+                match request {
+                    TargetHandlerRequest::GetNotification { event_id: req_event_id, responder } => {
+                        assert_eq!(req_event_id, expected_fidl_event);
+                        responder.send(Ok(&Notification::default())).expect("send interim");
+                    }
+                    TargetHandlerRequest::WatchNotification {
+                        event_id: req_event_id,
+                        current,
+                        pos_change_interval: _,
+                        responder,
+                    } => {
+                        assert_eq!(req_event_id, expected_fidl_event);
+                        assert_eq!(current, expected_watch_current);
+                        responder.send(Ok(&changed_notification)).expect("send changed");
+                    }
+                    other => panic!("unexpected TargetHandlerRequest: {other:?}"),
+                }
+            }
+        });
+
+        let packet_body = vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00,
+            0x05, // param len, 5 bytes
+            u8::from(&event_id),
+            0x00,
+            0x00,
+            0x00,
+            0x01, // playback interval (ignored for non-position events)
+        ];
+
+        let command = MockAvcCommand::new(
+            AvcPacketType::Command(AvcCommandType::Notify),
+            AvcOpCode::VendorDependent,
+            packet_body,
+        )
+        .expect_interim()
+        .expect_changed();
+        let response = command.response();
+
+        cmd_handler.handle_command_internal(command).await.expect("command handler failed");
+
+        let response_lock = response.lock();
+        assert_eq!(
+            response_lock.responses,
+            vec![
+                (AvcResponseType::Interim, expected_interim_packet),
+                (AvcResponseType::Changed, expected_changed_packet),
+            ]
+        );
+    }
+
+    #[test_case(
+        NotificationEventId::EventPlaybackStatusChanged,
+        PlaybackStatusChangedNotificationResponse::new(PlaybackStatus::Stopped)
+            .encode_packet()
+            .expect("encode expected")
+        ; "playback_status_stopped"
+    )]
+    #[test_case(
+        NotificationEventId::EventPlaybackPosChanged,
+        PlaybackPosChangedNotificationResponse::new(SONG_POSITION_NOT_SUPPORTED)
+            .encode_packet()
+            .expect("encode expected")
+        ; "playback_pos_not_supported"
+    )]
+    #[fuchsia::test]
+    fn notification_response_defaults_unset_fields(
+        event_id: NotificationEventId,
+        expected_packet: Vec<u8>,
+    ) {
+        let encoded = notification_response(&Notification::default(), &event_id, false)
+            .expect("notification response")
+            .encode_packet()
+            .expect("encode packet");
+        assert_eq!(encoded, expected_packet);
+    }
+
+    #[test_case(
+        NotificationEventId::EventBattStatusChanged,
+        StatusCode::InvalidParameter
+        ; "unsupported_event"
+    )]
+    #[test_case(
+        NotificationEventId::EventAddressedPlayerChanged,
+        StatusCode::InternalError
+        ; "missing_required_player_id"
+    )]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn handle_register_notification_stops_after_rejected_interim(
+        event_id: NotificationEventId,
+        expected_status: StatusCode,
+    ) {
+        let (target_proxy, mut target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let cmd_handler = create_command_handler(Some(target_proxy), None);
+
+        let expected_fidl_event = fidl_avrcp::NotificationEvent::from(&event_id);
+        let _target_task = fasync::Task::local(async move {
+            while let Some(Ok(request)) = target_stream.next().await {
+                match request {
+                    TargetHandlerRequest::GetNotification { event_id: req_event_id, responder } => {
+                        assert_eq!(req_event_id, expected_fidl_event);
+                        responder.send(Ok(&Notification::default())).expect("send interim");
+                    }
+                    TargetHandlerRequest::WatchNotification { .. } => {
+                        panic!("WatchNotification must not be called after a rejected INTERIM");
+                    }
+                    other => panic!("unexpected TargetHandlerRequest: {other:?}"),
+                }
+            }
+        });
+
+        let packet_body = vec![
+            0x31, // RegisterNotification
+            0x00, // single packet
+            0x00,
+            0x05, // param len, 5 bytes
+            u8::from(&event_id),
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+
+        let expected_reject =
+            RejectResponse::new(PduId::RegisterNotification as u8, expected_status)
+                .encode_packet()
+                .expect("encode reject");
+        let command = MockAvcCommand::new(
+            AvcPacketType::Command(AvcCommandType::Notify),
+            AvcOpCode::VendorDependent,
+            packet_body,
+        )
+        .expect_reject_with_status_code(PduId::RegisterNotification as u8, expected_status);
+        let response = command.response();
+
+        cmd_handler.handle_command_internal(command).await.expect("command handler failed");
+
+        let response_lock = response.lock();
+        assert_eq!(response_lock.responses, vec![(AvcResponseType::Rejected, expected_reject)]);
+    }
+
+    #[test_case(NotificationEventId::EventAddressedPlayerChanged ; "addressed_player")]
+    #[test_case(NotificationEventId::EventVolumeChanged ; "volume")]
+    #[test_case(NotificationEventId::EventPlayerApplicationSettingChanged ; "player_application_setting")]
+    #[fuchsia::test]
+    fn notification_response_rejects_unset_required_fields(event_id: NotificationEventId) {
+        let result = notification_response(&Notification::default(), &event_id, false);
+        assert_eq!(result.err(), Some(StatusCode::InternalError));
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn handle_get_play_status_defaults_unset_fields() {
+        let (target_proxy, mut target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let cmd_handler = create_command_handler(Some(target_proxy), None);
+
+        let _target_task = fasync::Task::local(async move {
+            while let Some(Ok(request)) = target_stream.next().await {
+                match request {
+                    TargetHandlerRequest::GetPlayStatus { responder } => {
+                        responder.send(Ok(&fidl_avrcp::PlayStatus::default())).expect("send");
+                    }
+                    other => panic!("unexpected TargetHandlerRequest: {other:?}"),
+                }
+            }
+        });
+
+        let packet_body = vec![
+            0x30, // GetPlayStatus pdu id
+            0x00, // single packet
+            0x00, 0x00, // param len, 0 bytes
+        ];
+        let expected_packet_response = vec![
+            0x30, // GetPlayStatus pdu id
+            0x00, // single packet
+            0x00, 0x09, // param len, 9 bytes
+            0xff, 0xff, 0xff, 0xff, // SONG_LENGTH_NOT_SUPPORTED
+            0xff, 0xff, 0xff, 0xff, // SONG_POSITION_NOT_SUPPORTED
+            0x00, // Stopped
+        ];
+
+        let command = MockAvcCommand::new(
+            AvcPacketType::Command(AvcCommandType::Status),
+            AvcOpCode::VendorDependent,
+            packet_body,
+        )
+        .expect_stable()
+        .expect_body(expected_packet_response);
+
+        cmd_handler.handle_command_internal(command).await.expect("command handler failed");
     }
 
     /// test we get a command and it responds as expected.
