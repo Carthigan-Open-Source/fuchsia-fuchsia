@@ -1257,7 +1257,11 @@ impl file::File for StarnixNodeConnection {
     }
 
     async fn get_size(&self) -> Result<u64, zx::Status> {
-        Ok(self.spawn_task_async(async move |_, file| Ok(file.node().info().size as u64)).await?)
+        Ok(self
+            .spawn_task_async(async move |current_task, file| {
+                Ok(file.node().get_size(current_task)? as u64)
+            })
+            .await?)
     }
     async fn update_attributes(
         &self,
@@ -1329,10 +1333,12 @@ impl file::RawFileIoConnection for StarnixNodeConnection {
             fio::SeekOrigin::Current => SeekTarget::Cur(offset),
             fio::SeekOrigin::End => SeekTarget::End(offset),
         };
-        Ok(self.spawn_task(async move |current_task, file| {
-            let seek_result = file.seek(current_task, target)?;
-            Ok(seek_result as u64)
-        })?)
+        Ok(self
+            .spawn_task_async(async move |current_task, file| {
+                let seek_result = file.seek(current_task, target)?;
+                Ok(seek_result as u64)
+            })
+            .await?)
     }
 
     fn set_flags(&self, flags: fio::Flags) -> Result<(), zx::Status> {
@@ -1387,6 +1393,7 @@ mod tests {
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+    use std::sync::mpsc::sync_channel;
     use syncio::{Zxio, ZxioOpenOptions, zxio_node_attr_has_t};
     use zerocopy::IntoBytes;
 
@@ -3586,6 +3593,121 @@ mod tests {
                             .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
                             .await
                             .expect("get_attributes fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::IO)
+                    );
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_size_refreshes_stale_node_size() {
+        struct SeekableDummyFileOps;
+        impl FileOps for SeekableDummyFileOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+        }
+
+        struct StaleSizeNodeOps {
+            live_size: Arc<AtomicUsize>,
+            fail_with_io: Arc<AtomicBool>,
+        }
+        impl FsNodeOps for StaleSizeNodeOps {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                Ok(Box::new(SeekableDummyFileOps))
+            }
+
+            fn get_size(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<usize, Errno> {
+                // Schedule a future on the kernel's async executor and wait synchronously for it
+                // so that blocking the executor thread during `get_size` or `seek` (for example
+                // via synchronous `spawn_task`) would deadlock instead of completing.
+                let (tx, rx) = sync_channel(1);
+                current_task.kernel().kthreads.spawn_future(
+                    move || async move {
+                        let _ = tx.send(());
+                    },
+                    "test_get_size_executor_progress",
+                );
+                rx.recv().expect("async executor must remain unblocked during get_size");
+                if self.fail_with_io.load(Ordering::Relaxed) {
+                    return error!(EIO);
+                }
+                Ok(self.live_size.load(Ordering::Relaxed))
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(kernel);
+            let live_size = Arc::new(AtomicUsize::new(4));
+            let fail_with_io = Arc::new(AtomicBool::new(false));
+            let mut info = FsNodeInfo::new(
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                current_task.current_fscred(),
+            );
+            info.size = 4;
+            let node = fs.create_node(
+                fs.allocate_ino(),
+                StaleSizeNodeOps {
+                    live_size: live_size.clone(),
+                    fail_with_io: fail_with_io.clone(),
+                },
+                info,
+            );
+            let entry = DirEntry::new(node.clone(), None, "stale".into());
+            let name = NamespaceNode::new_anonymous(entry);
+            let file =
+                name.open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY)).expect("open");
+
+            // Advance live size while leaving cached `info().size` stale at 4.
+            live_size.store(20, Ordering::Relaxed);
+            assert_eq!(node.info().size, 4);
+
+            // Exercise `file::File::get_size` directly (since `create_connection` uses
+            // `RawIoConnection`, whose `Seek(End)` dispatches through `RawFileIoConnection::seek`).
+            let conn = StarnixNodeConnection::from_opened_file(
+                kernel,
+                file.clone(),
+                Credentials::root(),
+                FileServerRegistry::get(kernel).get_stats("test"),
+            );
+            assert_eq!(file::File::get_size(conn.as_ref()).await, Ok(20));
+
+            // Also verify FIDL `File.Seek(SeekOrigin::End, 0)` observes the refreshed size without
+            // blocking the async executor, and that `get_size` errors propagate through both
+            // `file::File::get_size` and FIDL `File.Seek`.
+            assert_eq!(node.info().size, 4);
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    let pos = proxy
+                        .seek(fio::SeekOrigin::End, 0)
+                        .await
+                        .expect("seek fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("seek end");
+                    assert_eq!(pos, 20);
+
+                    fail_with_io.store(true, Ordering::Relaxed);
+                    assert_eq!(file::File::get_size(conn.as_ref()).await, Err(zx::Status::IO));
+                    assert_eq!(
+                        proxy
+                            .seek(fio::SeekOrigin::End, 0)
+                            .await
+                            .expect("seek error fidl")
                             .map_err(zx::Status::err_from_raw),
                         Err(zx::Status::IO)
                     );
