@@ -239,7 +239,7 @@ template("remote_perfect_symbol_filter") {
         "constexpr auto kSymbols = elfldltl::PerfectSymbolTable({",
       ]
       foreach(symbol, invoker.symbols) {
-        if (symbol == "$symbol") {
+        if (type(symbol) == "string") {
           contents += [ "    \"$symbol\"," ]
         } else {
           contents += [ "    \"${symbol.name}\"," ]
