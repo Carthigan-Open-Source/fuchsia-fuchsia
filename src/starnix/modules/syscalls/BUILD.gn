@@ -34,13 +34,16 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("syscalls") {
   sources = [
+    "access.rs",
     "aio.rs",
+    "dir.rs",
     "eventfd.rs",
     "file.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
     "mount.rs",
+    "open.rs",
     "pidfd.rs",
     "reboot.rs",
     "sched.rs",
@@ -84,13 +87,16 @@ rustc_library("syscalls") {
 
 rustc_test("syscalls_test") {
   sources = [
+    "access.rs",
     "aio.rs",
+    "dir.rs",
     "eventfd.rs",
     "file.rs",
     "lib.rs",
     "misc.rs",
     "mm.rs",
     "mount.rs",
+    "open.rs",
     "pidfd.rs",
     "reboot.rs",
     "sched.rs",

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::{IOVecPtr, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
+use crate::mm::{IOVecPtr, MemoryAccessorExt};
 use crate::security;
 use crate::task::{
     CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace_if,
@@ -11,10 +11,9 @@ use crate::time::{TimeSpecPtr, TimeValPtr};
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
 use crate::vfs::pipe::new_pipe;
 use crate::vfs::{
-    AccessCheck, DirectoryMode, DirentSink64, EpollFileObject, FdFlags, FdNumber, FileAsyncOwner,
-    FileHandle, FlockOperation, FsStr, LookupContext, NamespaceNode, PathWithReachability,
-    RecordLockCommand, RenameFlags, SeekTarget, StatxFlags, SymlinkMode, SymlinkTarget,
-    TargetFdNumber, UnlinkKind, new_memfd,
+    DirectoryMode, EpollFileObject, FdFlags, FdNumber, FileAsyncOwner, FileHandle, FlockOperation,
+    FsStr, LookupContext, NamespaceNode, RecordLockCommand, SeekTarget, StatxFlags, SymlinkMode,
+    TargetFdNumber, new_memfd,
 };
 use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
@@ -22,15 +21,10 @@ use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::time::{
     duration_from_poll_timeout, duration_from_timespec, timespec_from_duration,
 };
-use starnix_types::user_buffer::UserBuffer;
-use starnix_uapi::auth::{
-    CAP_BLOCK_SUSPEND, CAP_DAC_READ_SEARCH, CAP_LEASE, Capabilities, Credentials, SecureBits,
-};
-use starnix_uapi::device_id::DeviceId;
+use starnix_uapi::auth::{CAP_BLOCK_SUSPEND, CAP_LEASE};
 use starnix_uapi::errors::{EFAULT, EINTR, ENAMETOOLONG, ETIMEDOUT, Errno, ErrnoResultExt};
 use starnix_uapi::file_lease::FileLeaseType;
-use starnix_uapi::file_mode::{Access, FileMode};
-use starnix_uapi::inotify_mask::InotifyMask;
+use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::Resource;
@@ -40,16 +34,15 @@ use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
 use starnix_uapi::{
-    __kernel_fd_set, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
-    AT_SYMLINK_NOFOLLOW, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EPOLL_CLOEXEC, EPOLL_CTL_ADD,
-    EPOLL_CTL_DEL, EPOLL_CTL_MOD, F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD,
-    F_GETFL, F_GETLEASE, F_GETLK, F_GETLK64, F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK,
-    F_OFD_SETLKW, F_SETFD, F_SETFL, F_SETLEASE, F_SETLK, F_SETLK64, F_SETLKW, F_SETLKW64, F_SETOWN,
-    F_SETOWN_EX, F_SETSIG, FIOCLEX, FIONCLEX, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC,
-    MFD_HUGE_MASK, MFD_HUGE_SHIFT, MFD_HUGETLB, MFD_NOEXEC_SEAL, O_CLOEXEC, O_CREAT, O_NOFOLLOW,
-    O_NOTIFICATION_PIPE, O_PATH, O_TMPFILE, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND,
-    POLLRDNORM, POLLWRBAND, POLLWRNORM, RWF_SUPPORTED, errno, error, iocb, off_t, pollfd,
-    pselect6_sigmask, sigset_t, uapi, uid_t,
+    __kernel_fd_set, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
+    CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL,
+    F_GETLEASE, F_GETLK, F_GETLK64, F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW,
+    F_SETFD, F_SETFL, F_SETLEASE, F_SETLK, F_SETLK64, F_SETLKW, F_SETLKW64, F_SETOWN, F_SETOWN_EX,
+    F_SETSIG, FIOCLEX, FIONCLEX, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC, MFD_HUGE_MASK,
+    MFD_HUGE_SHIFT, MFD_HUGETLB, MFD_NOEXEC_SEAL, O_CLOEXEC, O_NOFOLLOW, O_NOTIFICATION_PIPE,
+    O_PATH, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
+    POLLWRNORM, RWF_SUPPORTED, errno, error, iocb, off_t, pollfd, pselect6_sigmask, sigset_t, uapi,
 };
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -442,28 +435,7 @@ pub fn sys_pwritev2(
     do_writev(current_task, fd, iovec_addr, iovec_count, offset, flags)
 }
 
-/// A convenient wrapper for Task::open_file_at.
-///
-/// Reads user_path from user memory and then calls through to Task::open_file_at.
-fn open_file_at(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    flags: u32,
-    mode: FileMode,
-    resolve_flags: ResolveFlags,
-) -> Result<FileHandle, Errno> {
-    let path = current_task.read_path(user_path)?;
-    let mut open_flags = OpenFlags::from_bits_truncate(flags);
-    // Match Linux open(2)/openat2(2) behavior: bare __O_SYNC implies O_DSYNC (i.e., full O_SYNC).
-    if flags & uapi::__O_SYNC != 0 {
-        open_flags |= OpenFlags::SYNC;
-    }
-    log_trace!(dir_fd:%, path:%; "open_file_at");
-    current_task.open_file_at(dir_fd, path.as_ref(), open_flags, mode, resolve_flags)
-}
-
-fn lookup_parent_at<T, F>(
+pub fn lookup_parent_at<T, F>(
     current_task: &CurrentTask,
     dir_fd: FdNumber,
     user_path: UserCString,
@@ -504,6 +476,11 @@ pub struct LookupFlags {
 impl LookupFlags {
     pub fn no_follow() -> Self {
         Self { symlink_mode: SymlinkMode::NoFollow, ..Default::default() }
+    }
+
+    pub fn with_allow_empty_path(mut self) -> Self {
+        self.allow_empty_path = true;
+        self
     }
 
     pub fn directory() -> Self {
@@ -609,448 +586,7 @@ pub fn lookup_at(
     child
 }
 
-fn do_openat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    flags: u32,
-    mode: FileMode,
-    resolve_flags: ResolveFlags,
-) -> Result<FdNumber, Errno> {
-    let file = open_file_at(current_task, dir_fd, user_path, flags, mode, resolve_flags)?;
-    let fd_flags = get_fd_flags(flags);
-    current_task.add_file(file, fd_flags)
-}
-
-pub fn sys_openat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    flags: u32,
-    mode: FileMode,
-) -> Result<FdNumber, Errno> {
-    do_openat(current_task, dir_fd, user_path, flags, mode, ResolveFlags::empty())
-}
-
-pub fn sys_openat2(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    how_ref: UserRef<uapi::open_how>,
-    size: usize,
-) -> Result<FdNumber, Errno> {
-    const EXPECTED_SIZE: usize = std::mem::size_of::<uapi::open_how>();
-    if size < EXPECTED_SIZE {
-        return error!(EINVAL);
-    }
-
-    let how = current_task.read_object(how_ref)?;
-
-    // If the `size` is greater than expected, then we need to check that any extra bytes after
-    // `open_how` are set to 0. This is needed to properly handle the case when `open_how` is
-    // extended with new fields in the future. There is no upper limit on the buffer size, so we
-    // limit size of each read to one page.
-    let mut pos = EXPECTED_SIZE;
-    while pos < size {
-        let length = std::cmp::min(size - pos, *PAGE_SIZE as usize);
-        let extra_bytes =
-            current_task.read_buffer(&UserBuffer { address: (how_ref.addr() + pos)?, length })?;
-        for b in extra_bytes {
-            if b != 0 {
-                return error!(E2BIG);
-            }
-        }
-        pos += length;
-    }
-
-    let flags: u32 = how.flags.try_into().map_err(|_| errno!(EINVAL))?;
-
-    // `mode` can be specified only with `O_CREAT` or `O_TMPFILE`.
-    // `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`), so require all of its bits;
-    // plain `O_DIRECTORY` or bare `__O_TMPFILE` must not permit a non-zero `mode`.
-    let allowed_mode_flags =
-        if (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE { 0o7777 } else { 0 };
-    if (how.mode & !allowed_mode_flags) != 0 {
-        return error!(EINVAL);
-    }
-
-    let mode = FileMode::from_bits(how.mode.try_into().map_err(|_| errno!(EINVAL))?);
-    let resolve_flags =
-        ResolveFlags::from_bits(how.resolve.try_into().map_err(|_| errno!(EINVAL))?)
-            .ok_or_else(|| errno!(EINVAL))?;
-
-    if resolve_flags.contains(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT) {
-        return error!(EINVAL);
-    }
-
-    if resolve_flags.contains(ResolveFlags::CACHED) {
-        track_stub!(TODO("https://fxbug.dev/326474574"), "openat2: RESOLVE_CACHED");
-        return error!(EAGAIN);
-    }
-
-    do_openat(current_task, dir_fd, user_path, flags, mode, resolve_flags)
-}
-
-pub fn sys_faccessat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    mode: u32,
-) -> Result<(), Errno> {
-    sys_faccessat2(current_task, dir_fd, user_path, mode, 0)
-}
-
-/// Returns the credentials with which `access(2)`, and `faccessat(2)` without `AT_EACCESS`, look up
-/// the path and check access, or `None` if they are equal to `creds` and need not be installed.
-///
-/// From <https://man7.org/linux/man-pages/man2/access.2.html>:
-///
-///   The check is done using the calling process's real UID and GID, rather than the effective
-///   IDs as is done when actually attempting an operation (e.g., open(2)) on the file.
-///   Similarly, for the root user, the check uses the set of permitted capabilities rather than
-///   the set of effective capabilities; and for non-root users, the check uses an empty set of
-///   capabilities.
-///
-/// As on Linux, the capabilities are left unchanged if `SECBIT_NO_SETUID_FIXUP` is set. Credentials
-/// that already have these values are detected without cloning them.
-fn access_check_creds(creds: &Credentials) -> Option<Credentials> {
-    let (fsuid, fsgid) = (creds.uid, creds.gid);
-    let cap_effective = if creds.securebits.contains(SecureBits::NO_SETUID_FIXUP) {
-        creds.cap_effective
-    } else if creds.uid == 0 {
-        creds.cap_permitted
-    } else {
-        Capabilities::empty()
-    };
-    if (creds.fsuid, creds.fsgid, creds.cap_effective) == (fsuid, fsgid, cap_effective) {
-        return None;
-    }
-    Some(Credentials { fsuid, fsgid, cap_effective, ..creds.clone() })
-}
-
-pub fn sys_faccessat2(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    mode: u32,
-    flags: u32,
-) -> Result<(), Errno> {
-    let access_check = || {
-        let mode = Access::try_from(mode)?;
-        let lookup_flags = LookupFlags::from_bits(flags, AT_SYMLINK_NOFOLLOW | AT_EACCESS)?;
-        let name = lookup_at(current_task, dir_fd, user_path, lookup_flags)?;
-        name.check_access(current_task, AccessCheck::for_access(mode))
-    };
-    // Unless `AT_EACCESS` is set, look up and check access with the real UID & GID; see
-    // `access_check_creds()`.
-    let override_creds = if flags & AT_EACCESS == 0 {
-        access_check_creds(&current_task.current_creds())
-    } else {
-        None
-    };
-    match override_creds {
-        Some(creds) => current_task.override_creds(creds.into(), access_check),
-        None => access_check(),
-    }
-}
-
-pub fn sys_getdents64(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    user_buffer: UserAddress,
-    user_capacity: usize,
-) -> Result<usize, Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    let mut offset = file.offset.copy();
-    let mut sink = DirentSink64::new(current_task, &mut *offset, user_buffer, user_capacity);
-    let result = file.readdir(current_task, &mut sink);
-    let ret = sink.map_result_with_actual(result);
-    offset.update();
-    ret
-}
-
-pub fn sys_chroot(current_task: &CurrentTask, user_path: UserCString) -> Result<(), Errno> {
-    let name = lookup_at(current_task, FdNumber::AT_FDCWD, user_path, LookupFlags::directory())?;
-    current_task.fs().chroot(current_task, name)?;
-    Ok(())
-}
-
-pub fn sys_chdir(current_task: &CurrentTask, user_path: UserCString) -> Result<(), Errno> {
-    let name = lookup_at(current_task, FdNumber::AT_FDCWD, user_path, LookupFlags::directory())?;
-    current_task.fs().chdir(current_task, name)
-}
-
-pub fn sys_fchdir(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
-    // O_PATH allowed for:
-    //
-    //   fchdir(2), if the file descriptor refers to a directory
-    //   (since Linux 3.5).
-    //
-    // See https://man7.org/linux/man-pages/man2/open.2.html
-    let file = current_task.get_file_allowing_opath(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    if !file.name.entry.node.is_dir() {
-        return error!(ENOTDIR);
-    }
-    current_task.fs().chdir(current_task, file.name.clone())
-}
-
-pub fn sys_readlinkat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    buffer: UserAddress,
-    buffer_size: usize,
-) -> Result<usize, Errno> {
-    let path = current_task.read_path(user_path)?;
-    let lookup_flags = if path.is_empty() {
-        if dir_fd == FdNumber::AT_FDCWD {
-            return error!(ENOENT);
-        }
-        LookupFlags {
-            allow_empty_path: true,
-            symlink_mode: SymlinkMode::NoFollow,
-            ..Default::default()
-        }
-    } else {
-        LookupFlags::no_follow()
-    };
-    let name = lookup_at(current_task, dir_fd, user_path, lookup_flags)?;
-
-    let target = match name.readlink(current_task)? {
-        SymlinkTarget::Path(path) => path,
-        SymlinkTarget::Node(node) => node.path(&current_task.fs()),
-    };
-
-    if buffer_size == 0 {
-        return error!(EINVAL);
-    }
-    // Cap the returned length at buffer_size.
-    let length = std::cmp::min(buffer_size, target.len());
-    current_task.write_memory(buffer, &target[..length])?;
-    Ok(length)
-}
-
-pub fn sys_mkdirat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    mode: FileMode,
-) -> Result<(), Errno> {
-    lookup_parent_at(current_task, dir_fd, user_path, |_, parent, basename| {
-        parent.create_node(current_task, basename, mode.with_type(FileMode::IFDIR), DeviceId::NONE)
-    })?;
-    Ok(())
-}
-
-pub fn sys_mknodat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    mode: FileMode,
-    dev: DeviceId,
-) -> Result<(), Errno> {
-    let file_type = match mode.fmt() {
-        FileMode::IFREG
-        | FileMode::IFCHR
-        | FileMode::IFBLK
-        | FileMode::IFIFO
-        | FileMode::IFSOCK => mode.fmt(),
-        FileMode::EMPTY => FileMode::IFREG,
-        _ => return error!(EINVAL),
-    };
-    lookup_parent_at(current_task, dir_fd, user_path, |_, parent, basename| {
-        parent.create_node(current_task, basename, mode.with_type(file_type), dev)
-    })?;
-    Ok(())
-}
-
-pub fn sys_linkat(
-    current_task: &CurrentTask,
-    old_dir_fd: FdNumber,
-    old_user_path: UserCString,
-    new_dir_fd: FdNumber,
-    new_user_path: UserCString,
-    flags: u32,
-) -> Result<(), Errno> {
-    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
-        track_stub!(TODO("https://fxbug.dev/322875706"), "linkat unknown flags", flags);
-        return error!(EINVAL);
-    }
-
-    if flags & AT_EMPTY_PATH != 0 {
-        security::check_task_capable(current_task, CAP_DAC_READ_SEARCH)
-            .map_err(|_| errno!(ENOENT))?;
-    }
-
-    let flags = LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_FOLLOW)?;
-    let target = lookup_at(current_task, old_dir_fd, old_user_path, flags)?;
-    lookup_parent_at(current_task, new_dir_fd, new_user_path, |context, parent, basename| {
-        // The path to a new link cannot end in `/`. That would imply that we are dereferencing
-        // the link to a directory.
-        if context.directory_mode == DirectoryMode::MustBeDirectory {
-            return error!(ENOENT);
-        }
-        parent.link(current_task, basename, &target)
-    })?;
-
-    Ok(())
-}
-
-pub fn sys_unlinkat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    flags: u32,
-) -> Result<(), Errno> {
-    if flags & !AT_REMOVEDIR != 0 {
-        return error!(EINVAL);
-    }
-    let kind =
-        if flags & AT_REMOVEDIR != 0 { UnlinkKind::Directory } else { UnlinkKind::NonDirectory };
-    lookup_parent_at(current_task, dir_fd, user_path, |context, parent, basename| {
-        parent.unlink(current_task, basename, kind, context.directory_mode)
-    })?;
-    Ok(())
-}
-
-pub fn sys_renameat2(
-    current_task: &CurrentTask,
-    old_dir_fd: FdNumber,
-    old_user_path: UserCString,
-    new_dir_fd: FdNumber,
-    new_user_path: UserCString,
-    flags: u32,
-) -> Result<(), Errno> {
-    let flags = RenameFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
-    if flags.intersects(RenameFlags::INTERNAL) {
-        return error!(EINVAL);
-    };
-
-    // RENAME_EXCHANGE cannot be combined with the other flags.
-    if flags.contains(RenameFlags::EXCHANGE)
-        && flags.intersects(RenameFlags::NOREPLACE | RenameFlags::WHITEOUT)
-    {
-        return error!(EINVAL);
-    }
-
-    // RENAME_WHITEOUT is not supported.
-    if flags.contains(RenameFlags::WHITEOUT) {
-        track_stub!(TODO("https://fxbug.dev/322875416"), "RENAME_WHITEOUT");
-        return error!(ENOSYS);
-    };
-
-    let lookup = |dir_fd, user_path| {
-        lookup_parent_at(current_task, dir_fd, user_path, |_, parent, basename| {
-            Ok((parent, basename.to_owned()))
-        })
-    };
-
-    let (old_parent, old_basename) = lookup(old_dir_fd, old_user_path)?;
-    let (new_parent, new_basename) = lookup(new_dir_fd, new_user_path)?;
-
-    NamespaceNode::rename(
-        current_task,
-        &old_parent,
-        old_basename.as_ref(),
-        &new_parent,
-        new_basename.as_ref(),
-        flags,
-    )
-}
-
-pub fn sys_fchmod(current_task: &CurrentTask, fd: FdNumber, mode: FileMode) -> Result<(), Errno> {
-    // Remove the filetype from the mode.
-    let mode = mode & FileMode::PERMISSIONS;
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.name.entry.node.chmod(current_task, &file.name.mount, mode)?;
-    file.name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
-    Ok(())
-}
-
-pub fn sys_fchmodat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    mode: FileMode,
-) -> Result<(), Errno> {
-    // Remove the filetype from the mode.
-    let mode = mode & FileMode::PERMISSIONS;
-    let name = lookup_at(current_task, dir_fd, user_path, LookupFlags::default())?;
-    name.entry.node.chmod(current_task, &name.mount, mode)?;
-    name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
-    Ok(())
-}
-
-fn maybe_uid(id: u32) -> Option<uid_t> {
-    if id == u32::MAX { None } else { Some(id) }
-}
-
-pub fn sys_fchown(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    owner: u32,
-    group: u32,
-) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.name.entry.node.chown(
-        current_task,
-        &file.name.mount,
-        maybe_uid(owner),
-        maybe_uid(group),
-    )?;
-    file.name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
-    Ok(())
-}
-
-pub fn sys_fchownat(
-    current_task: &CurrentTask,
-    dir_fd: FdNumber,
-    user_path: UserCString,
-    owner: u32,
-    group: u32,
-    flags: u32,
-) -> Result<(), Errno> {
-    let flags = LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?;
-    let name = lookup_at(current_task, dir_fd, user_path, flags)?;
-    name.entry.node.chown(current_task, &name.mount, maybe_uid(owner), maybe_uid(group))?;
-    name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
-    Ok(())
-}
-
-pub fn sys_getcwd(
-    current_task: &CurrentTask,
-    buf: UserAddress,
-    size: usize,
-) -> Result<usize, Errno> {
-    let root = current_task.fs().root();
-    let cwd = current_task.fs().cwd();
-    confirm_fs_syscall_trace_if(|| cwd.entry.node.fs().is_storage_backed());
-    let mut user_cwd = match cwd.path_from_root(Some(&root)) {
-        PathWithReachability::Reachable(path) => path,
-        PathWithReachability::Unreachable(mut path) => {
-            let mut combined = vec![];
-            combined.extend_from_slice(b"(unreachable)");
-            combined.append(&mut path);
-            combined.into()
-        }
-    };
-    user_cwd.push(b'\0');
-    if user_cwd.len() > size {
-        return error!(ERANGE);
-    }
-    current_task.write_memory(buf, &user_cwd)?;
-    Ok(user_cwd.len())
-}
-
-pub fn sys_umask(current_task: &CurrentTask, umask: FileMode) -> Result<FileMode, Errno> {
-    Ok(current_task.fs().set_umask(umask))
-}
-
-fn get_fd_flags(flags: u32) -> FdFlags {
+pub fn get_fd_flags(flags: u32) -> FdFlags {
     if flags & O_CLOEXEC != 0 { FdFlags::CLOEXEC } else { FdFlags::empty() }
 }
 
@@ -1104,37 +640,6 @@ pub fn sys_ioctl(
             file.ioctl(current_task, request, arg)
         }
     }
-}
-
-pub fn sys_symlinkat(
-    current_task: &CurrentTask,
-    user_target: UserCString,
-    new_dir_fd: FdNumber,
-    user_path: UserCString,
-) -> Result<(), Errno> {
-    let target = current_task.read_path(user_target)?;
-    if target.is_empty() {
-        return error!(ENOENT);
-    }
-
-    let path = current_task.read_path(user_path)?;
-    // TODO: This check could probably be moved into parent.symlink(..).
-    if path.is_empty() {
-        return error!(ENOENT);
-    }
-
-    let res = lookup_parent_at(current_task, new_dir_fd, user_path, |context, parent, basename| {
-        // The path to a new symlink cannot end in `/`. That would imply that we are dereferencing
-        // the symlink to a directory.
-        //
-        // See https://pubs.opengroup.org/onlinepubs/9699919799/xrat/V4_xbd_chap03.html#tag_21_03_00_75
-        if context.directory_mode == DirectoryMode::MustBeDirectory {
-            return error!(ENOENT);
-        }
-        parent.create_symlink(current_task, basename, target.as_ref())
-    });
-    res?;
-    Ok(())
 }
 
 pub fn sys_dup(current_task: &CurrentTask, oldfd: FdNumber) -> Result<FdNumber, Errno> {
@@ -1959,14 +1464,15 @@ pub fn sys_flock(current_task: &CurrentTask, fd: FdNumber, operation: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::{MemoryAccessor, PAGE_SIZE};
     use crate::task::WaitCanceler;
     use crate::testing::*;
     use crate::vfs::{
         CloseFreeSafe, FileObject, FileOps, ProxyFileOps, fileops_impl_dataless,
         fileops_impl_nonseekable, fileops_impl_noop_sync,
     };
-    use starnix_uapi::auth::CAP_DAC_OVERRIDE;
-    use starnix_uapi::{O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET};
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::{SEEK_CUR, SEEK_END, SEEK_SET};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[::fuchsia::test]
@@ -2060,27 +1566,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_sys_open_cloexec() -> Result<(), Errno> {
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let path = b"data/testfile.txt\0";
-            current_task.write_memory(path_addr, path)?;
-            let fd = sys_openat(
-                &current_task,
-                FdNumber::AT_FDCWD,
-                UserCString::new(path_addr),
-                O_RDONLY | O_CLOEXEC,
-                FileMode::default(),
-            )?;
-            assert!(
-                current_task.files().get_fd_flags_allowing_opath(fd)?.contains(FdFlags::CLOEXEC)
-            );
-            Ok(())
-        })
-        .await
-    }
-
-    #[::fuchsia::test]
     async fn test_sys_epoll() -> Result<(), Errno> {
         spawn_kernel_and_run_with_pkgfs(async |current_task| {
             let epoll_fd = sys_epoll_create1(current_task, 0).expect("sys_epoll_create1 failed");
@@ -2089,207 +1574,6 @@ mod tests {
             Ok(())
         })
         .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_unlinkat_dir() {
-        spawn_kernel_and_run(async |current_task| {
-            // Create the dir that we will attempt to unlink later.
-            let no_slash_path = b"testdir";
-            let no_slash_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(no_slash_path_addr, no_slash_path)
-                .expect("failed to write path");
-            let no_slash_user_path = UserCString::new(no_slash_path_addr);
-            sys_mkdirat(
-                &current_task,
-                FdNumber::AT_FDCWD,
-                no_slash_user_path,
-                FileMode::ALLOW_ALL.with_type(FileMode::IFDIR),
-            )
-            .unwrap();
-
-            let slash_path = b"testdir/";
-            let slash_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task.write_memory(slash_path_addr, slash_path).expect("failed to write path");
-            let slash_user_path = UserCString::new(slash_path_addr);
-
-            // Try to remove a directory without specifying AT_REMOVEDIR.
-            // This should fail with EISDIR, irrespective of the terminating slash.
-            let error =
-                sys_unlinkat(&current_task, FdNumber::AT_FDCWD, slash_user_path, 0).unwrap_err();
-            assert_eq!(error, errno!(EISDIR));
-            let error =
-                sys_unlinkat(&current_task, FdNumber::AT_FDCWD, no_slash_user_path, 0).unwrap_err();
-            assert_eq!(error, errno!(EISDIR));
-
-            // Success with AT_REMOVEDIR.
-            sys_unlinkat(&current_task, FdNumber::AT_FDCWD, slash_user_path, AT_REMOVEDIR).unwrap();
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_rename_noreplace() {
-        spawn_kernel_and_run(async |current_task| {
-            // Create the file that will be renamed.
-            let old_user_path = "testfile.txt";
-            let _old_file_handle = current_task
-                .open_file_at(
-                    FdNumber::AT_FDCWD,
-                    old_user_path.into(),
-                    OpenFlags::RDWR | OpenFlags::CREAT,
-                    FileMode::ALLOW_ALL,
-                    ResolveFlags::empty(),
-                )
-                .unwrap();
-
-            // Write the path to user memory.
-            let old_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(old_path_addr, old_user_path.as_bytes())
-                .expect("failed to clear struct");
-
-            // Create a second file that we will attempt to rename to.
-            let new_user_path = "testfile2.txt";
-            let _new_file_handle = current_task
-                .open_file_at(
-                    FdNumber::AT_FDCWD,
-                    new_user_path.into(),
-                    OpenFlags::RDWR | OpenFlags::CREAT,
-                    FileMode::ALLOW_ALL,
-                    ResolveFlags::empty(),
-                )
-                .unwrap();
-
-            // Write the path to user memory.
-            let new_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            current_task
-                .write_memory(new_path_addr, new_user_path.as_bytes())
-                .expect("failed to clear struct");
-
-            // Try to rename first file to second file's name with RENAME_NOREPLACE flag.
-            // This should fail with EEXIST.
-            let error = sys_renameat2(
-                &current_task,
-                FdNumber::AT_FDCWD,
-                UserCString::new(old_path_addr),
-                FdNumber::AT_FDCWD,
-                UserCString::new(new_path_addr),
-                RenameFlags::NOREPLACE.bits(),
-            )
-            .unwrap_err();
-            assert_eq!(error, errno!(EEXIST));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    fn test_access_check_creds_skips_noop_override() {
-        // A non-root task whose filesystem IDs are its real IDs needs no override if it has no
-        // effective capabilities, even if it has permitted ones. Neither does root whose effective
-        // capabilities are its permitted capabilities, even if those are reduced.
-        assert!(access_check_creds(&Credentials::with_ids(1000, 1001)).is_none());
-        let creds =
-            Credentials { cap_permitted: CAP_DAC_OVERRIDE, ..Credentials::with_ids(1000, 1001) };
-        assert!(access_check_creds(&creds).is_none());
-        assert!(access_check_creds(&Credentials::with_ids(0, 0)).is_none());
-        let creds = Credentials {
-            cap_permitted: CAP_DAC_OVERRIDE,
-            cap_effective: CAP_DAC_OVERRIDE,
-            ..Credentials::with_ids(0, 0)
-        };
-        assert!(access_check_creds(&creds).is_none());
-    }
-
-    #[::fuchsia::test]
-    fn test_access_check_creds_uses_real_ids() {
-        // Other filesystem IDs are replaced with the real IDs, also if only one of them differs.
-        let creds = Credentials { fsuid: 2000, fsgid: 2001, ..Credentials::with_ids(1000, 1001) };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.uid, access_creds.gid), (1000, 1001));
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-        assert_eq!(access_creds.cap_effective, Capabilities::empty());
-        let creds = Credentials { fsuid: 2000, ..Credentials::with_ids(1000, 1001) };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-        let creds = Credentials { fsgid: 2001, ..Credentials::with_ids(1000, 1001) };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-    }
-
-    #[::fuchsia::test]
-    fn test_access_check_creds_adjusts_capabilities() {
-        // A non-root task checks access without its effective capabilities.
-        let creds = Credentials {
-            cap_permitted: CAP_DAC_OVERRIDE,
-            cap_effective: CAP_DAC_OVERRIDE,
-            ..Credentials::with_ids(1000, 1001)
-        };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-        assert_eq!(access_creds.cap_effective, Capabilities::empty());
-        assert_eq!(access_creds.cap_permitted, CAP_DAC_OVERRIDE);
-
-        // Root checks access with its permitted capabilities.
-        let creds =
-            Credentials { cap_effective: Capabilities::empty(), ..Credentials::with_ids(0, 0) };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!(access_creds.cap_effective, creds.cap_permitted);
-    }
-
-    #[::fuchsia::test]
-    fn test_access_check_creds_keeps_capabilities_with_no_setuid_fixup() {
-        // With `SECBIT_NO_SETUID_FIXUP`, the effective capabilities are kept, so a non-root task
-        // with effective capabilities and root without them need no override...
-        let creds = Credentials {
-            cap_permitted: CAP_DAC_OVERRIDE,
-            cap_effective: CAP_DAC_OVERRIDE,
-            securebits: SecureBits::NO_SETUID_FIXUP,
-            ..Credentials::with_ids(1000, 1001)
-        };
-        assert!(access_check_creds(&creds).is_none());
-        let creds = Credentials {
-            cap_effective: Capabilities::empty(),
-            securebits: SecureBits::NO_SETUID_FIXUP,
-            ..Credentials::with_ids(0, 0)
-        };
-        assert!(access_check_creds(&creds).is_none());
-
-        // ... and only the filesystem IDs are replaced.
-        let creds = Credentials {
-            fsuid: 2000,
-            cap_permitted: CAP_DAC_OVERRIDE,
-            cap_effective: CAP_DAC_OVERRIDE,
-            securebits: SecureBits::NO_SETUID_FIXUP,
-            ..Credentials::with_ids(1000, 1001)
-        };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-        assert_eq!(access_creds.cap_effective, CAP_DAC_OVERRIDE);
-    }
-
-    #[::fuchsia::test]
-    fn test_access_check_creds_setuid_root_program() {
-        // A set-user-ID-root program checks access as its real user, without capabilities. Its
-        // other IDs, capability sets and supplementary groups are kept.
-        let creds = Credentials {
-            euid: 0,
-            saved_uid: 0,
-            fsuid: 0,
-            cap_permitted: Capabilities::all(),
-            cap_effective: Capabilities::all(),
-            groups: vec![3003],
-            ..Credentials::with_ids(1000, 1001)
-        };
-        let access_creds = access_check_creds(&creds).expect("override needed");
-        assert_eq!((access_creds.fsuid, access_creds.fsgid), (1000, 1001));
-        assert_eq!(access_creds.cap_effective, Capabilities::empty());
-        assert_eq!((access_creds.uid, access_creds.gid), (1000, 1001));
-        assert_eq!((access_creds.euid, access_creds.egid), (0, 1001));
-        assert_eq!((access_creds.saved_uid, access_creds.saved_gid), (0, 1001));
-        assert_eq!(access_creds.cap_permitted, Capabilities::all());
-        assert_eq!(access_creds.groups, vec![3003]);
     }
 
     #[::fuchsia::test]
@@ -2329,11 +1613,18 @@ mod tests {
             let dir_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_memory(dir_path_addr, dir_path).expect("failed to write path");
             let dir_user_path = UserCString::new(dir_path_addr);
-            sys_mkdirat(
+            lookup_parent_at(
                 &current_task,
                 FdNumber::AT_FDCWD,
                 dir_user_path,
-                FileMode::ALLOW_ALL.with_type(FileMode::IFDIR),
+                |_, parent, basename| {
+                    parent.create_node(
+                        &current_task,
+                        basename,
+                        FileMode::ALLOW_ALL.with_type(FileMode::IFDIR),
+                        DeviceId::NONE,
+                    )
+                },
             )
             .unwrap();
 

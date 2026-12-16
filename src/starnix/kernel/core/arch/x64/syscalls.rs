@@ -7,36 +7,22 @@ use crate::task::CurrentTask;
 use crate::task::syscalls::do_clone;
 use crate::time::utc;
 use crate::vfs::syscalls::{
-    poll_with_restart, sys_dup3, sys_epoll_create1, sys_epoll_pwait, sys_faccessat, sys_fchmodat,
-    sys_fchownat, sys_linkat, sys_mkdirat, sys_mknodat, sys_openat, sys_pipe2, sys_readlinkat,
-    sys_renameat2, sys_symlinkat, sys_unlinkat,
+    poll_with_restart, sys_dup3, sys_epoll_create1, sys_epoll_pwait, sys_pipe2,
 };
 use crate::vfs::{DirentSink32, FdNumber};
 use starnix_logging::track_stub;
 use starnix_types::time::{
     duration_from_poll_timeout, duration_from_timeval, timeval_from_duration,
 };
-use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::file_mode::FileMode;
-use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_HIGHEST_ADDRESS;
 use starnix_uapi::signals::{SIGCHLD, SigSet};
-use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::EpollEvent;
 use starnix_uapi::{
-    __kernel_time_t, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, AT_REMOVEDIR,
-    AT_SYMLINK_NOFOLLOW, CLONE_VFORK, CLONE_VM, CSIGNAL, ITIMER_REAL, clone_args, errno, error,
-    gid_t, itimerval, pid_t, pollfd, tid_t, uapi, uid_t,
+    __kernel_time_t, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, CLONE_VFORK, CLONE_VM,
+    CSIGNAL, ITIMER_REAL, clone_args, errno, error, itimerval, pid_t, pollfd, tid_t, uapi,
 };
-
-pub fn sys_access(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    mode: u32,
-) -> Result<(), Errno> {
-    sys_faccessat(current_task, FdNumber::AT_FDCWD, user_path, mode)
-}
 
 pub fn sys_alarm(current_task: &CurrentTask, duration: u32) -> Result<u32, Errno> {
     let duration = zx::MonotonicDuration::from_seconds(duration.into());
@@ -97,23 +83,6 @@ pub fn sys_arch_prctl(
     }
 }
 
-pub fn sys_chmod(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    mode: FileMode,
-) -> Result<(), Errno> {
-    sys_fchmodat(current_task, FdNumber::AT_FDCWD, user_path, mode)
-}
-
-pub fn sys_chown(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    owner: uid_t,
-    group: gid_t,
-) -> Result<(), Errno> {
-    sys_fchownat(current_task, FdNumber::AT_FDCWD, user_path, owner, group, 0)
-}
-
 /// The parameter order for `clone` varies by architecture.
 pub fn sys_clone(
     current_task: &mut CurrentTask,
@@ -142,20 +111,6 @@ pub fn sys_clone(
 
 pub fn sys_fork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
     do_clone(current_task, &clone_args { exit_signal: uapi::SIGCHLD.into(), ..Default::default() })
-}
-
-// https://pubs.opengroup.org/onlinepubs/9699919799/functions/creat.html
-pub fn sys_creat(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    mode: FileMode,
-) -> Result<FdNumber, Errno> {
-    sys_open(
-        current_task,
-        user_path,
-        (OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::TRUNC).bits(),
-        mode,
-    )
 }
 
 pub fn sys_dup2(
@@ -216,56 +171,6 @@ pub fn sys_getpgrp(current_task: &CurrentTask) -> Result<pid_t, Errno> {
     Ok(current_task.thread_group().pgid().id)
 }
 
-pub fn sys_lchown(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    owner: uid_t,
-    group: gid_t,
-) -> Result<(), Errno> {
-    sys_fchownat(current_task, FdNumber::AT_FDCWD, user_path, owner, group, AT_SYMLINK_NOFOLLOW)
-}
-
-pub fn sys_link(
-    current_task: &CurrentTask,
-    old_user_path: UserCString,
-    new_user_path: UserCString,
-) -> Result<(), Errno> {
-    sys_linkat(
-        current_task,
-        FdNumber::AT_FDCWD,
-        old_user_path,
-        FdNumber::AT_FDCWD,
-        new_user_path,
-        0,
-    )
-}
-
-pub fn sys_mkdir(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    mode: FileMode,
-) -> Result<(), Errno> {
-    sys_mkdirat(current_task, FdNumber::AT_FDCWD, user_path, mode)
-}
-
-pub fn sys_mknod(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    mode: FileMode,
-    dev: DeviceId,
-) -> Result<(), Errno> {
-    sys_mknodat(current_task, FdNumber::AT_FDCWD, user_path, mode, dev)
-}
-
-pub fn sys_open(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    flags: u32,
-    mode: FileMode,
-) -> Result<FdNumber, Errno> {
-    sys_openat(current_task, FdNumber::AT_FDCWD, user_path, flags, mode)
-}
-
 pub fn sys_pipe(current_task: &CurrentTask, user_pipe: UserRef<FdNumber>) -> Result<(), Errno> {
     sys_pipe2(current_task, user_pipe, 0)
 }
@@ -280,53 +185,6 @@ pub fn sys_poll(
     poll_with_restart(current_task, user_fds, num_fds, deadline)
 }
 
-pub fn sys_readlink(
-    current_task: &CurrentTask,
-    user_path: UserCString,
-    buffer: UserAddress,
-    buffer_size: usize,
-) -> Result<usize, Errno> {
-    sys_readlinkat(current_task, FdNumber::AT_FDCWD, user_path, buffer, buffer_size)
-}
-
-pub fn sys_rmdir(current_task: &CurrentTask, user_path: UserCString) -> Result<(), Errno> {
-    sys_unlinkat(current_task, FdNumber::AT_FDCWD, user_path, AT_REMOVEDIR)
-}
-
-pub fn sys_rename(
-    current_task: &CurrentTask,
-    old_user_path: UserCString,
-    new_user_path: UserCString,
-) -> Result<(), Errno> {
-    sys_renameat2(
-        current_task,
-        FdNumber::AT_FDCWD,
-        old_user_path,
-        FdNumber::AT_FDCWD,
-        new_user_path,
-        0,
-    )
-}
-
-pub fn sys_renameat(
-    current_task: &CurrentTask,
-    old_dir_fd: FdNumber,
-    old_user_path: UserCString,
-    new_dir_fd: FdNumber,
-    new_user_path: UserCString,
-) -> Result<(), Errno> {
-    sys_renameat2(current_task, old_dir_fd, old_user_path, new_dir_fd, new_user_path, 0)
-}
-
-// https://man7.org/linux/man-pages/man2/symlink.2.html
-pub fn sys_symlink(
-    current_task: &CurrentTask,
-    user_target: UserCString,
-    user_path: UserCString,
-) -> Result<(), Errno> {
-    sys_symlinkat(current_task, user_target, FdNumber::AT_FDCWD, user_path)
-}
-
 pub fn sys_time(
     current_task: &CurrentTask,
     time_addr: UserRef<__kernel_time_t>,
@@ -337,10 +195,6 @@ pub fn sys_time(
         current_task.write_object(time_addr, &time)?;
     }
     Ok(time)
-}
-
-pub fn sys_unlink(current_task: &CurrentTask, user_path: UserCString) -> Result<(), Errno> {
-    sys_unlinkat(current_task, FdNumber::AT_FDCWD, user_path, 0)
 }
 
 pub fn sys_vfork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
@@ -357,9 +211,9 @@ pub fn sys_vfork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::{MemoryAccessor, PAGE_SIZE};
     use crate::testing::{map_memory, spawn_kernel_and_run, spawn_kernel_and_run_with_pkgfs};
     use crate::vfs::FdFlags;
+    use starnix_uapi::open_flags::OpenFlags;
 
     #[::fuchsia::test]
     async fn test_sys_dup2() {
@@ -372,26 +226,6 @@ mod tests {
                 .expect("open_file");
             let fd = current_task.add_file(file_handle, FdFlags::empty()).expect("add");
             assert_eq!(sys_dup2(current_task, fd, fd), Ok(fd));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_creat() {
-        spawn_kernel_and_run(async |current_task| {
-            let path_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let path = "newfile.txt";
-            current_task.write_memory(path_addr, path.as_bytes()).unwrap();
-            let fd =
-                sys_creat(current_task, UserCString::new(path_addr), FileMode::default()).unwrap();
-            let _file_handle = current_task.open_file(path.into(), OpenFlags::RDONLY).unwrap();
-            assert!(
-                !current_task
-                    .files()
-                    .get_fd_flags_allowing_opath(fd)
-                    .unwrap()
-                    .contains(FdFlags::CLOEXEC)
-            );
         })
         .await;
     }

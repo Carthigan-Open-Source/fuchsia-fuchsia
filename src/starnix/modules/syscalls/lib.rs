@@ -4,12 +4,15 @@
 
 #![recursion_limit = "512"]
 
+pub mod access;
 pub mod aio;
+pub mod dir;
 pub mod eventfd;
 pub mod file;
 pub mod misc;
 pub mod mm;
 pub mod mount;
+pub mod open;
 pub mod pidfd;
 pub mod reboot;
 pub mod sched;

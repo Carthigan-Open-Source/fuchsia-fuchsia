@@ -21,13 +21,16 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "syscalls",
     srcs = [
+        "access.rs",
         "aio.rs",
+        "dir.rs",
         "eventfd.rs",
         "file.rs",
         "lib.rs",
         "misc.rs",
         "mm.rs",
         "mount.rs",
+        "open.rs",
         "pidfd.rs",
         "reboot.rs",
         "sched.rs",
