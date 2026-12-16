@@ -777,25 +777,93 @@ unsafe impl<'a, Class: LockClass, M: RawLock, P: TryLockPolicy<M>>
     }
 }
 
+struct KMutexGuardEmptyInit;
+
+// SAFETY: `__pinned_init` initializes every field of `KMutexGuard` in place before returning
+// `Ok(())`. It never returns `Err`, and never moves a field after writing it.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible> for KMutexGuardEmptyInit
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut KMutexGuard<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: `slot` points to valid, aligned, uninitialized pinned storage for `KMutexGuard`;
+        // `LockToken::inactive()` is stored alongside `mutex = None`, so by the `token` field
+        // invariant it is not handed out while the slot is empty, and `move_into_slot`, the only
+        // function that moves a lock into an empty slot, stores a new token.
+        unsafe {
+            core::ptr::write(addr_of_mut!((*slot).mutex), None);
+            core::ptr::write(addr_of_mut!((*slot).state), P::GuardState::default());
+            core::ptr::write(addr_of_mut!((*slot).token), LockToken::inactive());
+            core::ptr::write(addr_of_mut!((*slot)._pin), PhantomPinned);
+            core::ptr::write(addr_of_mut!((*slot)._phantom), PhantomData);
+        }
+        Ok(())
+    }
+}
+
+struct KMutexGuardMoveInit<
+    'a,
+    'src,
+    'guard,
+    Class: LockClass,
+    M: RawLock,
+    P: AdoptableLockPolicy<M>,
+> {
+    // Safety invariant: if `src` holds a lock, its underlying `KMutex` satisfies
+    // `KMutexGuard::move_init_from`'s preconditions for `'a`.
+    src: Pin<&'src mut KMutexGuard<'guard, Class, M, P>>,
+    _lifetime: PhantomData<&'a KMutex<Class, M>>,
+}
+
+// SAFETY: `__pinned_init` initializes every field of `KMutexGuard` in place before returning
+// `Ok(())`, relocating any active `GuardState` from `src` into the pinned `slot`. It never returns
+// `Err`, and never moves a field after writing it.
+unsafe impl<'a, 'src, 'guard, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>>
+    PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>
+    for KMutexGuardMoveInit<'a, 'src, 'guard, Class, M, P>
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut KMutexGuard<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: `slot` points to valid, aligned, uninitialized pinned storage for `KMutexGuard`,
+        // so each field projection is valid for writes. `self.src` is pinned and exclusively
+        // borrowed, and nothing address-sensitive is moved out of it: `mutex` is taken by value
+        // and `state` is relocated only via `P::move_state`. If `src.mutex` was `Some`, the field
+        // invariants of `src` give an active, tracked `GuardState` for a lock held by this thread
+        // (what `move_state` requires of its source), and `state_addr` is a freshly defaulted,
+        // pinned slot (what it requires of its destination). The lock is then held under `slot`,
+        // and its `KMutex` satisfies `KMutexGuard`'s lifetime and validity invariants for `'a` per
+        // `self.src`'s safety invariant, which justifies `LockToken::new`. Otherwise `mutex` is
+        // `None`, and `LockToken::inactive()` is stored as in `KMutexGuardEmptyInit`.
+        unsafe {
+            let src = self.src.get_unchecked_mut();
+            let state_addr = addr_of_mut!((*slot).state);
+            core::ptr::write(state_addr, P::GuardState::default());
+            if let Some(mutex_ptr) = src.mutex.take() {
+                P::move_state(&mut src.state, &mut *state_addr);
+                core::ptr::write(addr_of_mut!((*slot).mutex), Some(mutex_ptr));
+                core::ptr::write(addr_of_mut!((*slot).token), LockToken::new());
+            } else {
+                core::ptr::write(addr_of_mut!((*slot).mutex), None);
+                core::ptr::write(addr_of_mut!((*slot).token), LockToken::inactive());
+            }
+            core::ptr::write(addr_of_mut!((*slot)._pin), PhantomPinned);
+            core::ptr::write(addr_of_mut!((*slot)._phantom), PhantomData);
+        }
+        Ok(())
+    }
+}
+
 impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a, Class, M, P> {
     /// Creates an empty (released) pinned `KMutexGuard` initialization block.
-    #[inline]
+    #[inline(always)]
     pub fn empty() -> impl PinInit<Self, core::convert::Infallible> {
-        let init_fn = move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-            // SAFETY: `this` points to valid, aligned, uninitialized pinned storage for `Self`;
-            // `LockToken::inactive()` is stored alongside `mutex = None`.
-            unsafe {
-                core::ptr::write(addr_of_mut!((*this).mutex), None);
-                core::ptr::write(addr_of_mut!((*this).state), P::GuardState::default());
-                core::ptr::write(addr_of_mut!((*this).token), LockToken::inactive());
-                core::ptr::write(addr_of_mut!((*this)._pin), PhantomPinned);
-                core::ptr::write(addr_of_mut!((*this)._phantom), PhantomData);
-            }
-            Ok(())
-        };
-        // SAFETY: `init_fn` initializes every field of `KMutexGuard` in place before returning
-        // `Ok(())`.
-        unsafe { pin_init_from_closure(init_fn) }
+        KMutexGuardEmptyInit
     }
 
     /// Initializes a new pinned `KMutexGuard` by moving any active acquisition out of `src`.
@@ -805,7 +873,7 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     /// If `src` holds a lock, its underlying `KMutex` must remain valid for this acquisition as
     /// [`from_raw`](Self::from_raw) requires, and for the duration of any borrows derived from
     /// `'a` or its [`LockToken`].
-    #[inline]
+    #[inline(always)]
     unsafe fn move_init_from(
         src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
         empty_panic_msg: Option<&'static str>,
@@ -813,30 +881,9 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
         if let Some(msg) = empty_panic_msg {
             assert!(src.is_some(), "{msg}");
         }
-        let init_fn = move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-            // SAFETY: `this` points to valid, aligned, uninitialized pinned storage for `Self`;
-            // `src` is pinned and exclusively borrowed; if `src` holds a lock, its `KMutex`
-            // satisfies `Self`'s lifetime and validity invariants per the caller.
-            unsafe {
-                let src = src.get_unchecked_mut();
-                let state_addr = addr_of_mut!((*this).state);
-                core::ptr::write(state_addr, P::GuardState::default());
-                if let Some(mutex_ptr) = src.mutex.take() {
-                    P::move_state(&mut src.state, &mut *state_addr);
-                    core::ptr::write(addr_of_mut!((*this).mutex), Some(mutex_ptr));
-                    core::ptr::write(addr_of_mut!((*this).token), LockToken::new());
-                } else {
-                    core::ptr::write(addr_of_mut!((*this).mutex), None);
-                    core::ptr::write(addr_of_mut!((*this).token), LockToken::inactive());
-                }
-                core::ptr::write(addr_of_mut!((*this)._pin), PhantomPinned);
-                core::ptr::write(addr_of_mut!((*this)._phantom), PhantomData);
-            }
-            Ok(())
-        };
-        // SAFETY: `init_fn` initializes every field of `KMutexGuard` in place before returning
-        // `Ok(())`, relocating any active `GuardState` from `src` into the pinned `this` slot.
-        unsafe { pin_init_from_closure(init_fn) }
+        // INVARIANT: Per `# Safety`, if `src` holds a lock, its `KMutex` satisfies this function's
+        // preconditions for `'a`, as the safety invariant of `KMutexGuardMoveInit::src` requires.
+        KMutexGuardMoveInit { src, _lifetime: PhantomData }
     }
 
     /// Releases any lock held by `self`, then moves any active acquisition from `src` into `self`.
@@ -1062,18 +1109,36 @@ pub struct Adoptable<
     inner: KMutexGuard<'a, Class, M, P>,
 }
 
+struct AdoptableWrapInit<I> {
+    init: I,
+}
+
+// SAFETY: `Adoptable` is `#[repr(transparent)]` over `KMutexGuard`, so pin-initializing `inner` in
+// place initializes the entire `Adoptable` slot. By `I`'s `PinInit` contract, `init` either fully
+// initializes `inner`, upholding its pinning invariants, or fails, and its error type is
+// `Infallible`.
+unsafe impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>, I>
+    PinInit<Adoptable<'a, Class, M, P>, core::convert::Infallible> for AdoptableWrapInit<I>
+where
+    I: PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>,
+{
+    #[inline(always)]
+    unsafe fn __pinned_init(
+        self,
+        slot: *mut Adoptable<'a, Class, M, P>,
+    ) -> Result<(), core::convert::Infallible> {
+        // SAFETY: Forwarded from `PinInit::__pinned_init`; `inner` is the sole field of the
+        // `#[repr(transparent)]` `Adoptable` at offset 0.
+        unsafe { self.init.__pinned_init(addr_of_mut!((*slot).inner)) }
+    }
+}
+
 impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> Adoptable<'a, Class, M, P> {
-    #[inline]
+    #[inline(always)]
     fn wrap_init(
         init: impl PinInit<KMutexGuard<'a, Class, M, P>, core::convert::Infallible>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
-        // SAFETY: `Adoptable` is `#[repr(transparent)]` over `KMutexGuard`, so pin-initializing
-        // `inner` in place initializes the entire `Adoptable` slot.
-        unsafe {
-            pin_init_from_closure(move |slot: *mut Self| {
-                init.__pinned_init(addr_of_mut!((*slot).inner))
-            })
-        }
+        AdoptableWrapInit { init }
     }
 
     #[inline]
