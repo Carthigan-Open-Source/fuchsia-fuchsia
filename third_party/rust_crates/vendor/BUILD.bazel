@@ -2164,6 +2164,18 @@ alias(
 )
 
 alias(
+    name = "polyval-0.7.3",
+    actual = "//third_party/rust_crates/vendor/polyval-0.7.3:polyval",
+    tags = ["manual"],
+)
+
+alias(
+    name = "polyval",
+    actual = "//third_party/rust_crates/vendor/polyval-0.7.3:polyval",
+    tags = ["manual"],
+)
+
+alias(
     name = "pretty-0.12.5",
     actual = "//third_party/rust_crates/vendor/pretty-0.12.5:pretty",
     tags = ["manual"],

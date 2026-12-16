@@ -1619,6 +1619,14 @@ group("png-0.18.1") {
   public_deps = [ ":png-v0_18_1" ]
 }
 
+group("polyval") {
+  public_deps = [ ":polyval-v0_7_3" ]
+}
+
+group("polyval-0.7.3") {
+  public_deps = [ ":polyval-v0_7_3" ]
+}
+
 group("pretty") {
   public_deps = [ ":pretty-v0_12_5" ]
 }
