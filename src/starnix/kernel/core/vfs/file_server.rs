@@ -798,14 +798,9 @@ impl StarnixNodeConnection {
             vfs::CreationMode::Never => CreationKind::Never,
         };
         validate_node_flags(flags)?;
-        if path.is_empty() {
-            match creation_mode {
-                vfs::CreationMode::Always => return Err(zx::Status::ALREADY_EXISTS),
-                vfs::CreationMode::UnnamedTemporary
-                | vfs::CreationMode::UnlinkableUnnamedTemporary => {
-                    return Err(zx::Status::NOT_SUPPORTED);
-                }
-                vfs::CreationMode::AllowExisting | vfs::CreationMode::Never => {}
+        if path.is_empty() && !flags.create_unnamed_temporary_in_directory_path() {
+            if creation_mode == vfs::CreationMode::Always {
+                return Err(zx::Status::ALREADY_EXISTS);
             }
             // Validate flags before spawning a reopen task and `StarnixNodeConnection` kthread
             // so invalid directory flags (e.g. `PROTOCOL_FILE`, `FILE_TRUNCATE`, or
@@ -2118,6 +2113,39 @@ mod tests {
             open_result
         });
         (proxy, open_result)
+    }
+
+    async fn assert_file_proxy_rw(file_proxy: &fio::FileProxy, data: &[u8]) {
+        let written = file_proxy
+            .write(data)
+            .await
+            .expect("file write fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("file write");
+        assert_eq!(written, data.len() as u64);
+        file_proxy
+            .seek(fio::SeekOrigin::Start, 0)
+            .await
+            .expect("file seek fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("file seek");
+        let read_back = file_proxy
+            .read(data.len() as u64 + 16)
+            .await
+            .expect("file read fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("file read");
+        assert_eq!(read_back, data);
+    }
+
+    async fn assert_tmpfile_rw(
+        dir_proxy: &fio::DirectoryProxy,
+        path: &str,
+        flags: fio::Flags,
+        data: &[u8],
+    ) {
+        let tmp_proxy = open_child::<fio::FileMarker>(dir_proxy, path, flags);
+        assert_file_proxy_rw(&tmp_proxy, data).await;
     }
 
     async fn update_file_attrs(
@@ -8754,23 +8782,17 @@ mod tests {
                         | fio::Flags::PROTOCOL_FILE
                         | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
                         | fio::Flags::PERM_ENUMERATE,
-                    zx::Status::NOT_SUPPORTED,
+                    zx::Status::INVALID_ARGS,
                 ),
                 (
                     fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
-                    zx::Status::NOT_SUPPORTED,
+                    zx::Status::INVALID_ARGS,
                 ),
                 (
                     fio::Flags::PROTOCOL_FILE
                         | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
                         | fio::Flags::FLAG_MUST_CREATE,
-                    zx::Status::NOT_SUPPORTED,
-                ),
-                (
-                    fio::Flags::PROTOCOL_FILE
-                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
-                        | fio::PERM_WRITABLE,
-                    zx::Status::NOT_SUPPORTED,
+                    zx::Status::INVALID_ARGS,
                 ),
                 (
                     fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_MUST_CREATE,
@@ -9225,6 +9247,525 @@ mod tests {
             drop(dir_proxy);
             scope.shutdown();
             scope.wait().await;
+        })
+        .await;
+    }
+
+    const UNSUPPORTED_UNNAMED_TMP_FLAGS: [fio::Flags; 4] = [
+        fio::Flags::PROTOCOL_DIRECTORY
+            .union(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+            .union(fio::PERM_READABLE)
+            .union(fio::PERM_WRITABLE),
+        fio::Flags::PROTOCOL_DIRECTORY
+            .union(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+            .union(fio::FLAG_TEMPORARY_AS_NOT_LINKABLE)
+            .union(fio::PERM_READABLE)
+            .union(fio::PERM_WRITABLE),
+        fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+            .union(fio::PERM_READABLE)
+            .union(fio::PERM_WRITABLE),
+        fio::Flags::PROTOCOL_SYMLINK
+            .union(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+            .union(fio::PERM_WRITABLE),
+    ];
+
+    #[::fuchsia::test]
+    async fn open_subdir_unnamed_temporary_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            root.create_node(
+                current_task,
+                "subdir".into(),
+                FileMode::IFDIR | FileMode::from_bits(0o755),
+                DeviceId::NONE,
+            )
+            .expect("create subdir");
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    // Unnamed temporary creation with PROTOCOL_FILE | PROTOCOL_DIRECTORY creates
+                    // an unnamed temporary regular file (`O_TMPFILE`), while PROTOCOL_DIRECTORY
+                    // without PROTOCOL_FILE is rejected with NOT_SUPPORTED.
+                    assert_tmpfile_rw(
+                        dir_proxy,
+                        "subdir",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::PROTOCOL_FILE
+                            | fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                        b"tmp",
+                    )
+                    .await;
+
+                    for unsupported_tmp_flags in UNSUPPORTED_UNNAMED_TMP_FLAGS {
+                        assert_open_fails(
+                            dir_proxy,
+                            "subdir",
+                            unsupported_tmp_flags,
+                            zx::Status::NOT_SUPPORTED,
+                        )
+                        .await;
+                    }
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    fn create_user_subdir(
+        current_task: &CurrentTask,
+        parent: &NamespaceNode,
+        name: &str,
+        mode: u32,
+    ) -> (NamespaceNode, FileHandle) {
+        let subdir = parent
+            .create_node(
+                current_task,
+                name.into(),
+                FileMode::IFDIR | FileMode::from_bits(mode),
+                DeviceId::NONE,
+            )
+            .expect("create subdir");
+        subdir
+            .entry
+            .node
+            .chown(current_task, &subdir.mount, Some(1000), Some(1000))
+            .expect("chown subdir");
+        let subdir_file = subdir
+            .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+            .expect("open subdir");
+        (subdir, subdir_file)
+    }
+
+    fn partial_path(raw: &str, prefix: &str) -> path::Path {
+        let mut path = path::Path::validate_and_split(raw).expect("valid path");
+        assert_eq!(path.next(), Some(prefix));
+        path
+    }
+
+    #[::fuchsia::test]
+    async fn open_dot_unnamed_temporary_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    // Opening "." or "/" (both normalized to `Path::dot()`) with
+                    // FLAG_CREATE_AS_UNNAMED_TEMPORARY (linkable, unlinkable, combined with
+                    // PROTOCOL_DIRECTORY, or combined with FLAG_MAYBE_CREATE, which fuchsia.io
+                    // specifies is ignored) creates an unnamed regular file in the current
+                    // directory without adding a directory entry.
+                    for dot_path in [".", "/"] {
+                        for tmp_flags in [
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::FLAG_TEMPORARY_AS_NOT_LINKABLE
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                        ] {
+                            assert_tmpfile_rw(dir_proxy, dot_path, tmp_flags, b"temp data").await;
+                        }
+                        assert!(
+                            fuchsia_fs::directory::readdir(dir_proxy)
+                                .await
+                                .expect("readdir")
+                                .is_empty(),
+                            "unnamed temporary files must not create directory entries"
+                        );
+
+                        // Opening "." or "/" as an unnamed temporary file without PROTOCOL_FILE
+                        // (e.g. directory, symlink, or empty protocol) must fail with
+                        // NOT_SUPPORTED instead of silently reopening ".".
+                        for unsupported_tmp_flags in UNSUPPORTED_UNNAMED_TMP_FLAGS {
+                            assert_open_fails(
+                                dir_proxy,
+                                dot_path,
+                                unsupported_tmp_flags,
+                                zx::Status::NOT_SUPPORTED,
+                            )
+                            .await;
+                        }
+
+                        // Opening "." or "/" as an unnamed temporary file without write rights
+                        // fails with INVALID_ARGS.
+                        assert_open_fails(
+                            dir_proxy,
+                            dot_path,
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::PERM_READABLE,
+                            zx::Status::INVALID_ARGS,
+                        )
+                        .await;
+                    }
+                },
+            )
+            .await;
+
+            // Call `Directory::open` directly (bypassing `BaseConnection::handle_open`) so
+            // `directory_entry_open`'s creation-mode handling on `path.is_empty()` is exercised
+            // directly instead of silently reopening ".".
+            let direct_dir = StarnixNodeConnection::new(
+                &kernel,
+                root_file,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                Credentials::root(),
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+            let direct_scope = execution_scope::ExecutionScope::new();
+            for unsupported_tmp_flags in UNSUPPORTED_UNNAMED_TMP_FLAGS {
+                let (_proxy, open_result) = direct_open::<fio::NodeMarker>(
+                    &direct_dir,
+                    &direct_scope,
+                    path::Path::dot(),
+                    unsupported_tmp_flags,
+                );
+                assert_eq!(
+                    open_result,
+                    Err(zx::Status::NOT_SUPPORTED),
+                    "direct Directory::open on dot with {unsupported_tmp_flags:?} should return NOT_SUPPORTED"
+                );
+            }
+            drop(direct_dir);
+            direct_scope.shutdown();
+            direct_scope.wait().await;
+
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+
+            // Unprivileged creds on a 0o700 directory they own (having both WRITE and EXEC) can
+            // create unnamed temporary files via "." and "/", confirming the ACCESS_DENIED cases
+            // below stem specifically from missing WRITE or EXEC bits.
+            let (_user_subdir, user_subdir_file) =
+                create_user_subdir(current_task, &root, "user_subdir", 0o700);
+            with_writable_dir_proxy(
+                current_task,
+                &user_subdir_file,
+                user_creds.clone(),
+                async |user_dir_proxy| {
+                    for dot_path in [".", "/"] {
+                        assert_tmpfile_rw(
+                            user_dir_proxy,
+                            dot_path,
+                            fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                            b"user temp",
+                        )
+                        .await;
+                    }
+                    assert!(
+                        fuchsia_fs::directory::readdir(user_dir_proxy)
+                            .await
+                            .expect("readdir user_subdir")
+                            .is_empty(),
+                        "unnamed temporary files must not create directory entries"
+                    );
+                },
+            )
+            .await;
+
+            // Unprivileged creds without write access (`ro_subdir`, mode 0o555) or without search
+            // (`no_exec_subdir`, mode 0o600, verifying `OpenStrategy::OpenAt` forwards
+            // `path.as_ref()` as "." to `open_namespace_node_at`, which enforces `Access::EXEC`
+            // via `resolve_open_path` -> `lookup_child` and `create_tmpfile`) cannot create an
+            // unnamed temporary file via "." or "/".
+            for (name, mode) in [("ro_subdir", 0o555), ("no_exec_subdir", 0o600)] {
+                let (_subdir, subdir_file) = create_user_subdir(current_task, &root, name, mode);
+                with_writable_dir_proxy(
+                    current_task,
+                    &subdir_file,
+                    user_creds.clone(),
+                    async |user_dir_proxy| {
+                        for dot_path in [".", "/"] {
+                            assert_open_fails(
+                                user_dir_proxy,
+                                dot_path,
+                                fio::Flags::PROTOCOL_FILE
+                                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                                    | fio::PERM_WRITABLE,
+                                zx::Status::ACCESS_DENIED,
+                            )
+                            .await;
+                        }
+                    },
+                )
+                .await;
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn direct_open_partial_and_drained_paths() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+
+            let (user_subdir, user_subdir_file) =
+                create_user_subdir(current_task, &root, "user_subdir", 0o700);
+            let (_no_exec_subdir, no_exec_subdir_file) =
+                create_user_subdir(current_task, &root, "no_exec_subdir", 0o600);
+            let (nested_dir, _nested_file) =
+                create_user_subdir(current_task, &user_subdir, "nested", 0o700);
+            let leaf = nested_dir
+                .create_node(
+                    current_task,
+                    "leaf".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o600),
+                    DeviceId::NONE,
+                )
+                .expect("create nested/leaf");
+            leaf.entry
+                .node
+                .chown(current_task, &leaf.mount, Some(1000), Some(1000))
+                .expect("chown nested/leaf");
+
+            let direct_scope = execution_scope::ExecutionScope::new();
+            let direct_user_dir = StarnixNodeConnection::new(
+                &kernel,
+                user_subdir_file,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                user_creds.clone(),
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+            let direct_no_exec_dir = StarnixNodeConnection::new(
+                &kernel,
+                no_exec_subdir_file,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                user_creds,
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+
+            let drained_path = || {
+                let path = partial_path("a", "a");
+                assert!(!path.is_dot() && path.is_empty());
+                path
+            };
+
+            // 1. A drained `Path` (`!is_dot() && is_empty()`, `as_ref() == "."`, `as_str() == "a"`)
+            // opened with `FLAG_CREATE_AS_UNNAMED_TEMPORARY` takes `OpenStrategy::OpenAt`
+            // (`open_namespace_node_at`), creating a temp file in `user_subdir` without looking up
+            // `"a"`, and failing with `ACCESS_DENIED` on `no_exec_subdir` (missing `Access::EXEC`).
+            let (drained_tmp_proxy, open_result) = direct_open::<fio::FileMarker>(
+                &direct_user_dir,
+                &direct_scope,
+                drained_path(),
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE,
+            );
+            assert_eq!(
+                open_result,
+                Ok(()),
+                "unnamed temporary open on drained Path should resolve current directory"
+            );
+            assert_file_proxy_rw(&drained_tmp_proxy, b"drained tmp").await;
+            drop(drained_tmp_proxy);
+            assert_child_enoent(current_task, &user_subdir, "a");
+
+            let (denied_proxy, _open_result) = direct_open::<fio::NodeMarker>(
+                &direct_no_exec_dir,
+                &direct_scope,
+                drained_path(),
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::FLAG_SEND_REPRESENTATION,
+            );
+            assert_node_closed_with(
+                denied_proxy,
+                zx::Status::ACCESS_DENIED,
+                "drained Path unnamed temporary open on no_exec_subdir",
+            )
+            .await;
+
+            // 2. Non-temporary and `PROTOCOL_DIRECTORY | FLAG_MAYBE_CREATE` opens on a drained
+            // `Path` against `no_exec_subdir` take the early reopen path (avoiding
+            // `OpenStrategy::LookupExisting` / `lookup_open_node_at`), while `FLAG_MUST_CREATE`
+            // and invalid creation protocols fail upfront matching `BaseConnection::handle_open`.
+            for reopen_flags in [
+                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE,
+            ] {
+                let (reopened_proxy, open_result) = direct_open::<fio::DirectoryMarker>(
+                    &direct_no_exec_dir,
+                    &direct_scope,
+                    drained_path(),
+                    reopen_flags,
+                );
+                assert_eq!(
+                    open_result,
+                    Ok(()),
+                    "expected reopen on drained Path for {reopen_flags:?}"
+                );
+                assert_empty_dir(&reopened_proxy, None).await;
+            }
+            for (bad_empty_flags, expected_status) in [
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::ALREADY_EXISTS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::ALREADY_EXISTS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::NOT_FILE,
+                ),
+                (fio::Flags::FLAG_MUST_CREATE | fio::PERM_WRITABLE, zx::Status::INVALID_ARGS),
+                (fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_WRITABLE, zx::Status::INVALID_ARGS),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+            ] {
+                let (_proxy, open_result) = direct_open::<fio::NodeMarker>(
+                    &direct_no_exec_dir,
+                    &direct_scope,
+                    drained_path(),
+                    bad_empty_flags,
+                );
+                assert_eq!(
+                    open_result,
+                    Err(expected_status),
+                    "direct Directory::open on drained Path with {bad_empty_flags:?}"
+                );
+            }
+
+            // 3. Partially consumed multi-component `Path` values resolve remaining components via
+            // `path.as_ref()`, exercising both `OpenStrategy::LookupExisting` (regular file open)
+            // and `current_task.lookup_parent` (`OpenStrategy::CreateDirAlways` and
+            // `OpenStrategy::CreateDirAllowExisting`).
+            let partial_file = partial_path("consumed/nested/leaf", "consumed");
+            assert_eq!(partial_file.as_ref(), "nested/leaf");
+            let (partial_proxy, open_result) = direct_open::<fio::FileMarker>(
+                &direct_user_dir,
+                &direct_scope,
+                partial_file,
+                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+            );
+            assert_eq!(
+                open_result,
+                Ok(()),
+                "partially consumed multi-component Path should resolve remaining components"
+            );
+            assert_file_proxy_rw(&partial_proxy, b"partial leaf").await;
+            drop(partial_proxy);
+            assert_eq!(
+                leaf.entry.node.info().size,
+                b"partial leaf".len(),
+                "write via partially consumed Path should update nested/leaf"
+            );
+
+            for (raw_path, child_name, create_flag) in [
+                ("consumed/nested/new_dir", "new_dir", fio::Flags::FLAG_MUST_CREATE),
+                ("consumed/nested/maybe_dir", "maybe_dir", fio::Flags::FLAG_MAYBE_CREATE),
+                // Repeat `maybe_dir` to exercise opening an already-existing directory
+                // (`CreationStatus::Existed`).
+                ("consumed/nested/maybe_dir", "maybe_dir", fio::Flags::FLAG_MAYBE_CREATE),
+            ] {
+                let partial_dir = partial_path(raw_path, "consumed");
+                let (created_dir_proxy, open_result) = direct_open::<fio::DirectoryMarker>(
+                    &direct_user_dir,
+                    &direct_scope,
+                    partial_dir,
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | create_flag
+                        | fio::PERM_READABLE
+                        | fio::PERM_WRITABLE,
+                );
+                assert_eq!(
+                    open_result,
+                    Ok(()),
+                    "directory creation should resolve remaining path for {raw_path} ({create_flag:?})"
+                );
+                assert_empty_dir(&created_dir_proxy, None).await;
+                assert!(
+                    nested_dir
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            child_name.into()
+                        )
+                        .is_ok(),
+                    "nested/{child_name} should exist after directory creation open"
+                );
+            }
+            assert_child_enoent(current_task, &user_subdir, "consumed");
+
+            drop(direct_user_dir);
+            drop(direct_no_exec_dir);
+            direct_scope.shutdown();
+            direct_scope.wait().await;
         })
         .await;
     }
