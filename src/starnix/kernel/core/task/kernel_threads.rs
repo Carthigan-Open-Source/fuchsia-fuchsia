@@ -139,6 +139,15 @@ impl KernelThreads {
         Ok(())
     }
 
+    /// Returns a handle to the main async executor.
+    ///
+    /// Prefer `spawn_future` unless an API requires an `EHandle` (such as `vfs::ExecutionScope`),
+    /// since tasks spawned directly on `EHandle` must not block and bypass `WrappedMainFuture`'s
+    /// `DelayedReleaser` flushing.
+    pub(crate) fn ehandle(&self) -> fasync::EHandle {
+        self.ehandle.clone()
+    }
+
     /// Spawn an async task in the main async executor to await the given future.
     ///
     /// Use this function to run async tasks in the background. These tasks cannot block or else

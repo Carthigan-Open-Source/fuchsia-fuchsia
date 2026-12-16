@@ -206,7 +206,7 @@ fn serve_file_at_internal(
     current_task: &CurrentTask,
     file: &FileObject,
     credentials: Arc<Credentials>,
-    fidl_flags: impl ProtocolsExt + ToObjectRequest + Copy,
+    fidl_flags: impl ProtocolsExt + ToObjectRequest + Copy + Send + 'static,
     reopen_flags: OpenFlags,
     tag: &'static str,
 ) -> Result<execution_scope::ExecutionScope, Errno> {
@@ -219,16 +219,18 @@ fn serve_file_at_internal(
         credentials,
         stats.clone(),
     );
-    let scope = execution_scope::ExecutionScope::new();
+    let scope = execution_scope::ExecutionScope::build().executor(kernel.kthreads.ehandle()).new();
+    stats.serving.fetch_add(1, Ordering::Relaxed);
+    let connection_scope = scope.clone();
+    scope.spawn(fidl_flags.to_object_request(server_end).handle_async(
+        async move |object_request| {
+            starnix_file.create_connection(connection_scope, fidl_flags, object_request).await
+        },
+    ));
     kernel.kthreads.spawn_future(
         {
             let scope = scope.clone();
             move || async move {
-                stats.serving.fetch_add(1, Ordering::Relaxed);
-                fidl_flags.to_object_request(server_end).handle(|object_request| {
-                    starnix_file.create_connection(scope.clone(), fidl_flags, object_request);
-                    Ok(())
-                });
                 scope.wait().await;
                 stats.serving.fetch_sub(1, Ordering::Relaxed);
             }
@@ -392,10 +394,10 @@ fn to_open_flags(flags: fio::Flags) -> OpenFlags {
         // matching `ToFileOptions`. All other non-file opens (such as symlink, service, or
         // directory+symlink) map to `O_PATH` so non-directory targets avoid `O_RDONLY` (which
         // could block on FIFOs, return `ACCESS_DENIED` instead of `WRONG_TYPE` on `0o000`
-        // regular files, or run file-open hooks on disallowed targets); `directory_entry_open`
-        // resolves non-creating, non-truncating opens (including writable ones) via
-        // `lookup_open_node_at` first and opens resolved directories directly with
-        // `dir_open_flags`.
+        // regular files, or run file-open hooks on disallowed targets);
+        // `start_directory_entry_open` resolves non-creating, non-truncating opens (including
+        // writable ones) via `lookup_open_node_at` first and opens resolved directories directly
+        // with `dir_open_flags`.
         return if flags.is_dir_allowed() && !flags.is_symlink_allowed() {
             try_directory_open_flags(flags).unwrap_or(OpenFlags::PATH | OpenFlags::DIRECTORY)
         } else {
@@ -543,20 +545,18 @@ impl StarnixNodeConnection {
         Arc::new(Self { is_dir, credentials, work_sender, stats })
     }
 
-    fn create_connection(
+    async fn create_connection(
         self: Arc<Self>,
         scope: execution_scope::ExecutionScope,
         flags: impl ProtocolsExt,
         object_request: ObjectRequestRef<'_>,
-    ) {
+    ) -> Result<(), zx::Status> {
         if self.is_dir() {
-            object_request
-                .take()
-                .create_connection_sync::<MutableConnection<_>, _>(scope, self, flags);
+            object_request.create_connection::<MutableConnection<_>, _>(scope, self, flags).await
         } else {
             object_request
-                .take()
-                .create_connection_sync::<file::RawIoConnection<_>, _>(scope, self, flags);
+                .create_connection::<file::RawIoConnection<_>, _>(scope, self, flags)
+                .await
         }
     }
 
@@ -575,6 +575,22 @@ impl StarnixNodeConnection {
         Ok(receiver.recv().map_err(|_| errno!(EIO))??)
     }
 
+    fn enqueue_task<R, E, F>(
+        &self,
+        f: F,
+    ) -> Result<futures::channel::oneshot::Receiver<Result<R, E>>, Errno>
+    where
+        R: Send + 'static,
+        E: Send + 'static,
+        F: AsyncFnOnce(&CurrentTask, &FileHandle) -> Result<R, E> + Send + 'static,
+    {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        self.work_sender
+            .unbounded_send(Box::new(WorkWrapper { f, sender: sender.into() }))
+            .map_err(|_| errno!(EIO))?;
+        Ok(receiver)
+    }
+
     async fn spawn_task_async<R, E, F>(&self, f: F) -> Result<R, Errno>
     where
         R: Send + 'static,
@@ -582,10 +598,7 @@ impl StarnixNodeConnection {
         F: AsyncFnOnce(&CurrentTask, &FileHandle) -> Result<R, E> + Send + 'static,
         Errno: From<E>,
     {
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        self.work_sender
-            .unbounded_send(Box::new(WorkWrapper { f, sender: sender.into() }))
-            .map_err(|_| errno!(EIO))?;
+        let receiver = self.enqueue_task(f)?;
         Ok(receiver.await.map_err(|_| errno!(EIO))??)
     }
 
@@ -597,13 +610,17 @@ impl StarnixNodeConnection {
         self.spawn_task(async move |current_task, file| lookup_parent(current_task, file, path))
     }
 
-    /// Reopen the current directory `StarnixNodeConnection` with the given `OpenFlags`. The new
-    /// directory handle will not share state with the existing connection.
-    fn reopen(&self, open_flags: OpenFlags) -> Result<Arc<Self>, Errno> {
+    /// Enqueues reopening the current directory `StarnixNodeConnection` with the given `OpenFlags`
+    /// onto `self.work_sender`. The new directory handle will not share state with the existing
+    /// connection.
+    fn start_reopen(
+        &self,
+        open_flags: OpenFlags,
+    ) -> Result<futures::channel::oneshot::Receiver<Result<Arc<Self>, zx::Status>>, Errno> {
         debug_assert!(self.is_dir());
         let credentials = self.credentials.clone();
         let stats = self.stats.clone();
-        self.spawn_task(async move |current_task, file| {
+        self.enqueue_task(async move |current_task, file| {
             let open_flags = if !open_flags.contains(OpenFlags::PATH) {
                 open_flags | (file.flags() & OpenFlags::NOATIME)
             } else {
@@ -619,10 +636,10 @@ impl StarnixNodeConnection {
         })
     }
 
-    /// Implementation of `vfs::directory::entry_container::Directory::directory_read_dirents`.
-    fn directory_read_dirents<'a>(
-        &'a self,
-        pos: &'a directory::traversal_position::TraversalPosition,
+    /// Implementation of `vfs::directory::entry_container::Directory::read_dirents`.
+    async fn directory_read_dirents(
+        &self,
+        pos: &directory::traversal_position::TraversalPosition,
         sink: Box<dyn directory::dirents_sink::Sink>,
     ) -> Result<
         (
@@ -632,7 +649,7 @@ impl StarnixNodeConnection {
         Errno,
     > {
         let pos = pos.clone();
-        self.spawn_task(async move |current_task, file| {
+        self.spawn_task_async(async move |current_task, file| {
             struct DirentSinkAdapter<'a> {
                 sink: Option<directory::dirents_sink::AppendResult>,
                 offset: &'a mut off_t,
@@ -750,16 +767,17 @@ impl StarnixNodeConnection {
             file_offset.update();
             ret
         })
+        .await
     }
 
-    /// Implementation of `vfs::directory::entry::DirectoryEntry::open`.
-    fn directory_entry_open(
-        self: Arc<Self>,
-        scope: execution_scope::ExecutionScope,
+    /// Validates `flags` and synchronously enqueues the Starnix open/reopen work onto
+    /// `self.work_sender`, returning a receiver for the opened `StarnixNodeConnection`.
+    fn start_directory_entry_open(
+        &self,
         flags: fio::Flags,
         path: path::Path,
-        object_request: ObjectRequestRef<'_>,
-    ) -> Result<(), zx::Status> {
+    ) -> Result<futures::channel::oneshot::Receiver<Result<Arc<Self>, zx::Status>>, zx::Status>
+    {
         debug_assert!(self.is_dir());
 
         enum CreationKind {
@@ -810,10 +828,7 @@ impl StarnixNodeConnection {
             // even when the Fuchsia directory handle carries writable rights (e.g.
             // `expose_root` on a read-only rootfs).
             let open_flags = try_directory_open_flags(flags)?;
-            // Reopen the current directory.
-            let dir = self.reopen(open_flags)?;
-            dir.create_connection(scope, flags, object_request);
-            return Ok(());
+            return Ok(self.start_reopen(open_flags)?);
         }
 
         enum OpenStrategy {
@@ -877,104 +892,96 @@ impl StarnixNodeConnection {
             }
         };
 
-        // Open a path under the current directory.
-        let starnix_file = self.spawn_task({
-            let credentials = self.credentials.clone();
-            let stats = self.stats.clone();
-            async move |current_task, file| -> Result<Result<Arc<Self>, zx::Status>, Errno> {
-                let file = match strategy {
-                    OpenStrategy::CreateDirAlways(dir_flags) => {
-                        let (node, name) = current_task.lookup_parent(
-                            &mut LookupContext::default(),
-                            &file.name,
-                            path.as_ref().into(),
-                        )?;
-                        let created = node.create_node(
+        // Enqueue opening a path under the current directory synchronously onto `self.work_sender`.
+        let credentials = self.credentials.clone();
+        let stats = self.stats.clone();
+        Ok(self.enqueue_task(async move |current_task, file| -> Result<Arc<Self>, zx::Status> {
+            let file = match strategy {
+                OpenStrategy::CreateDirAlways(dir_flags) => {
+                    let (node, name) = current_task.lookup_parent(
+                        &mut LookupContext::default(),
+                        &file.name,
+                        path.as_ref().into(),
+                    )?;
+                    let created = node.create_node(
+                        current_task,
+                        name,
+                        FileMode::ALLOW_ALL | FileMode::IFDIR,
+                        DeviceId::NONE,
+                    )?;
+                    open_node_with_lsm(current_task, &created, OpenAccessCheck::skip(dir_flags))?
+                }
+                OpenStrategy::CreateDirAllowExisting(dir_flags) => {
+                    let mut context = LookupContext::default()
+                        .with(SymlinkMode::Follow, DirectoryMode::MustBeDirectory);
+                    let (node, name) = current_task.lookup_parent(
+                        &mut context,
+                        &file.name,
+                        path.as_ref().into(),
+                    )?;
+                    let (child, status) = node.open_create_node(
+                        current_task,
+                        name,
+                        FileMode::ALLOW_ALL | FileMode::IFDIR,
+                        DeviceId::NONE,
+                    )?;
+                    match status {
+                        CreationStatus::Created(_guard) => open_node_with_lsm(
                             current_task,
-                            name,
-                            FileMode::ALLOW_ALL | FileMode::IFDIR,
-                            DeviceId::NONE,
-                        )?;
-                        open_node_with_lsm(
-                            current_task,
-                            &created,
+                            &child,
                             OpenAccessCheck::skip(dir_flags),
-                        )?
-                    }
-                    OpenStrategy::CreateDirAllowExisting(dir_flags) => {
-                        let mut context = LookupContext::default()
-                            .with(SymlinkMode::Follow, DirectoryMode::MustBeDirectory);
-                        let (node, name) = current_task.lookup_parent(
-                            &mut context,
-                            &file.name,
-                            path.as_ref().into(),
-                        )?;
-                        let (child, status) = node.open_create_node(
-                            current_task,
-                            name,
-                            FileMode::ALLOW_ALL | FileMode::IFDIR,
-                            DeviceId::NONE,
-                        )?;
-                        match status {
-                            CreationStatus::Created(_guard) => open_node_with_lsm(
-                                current_task,
-                                &child,
-                                OpenAccessCheck::skip(dir_flags),
-                            )?,
-                            CreationStatus::Existed => {
-                                let target =
-                                    node.resolve_child(current_task, &mut context, child)?;
-                                open_node_with_lsm(current_task, &target, dir_flags)?
-                            }
+                        )?,
+                        CreationStatus::Existed => {
+                            let target = node.resolve_child(current_task, &mut context, child)?;
+                            open_node_with_lsm(current_task, &target, dir_flags)?
                         }
                     }
-                    OpenStrategy::LookupExisting { file_open_flags, dir_open_flags } => {
-                        let target =
-                            current_task.lookup_open_node_at(&file.name, path.as_ref().into())?;
-                        let resolved_open_flags = if target.entry.node.is_dir() {
-                            dir_open_flags
-                        } else {
-                            file_open_flags
-                        };
-                        let resolved_open_flags = match resolved_open_flags {
-                            Ok(open_flags) => open_flags,
-                            Err(status) => return Ok(Err(status)),
-                        };
-                        open_node_with_lsm(current_task, &target, resolved_open_flags)?
-                    }
-                    OpenStrategy::OpenAt { open_flags, dir_fallback_err } => {
-                        let file = match current_task.open_namespace_node_at(
-                            file.name.clone(),
-                            path.as_ref().into(),
-                            open_flags,
-                            FileMode::ALLOW_ALL,
-                            ResolveFlags::empty(),
-                        ) {
-                            Err(e) if e == errno!(EISDIR) => match dir_fallback_err {
-                                // Linux forbids opening directories with truncate flags, so
-                                // report the directory flag validation error on non-creating
-                                // opens.
-                                Some(status) => return Ok(Err(status)),
-                                None => return Err(e),
-                            },
-                            f => f?,
-                        };
-                        debug_assert!(!file.node().is_dir());
-                        debug_assert!(!flags.is_node() && validate_file_options(&flags).is_ok());
-                        file
-                    }
-                };
-                Ok(Ok(StarnixNodeConnection::from_opened_file(
-                    &current_task.kernel(),
-                    file,
-                    credentials,
-                    stats,
-                )))
-            }
-        })??;
+                }
+                OpenStrategy::LookupExisting { file_open_flags, dir_open_flags } => {
+                    let target =
+                        current_task.lookup_open_node_at(&file.name, path.as_ref().into())?;
+                    let resolved_open_flags =
+                        if target.entry.node.is_dir() { dir_open_flags? } else { file_open_flags? };
+                    open_node_with_lsm(current_task, &target, resolved_open_flags)?
+                }
+                OpenStrategy::OpenAt { open_flags, dir_fallback_err } => {
+                    let file = match current_task.open_namespace_node_at(
+                        file.name.clone(),
+                        path.as_ref().into(),
+                        open_flags,
+                        FileMode::ALLOW_ALL,
+                        ResolveFlags::empty(),
+                    ) {
+                        Err(e) if e == errno!(EISDIR) => match dir_fallback_err {
+                            // Linux forbids opening directories with truncate flags, so report
+                            // the directory flag validation error on non-creating opens.
+                            Some(status) => return Err(status),
+                            None => return Err(e.into()),
+                        },
+                        f => f?,
+                    };
+                    debug_assert!(!file.node().is_dir());
+                    debug_assert!(!flags.is_node() && validate_file_options(&flags).is_ok());
+                    file
+                }
+            };
+            Ok(StarnixNodeConnection::from_opened_file(
+                &current_task.kernel(),
+                file,
+                credentials,
+                stats,
+            ))
+        })?)
+    }
 
-        starnix_file.create_connection(scope, flags, object_request);
-        Ok(())
+    async fn finish_directory_entry_open(
+        receiver: futures::channel::oneshot::Receiver<Result<Arc<Self>, zx::Status>>,
+        scope: execution_scope::ExecutionScope,
+        flags: fio::Flags,
+        object_request: ObjectRequestRef<'_>,
+    ) -> Result<(), zx::Status> {
+        let starnix_file = receiver.await.map_err(|_| zx::Status::IO)??;
+        starnix_file.create_connection(scope, flags, object_request).await
     }
 
     async fn get_attributes(
@@ -1124,7 +1131,25 @@ impl directory::entry_container::Directory for StarnixNodeConnection {
         flags: fio::Flags,
         object_request: ObjectRequestRef<'_>,
     ) -> Result<(), zx::Status> {
-        self.directory_entry_open(scope, flags, path, object_request)
+        // Enqueue the Starnix open/reopen work synchronously onto `self.work_sender` before
+        // spawning the async continuation so pipelined mutations on this handle (for example after
+        // `Clone`, which calls synchronous `Directory::open`) cannot overtake the open.
+        let receiver = self.start_directory_entry_open(flags, path)?;
+        scope.clone().spawn(object_request.take().handle_async(async move |object_request| {
+            Self::finish_directory_entry_open(receiver, scope, flags, object_request).await
+        }));
+        Ok(())
+    }
+
+    async fn open_async(
+        self: Arc<Self>,
+        scope: execution_scope::ExecutionScope,
+        path: path::Path,
+        flags: fio::Flags,
+        object_request: ObjectRequestRef<'_>,
+    ) -> Result<(), zx::Status> {
+        let receiver = self.start_directory_entry_open(flags, path)?;
+        Self::finish_directory_entry_open(receiver, scope, flags, object_request).await
     }
 
     async fn read_dirents(
@@ -1138,7 +1163,7 @@ impl directory::entry_container::Directory for StarnixNodeConnection {
         ),
         zx::Status,
     > {
-        StarnixNodeConnection::directory_read_dirents(self, pos, sink).map_err(Errno::into)
+        StarnixNodeConnection::directory_read_dirents(self, pos, sink).await.map_err(Errno::into)
     }
     fn register_watcher(
         self: Arc<Self>,
@@ -5775,7 +5800,7 @@ mod tests {
                 }
             }
 
-            // Custom directory whose `check_access` always succeeds so `reopen` and child opens
+            // Custom directory whose `check_access` always succeeds so `start_reopen` and child opens
             // proceed past `check_access` + `create_file_ops` and exercise `security::file_open`
             // directly.
             struct AllowAccessDirOps {
@@ -8472,8 +8497,8 @@ mod tests {
         }
 
         // Verify opening a FIFO or UNIX socket with non-file protocols is rejected by
-        // `directory_entry_open` before opening the node (returning `WRONG_TYPE` or `NOT_DIR`)
-        // rather than blocking in `O_RDONLY` or failing with `ENXIO`.
+        // `start_directory_entry_open` before opening the node (returning `WRONG_TYPE` or
+        // `NOT_DIR`) rather than blocking in `O_RDONLY` or failing with `ENXIO`.
         spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
             let fs = TmpFs::new_fs(&kernel);
@@ -8778,23 +8803,6 @@ mod tests {
                     zx::Status::NOT_SUPPORTED,
                 ),
                 (
-                    fio::Flags::PROTOCOL_DIRECTORY
-                        | fio::Flags::PROTOCOL_FILE
-                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
-                        | fio::Flags::PERM_ENUMERATE,
-                    zx::Status::INVALID_ARGS,
-                ),
-                (
-                    fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
-                    zx::Status::INVALID_ARGS,
-                ),
-                (
-                    fio::Flags::PROTOCOL_FILE
-                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
-                        | fio::Flags::FLAG_MUST_CREATE,
-                    zx::Status::INVALID_ARGS,
-                ),
-                (
                     fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_MUST_CREATE,
                     zx::Status::NOT_SUPPORTED,
                 ),
@@ -8825,6 +8833,36 @@ mod tests {
                         Err(expected_status),
                         "direct Directory::open({label}, {bad_empty_flags:?}) should fail upfront"
                     );
+                }
+            }
+            // Non-writable unnamed temporary opens on empty paths fail in `open_namespace_node_at`
+            // (dispatched asynchronously on the kthread worker) with `INVALID_ARGS` before lookup
+            // or creation and emit no inotify events.
+            for bad_tmpfile_flags in [
+                fio::Flags::PROTOCOL_DIRECTORY
+                    | fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::Flags::PERM_ENUMERATE,
+                fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                fio::Flags::PROTOCOL_FILE
+                    | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                    | fio::Flags::FLAG_MUST_CREATE,
+            ] {
+                for (label, empty_path) in
+                    [(".", path::Path::dot()), ("drained_path", drained_path())]
+                {
+                    let (proxy, _open_result) = direct_open::<fio::NodeMarker>(
+                        &direct_watched_dir,
+                        &direct_scope,
+                        empty_path,
+                        bad_tmpfile_flags,
+                    );
+                    assert_node_closed_with(
+                        proxy,
+                        zx::Status::INVALID_ARGS,
+                        &format!("direct Directory::open({label}, {bad_tmpfile_flags:?})"),
+                    )
+                    .await;
                 }
             }
             assert_child_enoent(current_task, &parent, "should_not_exist");
@@ -9436,8 +9474,8 @@ mod tests {
             .await;
 
             // Call `Directory::open` directly (bypassing `BaseConnection::handle_open`) so
-            // `directory_entry_open`'s creation-mode handling on `path.is_empty()` is exercised
-            // directly instead of silently reopening ".".
+            // `start_directory_entry_open`'s creation-mode handling on `path.is_empty()` is
+            // exercised directly instead of silently reopening ".".
             let direct_dir = StarnixNodeConnection::new(
                 &kernel,
                 root_file,
@@ -9945,6 +9983,558 @@ mod tests {
             assert_child_enoent(current_task, &other_dir, "moved_nested");
             assert_child_ino(current_task, &user_subdir, "nested", nested_dir.entry.node.ino);
             assert_child_ino(current_task, &target_sub, "moved_leaf", leaf.entry.node.ino);
+        })
+        .await;
+    }
+
+    #[derive(Default)]
+    struct BlockingGate {
+        state: starnix_sync::Mutex<
+            Option<(futures::channel::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+        >,
+    }
+
+    impl BlockingGate {
+        fn arm(&self) -> (futures::channel::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (entered_tx, entered_rx) = futures::channel::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *self.state.lock() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
+        }
+
+        fn wait_if_armed(&self) {
+            let gate = self.state.lock().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+        }
+    }
+
+    async fn yield_kthreads(kernel: &Kernel) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        kernel.kthreads.spawn_future(
+            move || async move {
+                let _ = tx.send(());
+            },
+            "yield_kthreads",
+        );
+        rx.await.expect("yield_kthreads");
+    }
+
+    #[::fuchsia::test]
+    async fn pipelined_open_awaits_connection_creation_before_next_request() {
+        spawn_kernel_and_run(async |current_task| {
+            // Gate `fetch_and_refresh_info` (invoked asynchronously by `get_representation`
+            // during `create_connection` when `FLAG_SEND_REPRESENTATION` requests attributes) so
+            // a fire-and-forget `create_connection_sync` would allow a pipelined `Sync` on the
+            // same directory proxy to return before connection creation finishes.
+            struct DelayedRefreshFileOps {
+                gate: Arc<BlockingGate>,
+                refreshed: Arc<AtomicBool>,
+            }
+
+            impl FsNodeOps for DelayedRefreshFileOps {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(DummyFileOps))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    self.gate.wait_if_armed();
+                    self.refreshed.store(true, Ordering::SeqCst);
+                    Ok(info.read())
+                }
+            }
+
+            struct DelayedRefreshDirFile {
+                inner: MemoryDirectoryFile,
+                child_refreshed: Arc<AtomicBool>,
+                dir_refreshed: Arc<AtomicBool>,
+                sync_saw_child_refreshed: Arc<AtomicBool>,
+                sync_saw_dir_refreshed: Arc<AtomicBool>,
+            }
+
+            impl FileOps for DelayedRefreshDirFile {
+                fileops_impl_directory!();
+                fileops_impl_unbounded_seek!();
+
+                fn readdir(
+                    &self,
+                    file: &FileObject,
+                    current_task: &CurrentTask,
+                    sink: &mut dyn DirentSink,
+                ) -> Result<(), Errno> {
+                    self.inner.readdir(file, current_task, sink)
+                }
+
+                fn sync(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                ) -> Result<(), Errno> {
+                    self.sync_saw_child_refreshed
+                        .store(self.child_refreshed.load(Ordering::SeqCst), Ordering::SeqCst);
+                    self.sync_saw_dir_refreshed
+                        .store(self.dir_refreshed.load(Ordering::SeqCst), Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+
+            struct DelayedRefreshDirOps {
+                child_node: FsNodeHandle,
+                gate: Arc<BlockingGate>,
+                refreshed: Arc<AtomicBool>,
+                child_refreshed: Arc<AtomicBool>,
+                sync_saw_child_refreshed: Arc<AtomicBool>,
+                sync_saw_dir_refreshed: Arc<AtomicBool>,
+            }
+
+            impl FsNodeOps for DelayedRefreshDirOps {
+                fs_node_impl_dir_readonly_ops!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(DelayedRefreshDirFile {
+                        inner: MemoryDirectoryFile::new(),
+                        child_refreshed: self.child_refreshed.clone(),
+                        dir_refreshed: self.refreshed.clone(),
+                        sync_saw_child_refreshed: self.sync_saw_child_refreshed.clone(),
+                        sync_saw_dir_refreshed: self.sync_saw_dir_refreshed.clone(),
+                    }))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    self.gate.wait_if_armed();
+                    self.refreshed.store(true, Ordering::SeqCst);
+                    Ok(info.read())
+                }
+
+                fn lookup(
+                    &self,
+                    _entry: &DirEntry,
+                    _current_task: &CurrentTask,
+                    name: &FsStr,
+                ) -> Result<FsNodeHandle, Errno> {
+                    if name == "delayed" { Ok(self.child_node.clone()) } else { error!(ENOENT) }
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let file_gate = Arc::new(BlockingGate::default());
+            let dir_gate = Arc::new(BlockingGate::default());
+            let file_refreshed = Arc::new(AtomicBool::new(false));
+            let dir_refreshed = Arc::new(AtomicBool::new(false));
+            let sync_saw_file_refreshed = Arc::new(AtomicBool::new(false));
+            let sync_saw_dir_refreshed = Arc::new(AtomicBool::new(false));
+            let file_node = fs.create_node(
+                fs.allocate_ino(),
+                DelayedRefreshFileOps {
+                    gate: file_gate.clone(),
+                    refreshed: file_refreshed.clone(),
+                },
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    current_task.current_fscred(),
+                ),
+            );
+            let dir_node = fs.create_node(
+                fs.allocate_ino(),
+                DelayedRefreshDirOps {
+                    child_node: file_node,
+                    gate: dir_gate.clone(),
+                    refreshed: dir_refreshed.clone(),
+                    child_refreshed: file_refreshed.clone(),
+                    sync_saw_child_refreshed: sync_saw_file_refreshed.clone(),
+                    sync_saw_dir_refreshed: sync_saw_dir_refreshed.clone(),
+                },
+                FsNodeInfo::new(
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    current_task.current_fscred(),
+                ),
+            );
+            let dir_ns = NamespaceNode::new_anonymous(DirEntry::new(
+                dir_node,
+                None,
+                "async_open_dir".into(),
+            ));
+            let dir_file = dir_ns
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open dir");
+
+            with_writable_dir_proxy(
+                current_task,
+                &dir_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    for (path, flags, attribute, gate, refreshed, sync_saw_refreshed, label) in [
+                        (
+                            "delayed",
+                            fio::PERM_READABLE
+                                | fio::Flags::PROTOCOL_FILE
+                                | fio::Flags::FLAG_SEND_REPRESENTATION,
+                            fio::NodeAttributesQuery::CONTENT_SIZE,
+                            &file_gate,
+                            &file_refreshed,
+                            &sync_saw_file_refreshed,
+                            "file connection creation",
+                        ),
+                        (
+                            ".",
+                            fio::PERM_READABLE
+                                | fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_SEND_REPRESENTATION,
+                            fio::NodeAttributesQuery::MODE,
+                            &dir_gate,
+                            &dir_refreshed,
+                            &sync_saw_dir_refreshed,
+                            "directory reopen connection creation",
+                        ),
+                    ] {
+                        refreshed.store(false, Ordering::SeqCst);
+                        sync_saw_refreshed.store(false, Ordering::SeqCst);
+                        let (entered, release) = gate.arm();
+                        let (_proxy, server) = fidl::endpoints::create_proxy::<fio::NodeMarker>();
+                        dir_proxy
+                            .open(
+                                path,
+                                flags,
+                                &fio::Options { attributes: Some(attribute), ..Default::default() },
+                                server.into_channel(),
+                            )
+                            .expect("open fidl");
+
+                        // Immediately pipeline `Sync` on the same directory handle without
+                        // awaiting `_proxy`.
+                        let sync_fut = dir_proxy.sync();
+                        futures::pin_mut!(sync_fut);
+
+                        entered.await.expect("refresh entered");
+                        yield_kthreads(kernel).await;
+                        assert!(
+                            futures::poll!(sync_fut.as_mut()).is_pending(),
+                            "pipelined Sync must remain pending while open_async awaits {label}"
+                        );
+                        assert!(
+                            !refreshed.load(Ordering::SeqCst),
+                            "{label} refresh should still be blocked on gate"
+                        );
+                        assert!(
+                            !sync_saw_refreshed.load(Ordering::SeqCst),
+                            "pipelined Sync must not execute before {label} completes"
+                        );
+
+                        release.send(()).expect("release refresh");
+                        sync_fut
+                            .await
+                            .expect("sync fidl")
+                            .map_err(zx::Status::err_from_raw)
+                            .expect("sync");
+
+                        assert!(
+                            refreshed.load(Ordering::SeqCst),
+                            "open_async must await {label} before pipelined directory requests"
+                        );
+                        assert!(
+                            sync_saw_refreshed.load(Ordering::SeqCst),
+                            "dir_proxy Sync must run on worker after {label} refreshes node info"
+                        );
+                    }
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_file_immediate_scope_shutdown_cancels_connection() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let dir_file = ns
+                .root()
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open root");
+            let stats = FileServerRegistry::get(kernel).get_stats("default");
+            assert_eq!(stats.serving.load(Ordering::Relaxed), 0);
+
+            // Calling `scope.shutdown()` immediately after `serve_file_at_with_flags` returns must
+            // cancel the synchronously spawned connection task rather than no-oping on an
+            // uninitialized scope.
+            let (client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+            let scope = serve_file_at_with_flags(
+                server,
+                current_task,
+                &dir_file,
+                Credentials::root(),
+                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+            )
+            .expect("serve dir");
+            assert_eq!(
+                stats.serving.load(Ordering::Relaxed),
+                1,
+                "serve_file_at_with_flags must increment serving synchronously"
+            );
+            let wait_fut = scope.wait();
+            futures::pin_mut!(wait_fut);
+            assert!(
+                futures::poll!(wait_fut.as_mut()).is_pending(),
+                "scope.wait() must remain pending while the initial connection task is active"
+            );
+            scope.shutdown();
+            // TODO(https://fxbug.dev/591937934): Remove this workaround once `fuchsia-async`'s
+            // `ScopeState::abort_tasks_and_mark_finished` calls `notify_task_ready` after pushing
+            // aborted tasks onto `ready_tasks`. Without waking `kernel.kthreads` after a
+            // cross-executor `scope.shutdown()`, aborted tasks sit unpolled while `client` stays
+            // open.
+            yield_kthreads(kernel).await;
+            wait_fut.await;
+            // Wait for `serve_file_at`'s asynchronous `stats.serving` decrement on
+            // `kernel.kthreads` after `scope.wait()` completes (`fuchsia_async::Condition` drains
+            // wakers in LIFO order, so `wait_fut` can wake before `serve_file_at` is re-queued).
+            for _ in 0..10 {
+                if stats.serving.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                yield_kthreads(kernel).await;
+            }
+            assert_eq!(
+                stats.serving.load(Ordering::Relaxed),
+                0,
+                "serving count must return to 0 after scope shutdown completes"
+            );
+            let closed_proxy =
+                ClientEnd::<fio::DirectoryMarker>::new(client.into_channel()).into_proxy();
+            assert!(
+                closed_proxy.sync().await.is_err(),
+                "immediate scope.shutdown() must cancel the connection spawned by serve_file_at_internal"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn blocked_open_and_reopen_do_not_stall_executor() {
+        spawn_kernel_and_run(async |current_task| {
+            // Deterministically verify (without sleep) that a blocked child open (`lookup`),
+            // dot reopen (`create_file_ops`), or `Clone` does not stall the single-threaded async
+            // executor serving another directory proxy, and that synchronous `work_sender`
+            // enqueueing in `Directory::open` prevents a pipelined `UpdateAttributes` from
+            // overtaking `Clone`.
+            struct BlockingDirOps {
+                child_node: FsNodeHandle,
+                lookup_gate: Arc<BlockingGate>,
+                reopen_gate: Arc<BlockingGate>,
+            }
+
+            impl FsNodeOps for BlockingDirOps {
+                fs_node_impl_dir_readonly_ops!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    self.reopen_gate.wait_if_armed();
+                    Ok(Box::new(MemoryDirectoryFile::new()))
+                }
+
+                fn lookup(
+                    &self,
+                    _entry: &DirEntry,
+                    _current_task: &CurrentTask,
+                    name: &FsStr,
+                ) -> Result<FsNodeHandle, Errno> {
+                    if name == "blocked" || name == "blocked_pause" {
+                        self.lookup_gate.wait_if_armed();
+                        Ok(self.child_node.clone())
+                    } else {
+                        error!(ENOENT)
+                    }
+                }
+            }
+
+            let kernel = current_task.kernel();
+            // Use ramfs (POSIX ACLs disabled) for synthetic `FsNodeOps` nodes.
+            let fs = TmpFs::new_fs_with_name(&kernel, "ramfs".into());
+            let lookup_gate = Arc::new(BlockingGate::default());
+            let reopen_gate = Arc::new(BlockingGate::default());
+            let file_node = fs.create_node(
+                fs.allocate_ino(),
+                crate::vfs::pseudo::simple_file::SimpleFileNode::new(|_| Ok(DummyFileOps)),
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    current_task.current_fscred(),
+                ),
+            );
+            let dir_node = fs.create_node(
+                fs.allocate_ino(),
+                BlockingDirOps {
+                    child_node: file_node,
+                    lookup_gate: lookup_gate.clone(),
+                    reopen_gate: reopen_gate.clone(),
+                },
+                FsNodeInfo::new(
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    current_task.current_fscred(),
+                ),
+            );
+            let blocked_ns =
+                NamespaceNode::new_anonymous(DirEntry::new(dir_node, None, "blocking_dir".into()));
+            blocked_ns
+                .entry
+                .node
+                .chown(current_task, &blocked_ns.mount, Some(1000), Some(1000))
+                .expect("chown blocking_dir");
+            let blocked_file = blocked_ns
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open blocking_dir");
+
+            let other_ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let other_file = other_ns
+                .root()
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open other_dir");
+
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_writable_dir_proxy(
+                current_task,
+                &blocked_file,
+                user_creds,
+                async |blocked_proxy| {
+                    with_writable_dir_proxy(
+                        current_task,
+                        &other_file,
+                        Credentials::root(),
+                        async |other_proxy| {
+                            // Ensure `handle_file`'s initial reopen completed before arming gates.
+                            let _ = get_dir_mode(blocked_proxy).await;
+
+                            // 1. Blocked child `lookup` must not stall `other_proxy`.
+                            let (lookup_entered, lookup_release) = lookup_gate.arm();
+                            let child_proxy = open_child::<fio::FileMarker>(
+                                blocked_proxy,
+                                "blocked",
+                                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+                            );
+                            lookup_entered.await.expect("lookup entered");
+                            let _ = get_dir_mode(other_proxy).await;
+                            lookup_release.send(()).expect("release lookup");
+                            child_proxy
+                                .get_attributes(fio::NodeAttributesQuery::MODE)
+                                .await
+                                .expect("child get_attributes fidl")
+                                .map_err(zx::Status::err_from_raw)
+                                .expect("child get_attributes");
+
+                            // 2. Blocked dot reopen (`create_file_ops`) must not stall
+                            //    `other_proxy`.
+                            let (reopen_entered, reopen_release) = reopen_gate.arm();
+                            let reopened_proxy = open_child::<fio::DirectoryMarker>(
+                                blocked_proxy,
+                                ".",
+                                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                            );
+                            reopen_entered.await.expect("reopen entered");
+                            let _ = get_dir_mode(other_proxy).await;
+                            reopen_release.send(()).expect("release reopen");
+                            let _ = get_dir_mode(&reopened_proxy).await;
+
+                            // 3. `Clone` (synchronous `Directory::open`) enqueues onto
+                            //    `work_sender` before a pipelined `UpdateAttributes` (chmod 0o000)
+                            //    and does not stall `other_proxy`. Pause `blocked_proxy` on
+                            //    `lookup_gate` while sending both messages so `Clone` and
+                            //    `UpdateAttributes` are already buffered in the channel together,
+                            //    and race `clone_entered` against `chmod_fut` to fail fast if
+                            //    `UpdateAttributes` overtakes `Clone`.
+                            let (pause_entered, pause_release) = lookup_gate.arm();
+                            let pause_child = open_child::<fio::FileMarker>(
+                                blocked_proxy,
+                                "blocked_pause",
+                                fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+                            );
+                            pause_entered.await.expect("pause lookup entered");
+
+                            let (clone_entered, clone_release) = reopen_gate.arm();
+                            let (cloned_proxy, cloned_server) =
+                                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                            blocked_proxy
+                                .clone(cloned_server.into_channel().into())
+                                .expect("clone fidl");
+                            let chmod_fut =
+                                blocked_proxy.update_attributes(&fio::MutableNodeAttributes {
+                                    mode: Some(0o000),
+                                    ..Default::default()
+                                });
+                            pause_release.send(()).expect("release pause lookup");
+
+                            futures::pin_mut!(clone_entered, chmod_fut);
+                            match futures::future::select(clone_entered, chmod_fut).await {
+                                futures::future::Either::Left((entered, chmod_fut)) => {
+                                    entered.expect("clone reopen entered before chmod");
+                                    let _ = get_dir_mode(other_proxy).await;
+                                    clone_release.send(()).expect("release clone reopen");
+                                    chmod_fut
+                                        .await
+                                        .expect("chmod fidl")
+                                        .map_err(zx::Status::err_from_raw)
+                                        .expect("chmod");
+                                }
+                                futures::future::Either::Right((chmod_res, _)) => {
+                                    panic!(
+                                        "pipelined UpdateAttributes overtook Clone before reopen entered: {chmod_res:?}"
+                                    );
+                                }
+                            }
+                            pause_child
+                                .get_attributes(fio::NodeAttributesQuery::MODE)
+                                .await
+                                .expect("pause child get_attributes fidl")
+                                .map_err(zx::Status::err_from_raw)
+                                .expect("pause child get_attributes");
+                            assert_eq!(
+                                get_dir_mode(&cloned_proxy).await,
+                                (FileMode::IFDIR | FileMode::from_bits(0o000)).bits()
+                            );
+                            assert_open_fails(
+                                blocked_proxy,
+                                ".",
+                                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                                zx::Status::ACCESS_DENIED,
+                            )
+                            .await;
+                        },
+                    )
+                    .await;
+                },
+            )
+            .await;
         })
         .await;
     }
