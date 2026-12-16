@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(default_visibility = ["//visibility:public"])
-
-exports_files(glob(["src/tests/*.data"]))
+exports_files(
+    glob(["src/tests/*.data"]),
+    visibility = ["//src/starnix/lib/ebpf:__pkg__"],
+)

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_license//rules:license.bzl", "license")
 load(
     ":buildflags.bzl",
@@ -13,7 +14,6 @@ package(
         ":icu_license",
         ":license",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 license(
@@ -197,6 +197,12 @@ cc_library(
         "src/base/numerics/safe_math_arm_impl.h",
         "src/base/numerics/safe_conversions_arm_impl.h",
         "src/base/sys_byteorder.h",
+    ],
+    visibility = [
+        "//src/developer/debug/zxdb/client:__pkg__",
+        "//src/developer/forensics/crash_reports:__pkg__",
+        "//src/developer/forensics/exceptions/handler:__pkg__",
+        "//third_party/crashpad:__pkg__",
     ],
     deps = select(
         {

@@ -2,10 +2,7 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 {{#if EXPORT_ALL_FILES}}
 {{!-- If a generated file is missing from this list, the golden test fails Bazel analysis. --}}
@@ -26,5 +23,11 @@ fuchsia_prebuilt_package(
     archive = "@gn_targets//{{PROJECT_PATH}}:pkg",
     drivers = [
         "meta/{{snake_case PROJECT_NAME}}.cm",
+    ],
+    visibility = [
+        "//boards:__subpackages__",
+        "//bundles/assembly:__subpackages__",
+        "//products:__subpackages__",
+        "//vendor:__subpackages__",
     ],
 )

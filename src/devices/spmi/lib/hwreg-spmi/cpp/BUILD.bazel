@@ -9,10 +9,7 @@ load(
     "fuchsia_unittest_package",
 )
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 cc_library(
     name = "hwreg-spmi",
@@ -23,6 +20,7 @@ cc_library(
         "include",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/spmi/lib/hwreg-spmi:__pkg__"],
     deps = [
         "@fuchsia_sdk//fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp",
         "@fuchsia_sdk//pkg/fit",
@@ -36,6 +34,7 @@ fuchsia_cc_test(
         "spmi-hwreg-test.cc",
     ],
     linkstatic = True,
+    visibility = ["//src/devices/spmi/lib/hwreg-spmi:__pkg__"],
     deps = [
         ":hwreg-spmi",
         "//src/devices/spmi/testing:mock-spmi",

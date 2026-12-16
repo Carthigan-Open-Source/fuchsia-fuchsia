@@ -2,14 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 alias(
     name = "hwreg-spmi",
     actual = "//src/devices/spmi/lib/hwreg-spmi/cpp:hwreg-spmi",
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 alias(
