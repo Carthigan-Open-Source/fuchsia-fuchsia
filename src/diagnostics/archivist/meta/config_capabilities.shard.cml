@@ -53,6 +53,15 @@
             default: [],
         },
         {
+            // Whether pipelines may disable static selector filtering (via `DISABLE_FILTERING.txt`
+            // or an empty selector directory). Disabled on `user` builds.
+            config: "fuchsia.diagnostics.AllowUnfilteredPipelines",
+            key: "allow_unfiltered_pipelines",
+            availability: "optional",
+            type: "bool",
+            default: false,
+        },
+        {
             // Instructs the archivist what log levels to send to components alongside their initial
             // interest queries.
             config: "fuchsia.diagnostics.ComponentInitialInterests",

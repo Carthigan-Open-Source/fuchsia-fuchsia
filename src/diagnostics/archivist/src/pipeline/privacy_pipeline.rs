@@ -35,6 +35,7 @@ struct PipelineParameters {
     inspect_enabled: bool,
     name: Cow<'static, str>,
     empty_behavior: configs::EmptyBehavior,
+    allow_disable_filtering: bool,
 }
 
 /// Overlay that mediates connections between servers and the central
@@ -73,8 +74,11 @@ impl Pipeline {
         let mut static_selectors = if parameters.inspect_enabled { None } else { Some(vec![]) };
         if parameters.has_config {
             let node = parent_node.create_child(parameters.name.as_ref());
-            let mut config =
-                configs::PipelineConfig::from_directory(path, parameters.empty_behavior);
+            let mut config = configs::PipelineConfig::from_directory(
+                path,
+                parameters.empty_behavior,
+                parameters.allow_disable_filtering,
+            );
             config.record_to_inspect(&node);
             _pipeline_node = Some(node);
             if !config.disable_filtering {
@@ -174,6 +178,7 @@ pub struct PipelineManager {
 impl PipelineManager {
     pub async fn new(
         pipelines_path: PathBuf,
+        allow_unfiltered_pipelines: bool,
         pipelines_node: inspect::Node,
         accessor_stats_node: inspect::Node,
         scope: fasync::Scope,
@@ -190,7 +195,9 @@ impl PipelineManager {
                     warn!("Ignoring reserved pipeline configuration directory: {}", entry.name);
                     continue;
                 }
-                let empty_behavior = if entry.name == "feedback" || entry.name == "previous_boot" {
+                let empty_behavior = if allow_unfiltered_pipelines
+                    && (entry.name == "feedback" || entry.name == "previous_boot")
+                {
                     configs::EmptyBehavior::DoNotFilter
                 } else {
                     configs::EmptyBehavior::Disable
@@ -201,6 +208,7 @@ impl PipelineManager {
                     inspect_enabled: true,
                     name: Cow::Owned(entry.name),
                     empty_behavior,
+                    allow_disable_filtering: allow_unfiltered_pipelines,
                 };
                 pipelines.push(Arc::new(Pipeline::new(
                     parameters,
@@ -217,6 +225,7 @@ impl PipelineManager {
                 inspect_enabled: false,
                 name: Cow::Borrowed(LOGS_PIPELINE_NAME),
                 empty_behavior: configs::EmptyBehavior::Disable,
+                allow_disable_filtering: false,
             },
             &pipelines_path,
             &pipelines_node,
@@ -229,6 +238,7 @@ impl PipelineManager {
                 inspect_enabled: true,
                 name: Cow::Borrowed(ALL_PIPELINE_NAME),
                 empty_behavior: configs::EmptyBehavior::Disable,
+                allow_disable_filtering: false,
             },
             &pipelines_path,
             &pipelines_node,
@@ -320,6 +330,7 @@ async fn handle_receiver_requests<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diagnostics_assertions::assert_data_tree;
     use std::fs;
 
     #[fuchsia::test]
@@ -332,6 +343,7 @@ mod tests {
         let inspector = inspect::Inspector::default();
         let manager = PipelineManager::new(
             dir.path().to_path_buf(),
+            false,
             inspector.root().create_child("pipelines"),
             inspector.root().create_child("stats"),
             fasync::Scope::new_with_name("test"),
@@ -354,5 +366,104 @@ mod tests {
         assert_eq!(all_pipelines.len(), 1);
         assert!(all_pipelines[0].logs_enabled());
         assert!(all_pipelines[0].inspect_enabled());
+    }
+
+    #[fuchsia::test]
+    async fn pipeline_manager_disallows_unfiltered_pipelines_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let feedback_dir = dir.path().join("feedback");
+        fs::create_dir(&feedback_dir).unwrap();
+        fs::write(feedback_dir.join("EMPTY_ALLOWLIST.txt"), "placeholder").unwrap();
+
+        let prev_boot_dir = dir.path().join("previous_boot");
+        fs::create_dir(&prev_boot_dir).unwrap();
+        fs::write(prev_boot_dir.join("DISABLE_FILTERING.txt"), "disabled").unwrap();
+
+        let inspector = inspect::Inspector::default();
+        let manager = PipelineManager::new(
+            dir.path().to_path_buf(),
+            false,
+            inspector.root().create_child("pipelines"),
+            inspector.root().create_child("stats"),
+            fasync::Scope::new_with_name("test"),
+        )
+        .await;
+
+        assert_data_tree!(inspector, root: {
+            pipelines: {
+                feedback: {
+                    filtering_enabled: true,
+                    selector_count: 0u64,
+                    config_files: {},
+                },
+                previous_boot: {
+                    filtering_enabled: true,
+                    selector_count: 0u64,
+                    config_files: {},
+                    errors: {
+                        "0": {
+                            message: "Ignoring DISABLE_FILTERING.txt because unfiltered pipelines are disallowed",
+                        },
+                    },
+                },
+            },
+            stats: contains {},
+        });
+
+        let feedback = manager.pipelines.iter().find(|p| p.name == "feedback").unwrap();
+        assert!(
+            feedback
+                .static_hierarchy_allowlist()
+                .get(&ExtendedMoniker::ComponentManager)
+                .filtering_enabled()
+        );
+        let prev_boot = manager.pipelines.iter().find(|p| p.name == "previous_boot").unwrap();
+        assert!(
+            prev_boot
+                .static_hierarchy_allowlist()
+                .get(&ExtendedMoniker::ComponentManager)
+                .filtering_enabled()
+        );
+    }
+
+    #[fuchsia::test]
+    async fn pipeline_manager_allows_unfiltered_pipelines_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("feedback")).unwrap();
+        fs::create_dir(dir.path().join("previous_boot")).unwrap();
+
+        let inspector = inspect::Inspector::default();
+        let manager = PipelineManager::new(
+            dir.path().to_path_buf(),
+            true,
+            inspector.root().create_child("pipelines"),
+            inspector.root().create_child("stats"),
+            fasync::Scope::new_with_name("test"),
+        )
+        .await;
+
+        assert_data_tree!(inspector, root: {
+            pipelines: {
+                feedback: {
+                    filtering_enabled: false,
+                    selector_count: 0u64,
+                    config_files: {},
+                },
+                previous_boot: {
+                    filtering_enabled: false,
+                    selector_count: 0u64,
+                    config_files: {},
+                },
+            },
+            stats: contains {},
+        });
+
+        let feedback = manager.pipelines.iter().find(|p| p.name == "feedback").unwrap();
+        assert!(
+            !feedback
+                .static_hierarchy_allowlist()
+                .get(&ExtendedMoniker::ComponentManager)
+                .filtering_enabled()
+        );
     }
 }

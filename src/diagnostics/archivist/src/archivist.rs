@@ -89,6 +89,7 @@ impl Archivist {
         // Initialize the pipelines that the archivist will expose.
         let pipeline_manager = PipelineManager::new(
             PathBuf::from(&config.pipelines_path),
+            config.allow_unfiltered_pipelines,
             component::inspector().root().create_child("pipelines"),
             component::inspector().root().create_child("archive_accessor_stats"),
             general_scope.new_child_with_name("pipeline_manager"),

@@ -131,6 +131,7 @@ impl ArchivistRealmFactory {
                 "fuchsia.diagnostics.MaximumConcurrentSnapshotsPerReader",
             ))
             .capability(Capability::configuration("fuchsia.diagnostics.AllowSerialLogs"))
+            .capability(Capability::configuration("fuchsia.diagnostics.AllowUnfilteredPipelines"))
             .capability(Capability::configuration("fuchsia.diagnostics.DenySerialLogs"))
             .capability(Capability::configuration("fuchsia.diagnostics.NumThreads"))
             .capability(Capability::configuration(
