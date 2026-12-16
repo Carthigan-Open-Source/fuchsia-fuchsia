@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use async_utils::hanging_get::client::HangingGetStream;
-use fidl_fuchsia_settings::{LightGroup as LightGroupFidl, LightProxy, LightValue};
+use fidl_fuchsia_settings::{LightGroup as LightGroupFidl, LightValue, LightWatcherProxy};
 use fidl_fuchsia_ui_brightness::ControlProxy;
 use fuchsia_async as fasync;
 use fuchsia_inspect::Property;
@@ -112,7 +112,7 @@ impl LedWatcher {
     /// be used to track completion of the spawned task.
     pub(crate) fn handle_light_groups_and_brightness_watch(
         self,
-        light_proxy: LightProxy,
+        light_proxy: LightWatcherProxy,
         brightness_proxy: ControlProxy,
         mut cancelation_rx: oneshot::Receiver<()>,
         light_proxy_receives_initial_response: fuchsia_inspect::BoolProperty,
@@ -122,7 +122,7 @@ impl LedWatcher {
         let backlight_brightness = Rc::clone(&self.backlight_brightness);
         let task = fasync::Task::local(async move {
             let mut light_groups_stream =
-                HangingGetStream::new(light_proxy, LightProxy::watch_light_groups);
+                HangingGetStream::new(light_proxy, LightWatcherProxy::watch_light_groups);
             let mut brightness_stream =
                 HangingGetStream::new(brightness_proxy, ControlProxy::watch_current_brightness);
             let mut light_group_fut = light_groups_stream.select_next_some();

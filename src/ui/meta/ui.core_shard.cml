@@ -51,7 +51,7 @@
         {
             protocol: [
                 "fuchsia.settings.Keyboard",
-                "fuchsia.settings.Light",
+                "fuchsia.settings.LightWatcher",
             ],
             from: "#setui_service",
             to: "#ui",

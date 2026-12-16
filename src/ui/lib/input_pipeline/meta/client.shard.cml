@@ -49,7 +49,7 @@
             // Used for light sensor if configured.
             protocol: [
                 "fuchsia.factory.MiscFactoryStoreProvider",
-                "fuchsia.settings.Light",
+                "fuchsia.settings.LightWatcher",
                 "fuchsia.ui.brightness.Control",
             ],
             availability: "optional",
