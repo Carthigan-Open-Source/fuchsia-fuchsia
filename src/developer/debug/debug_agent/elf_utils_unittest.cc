@@ -216,6 +216,143 @@ TEST(ElfUtils, MergeMmapedModulesWithHole) {
   EXPECT_EQ(modules[3].base, kBase4);
 }
 
+TEST(ElfUtils, MergeMmapedModulesSkipsNonExecutableRawElfFileMapping) {
+  constexpr uint64_t kLoadedBase = 0x54a1a000;
+  constexpr uint64_t kRawMmapBase = 0xae65f000;
+
+  // Four PT_LOAD segments matching a typical loaded ELF executable (rodata, text, relro, data).
+  std::vector<elflib::Elf64_Phdr> segs{
+      {.p_type = elflib::PT_LOAD, .p_flags = elflib::PF_R, .p_vaddr = 0x0, .p_memsz = 0xc000},
+      {
+          .p_type = elflib::PT_LOAD,
+          .p_flags = elflib::PF_R | elflib::PF_X,
+          .p_vaddr = 0xc000,
+          .p_memsz = 0xe000,
+      },
+      {
+          .p_type = elflib::PT_LOAD,
+          .p_flags = elflib::PF_R | elflib::PF_W,
+          .p_vaddr = 0x1a000,
+          .p_memsz = 0x2000,
+      },
+      {
+          .p_type = elflib::PT_LOAD,
+          .p_flags = elflib::PF_R | elflib::PF_W,
+          .p_vaddr = 0x1c000,
+          .p_memsz = 0x1000,
+      },
+  };
+
+  std::vector<debug_ipc::AddressRegion> maps{
+      // Real loaded executable with an executable .text segment.
+      {.name = "blob-48f62ece", .base = kLoadedBase, .size = 0xc000, .read = true},
+      {
+          .name = "blob-48f62ece",
+          .base = kLoadedBase + 0xc000,
+          .size = 0xe000,
+          .read = true,
+          .execute = true,
+      },
+      {.name = "relro:blob-48f62ece", .base = kLoadedBase + 0x1a000, .size = 0x2000, .read = true},
+      {
+          .name = "data0:blob-48f62ece",
+          .base = kLoadedBase + 0x1c000,
+          .size = 0x1000,
+          .read = true,
+          .write = true,
+      },
+      // Raw read-only mmap of the same 116 KiB ELF file (no execute permission).
+      {.name = "blob-48f62ece", .base = kRawMmapBase, .size = 0x1d000, .read = true},
+  };
+
+  auto get_elf_info = [&](uint64_t base) -> std::optional<internal::ElfSegInfo> {
+    if (base == kLoadedBase || base == kRawMmapBase) {
+      return internal::ElfSegInfo{
+          .segment_headers = segs,
+          .so_name = "async_rust",
+          .build_id = "deadbeef",
+      };
+    }
+    return std::nullopt;
+  };
+
+  std::vector<debug_ipc::Module> modules;
+  internal::MergeMmapedModules(modules, maps, get_elf_info);
+
+  ASSERT_EQ(1u, modules.size());
+  EXPECT_EQ(kLoadedBase, modules[0].base);
+  EXPECT_EQ("async_rust", modules[0].name);
+}
+
+TEST(ElfUtils, MergeMmapedModulesAcceptsMergedLoadSegmentsAndRejectsSingleNonExecLoad) {
+  constexpr uint64_t kMergedBase = 0x1000000;
+  constexpr uint64_t kSingleRawBase = 0x2000000;
+  constexpr uint64_t kSingleExecBase = 0x3000000;
+
+  // Two adjacent PT_LOAD segments (rodata + text) covered by one contiguous r-x mapping.
+  std::vector<elflib::Elf64_Phdr> merged_segs{
+      {.p_type = elflib::PT_LOAD, .p_flags = elflib::PF_R, .p_vaddr = 0x0, .p_memsz = 0x1000},
+      {
+          .p_type = elflib::PT_LOAD,
+          .p_flags = elflib::PF_R | elflib::PF_X,
+          .p_vaddr = 0x1000,
+          .p_memsz = 0x2000,
+      },
+  };
+  std::vector<elflib::Elf64_Phdr> single_exec_seg{
+      {
+          .p_type = elflib::PT_LOAD,
+          .p_flags = elflib::PF_R | elflib::PF_X,
+          .p_vaddr = 0x0,
+          .p_memsz = 0x2000,
+      },
+  };
+
+  std::vector<debug_ipc::AddressRegion> maps{
+      {.name = "merged.so", .base = kMergedBase, .size = 0x3000, .read = true, .execute = true},
+      {.name = "raw_single.so", .base = kSingleRawBase, .size = 0x2000, .read = true},
+      {
+          .name = "exec_single.so",
+          .base = kSingleExecBase,
+          .size = 0x2000,
+          .read = true,
+          .execute = true,
+      },
+  };
+
+  auto get_elf_info = [&](uint64_t base) -> std::optional<internal::ElfSegInfo> {
+    if (base == kMergedBase) {
+      return internal::ElfSegInfo{
+          .segment_headers = merged_segs,
+          .so_name = "merged.so",
+          .build_id = "1111",
+      };
+    }
+    if (base == kSingleRawBase) {
+      return internal::ElfSegInfo{
+          .segment_headers = single_exec_seg,
+          .so_name = "raw_single.so",
+          .build_id = "2222",
+      };
+    }
+    if (base == kSingleExecBase) {
+      return internal::ElfSegInfo{
+          .segment_headers = single_exec_seg,
+          .so_name = "exec_single.so",
+          .build_id = "3333",
+      };
+    }
+    return std::nullopt;
+  };
+
+  std::vector<debug_ipc::Module> modules;
+  internal::MergeMmapedModules(modules, maps, get_elf_info);
+
+  ASSERT_EQ(2u, modules.size());
+  EXPECT_EQ(kMergedBase, modules[0].base);
+  EXPECT_EQ(kSingleExecBase, modules[1].base);
+}
+
 }  // namespace
 
 }  // namespace debug_agent

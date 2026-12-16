@@ -99,6 +99,7 @@ struct ScopedTestChild {
   uint64_t readonly_addr = 0;
   uint64_t unpopulated_addr = 0;
   uint64_t sparse_addr = 0;
+  uint64_t raw_elf_addr = 0;
   fbl::unique_fd stdin_write;
   FILE* stdout_fp = nullptr;
 
@@ -159,6 +160,9 @@ struct ScopedTestChild {
         continue;
       }
       if (ParseHexLine(sv, "zxdump_test_child: sparse_addr=", &sparse_addr)) {
+        continue;
+      }
+      if (ParseHexLine(sv, "zxdump_test_child: raw_elf_addr=", &raw_elf_addr)) {
         continue;
       }
       if (ParseHexLine(sv, "zxdump_test_child: magic_addr=", &magic_addr)) {
@@ -222,6 +226,7 @@ TEST(ZxdumpCollector, DumpsSingleProcess) {
   ASSERT_TRUE(target.Start(child_job));
   ASSERT_NE(0u, target.readonly_addr);
   ASSERT_NE(0u, target.unpopulated_addr);
+  ASSERT_NE(0u, target.raw_elf_addr);
 
   zx::process dup;
   ASSERT_EQ(ZX_OK, target.process.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
@@ -274,6 +279,11 @@ TEST(ZxdumpCollector, DumpsSingleProcess) {
   auto unpop = dumped.read_memory<uint64_t>(target.unpopulated_addr);
   ASSERT_TRUE(unpop.is_error());
   EXPECT_EQ(ZX_ERR_NO_MEMORY, unpop.error_value().status_);
+
+  // Raw non-executable read-only ELF file mmaps are pruned (p_filesz == 0 -> NO_MEMORY).
+  auto raw_elf = dumped.read_memory<uint64_t>(target.raw_elf_addr);
+  ASSERT_TRUE(raw_elf.is_error());
+  EXPECT_EQ(ZX_ERR_NO_MEMORY, raw_elf.error_value().status_);
 
   // Leading pages of read-only ELF mappings preserve their GNU build-ID note.
   auto maps = dumped.get_info<ZX_INFO_PROCESS_MAPS>();
@@ -802,5 +812,74 @@ TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {
 
   EXPECT_EQ(ZX_ERR_PEER_CLOSED, StreamZxdump(zx::handle(dup.release()), std::move(remote)));
 }
+
+namespace {
+
+TEST(ZxdumpCollector, HasMatchingLoadMappingsFiltersRawElfMmaps) {
+  constexpr uint64_t kPageSize = 0x1000;
+  constexpr uint64_t kLoadedBase = 0x54a1a000;
+  constexpr uint64_t kRawMmapBase = 0xae65f000;
+
+  auto make_mapping = [](uint64_t base, uint64_t size, uint32_t mmu_flags) {
+    zx_info_maps_t entry = {};
+    entry.type = ZX_INFO_MAPS_TYPE_MAPPING;
+    entry.base = base;
+    entry.size = size;
+    entry.u.mapping.mmu_flags = mmu_flags;
+    return entry;
+  };
+
+  const std::vector<ElfLoadSegment> segs = {
+      {.vaddr = 0x0, .memsz = 0xc000, .execute = false},
+      {.vaddr = 0xc000, .memsz = 0xe000, .execute = true},
+      {.vaddr = 0x1a000, .memsz = 0x2000, .execute = false},
+      {.vaddr = 0x1c000, .memsz = 0x1000, .execute = false},
+  };
+
+  const std::vector<zx_info_maps_t> maps = {
+      make_mapping(kLoadedBase, 0xc000, ZX_VM_PERM_READ),
+      make_mapping(kLoadedBase + 0xc000, 0xe000, ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE),
+      make_mapping(kLoadedBase + 0x1a000, 0x2000, ZX_VM_PERM_READ),
+      make_mapping(kLoadedBase + 0x1c000, 0x1000, ZX_VM_PERM_READ | ZX_VM_PERM_WRITE),
+      make_mapping(kRawMmapBase, 0x1d000, ZX_VM_PERM_READ),
+  };
+
+  EXPECT_TRUE(HasMatchingLoadMappings(maps, kLoadedBase, segs, kPageSize));
+  EXPECT_FALSE(HasMatchingLoadMappings(maps, kRawMmapBase, segs, kPageSize));
+
+  // Two adjacent PT_LOAD segments merged into one contiguous r-x mapping are accepted.
+  const std::vector<ElfLoadSegment> merged_segs = {
+      {.vaddr = 0x0, .memsz = 0x1000, .execute = false},
+      {.vaddr = 0x1000, .memsz = 0x2000, .execute = true},
+  };
+  const std::vector<zx_info_maps_t> merged_maps = {
+      make_mapping(0x1000000, 0x3000, ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE),
+  };
+  EXPECT_TRUE(HasMatchingLoadMappings(merged_maps, 0x1000000, merged_segs, kPageSize));
+
+  // A single executable PT_LOAD segment mapped read-only is rejected; mapped r-x is accepted.
+  const std::vector<ElfLoadSegment> single_exec = {
+      {.vaddr = 0x0, .memsz = 0x2000, .execute = true},
+  };
+  const std::vector<zx_info_maps_t> single_ro = {
+      make_mapping(0x2000000, 0x2000, ZX_VM_PERM_READ),
+  };
+  const std::vector<zx_info_maps_t> single_rx = {
+      make_mapping(0x2000000, 0x2000, ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE),
+  };
+  EXPECT_FALSE(HasMatchingLoadMappings(single_ro, 0x2000000, single_exec, kPageSize));
+  EXPECT_TRUE(HasMatchingLoadMappings(single_rx, 0x2000000, single_exec, kPageSize));
+
+  // Boundary cases: empty segments, zero page size, and missing segment mapping.
+  EXPECT_FALSE(HasMatchingLoadMappings(maps, kLoadedBase, {}, kPageSize));
+  EXPECT_FALSE(HasMatchingLoadMappings(maps, kLoadedBase, segs, 0));
+  const std::vector<zx_info_maps_t> truncated = {
+      make_mapping(kLoadedBase, 0xc000, ZX_VM_PERM_READ),
+      make_mapping(kLoadedBase + 0xc000, 0xe000, ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE),
+  };
+  EXPECT_FALSE(HasMatchingLoadMappings(truncated, kLoadedBase, segs, kPageSize));
+}
+
+}  // namespace
 
 }  // namespace zxdump_collector
