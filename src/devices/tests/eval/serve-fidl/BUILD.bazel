@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "eval_driver_serve_fidl_test_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "eval_driver_serve_fidl_test_cpp-component",
+    binary = ":bin",
+    component_name = "eval_driver_serve_fidl_test_cpp",
+)
+
+# Test package of `bin` for testing the C++ driver component.
+fx_package(
+    name = "eval_driver_serve_fidl_test_cpp",
+    components = [
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/tests/eval/serve-fidl/cpp:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":eval_driver_serve_fidl_test_cpp-component"],
+)
+
+# Evaluation test: the skeleton C++ driver intentionally does not serve
+# EchoService, so this test is expected to fail and must not run on builders.
+fx_test(
+    name = "eval_driver_serve_fidl_test_cpp_test",
+    build_only = True,
+    package = ":eval_driver_serve_fidl_test_cpp",
+)
+
+fx_unittest_component(
+    name = "eval_driver_serve_fidl_test_rust-component",
+    binary = ":bin",
+    component_name = "eval_driver_serve_fidl_test_rust",
+)
+
+# Test package of `bin` for testing the Rust driver component.
+fx_package(
+    name = "eval_driver_serve_fidl_test_rust",
+    components = [
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/tests/eval/serve-fidl/rust:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":eval_driver_serve_fidl_test_rust-component"],
+)
+
+# Evaluation test: the skeleton Rust driver intentionally does not serve
+# EchoService, so this test is expected to fail and must not run on builders.
+fx_test(
+    name = "eval_driver_serve_fidl_test_rust_test",
+    build_only = True,
+    package = ":eval_driver_serve_fidl_test_rust",
+)
