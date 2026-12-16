@@ -339,6 +339,8 @@ open protocol ActivityGovernor {
     /// Activity 'Active' state. In particular, this blocks suspension of the
     /// hardware platform.
     ///
+    /// The response is sent once the lease is satisfied.
+    ///
     /// This method is _not_ safe to call during SuspendBlocker.BeforeSuspend.
     ///
     /// If an error occurs while creating a token for the activity lease, then the

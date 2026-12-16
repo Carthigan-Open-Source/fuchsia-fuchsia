@@ -104,12 +104,13 @@ impl ActivityGovernorRequestFrontend {
     }
 
     /// Handles the requests for the `fuchsia.power.system.ActivityGovernor` protocol.
-    /// For lease-related requests these always return immediately even before
-    /// SystemActivityGovernor is created. Lease tokens are created and will be registered
+    /// For wake lease and RegisterSuspendBlocker requests these always return immediately even
+    /// before SystemActivityGovernor is created. Lease tokens are created and will be registered
     /// when SystemActivityGovernor is created.
     ///
-    /// For RegisterSuspendBlocker and GetPowerElements the requests are accumulated and they will
-    /// get a response after SystemActivityGovernor is created.
+    /// For TakeApplicationActivityLease and GetPowerElements the requests are accumulated and they
+    /// will get a response after SystemActivityGovernor is created. A client that holds an
+    /// Application Activity lease can rely on the lease being satisfied.
     async fn handle_activity_governor_request(
         &self,
         request: Result<fsystem::ActivityGovernorRequest, fidl::Error>,
@@ -122,12 +123,10 @@ impl ActivityGovernorRequestFrontend {
                 responder,
                 name,
             }) => {
-                let (server_token, client_token) = fsystem::LeaseToken::create();
-                let _ = responder.send(client_token);
                 self.stored_application_activity_leases.borrow_mut().push(
                     crate::system_activity_governor::StoredApplicationActivityLease {
                         name,
-                        server_token,
+                        responder,
                     },
                 );
             }
@@ -223,6 +222,13 @@ impl ActivityGovernorRequestFrontend {
                 payload,
                 responder,
             }) => {
+                // Reject a request that lacks a required field at once, as SystemActivityGovernor
+                // does, so that only requests that can add a dependency are accumulated.
+                if payload.dependency_token.is_none() || payload.power_level.is_none() {
+                    let _ = responder
+                        .send(Err(fsystem::AddApplicationActivityDependencyError::Invalid));
+                    return;
+                }
                 self.add_application_activity_dependency_queue
                     .borrow_mut()
                     .push((payload, responder));
@@ -404,7 +410,7 @@ mod tests {
         });
 
         // Send a TakeApplicationActivityLease request.
-        let _token = proxy.take_application_activity_lease("test_app_activity_lease");
+        let mut token = proxy.take_application_activity_lease("test_app_activity_lease");
 
         loop {
             if frontend.stored_application_activity_leases.borrow().len() == 1 {
@@ -417,6 +423,9 @@ mod tests {
             frontend.stored_application_activity_leases.borrow()[0].name,
             "test_app_activity_lease"
         );
+
+        // The request is not answered until SystemActivityGovernor is created.
+        assert!((&mut token).now_or_never().is_none());
     }
 
     #[fuchsia::test]
@@ -495,6 +504,19 @@ mod tests {
             frontend.add_application_activity_dependency_queue.borrow()[0].0.power_level,
             Some(1)
         );
+
+        // A request that lacks a required field is rejected at once and is not accumulated.
+        assert_eq!(
+            proxy
+                .add_application_activity_dependency(
+                    fsystem::ExecutionStateManagerAddApplicationActivityDependencyRequest::default(
+                    ),
+                )
+                .await
+                .expect("FIDL call should succeed"),
+            Err(fsystem::AddApplicationActivityDependencyError::Invalid)
+        );
+        assert_eq!(frontend.add_application_activity_dependency_queue.borrow().len(), 1);
     }
 
     #[fuchsia::test]

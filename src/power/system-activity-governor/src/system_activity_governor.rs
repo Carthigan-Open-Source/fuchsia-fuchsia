@@ -9,7 +9,7 @@ use crate::events::{SagEvent, SagEventLogger};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use async_utils::hanging_get::server::{HangingGet, Publisher};
-use fidl::endpoints::{Proxy, ServerEnd, create_endpoints};
+use fidl::endpoints::{ControlHandle as _, Proxy, Responder as _, ServerEnd, create_endpoints};
 use fidl_fuchsia_feedback as ffeedback;
 use fidl_fuchsia_hardware_power_statecontrol as fstatecontrol;
 use fidl_fuchsia_power_broker as fbroker;
@@ -52,7 +52,7 @@ pub struct StoredSuspendBlocker {
 
 pub struct StoredApplicationActivityLease {
     pub name: String,
-    pub server_token: fsystem::LeaseToken,
+    pub responder: fsystem::ActivityGovernorTakeApplicationActivityLeaseResponder,
 }
 
 /// This request is a FIDL table, but our protocol requires:
@@ -675,17 +675,6 @@ impl LeaseManager {
         loop_detector: Option<std::rc::Rc<NoSuspendDetector>>,
     ) -> Result<fsystem::LeaseToken> {
         let (server_token, client_token) = fsystem::LeaseToken::create();
-        self.create_application_activity_lease_using_token(name, server_token, loop_detector)
-            .await?;
-        Ok(client_token)
-    }
-
-    async fn create_application_activity_lease_using_token(
-        &self,
-        name: String,
-        server_token: fsystem::LeaseToken,
-        loop_detector: Option<std::rc::Rc<NoSuspendDetector>>,
-    ) -> Result<()> {
         let lease_token = server_token.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
 
         log::debug!("Acquiring application activity lease for '{}'", name);
@@ -797,7 +786,7 @@ impl LeaseManager {
         })
         .detach();
 
-        Ok(())
+        Ok(client_token)
     }
 
     async fn create_wake_lease_using_token(
@@ -2298,26 +2287,21 @@ impl SystemActivityGovernor {
             }
         }
 
-        for lease in application_activity_leases {
-            let res = self
-                .lease_manager
-                .create_application_activity_lease_using_token(
-                    lease.name.clone(),
-                    lease.server_token,
-                    self.loop_detector.clone(),
-                )
-                .await;
-            if let Err(ref error) = res {
-                log::warn!(
-                    error:?;
-                    "Encountered error while registering accumulated application activity lease for {0}",
-                    lease.name
-                );
-            }
-        }
-
+        // Register dependencies of Application Activity before taking leases on it, so that a
+        // lease is not reported as satisfied before a queued dependency is in place.
         for (payload, responder) in add_application_activity_dependencies {
             self.handle_add_application_activity_dependency(responder, payload).await;
+        }
+
+        for lease in application_activity_leases {
+            if lease.responder.control_handle().is_closed() {
+                log::debug!(
+                    "Client closed before accumulated application activity lease '{}', skipping",
+                    lease.name
+                );
+                continue;
+            }
+            self.handle_take_application_activity_lease(lease.responder, lease.name).await;
         }
     }
 

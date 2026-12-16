@@ -5006,8 +5006,16 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
     let (cpu_driver_controller, _cpu_driver_power_level, _cpu_driver_task) =
         create_cpu_driver_topology(&realm).await.unwrap();
 
-    // Issue a take_application_activity_lease to ActivityGovernorRequestFrontend
-    let app_lease = activity_governor.take_application_activity_lease("early_app_lease").await?;
+    // Issue a take_application_activity_lease to ActivityGovernorRequestFrontend. It is not
+    // answered until SAG is created.
+    let mut app_lease = activity_governor.take_application_activity_lease("early_app_lease");
+    // Synchronize on the same channel with a request that is answered at once. When its reply
+    // arrives, the lease request has been handled, so an early answer would be seen.
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
 
     // Call add_execution_state_dependency to trigger create_sag.
     cpu_element_manager
@@ -5022,12 +5030,20 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
         .unwrap()
         .unwrap();
 
+    // SAG replies once the lease is satisfied.
+    let app_lease = app_lease.await?;
     let server_token_koid = &app_lease.basic_info().unwrap().related_koid.raw_koid().to_string();
 
-    // Verify the inspect now contains the application activity lease once dependencies are satisfied
+    // Verify the lease is already satisfied and Application Activity is Active when SAG replies.
     block_until_inspect_matches!(
+        1,
         activity_governor_moniker,
         root: contains {
+            power_elements: contains {
+                application_activity: {
+                    power_level: 1u64,
+                },
+            },
             ref fobs::WAKE_LEASES_NODE: {
                 active_count: 1u64,
                 oldest_active: {
@@ -5044,6 +5060,104 @@ async fn test_activity_governor_application_activity_lease_before_sag_creation()
             }
         }
     );
+
+    Ok(())
+}
+
+// An Application Activity lease that is requested before SAG is created is not satisfied until an
+// Application Activity dependency that was also requested early is in place and satisfied.
+#[fuchsia::test]
+async fn test_activity_governor_early_application_activity_lease_waits_for_early_dependency()
+-> Result<()> {
+    let (realm, _activity_governor_moniker) = create_realm_ext(ftest::RealmOptions {
+        wait_for_suspending_token: Some(true),
+        ..Default::default()
+    })
+    .await?;
+    let suspend_device = realm.connect_to_protocol::<tsc::DeviceMarker>().await?;
+    set_up_default_suspender(&suspend_device).await;
+
+    let activity_governor = realm.connect_to_protocol::<fsystem::ActivityGovernorMarker>().await?;
+    let execution_state_manager =
+        realm.connect_to_protocol::<fsystem::ExecutionStateManagerMarker>().await?;
+    let cpu_element_manager =
+        realm.connect_to_protocol::<fsystem::CpuElementManagerMarker>().await?;
+    let (cpu_driver_controller, _cpu_driver_power_level, _cpu_driver_task) =
+        create_cpu_driver_topology(&realm).await.unwrap();
+
+    let topology = realm.connect_to_protocol::<fbroker::TopologyMarker>().await?;
+    let (element_runner_client, element_runner_server) =
+        create_endpoints::<fbroker::ElementRunnerMarker>();
+    let mut element_runner_stream = element_runner_server.into_stream();
+    let test_element =
+        PowerElementContext::builder(&topology, "test_element", &[0, 1], element_runner_client)
+            .build()
+            .await?;
+
+    // Request the dependency and then the lease before SAG is created.
+    let dependency = execution_state_manager.add_application_activity_dependency(
+        fsystem::ExecutionStateManagerAddApplicationActivityDependencyRequest {
+            dependency_token: Some(test_element.assertive_dependency_token().unwrap()),
+            power_level: Some(1),
+            ..Default::default()
+        },
+    );
+    let mut app_lease = activity_governor.take_application_activity_lease("early_app_lease");
+
+    // Synchronize on both channels with requests that are answered at once. When their replies
+    // arrive, the dependency and the lease have both been accumulated.
+    assert_eq!(
+        execution_state_manager
+            .add_application_activity_dependency(
+                fsystem::ExecutionStateManagerAddApplicationActivityDependencyRequest::default(),
+            )
+            .await?,
+        Err(fsystem::AddApplicationActivityDependencyError::Invalid)
+    );
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
+
+    // Call add_execution_state_dependency to trigger create_sag.
+    cpu_element_manager
+        .add_execution_state_dependency(
+            fsystem::CpuElementManagerAddExecutionStateDependencyRequest {
+                dependency_token: Some(cpu_driver_controller.assertive_dependency_token().unwrap()),
+                power_level: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The lease needs the test element at level 1. Hold that transition.
+    let set_level_responder = loop {
+        let (level, responder) = element_runner_stream
+            .next()
+            .await
+            .expect("element runner channel closed")?
+            .into_set_level()
+            .expect("unexpected element runner request");
+        if level == 1 {
+            break responder;
+        }
+        responder.send()?;
+    };
+
+    // Synchronize on the lease's channel. A reply to the lease request would arrive first.
+    assert_eq!(
+        activity_governor.register_suspend_blocker(Default::default()).await?,
+        Err(fsystem::RegisterSuspendBlockerError::InvalidArgs)
+    );
+    assert!((&mut app_lease).now_or_never().is_none());
+
+    // SAG replies once the test element reaches level 1.
+    set_level_responder.send()?;
+    let _app_lease = app_lease.await?;
+    dependency.await?.unwrap();
 
     Ok(())
 }
