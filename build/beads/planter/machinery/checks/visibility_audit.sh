@@ -75,6 +75,94 @@ def changed_upstream(rel):
     return proc.returncode == 1
 
 
+# Read a file at a git revision (e.g. HEAD or origin/main) relative to its enclosing repo.
+def _git_show_file_at_rev(abs_path, rev):
+    try:
+        top = subprocess.run(
+            ["git", "-C", os.path.dirname(abs_path), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if top.returncode != 0 or not top.stdout.strip():
+            return None
+        repo_root = top.stdout.strip()
+        repo_rel = os.path.relpath(os.path.realpath(abs_path), os.path.realpath(repo_root))
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "show", f"{rev}:{repo_rel}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+# Extract {target_name: [vis_entry, ...]} from a BUILD.bazel source string.
+def _extract_target_vis_vals_from_src(src_text, rel_path):
+    try:
+        tree = ast.parse(src_text, filename=rel_path)
+    except Exception:
+        return {}
+    parsed = rl.parse_package_bazel_targets(tree, src_text.splitlines())
+    var_table = parsed["var_table"]
+    vis_map = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        t_name = None
+        vis_kw = None
+        for kw in node.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                t_name = kw.value.value
+            elif kw.arg == "visibility":
+                vis_kw = kw
+        if not t_name or vis_kw is None:
+            continue
+        entries = rl.extract_list_entries(vis_kw.value, var_table, vis_kw.lineno)
+        if entries is not None:
+            vis_map[t_name] = [val for (val, _) in entries]
+    return vis_map
+
+
+# True when target visibility was not edited vs HEAD and origin/main already covers caller.
+def _upstream_vis_covers_caller(
+    target_name, caller, pkg_path, local_vis_vals, head_vis_map, upstream_vis_map
+):
+    head_vals = head_vis_map.get(target_name)
+    if head_vals is None or list(local_vis_vals) != list(head_vals):
+        return False
+    up_vals = upstream_vis_map.get(target_name)
+    if up_vals is None:
+        return False
+    if "//visibility:public" in up_vals:
+        return True
+    for val in up_vals:
+        m_scope = re.match(r"^(?://([^:]*))?:__(pkg|subpackages)__$", val)
+        if not m_scope:
+            continue
+        sp = pkg_path if m_scope.group(1) is None else m_scope.group(1).strip("/")
+        kind = m_scope.group(2)
+        if caller == sp or (
+            kind == "subpackages" and (sp == "" or caller.startswith(sp + "/"))
+        ):
+            return True
+    return False
+
+
 UPSTREAM_VISIBILITY_REMEDIATION = (
     "This file also changed on origin/main since your base (the uncovered caller may exist only "
     "upstream, and upstream may already have rewritten or widened this visibility list). First "
@@ -1858,6 +1946,17 @@ for rel_path in sorted(candidate_files):
     if re.search(r"^#\s*[@]generated\b", "\n".join(src_lines[:10]), flags=re.MULTILINE):
         continue
 
+    is_changed_upstream = changed_upstream(rel_path)
+    head_vis_map = {}
+    upstream_vis_map = {}
+    if is_changed_upstream:
+        head_src = _git_show_file_at_rev(full_path, "HEAD")
+        if head_src is not None:
+            head_vis_map = _extract_target_vis_vals_from_src(head_src, rel_path)
+        up_src = _git_show_file_at_rev(full_path, "origin/main")
+        if up_src is not None:
+            upstream_vis_map = _extract_target_vis_vals_from_src(up_src, rel_path)
+
     (
         preexisting_vis,
         preexisting_no_vis_targets,
@@ -2238,6 +2337,16 @@ for rel_path in sorted(candidate_files):
                     )
                     if not covered:
                         uncovered.add(caller)
+            # Skip callers added upstream when this target's visibility is untouched vs HEAD
+            # and origin/main already grants visibility to those callers.
+            if uncovered and is_changed_upstream and upstream_vis_map:
+                uncovered = {
+                    c
+                    for c in uncovered
+                    if not _upstream_vis_covers_caller(
+                        target_name, c, pkg_path, vis_vals, head_vis_map, upstream_vis_map
+                    )
+                }
             if uncovered:
                 shown = sorted(
                     {f"//{rl.sanitize_rdep_pkg(c, pkg_path)}" for c in uncovered}
@@ -2257,7 +2366,7 @@ for rel_path in sorted(candidate_files):
                         "'Dependency not allowed'."
                     ),
                     (
-                        (UPSTREAM_VISIBILITY_REMEDIATION if changed_upstream(rel_path) else "")
+                        (UPSTREAM_VISIBILITY_REMEDIATION if is_changed_upstream else "")
                         + f"Add {json.dumps(add_entries)} to the visibility of '{target_name}' (or use the "
                         f"find_rdeps per_target_recommended_visibility {json.dumps(rec_target_vis)}) and re-run "
                         "fx bazel2gn."
