@@ -2,12 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
-load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
-load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
+load(
+    ":fx_bash_test.bzl",
+    "default_runfiles_manifest",
+    "fx_bash_test",
+    "fx_bash_test_runtime",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,7 +24,7 @@ _LINUX_HOST_CONSTRAINTS = [
     "//build/bazel/platforms:linux_flavor_host",
 ]
 
-# Test scripts executed by run_fx_bash_tests_driver.
+# Test scripts executed by fx_script_tests.
 _TEST_SCRIPTS = [
     "tests/fx-internal/bash_test_framework_test",
     "tests/fx-internal/disktools_test",
@@ -88,7 +90,6 @@ _DEVSHELL_FILES = [
     "go",
     "helpdoc",
     "host-tool",
-    "jq.fx",
     "klog",
     "lint",
     "lint.py",
@@ -106,9 +107,6 @@ _DEVSHELL_FILES = [
     "shell",
     "sync",
     "test",
-    "tests/lib/bash_test_framework.sh",
-    "tests/lib/fuchsia-mock.sh",
-    "tests/lib/mock.sh",
     "tests/subcommands/data/fx_format_code_test/cml.cml",
     "tests/subcommands/data/fx_format_code_test/cplusplus.cc",
     "tests/subcommands/data/fx_format_code_test/fidl.test.fidl",
@@ -123,100 +121,81 @@ _DEVSHELL_FILES = [
     "vendor",
 ]
 
-# Only files staged at a path different from their workspace short_path need
-# host_test_data_map; all other files and py_library transitive runfiles are
-# staged automatically by host_test under ${RUNFILES_DIR}/_main/<short_path>.
-host_test_data_map(
-    name = "fx_bash_tests_relocated_data",
-    testonly = True,
-    files_map = {
-        "run_fx_bash_tests_driver.sh.runfiles/_main/prebuilt/third_party/jq/%s/bin/jq" % build_config.host_tag: "//build/prebuilt/third_party/jq",
-        "run_fx_bash_tests_driver.sh.runfiles/_main/tools/devshell/script_runner.sh": "tests/lib/script_runner.sh",
-    },
-    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
-)
+# Runtime dependencies required by the Python fx_cli front door (paired with
+# btf::add_fx_cli_deps in tests/lib/fuchsia-mock.sh and checked by
+# :fx_cli_deps_parity_test).
+_FX_CLI_RUNTIME_DEPS = [
+    "//build/scripts:lock_utils",
+    "//tools/devshell/fx_cli:runtime_files",
+]
 
-write_file(
-    name = "run_fx_bash_tests_driver",
+# Shared runtime bundle for fx Bash integration tests in //tools/devshell and
+# //vendor/..., insulating downstream callers from individual file additions or
+# removals in fuchsia.git.
+fx_bash_test_runtime(
+    name = "fx_bash_test_runtime",
     testonly = True,
-    out = "run_fx_bash_tests_driver.sh",
-    content = [
-        "#!/bin/bash",
-        "set -eu",
-        # Bazel's test sandbox unsets USER; provide a hermetic default and give
-        # each script an isolated HOME so concurrent runs never share state.
-        'if [[ -n "${TEST_TMPDIR:-}" ]]; then',
-        '  _work_dir="$(mktemp -d "${TEST_TMPDIR}/fx_bash_tests.XXXXXX")"',
-        "else",
-        '  _work_dir="$(mktemp -d)"',
-        '  trap \'rm -rf "${_work_dir}"\' EXIT',
-        "fi",
-        'export USER="${USER:-$(id -un 2>/dev/null || echo testuser)}"',
-        'cd "${RUNFILES_DIR}/_main"',
-        "_SCRIPTS=(",
-    ] + [
-        '  "' + s + '"'
-        for s in _TEST_SCRIPTS
-    ] + [
-        ")",
-        '_jobs="$(nproc 2>/dev/null || echo 4)"',
-        "if (( _jobs > 8 )); then _jobs=8; fi",
-        "if (( _jobs < 1 )); then _jobs=1; fi",
-        # Use xargs -P rather than shell `&` because POSIX non-interactive shells
-        # set SIGINT/SIGQUIT to SIG_IGN for `&` children, which prevents subshells
-        # (such as vars_test) from installing `trap ... INT` handlers.
-        "_failed=0",
-        'for _i in "${!_SCRIPTS[@]}"; do',
-        '  mkdir -p "${_work_dir}/home_${_i}"',
-        '  printf \'%s\\0%s\\0\' "${_i}" "${_SCRIPTS[$_i]}"',
-        'done | xargs -0 -n 2 -P "${_jobs}" bash -c \'',
-        '  _work_dir="$1"',
-        '  _i="$2"',
-        '  _s="$3"',
-        "  set +e",
-        '  HOME="${_work_dir}/home_${_i}" tools/devshell/script_runner.sh "${_s}" \\',
-        '    >"${_work_dir}/log_${_i}" 2>&1',
-        '  echo "$?" >"${_work_dir}/rc_${_i}"',
-        '\' _ "${_work_dir}" || _failed=1',
-        'for _i in "${!_SCRIPTS[@]}"; do',
-        '  if [[ -f "${_work_dir}/log_${_i}" ]]; then',
-        '    cat "${_work_dir}/log_${_i}"',
-        "  fi",
-        '  _rc="$(cat "${_work_dir}/rc_${_i}" 2>/dev/null || echo 1)"',
-        '  if [[ "${_rc}" != "0" ]]; then',
-        '    echo "FAILED: ${_SCRIPTS[$_i]} (exit ${_rc})" >&2',
-        "    _failed=1",
-        "  fi",
-        "done",
-        'exit "${_failed}"',
-        "",
+    data = _FX_CLI_RUNTIME_DEPS + [
+        "jq.fx",
+        "tests/lib/bash_test_framework.sh",
+        "tests/lib/fuchsia-mock.sh",
+        "tests/lib/mock.sh",
+        "tests/lib/script_runner.sh",
+        "//scripts:devshell_test_files",
+        "//tools/devshell/lib:devshell_test_files",
     ],
-    is_executable = True,
     target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    visibility = [
+        "//tools/devshell:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
 )
 
-host_test(
+default_runfiles_manifest(
+    name = "fx_cli_expected_runfiles",
+    testonly = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    deps = _FX_CLI_RUNTIME_DEPS,
+)
+
+default_runfiles_manifest(
+    name = "fx_bash_test_runtime_runfiles",
+    testonly = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    deps = [":fx_bash_test_runtime"],
+)
+
+fx_bash_test(
     name = "fx_script_tests",
     # Runs all 46 devshell bash test scripts.
     timeout = "long",
-    binary = ":run_fx_bash_tests_driver",
-    data = _TEST_SCRIPTS + _DEVSHELL_FILES + [
-        ":fx_bash_tests_relocated_data",
+    srcs = _TEST_SCRIPTS,
+    data = _DEVSHELL_FILES + [
         "//build/auth:auth_env",
         "//build/bazel/config:bazel_top_dir_file",
         "//build/force_clean:force_clean_if_needed",
         "//build/rbe/profiles:default_profile",
         "//build/resultstore/profiles:default_profile",
-        "//build/scripts:lock_utils",
         "//build/scripts:main_build",
-        "//scripts:devshell_test_files",
         "//scripts/zsh-completion:_fx",
         "//scripts/zsh-completion:_fx_vendor",
         "//tools/devshell/contrib:devshell_test_files",
-        "//tools/devshell/fx_cli:runtime_files",
-        "//tools/devshell/lib:devshell_test_files",
     ],
+)
+
+host_py_test(
+    name = "fx_cli_deps_parity_test",
+    testonly = True,
+    srcs = ["tests/fx-internal/fx_cli_deps_parity_test.py"],
+    data = [
+        ":fx_bash_test_runtime_runfiles",
+        ":fx_cli_expected_runfiles",
+    ],
+    main = "tests/fx-internal/fx_cli_deps_parity_test.py",
     target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    test_data = [
+        ":fx_bash_test_runtime",
+    ],
 )
 
 host_py_test(

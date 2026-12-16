@@ -68,6 +68,13 @@ standalone reference-doc generator for `fx`.
     Python metrics helper and `fx-command-run`/`fx-command-exec` reentry.
 -   [`tools/devshell/fx_host_tools.json`](../fx_host_tools.json): Core
     declarative host-tool registry.
+-   [`tools/devshell/fx_bash_test.bzl`](../fx_bash_test.bzl): Shared
+    `fx_bash_test` macro and `//tools/devshell:fx_bash_test_runtime` bundle
+    staging `:runtime_files`, transitive `//build/scripts:lock_utils`
+    `default_runfiles`, devshell shell libraries, `jq.fx`, and test framework
+    helpers for `//tools/devshell` and `//vendor/...` Bash tests.
 -   [`tools/devshell/tests/lib/fuchsia-mock.sh`](../tests/lib/fuchsia-mock.sh):
-    Bash integration test helpers (`btf::link_host_python3`, `btf::mock_metrics`
-    / `.fx/metrics.mock`) shared across `//tools/devshell:fx_script_tests`.
+    Bash integration test helpers (`btf::add_fx_cli_deps`,
+    `btf::link_host_python3`, `btf::mock_metrics` / `.fx/metrics.mock`) shared
+    across `//tools/devshell:fx_script_tests` and vendor Bash tests, kept in
+    sync with `:runtime_files` via `//tools/devshell:fx_cli_deps_parity_test`.

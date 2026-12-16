@@ -60,7 +60,7 @@ usage() {
   done
   if $has_not_in_cq; then
     fx-warn "Some tests are not configured to run in CQ."
-    fx-warn "If possible, add them to //tools/devshell/BUILD.bazel or //vendor/*/scripts/devshell/BUILD.gn"
+    fx-warn "If possible, add them to //tools/devshell/BUILD.bazel or //vendor/*/scripts/devshell/BUILD.bazel (or BUILD.gn)"
   fi
 }
 
@@ -71,15 +71,27 @@ is_in_build() {
   # setup. The current heuristics is sufficiently stable as long as the
   # corresponding BUILD files keep the same structure.
   local n="$1"
-  local buildfile="${FUCHSIA_DIR}/tools/devshell/BUILD.bazel"
+  local buildfiles=("${FUCHSIA_DIR}/tools/devshell/BUILD.bazel")
   if [[ "$1" =~ ^vendor/(.*)/scripts/devshell/tests ]]; then
-    v="${BASH_REMATCH[1]}"
-    buildfile="${FUCHSIA_DIR}/vendor/${v}/scripts/devshell/BUILD.gn"
+    local v="${BASH_REMATCH[1]}"
+    buildfiles=(
+      "${FUCHSIA_DIR}/vendor/${v}/scripts/devshell/BUILD.bazel"
+      "${FUCHSIA_DIR}/vendor/${v}/scripts/devshell/BUILD.gn"
+    )
   fi
-  local rel_dir="${buildfile#${FUCHSIA_DIR}/}"
-  local p="$(dirname "$rel_dir")"
-  n="${n#$p/}"
-  grep -q "^\\s*\"$n\"" "$buildfile"
+  local buildfile
+  for buildfile in "${buildfiles[@]}"; do
+    if [[ ! -f "${buildfile}" ]]; then
+      continue
+    fi
+    local rel_dir="${buildfile#${FUCHSIA_DIR}/}"
+    local p="$(dirname "$rel_dir")"
+    local rel_test="${n#$p/}"
+    if grep -q "^\\s*\"${rel_test}\"" "${buildfile}"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # //<dir>

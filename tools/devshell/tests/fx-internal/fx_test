@@ -4,28 +4,12 @@
 # found in the LICENSE file.
 
 ### Test the common fx execution flows, namely fx help and fx <subcommand>
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
 BT_FILE_DEPS=(
-  "build/profile/procfs.py"
-  "build/scripts/lock_utils.py"
   "scripts/fx"
   # TODO(https://fxbug.dev/578685714): Drop scripts/fx-help.awk once the legacy FX_PYTHON_CLI=0 soak ends.
   "scripts/fx-help.awk"
-  "tools/devshell/fx_cli/__init__.py"
-  "tools/devshell/fx_cli/builder.py"
-  "tools/devshell/fx_cli/fx_builtins/__init__.py"
-  "tools/devshell/fx_cli/fx_builtins/common.py"
-  "tools/devshell/fx_cli/fx_builtins/help.py"
-  "tools/devshell/fx_cli/fx_builtins/host_tool.py"
-  "tools/devshell/fx_cli/fx_builtins/metrics_cmd.py"
-  "tools/devshell/fx_cli/fx_builtins/use.py"
-  "tools/devshell/fx_cli/fx_builtins/vendor.py"
-  "tools/devshell/fx_cli/fx_builtins/workspace.py"
-  "tools/devshell/fx_cli/locator.py"
-  "tools/devshell/fx_cli/main.py"
-  "tools/devshell/fx_cli/metadata.py"
-  "tools/devshell/fx_cli/metrics.py"
-  "tools/devshell/fx_cli/registry.py"
-  "tools/devshell/fx_cli/suggestions.py"
   "tools/devshell/vendor"
   "tools/devshell/lib/fx-cmd-locator.sh"
   "tools/devshell/lib/fx-optional-features.sh"
@@ -36,6 +20,7 @@ BT_FILE_DEPS=(
   "tools/devshell/lib/agents.txt"
   "tools/devshell/lib/platform.sh"
 )
+btf::add_fx_cli_deps || exit $?
 
 BT_SET_UP() {
   base_dir="${BT_TEMP_DIR}"
