@@ -2814,6 +2814,40 @@ TEST_F(DetachedMountTest, BindMountSubdirReadlink) {
   }
 }
 
+TEST_F(DetachedMountTest, BindMountDotDotStaysAtRoot) {
+  ASSERT_SUCCESS(MakeDir("src"));
+  ASSERT_SUCCESS(MakeDir("src/sub"));
+  ASSERT_SUCCESS(MakeDir("src/sub/child"));
+  ASSERT_SUCCESS(MakeDir("src/sibling"));
+  ASSERT_SUCCESS(MakeDir("bind_root"));
+  std::string bind_root = TestPath("bind_root");
+  ASSERT_THAT(mount(TestPath("src/sub").c_str(), bind_root.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(bind_root.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd fd(open(bind_root.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fbl::unique_fd child_fd(openat(fd.get(), "child", O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(child_fd.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("bind_root", MNT_DETACH));
+  cleanup.cancel();
+
+  struct stat self_stat = {};
+  struct stat dotdot_stat = {};
+  struct stat child_dotdot_stat = {};
+  ASSERT_THAT(fstat(fd.get(), &self_stat), SyscallSucceeds());
+  ASSERT_THAT(fstatat(fd.get(), "..", &dotdot_stat, 0), SyscallSucceeds());
+  EXPECT_EQ(dotdot_stat.st_dev, self_stat.st_dev);
+  EXPECT_EQ(dotdot_stat.st_ino, self_stat.st_ino);
+  ASSERT_THAT(fstatat(child_fd.get(), "../..", &child_dotdot_stat, 0), SyscallSucceeds());
+  EXPECT_EQ(child_dotdot_stat.st_dev, self_stat.st_dev);
+  EXPECT_EQ(child_dotdot_stat.st_ino, self_stat.st_ino);
+
+  EXPECT_THAT(fbl::unique_fd(openat(fd.get(), "../sibling", O_RDONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+}
+
 TEST_F(MountTest, RemotefsNamespaceExclusiveLease) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "MountTest.RemotefsNamespaceExclusiveLease cannot be run on Linux, skipping.";

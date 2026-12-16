@@ -2069,7 +2069,9 @@ impl NamespaceNode {
     pub fn parent(&self) -> Option<NamespaceNode> {
         if self.mount_if_root().is_ok() {
             let mut mountpoint_or_self = self.escape_mount();
-            let parent = mountpoint_or_self.entry.parent()?;
+            // Detached and root mounts remain mount roots after `escape_mount`; stopping here
+            // avoids escaping a bind mount's root into its underlying parent directory.
+            let parent = mountpoint_or_self.parent_within_mount()?;
             mountpoint_or_self.entry = parent;
             Some(mountpoint_or_self)
         } else {
@@ -4640,15 +4642,18 @@ mod test {
             drop(pinned);
             assert!(uncached_root.lookup_cached_child("cached_file".into()).is_none());
 
-            // Detached file bind mount walking `parent()` above its mount root returns `None`.
+            // Detached file bind mount returns `None` from `parent()` instead of escaping into
+            // its underlying parent directory, and an above-root node on that mount returns `None`
+            // from `lookup_cached_child`.
             ns.root()
                 .create_node(&current_task, "bind_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
                 .unwrap();
             let mounted_bind_file =
                 mount_at(&current_task, &ns.root(), "bind_file", WhatToMount::Bind(file_node));
             mounted_bind_file.unmount(UnmountFlags::DETACH).unwrap();
-            let detached_parent = mounted_bind_file.parent().unwrap();
-            assert!(detached_parent.lookup_cached_child("mnt".into()).is_none());
+            assert!(mounted_bind_file.parent().is_none());
+            let detached_above_root = mounted_bind_file.with_new_entry(sub_entry.clone());
+            assert!(detached_above_root.lookup_cached_child("mnt".into()).is_none());
 
             // Escaped subdirectory inside a directory bind mount returns `None`.
             ns.root().entry.create_dir(&current_task, "bind_dir".into()).unwrap();
