@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import time
+from collections.abc import Sequence
 
 import serial
 from honeydew.affordances.connectivity.thread.errors import (
@@ -36,6 +38,22 @@ _FACTORY_RESET_PROBE_TIMEOUT_SEC = 2.0
 # emulators such as picocom hide these automatically, while pyserial returns
 # the raw bytes.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def _parse_ipaddrs(
+    command: str, raw_output: str
+) -> Sequence[ipaddress.IPv6Address]:
+    """Parses `ipaddr` output into IPv6 addresses."""
+    lines = ot_cli.parse_response(command, raw_output)
+    addrs: list[ipaddress.IPv6Address] = []
+    for line in lines:
+        token = line.strip().split()[0]
+        try:
+            addr = ipaddress.IPv6Address(token)
+        except ValueError:
+            continue
+        addrs.append(addr)
+    return tuple(addrs)
 
 
 class Nrf52840Device:
@@ -355,3 +373,61 @@ class Nrf52840Device:
             f"Timed out after {timeout}s waiting for {self.serial_port} to "
             f"reconnect in 'disabled' state after factoryreset"
         ) from last_err
+
+    def get_ipaddrs(self) -> Sequence[ipaddress.IPv6Address]:
+        """Returns all IPv6 addresses assigned to the nRF52840 Thread interface."""
+        output = self.send_ot_cli_command("ipaddr")
+        return _parse_ipaddrs("ipaddr", output)
+
+    def _query_single_ipv6(self, command: str) -> ipaddress.IPv6Address | None:
+        """Queries a single IPv6 address CLI command, returning None on CLI error."""
+        try:
+            output = self.send_ot_cli_command(command)
+        except ThreadCommandError:
+            return None
+        addrs = _parse_ipaddrs(command, output)
+        if len(addrs) == 1:
+            return addrs[0]
+        if len(addrs) > 1:
+            raise HoneydewThreadError(
+                f"Expected a single IPv6 address from '{command}' on "
+                f"{self.serial_port}, got {len(addrs)}: {addrs!r}"
+            )
+        if output.strip():
+            raise HoneydewThreadError(
+                f"Malformed IPv6 address output from '{command}' on "
+                f"{self.serial_port}: {output!r}"
+            )
+        return None
+
+    def get_omr_addresses(
+        self, omr_prefix: ipaddress.IPv6Network | None = None
+    ) -> Sequence[ipaddress.IPv6Address]:
+        """Returns global/ULA Off-Mesh-Routable (OMR) IPv6 addresses on the node."""
+        addrs = self.get_ipaddrs()
+        mleid = self._query_single_ipv6("ipaddr mleid")
+        mesh_local_net = (
+            ipaddress.IPv6Network(f"{mleid}/64", strict=False)
+            if mleid is not None
+            else None
+        )
+        rloc = self._query_single_ipv6("ipaddr rloc")
+        if mesh_local_net is None and rloc is not None:
+            mesh_local_net = ipaddress.IPv6Network(f"{rloc}/64", strict=False)
+        if omr_prefix is None and mesh_local_net is None:
+            # Without an explicit OMR prefix or a known Mesh-Local /64, we
+            # cannot reliably distinguish Mesh-Local ULAs from OMR addresses.
+            return ()
+
+        omr_addrs: list[ipaddress.IPv6Address] = []
+        for addr in addrs:
+            if addr.is_link_local or addr.is_multicast or addr.is_loopback:
+                continue
+            if mesh_local_net is not None and addr in mesh_local_net:
+                continue
+            if rloc is not None and addr == rloc:
+                continue
+            if omr_prefix is not None and addr not in omr_prefix:
+                continue
+            omr_addrs.append(addr)
+        return tuple(omr_addrs)

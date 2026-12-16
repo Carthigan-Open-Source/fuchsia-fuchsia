@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import termios
 import time
 import unittest
@@ -524,6 +525,111 @@ class Nrf52840DeviceTests(unittest.TestCase):
                 "dataset clear",
             ],
         )
+
+    def test_get_ipaddrs(self) -> None:
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"SRP client callback: status=OK\r\n",
+            b"host: ot-host\r\n",
+            b"fe80:0:0:0:1011:2233:4455:6677\r\n",
+            b"not:an:ipv6:addr\r\n",
+            b"Done\r\n",
+        ]
+        addrs = self.device.get_ipaddrs()
+        self.assertSequenceEqual(
+            addrs,
+            (
+                ipaddress.IPv6Address("fd11:22::1234"),
+                ipaddress.IPv6Address("fe80::1011:2233:4455:6677"),
+            ),
+        )
+        self.mock_serial.write.assert_called_once_with(b"ipaddr\r\n")
+
+    def test_get_omr_addresses(self) -> None:
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"fd22:33::5678\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc10\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc00\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"fe80:0:0:0:1011:2233:4455:6677\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:0:ff:fe00:fc00\r\n",
+            b"Done\r\n",
+        ]
+        omr = self.device.get_omr_addresses()
+        self.assertSequenceEqual(
+            omr,
+            (
+                ipaddress.IPv6Address("fd11:22::1234"),
+                ipaddress.IPv6Address("fd22:33::5678"),
+            ),
+        )
+        written = tuple(
+            call.args[0].decode("utf-8").strip()
+            for call in self.mock_serial.write.call_args_list
+        )
+        self.assertSequenceEqual(
+            written, ("ipaddr", "ipaddr mleid", "ipaddr rloc")
+        )
+
+    def test_get_omr_addresses_prefix_filter_and_errors(self) -> None:
+        # Prefix filter returns only addresses in the requested prefix.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"fd22:33::5678\r\n",
+            b"Done\r\n",
+            b"Error 13: InvalidState\r\n",
+            b"Error 13: InvalidState\r\n",
+        ]
+        filtered = self.device.get_omr_addresses(
+            omr_prefix=ipaddress.IPv6Network("fd22:33::/64")
+        )
+        self.assertSequenceEqual(
+            filtered, (ipaddress.IPv6Address("fd22:33::5678"),)
+        )
+
+        # Without omr_prefix or a known Mesh-Local /64 (both mleid and rloc
+        # unavailable), return empty instead of leaking Mesh-Local ULAs.
+        self.mock_serial.readline.side_effect = [
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"Done\r\n",
+            b"Error 13: InvalidState\r\n",
+            b"Error 13: InvalidState\r\n",
+        ]
+        self.assertSequenceEqual(self.device.get_omr_addresses(), ())
+
+        # Malformed ML-EID raises HoneydewThreadError instead of crashing later.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            b"not-an-ipv6\r\n",
+            b"Done\r\n",
+        ]
+        with self.assertRaises(HoneydewThreadError):
+            self.device.get_omr_addresses()
+
+        # Multiple addresses from a single-address query raise HoneydewThreadError.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            b"fdde:ad00:beef:0:1122:3344:5566:7788\r\n",
+            b"fdde:ad00:beef:0:99aa:bbcc:ddee:ff00\r\n",
+            b"Done\r\n",
+        ]
+        with self.assertRaises(HoneydewThreadError):
+            self.device.get_omr_addresses()
+
+        # Mobly abort signals must propagate instead of being swallowed.
+        self.mock_serial.readline.side_effect = [
+            b"fd11:22::1234\r\n",
+            b"Done\r\n",
+            _FakeAbortSignal("SIGTERM"),
+        ]
+        with self.assertRaises(_FakeAbortSignal):
+            self.device.get_omr_addresses()
 
 
 if __name__ == "__main__":
