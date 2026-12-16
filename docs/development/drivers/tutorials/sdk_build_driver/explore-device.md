@@ -152,4 +152,4 @@ using these properties.
 <!-- Reference links -->
 
 [drivers-fidl]: /docs/concepts/drivers/driver_communication.md
-[edu-device-spec]: https://fuchsia.googlesource.com/third_party/qemu/+/refs/heads/main/docs/specs/edu.txt
+[edu-device-spec]: https://qemu.googlesource.com/qemu/+/refs/heads/master/docs/specs/edu.rst

@@ -18,7 +18,7 @@ conveniently using `fx qemu` (see below).
 
 ```
 cd $SRC
-git clone --recursive https://fuchsia.googlesource.com/third_party/qemu
+git clone --recursive https://qemu.googlesource.com/qemu
 cd qemu
 ./configure --target-list=aarch64-softmmu,x86_64-softmmu
 make -j32
