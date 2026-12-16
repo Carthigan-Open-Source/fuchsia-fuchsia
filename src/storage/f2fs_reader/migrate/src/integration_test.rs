@@ -14,6 +14,7 @@ use fidl_fuchsia_storage_block::{BlockMarker, BlockProxy};
 use fuchsia_async::{LocalExecutor, LocalExecutorBuilder};
 
 use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
+use fxfs::fsck::{FsckOptions, fsck_volume_with_options};
 use fxfs::object_store::journal::super_block::SuperBlockInstance;
 use fxfs::object_store::volume::root_volume as fxfs_root_volume;
 use fxfs::object_store::{Directory, HandleOptions, ObjectStore};
@@ -192,7 +193,14 @@ async fn test_fxfs_migration_at_offset(offset: u64) {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt)).await.expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
     let ino = original_superblock.root_ino;
@@ -365,9 +373,14 @@ async fn test_fxfs_read_lblk32_ino_file() {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt.clone()))
-        .await
-        .expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
 
@@ -530,9 +543,14 @@ async fn test_fxfs_verify_encrypted_data() {
         .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
         .await
         .expect("Opening volume");
-    fxfs::fsck::fsck_volume(&fxfs, vol.store_object_id(), Some(crypt.clone()))
-        .await
-        .expect("fsck volume");
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck volume");
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
 

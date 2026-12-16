@@ -519,6 +519,32 @@ pub async fn set_project_for_node(
     vol.set_project_for_node(node_id, project_id).await
 }
 
+pub async fn set_posix_owner_for_node(
+    vol: &Arc<ObjectStore>,
+    uid: u32,
+    gid: u32,
+    path: &Path,
+) -> Result<(), Error> {
+    let dir = walk_dir(vol, path.parent().unwrap()).await?;
+    let filename = path.file_name().unwrap().to_str().unwrap();
+    let (node_id, _, _) = dir.lookup(filename).await?.ok_or(FxfsError::NotFound)?;
+    let mut transaction = vol
+        .new_transaction(
+            lock_keys![LockKey::object(vol.store_object_id(), node_id)],
+            Options::default(),
+        )
+        .await?;
+    vol.update_attributes(
+        &mut transaction,
+        node_id,
+        Some(&fio::MutableNodeAttributes { uid: Some(uid), gid: Some(gid), ..Default::default() }),
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 pub async fn set_extended_attribute_for_node(
     vol: &Arc<ObjectStore>,
     path: &Path,

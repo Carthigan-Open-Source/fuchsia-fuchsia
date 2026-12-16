@@ -6,8 +6,8 @@ use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
     FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
     MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME,
-    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
+    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID,
+    REGULAR_UID, UNENCRYPTED_VOLUME, VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use crate::ops;
 use anyhow::{Context, Error, bail};
@@ -32,6 +32,8 @@ const FSCRYPT_UNICODE_FILE_PATH: &str = "fscrypt/Straße.txt";
 const FXFS_GOLDEN_IMAGE_DIR: &str = "src/storage/fxfs/testdata";
 const IMAGE_BLOCKS: u64 = 8192;
 const PROJECT_ID: ProjectId = ProjectId::new(4).unwrap();
+const DELETED_UID: u32 = 2000;
+const DELETED_GID: u32 = 2001;
 
 /// Uses FUCHSIA_DIR environment variable to generate a path to the expected location of golden
 /// images. Note that we do this largely for ergonomics because this binary is typically invoked
@@ -73,11 +75,14 @@ async fn activity_in_volume(fs: &OpenFxFilesystem, vol: &Arc<ObjectStore>) -> Re
     // everywhere else.
     ops::set_project_limit(vol, PROJECT_ID, 102400, 1024).await?;
     ops::set_project_for_node(vol, PROJECT_ID, regular_dir_path).await?;
-    // TODO(https://fxbug.dev/562121082): Exercise PosixOwner quota records once user/group usage
-    // tracking is enabled.
+    ops::set_posix_owner_for_node(vol, REGULAR_UID, REGULAR_GID, regular_dir_path).await?;
 
     ops::put(fs, vol, &Path::new(REGULAR_FILE_PATH), EXPECTED_FILE_CONTENT.to_vec()).await?;
+    ops::set_posix_owner_for_node(vol, REGULAR_UID, REGULAR_GID, &Path::new(REGULAR_FILE_PATH))
+        .await?;
     ops::put(fs, vol, &Path::new(DELETED_FILE_PATH), EXPECTED_FILE_CONTENT.to_vec()).await?;
+    ops::set_posix_owner_for_node(vol, DELETED_UID, DELETED_GID, &Path::new(DELETED_FILE_PATH))
+        .await?;
     // Compact here and below so that there are some persistent files added.
     fs.journal().force_compact().await?;
     ops::unlink(fs, vol, &Path::new(DELETED_FILE_PATH)).await?;

@@ -109,6 +109,35 @@ fn classify_xattr(xattr: &XattrEntry) -> Result<ClassifiedXattr, Error> {
     }
 }
 
+/// Inserts an object record into `store` and updates quota usage for its attributes.
+fn insert_object(
+    store: &ObjectStore,
+    transaction: &mut Transaction<'_>,
+    object_id: u64,
+    kind: ObjectKind,
+    attributes: ObjectAttributes,
+    allocated_size: u64,
+) -> Result<(), Error> {
+    store.update_quota_usage(transaction, None, Some((&attributes, allocated_size)))?;
+    transaction.add(
+        store.store_object_id(),
+        Mutation::insert_object(
+            ObjectKey::object(object_id),
+            ObjectValue::Object { kind, attributes, legacy_allocated_size: 0 },
+        ),
+    );
+    if allocated_size > 0 {
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(object_id),
+                ObjectValue::AllocatedSize(allocated_size),
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// Helper to move inline xattrs (`<= MAX_INLINE_XATTR_SIZE`) from `xattrs` to `object_id`,
 /// handling special cases. Objects with larger xattrs are recorded once in `xattrs_to_copy` so
 /// they can be written via [`copy_large_xattrs`] once allocations are enabled. Returns the verity
@@ -393,17 +422,14 @@ pub async fn migrate(
                         verity_descriptor_range.is_none(),
                         "Unexpected verity xattr on directory"
                     );
-                    transaction.add(
-                        dir.owner().store_object_id(),
-                        Mutation::insert_object(
-                            ObjectKey::object(object_id),
-                            ObjectValue::Object {
-                                kind: ObjectKind::Directory { sub_dirs: 0, dir_type },
-                                attributes: inode_to_object_attributes(&inode),
-                                legacy_allocated_size: 0,
-                            },
-                        ),
-                    );
+                    insert_object(
+                        dir.owner(),
+                        &mut transaction,
+                        object_id,
+                        ObjectKind::Directory { sub_dirs: 0, dir_type },
+                        inode_to_object_attributes(&inode),
+                        0,
+                    )?;
                     if dir.dir_type().is_encrypted() {
                         transaction.add(
                             dir.store().store_object_id(),
@@ -554,26 +580,14 @@ pub async fn migrate(
                         };
                     }
 
-                    transaction.add(
-                        dir.owner().store_object_id(),
-                        Mutation::insert_object(
-                            ObjectKey::object(object_id),
-                            ObjectValue::Object {
-                                kind: ObjectKind::File { refs: 1 },
-                                attributes: inode_to_object_attributes(&inode),
-                                legacy_allocated_size: 0,
-                            },
-                        ),
-                    );
-                    if allocated_size > 0 {
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::replace_or_insert_object(
-                                ObjectKey::allocated_size(object_id),
-                                ObjectValue::AllocatedSize(allocated_size),
-                            ),
-                        );
-                    }
+                    insert_object(
+                        dir.owner(),
+                        &mut transaction,
+                        object_id,
+                        ObjectKind::File { refs: 1 },
+                        inode_to_object_attributes(&inode),
+                        allocated_size,
+                    )?;
                     transaction.add(
                         dir.owner().store_object_id(),
                         Mutation::insert_object(
@@ -683,38 +697,25 @@ pub async fn migrate(
                         } else {
                             ObjectKind::Symlink { refs: 1, link: filename.into_boxed_slice() }
                         };
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::insert_object(
-                                ObjectKey::object(object_id),
-                                ObjectValue::Object {
-                                    kind,
-                                    attributes: inode_to_object_attributes(&inode),
-                                    legacy_allocated_size: 0,
-                                },
-                            ),
-                        );
+                        insert_object(
+                            dir.owner(),
+                            &mut transaction,
+                            object_id,
+                            kind,
+                            inode_to_object_attributes(&inode),
+                            0,
+                        )?;
                     } else {
                         files_to_copy.insert(object_id);
                         let object_attributes = inode_to_object_attributes(&inode);
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::insert_object(
-                                ObjectKey::object(object_id),
-                                ObjectValue::Object {
-                                    kind: ObjectKind::NonInlineSymlink { refs: 1 },
-                                    attributes: object_attributes,
-                                    legacy_allocated_size: 0,
-                                },
-                            ),
-                        );
-                        transaction.add(
-                            dir.owner().store_object_id(),
-                            Mutation::replace_or_insert_object(
-                                ObjectKey::allocated_size(object_id),
-                                ObjectValue::AllocatedSize(F2FS_BLOCK_SIZE as u64),
-                            ),
-                        );
+                        insert_object(
+                            dir.owner(),
+                            &mut transaction,
+                            object_id,
+                            ObjectKind::NonInlineSymlink { refs: 1 },
+                            object_attributes,
+                            F2FS_BLOCK_SIZE as u64,
+                        )?;
                         transaction.add(
                             dir.owner().store_object_id(),
                             Mutation::insert_object(

@@ -28,8 +28,8 @@ use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, DirectWriter, EncryptionKeys,
     ExtentMode, ExtentValue, FsverityMetadata, HandleOptions, Mutation, NewChildStoreOptions,
     ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
-    ObjectValue, PosixOwner, ProjectId, RootDigest, SetExtendedAttributeMode, StoreInfo,
-    StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
+    ObjectValue, PosixAttributes, PosixOwner, ProjectId, RootDigest, SetExtendedAttributeMode,
+    StoreInfo, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use crate::serialized_types::{OLD_KEY_SERIALIZATION_VERSION, VersionedLatest};
 use crate::testing::writer::Writer;
@@ -6181,10 +6181,25 @@ async fn test_non_root_posix_owner_metadata() {
             .await
             .expect("create_child_file failed")
             .object_id();
+        store
+            .update_attributes(
+                &mut transaction,
+                child_id,
+                Some(&fio::MutableNodeAttributes {
+                    uid: Some(1000),
+                    gid: Some(2000),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .await
+            .expect("update_attributes failed");
+        // Attach a rogue non-root PosixOwner record; it must emit NonRootPosixOwnerMetadata
+        // without clobbering the valid root usage tracked for User(1000).
         transaction.merge_bytes_and_nodes(
             store_id,
             ObjectKey::posix_owner_usage(child_id, PosixOwner::User(1000)),
-            BytesAndNodes { bytes: 0, nodes: 1 },
+            BytesAndNodes { bytes: 9999, nodes: 99 },
         );
         transaction.commit().await.expect("commit failed");
         (store_id, child_id)
@@ -7149,4 +7164,442 @@ async fn test_fragmentation_stats_max_and_graveyard() {
     assert_eq!(res.fragmentation.max_extent_count, 5);
     assert_eq!(res.fragmentation.graveyard_objects, 2);
     assert_eq!(res.fragmentation.graveyard_extents, 9);
+}
+
+#[fuchsia::test]
+async fn test_posix_owner_lifecycle() {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_volume = root_volume(fs.clone()).await.unwrap();
+        let store = root_volume.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+        let store_id = store.store_object_id();
+        let block_size = store.block_size().get() as i64;
+        let root_dir_id = store.root_directory_object_id();
+        let root_directory = Directory::open(&store, root_dir_id).await.expect("open failed");
+
+        let (file, dir, symlink_id, temp_file) = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let file = root_directory.create_child_file(&mut transaction, "file").await.unwrap();
+            let dir = root_directory.create_child_dir(&mut transaction, "dir").await.unwrap();
+            let symlink_id = root_directory
+                .create_symlink(&mut transaction, b"target", "symlink")
+                .await
+                .unwrap();
+            let temp_file =
+                root_directory.create_child_file(&mut transaction, "temp").await.unwrap();
+            transaction.commit().await.unwrap();
+            (file, dir, symlink_id, temp_file)
+        };
+
+        let set_owner = |object_id, uid, gid| {
+            let store = &store;
+            async move {
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, object_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .update_attributes(
+                        &mut transaction,
+                        object_id,
+                        Some(&fio::MutableNodeAttributes { uid, gid, ..Default::default() }),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                transaction.commit().await.unwrap();
+            }
+        };
+
+        let mut buffer = file.allocate_buffer(block_size as usize).await;
+        buffer.fill(0xab);
+
+        // Exercise setting owner after initial allocation, growing allocated bytes while owned, and
+        // chowning uid (leaving User(1000) with zero usage).
+        file.write_or_append(Some(0), buffer.as_ref()).await.unwrap();
+        file.flush().await.unwrap();
+        set_owner(file.object_id(), Some(1000), Some(2000)).await;
+        file.write_or_append(Some(block_size as u64), buffer.as_ref()).await.unwrap();
+        file.flush().await.unwrap();
+        set_owner(file.object_id(), Some(1001), None).await;
+
+        // Assign owners to a directory and a symlink.
+        set_owner(dir.object_id(), Some(1001), Some(2001)).await;
+        set_owner(symlink_id, Some(1002), Some(2000)).await;
+
+        // Populate and delete a file with distinct owners so its usage compacts back to None.
+        set_owner(temp_file.object_id(), Some(3000), Some(3001)).await;
+        temp_file.write_or_append(Some(0), buffer.as_ref()).await.unwrap();
+        temp_file.flush().await.unwrap();
+        let temp_file_id = temp_file.object_id();
+        drop(temp_file);
+
+        let mut transaction = root_directory
+            .acquire_context_for_replace(None, "temp", true, &[])
+            .await
+            .unwrap()
+            .transaction;
+        directory::replace_child(&mut transaction, None, (&root_directory, "temp")).await.unwrap();
+        transaction.commit().await.unwrap();
+        fs.graveyard().queue_tombstone_object(store_id, temp_file_id);
+        fs.graveyard().flush().await;
+        fs.journal().force_compact().await.unwrap();
+
+        for (owner, expected) in [
+            (PosixOwner::User(1000), None),
+            (PosixOwner::User(1001), Some(BytesAndNodes { bytes: 2 * block_size, nodes: 2 })),
+            (PosixOwner::User(1002), Some(BytesAndNodes { bytes: 0, nodes: 1 })),
+            (PosixOwner::Group(2000), Some(BytesAndNodes { bytes: 2 * block_size, nodes: 2 })),
+            (PosixOwner::Group(2001), Some(BytesAndNodes { bytes: 0, nodes: 1 })),
+            (PosixOwner::User(3000), None),
+            (PosixOwner::Group(3001), None),
+        ] {
+            let found = store
+                .tree()
+                .find(&ObjectKey::posix_owner_usage(root_dir_id, owner))
+                .await
+                .unwrap()
+                .map(|item| item.value);
+            assert_eq!(found, expected.map(ObjectValue::BytesAndNodes), "owner {owner:?}");
+        }
+
+        store_id
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect("Fsck should succeed");
+}
+
+#[fuchsia::test]
+async fn test_posix_owner_accounting() {
+    let mut test = FsckTest::new().await;
+    let oversized = (i64::MAX as u64) + 1;
+
+    let (store_id, oversized_id) = {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let store_id = store.store_object_id();
+        let root_dir_id = store.root_directory_object_id();
+        let root_directory = Directory::open(&store, root_dir_id).await.expect("open failed");
+
+        let mut transaction = store
+            .new_transaction(lock_keys![LockKey::object(store_id, root_dir_id)], Options::default())
+            .await
+            .expect("new_transaction failed");
+
+        let set_raw_owner = |transaction: &mut transaction::Transaction<'_>,
+                             object_id,
+                             uid,
+                             gid,
+                             allocated_size| {
+            let mut mutation = transaction
+                .get_object_mutation(store_id, ObjectKey::object(object_id))
+                .unwrap()
+                .clone();
+            let ObjectValue::Object { attributes, .. } = &mut mutation.item.value else {
+                panic!("Unexpected object type");
+            };
+            attributes.posix_attributes = Some(PosixAttributes { uid, gid, ..Default::default() });
+            transaction.add(store_id, Mutation::ObjectStore(mutation));
+            if allocated_size > 0 {
+                transaction.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::allocated_size(object_id),
+                        ObjectValue::AllocatedSize(allocated_size),
+                    ),
+                );
+            }
+        };
+
+        // Node with user and group owners but no usage tracking records on the root directory.
+        let untracked_id = root_directory
+            .create_child_file(&mut transaction, "untracked")
+            .await
+            .unwrap()
+            .object_id();
+        set_raw_owner(&mut transaction, untracked_id, 100, 200, 0);
+
+        // Node with mismatched stored user/group usage, plus stale negative usage on an unused
+        // group.
+        let mismatched_id = root_directory
+            .create_child_file(&mut transaction, "mismatched")
+            .await
+            .unwrap()
+            .object_id();
+        set_raw_owner(&mut transaction, mismatched_id, 101, 201, 0);
+
+        // Node whose allocated_size overflows i64 usage accumulation (which suppresses the
+        // inconsistency warning for those owners).
+        let oversized_id = root_directory
+            .create_child_file(&mut transaction, "oversized")
+            .await
+            .unwrap()
+            .object_id();
+        set_raw_owner(&mut transaction, oversized_id, 102, 203, oversized);
+
+        for (owner, bytes, nodes) in [
+            (PosixOwner::User(101), 4096, 3),
+            (PosixOwner::User(102), 0, 1),
+            (PosixOwner::Group(201), 0, 2),
+            (PosixOwner::Group(202), -512, -1),
+            (PosixOwner::Group(203), 0, 1),
+        ] {
+            transaction.merge_bytes_and_nodes(
+                store_id,
+                ObjectKey::posix_owner_usage(root_dir_id, owner),
+                BytesAndNodes { bytes, nodes },
+            );
+        }
+        transaction.commit().await.expect("commit failed");
+        (store_id, oversized_id)
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_eq!(
+        test.errors(),
+        vec![
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                PosixOwner::User(100),
+                (0, 0),
+                (0, 1),
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageOverflow(
+                store_id,
+                PosixOwner::User(102),
+                oversized_id,
+                oversized,
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                PosixOwner::Group(200),
+                (0, 0),
+                (0, 1),
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageOverflow(
+                store_id,
+                PosixOwner::Group(203),
+                oversized_id,
+                oversized,
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                PosixOwner::User(101),
+                (4096, 3),
+                (0, 1),
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                PosixOwner::Group(201),
+                (0, 2),
+                (0, 1),
+            )),
+            FsckIssue::Warning(FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                PosixOwner::Group(202),
+                (-512, -1),
+                (0, 0),
+            )),
+            // Faking allocated_size without extents also reports AllocatedSizeMismatch.
+            FsckIssue::Error(FsckError::AllocatedSizeMismatch(
+                store_id,
+                oversized_id,
+                0,
+                oversized,
+            )),
+        ]
+    );
+}
+
+#[fuchsia::test]
+async fn test_posix_owner_on_graveyard() {
+    let mut test = FsckTest::new().await;
+
+    let (store_id, graveyard_id) = {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let store_id = store.store_object_id();
+        let graveyard_id = store.graveyard_directory_object_id();
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, graveyard_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::object(graveyard_id),
+                ObjectValue::Object {
+                    kind: ObjectKind::Graveyard,
+                    attributes: ObjectAttributes {
+                        posix_attributes: Some(PosixAttributes {
+                            uid: 1000,
+                            gid: 2000,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    legacy_allocated_size: 0,
+                },
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        (store_id, graveyard_id)
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_eq!(
+        test.errors(),
+        vec![
+            FsckIssue::Error(FsckError::PosixOwnerOnGraveyard(
+                store_id,
+                PosixOwner::User(1000),
+                graveyard_id,
+            )),
+            FsckIssue::Error(FsckError::PosixOwnerOnGraveyard(
+                store_id,
+                PosixOwner::Group(2000),
+                graveyard_id,
+            )),
+        ]
+    );
+}
+
+#[fuchsia::test]
+async fn test_repair_warnings_posix_owner_usage() {
+    let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+    let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+    let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+    let (store_id, root_dir_id) = {
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume(
+                "starnix_vol",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()) },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir_id = store.root_directory_object_id();
+        let root_dir = Directory::open(&store, root_dir_id).await.expect("open root failed");
+
+        // Create and populate a file so it has real allocated bytes before stamping
+        // `posix_attributes` directly onto its object record (bypassing `update_quota_usage`).
+        let mut transaction = store
+            .new_transaction(lock_keys![LockKey::object(store_id, root_dir_id)], Options::default())
+            .await
+            .expect("new_txn");
+        let handle = root_dir.create_child_file(&mut transaction, "owned").await.unwrap();
+        let file_id = handle.object_id();
+        transaction.commit().await.expect("commit failed");
+
+        let mut buf = handle.allocate_buffer(4096).await;
+        buf.fill(0xab);
+        handle.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+        drop(buf);
+        drop(handle);
+
+        // Simulate a pre-migration volume: an owned 4 KiB file with no PosixOwner usage records,
+        // plus a stale negative PosixOwner::Group record from a post-upgrade deletion of an
+        // untracked node.
+        let mut transaction = store
+            .new_transaction(lock_keys![LockKey::object(store_id, file_id)], Options::default())
+            .await
+            .expect("new_txn");
+        let mut item = store.tree().find(&ObjectKey::object(file_id)).await.unwrap().unwrap();
+        let ObjectValue::Object { attributes, .. } = &mut item.value else {
+            panic!("Unexpected object value");
+        };
+        attributes.posix_attributes =
+            Some(PosixAttributes { uid: 1000, gid: 2000, ..Default::default() });
+        transaction.add(store_id, Mutation::replace_or_insert_object(item.key, item.value));
+        transaction.merge_bytes_and_nodes(
+            store_id,
+            ObjectKey::posix_owner_usage(root_dir_id, PosixOwner::Group(9999)),
+            BytesAndNodes { bytes: -4096, nodes: -1 },
+        );
+        transaction.commit().await.expect("commit failed");
+        (store_id, root_dir_id)
+    };
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+
+    device.reopen(false);
+    let writable_fs = FxFilesystem::open(device).await.expect("open writable_fs failed");
+    let fail_on_warning_options = FsckOptions { fail_on_warning: true, ..Default::default() };
+    fsck_volume_with_options(
+        writable_fs.as_ref(),
+        &fail_on_warning_options,
+        store_id,
+        Some(crypt.clone()),
+    )
+    .await
+    .expect_err("expected fsck warnings before migration repair");
+
+    let store = writable_fs.object_manager().store(store_id).unwrap();
+    assert!(store.is_locked());
+    let result = fsck_volume_with_options(
+        writable_fs.as_ref(),
+        &FsckOptions::default(),
+        store_id,
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck_volume failed");
+    repair_warnings(&store, Some(crypt.clone()), &result.warnings).await;
+    assert!(store.is_locked());
+
+    // Subsequent fsck with fail_on_warning must pass cleanly.
+    fsck_volume_with_options(
+        writable_fs.as_ref(),
+        &fail_on_warning_options,
+        store_id,
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("expected fsck to pass after PosixOwner repair");
+
+    // Unlock so we can inspect the repaired usage records in the tree.
+    store.unlock(crypt).await.expect("unlock failed");
+    for (owner, expected) in [
+        (PosixOwner::User(1000), Some(BytesAndNodes { bytes: 4096, nodes: 1 })),
+        (PosixOwner::Group(2000), Some(BytesAndNodes { bytes: 4096, nodes: 1 })),
+        (PosixOwner::Group(9999), None),
+    ] {
+        assert_eq!(
+            store
+                .tree()
+                .find(&ObjectKey::posix_owner_usage(root_dir_id, owner))
+                .await
+                .unwrap()
+                .map(|i| i.value),
+            expected.map(ObjectValue::BytesAndNodes),
+            "owner {owner:?}"
+        );
+    }
+
+    drop(store);
+    writable_fs.close().await.expect("close writable_fs failed");
 }

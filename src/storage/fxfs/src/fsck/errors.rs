@@ -124,6 +124,8 @@ pub enum FsckWarning {
     OrphanedExtendedAttribute(u64, u64, AttributeId),
     OrphanedExtendedAttributeRecord(u64, u64),
     OversizedInlineSymlink(u64, u64),
+    PosixOwnerUsageInconsistent(u64, PosixOwner, (i64, i64), (i64, i64)),
+    PosixOwnerUsageOverflow(u64, PosixOwner, u64, u64),
     ProjectUsageInconsistent(u64, ProjectId, (i64, i64), (i64, i64)),
     ProjectUsageOverflow(u64, ProjectId, u64, u64),
 }
@@ -187,6 +189,23 @@ impl FsckWarning {
                     "Inline symlink {object_id} in store {store_id} exceeds maximum inline size"
                 )
             }
+            FsckWarning::PosixOwnerUsageInconsistent(
+                store_id,
+                owner,
+                (stored_bytes, stored_nodes),
+                (used_bytes, used_nodes),
+            ) => {
+                format!(
+                    "PosixOwner {owner:?} in store {store_id} expected usage \
+                    ({stored_bytes}, {stored_nodes}) found ({used_bytes}, {used_nodes})"
+                )
+            }
+            FsckWarning::PosixOwnerUsageOverflow(store_id, owner, object_id, size) => {
+                format!(
+                    "PosixOwner {owner:?} in store {store_id} overflowed usage tracking; \
+                    largest object was {object_id} with size {size}"
+                )
+            }
             FsckWarning::ProjectUsageInconsistent(
                 store_id,
                 project_id,
@@ -245,6 +264,12 @@ impl FsckWarning {
             FsckWarning::OversizedInlineSymlink(store_id, oid) => {
                 warn!(oid, store_id; "Oversized inline symlink");
             }
+            FsckWarning::PosixOwnerUsageInconsistent(store_id, owner, stored, used) => {
+                warn!(owner:?, store_id, stored:?, used:?; "PosixOwner usage inconsistent");
+            }
+            FsckWarning::PosixOwnerUsageOverflow(store_id, owner, object_id, size) => {
+                warn!(owner:?, store_id, object_id, size; "PosixOwner usage overflowed");
+            }
             FsckWarning::ProjectUsageInconsistent(store_id, project_id, stored, used) => {
                 warn!(project_id, store_id, stored:?, used:?; "Project Inconsistent");
             }
@@ -297,6 +322,7 @@ pub enum FsckError {
     ObjectCountMismatch(u64, u64, u64),
     ObjectHasChildren(u64, u64),
     OverwriteExtentFlagUnset(u64, u64, AttributeId),
+    PosixOwnerOnGraveyard(u64, PosixOwner, u64),
     ProjectOnGraveyard(u64, ProjectId, u64),
     RefCountMismatch(u64, u64, u64),
     RootObjectHasParent(u64, u64, u64),
@@ -443,6 +469,12 @@ impl FsckError {
             }
             FsckError::ObjectCountMismatch(store_id, observed, stored) => {
                 format!("Store {store_id} had {observed} objects, expected {stored}")
+            }
+            FsckError::PosixOwnerOnGraveyard(store_id, owner, object_id) => {
+                format!(
+                    "Store {store_id} had graveyard object {object_id} with posix owner \
+                     {owner:?}"
+                )
             }
             FsckError::ProjectOnGraveyard(store_id, project_id, object_id) => {
                 format!(
@@ -695,6 +727,9 @@ impl FsckError {
             }
             FsckError::ObjectCountMismatch(store_id, observed, stored) => {
                 error!(store_id, observed, stored; "Object count mismatch");
+            }
+            FsckError::PosixOwnerOnGraveyard(store_id, owner, object_id) => {
+                error!(store_id, owner:?, object_id; "PosixOwner was set on graveyard object");
             }
             FsckError::ProjectOnGraveyard(store_id, project_id, object_id) => {
                 error!(store_id, project_id, object_id; "Project was set on graveyard object");
@@ -965,6 +1000,8 @@ mod tests {
             FsckWarning::OrphanedExtendedAttribute(10, 20, attr_id),
             FsckWarning::OrphanedExtendedAttributeRecord(10, 20),
             FsckWarning::OversizedInlineSymlink(10, 20),
+            FsckWarning::PosixOwnerUsageInconsistent(10, PosixOwner::User(1000), (10, 1), (20, 2)),
+            FsckWarning::PosixOwnerUsageOverflow(10, PosixOwner::Group(2000), 20, 100),
             FsckWarning::ProjectUsageInconsistent(10, proj_id, (10, 1), (20, 2)),
             FsckWarning::ProjectUsageOverflow(10, proj_id, 20, 100),
         ];
@@ -1040,6 +1077,7 @@ mod tests {
             FsckError::ObjectCountMismatch(10, 20, 3),
             FsckError::ObjectHasChildren(10, 20),
             FsckError::OverwriteExtentFlagUnset(10, 20, attr_id),
+            FsckError::PosixOwnerOnGraveyard(10, PosixOwner::User(1000), 3),
             FsckError::ProjectOnGraveyard(10, proj_id, 3),
             FsckError::RefCountMismatch(10, 20, 3),
             FsckError::RootObjectHasParent(10, 20, 3),

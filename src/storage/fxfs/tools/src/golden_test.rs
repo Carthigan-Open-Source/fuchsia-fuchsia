@@ -10,8 +10,8 @@ use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
     FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
     MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, UNENCRYPTED_VOLUME,
-    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
+    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID,
+    REGULAR_UID, UNENCRYPTED_VOLUME, VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use anyhow::{Context, Error, ensure};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
@@ -57,6 +57,7 @@ const BLOB_IN_GOLDEN_START: Version = Version { major: 52, minor: 0 };
 const SECOND_VOLUME_VERSION: Version = Version { major: 38, minor: 0 };
 const NON_INLINE_SYMLINK_VERSION: Version = Version { major: 62, minor: 0 };
 const OVERWRITE_PARTIAL_RAW_BYTES_VERSION: Version = Version { major: 65, minor: 0 };
+const POSIX_OWNER_QUOTA_VERSION: Version = Version { major: 69, minor: 0 };
 
 /// Decompresses a zstd compressed local image into a RAM backed FakeDevice.
 fn load_device(path: &Path) -> Result<FakeDevice, Error> {
@@ -157,6 +158,10 @@ async fn check_data_volume(
         "Expected content_size for regular file"
     );
     ensure!(mut_attrs.creation_time.is_some(), "Expected creation_time for regular file");
+    if version >= POSIX_OWNER_QUOTA_VERSION {
+        ensure!(mut_attrs.uid == Some(REGULAR_UID), "Expected uid for regular file");
+        ensure!(mut_attrs.gid == Some(REGULAR_GID), "Expected gid for regular file");
+    }
 
     ensure!(
         &read_file(&dir, REGULAR_FILE_PATH).await? == EXPECTED_FILE_CONTENT,
