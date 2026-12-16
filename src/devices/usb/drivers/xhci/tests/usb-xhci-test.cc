@@ -1910,11 +1910,18 @@ TEST_F(XhciMmioHarness, QueueControlRequest) {
   auto cr = crcr_next();
   Control control_trb = Control::FromTRB(cr);
   ASSERT_EQ(control_trb.Type(), Control::AddressDeviceCommand);
-  auto control = static_cast<unsigned char*>(reinterpret_cast<FakeVMO*>(cr->ptr)->virt);
-  auto endpoint_context = reinterpret_cast<EndpointContext*>(control + (64 * 2));
+  fbl::RefPtr<DeviceState> state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  EndpointContext endpoint_context = {};
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->GetInputContext());
+    ASSERT_EQ(state->GetInputContext()->phys()[0], cr->ptr);
+    endpoint_context = ReadEndpointContext(*state->GetInputContext(), 64, 0);
+  }
   auto ring_phys =
-      static_cast<zx_paddr_t>(static_cast<uint64_t>(endpoint_context->dequeue_pointer_a) |
-                              (static_cast<uint64_t>(endpoint_context->dequeue_pointer_b) << 32)) &
+      static_cast<zx_paddr_t>(static_cast<uint64_t>(endpoint_context.dequeue_pointer_a) |
+                              (static_cast<uint64_t>(endpoint_context.dequeue_pointer_b) << 32)) &
       (~1);
   auto trb = FakeTRB::get(ring_phys);
   auto initial_trb = trb;
@@ -2050,12 +2057,18 @@ TEST_F(XhciMmioHarness, QueueNormalRequest) {
   auto cr = crcr_next();
   Control control_trb = Control::FromTRB(cr);
   ASSERT_EQ(control_trb.Type(), Control::AddressDeviceCommand);
-  [[maybe_unused]] auto control =
-      static_cast<unsigned char*>(reinterpret_cast<FakeVMO*>(cr->ptr)->virt);
-  auto endpoint_context = reinterpret_cast<EndpointContext*>(control + (64 * 4));
+  fbl::RefPtr<DeviceState> state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  EndpointContext endpoint_context = {};
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->GetInputContext());
+    ASSERT_EQ(state->GetInputContext()->phys()[0], cr->ptr);
+    endpoint_context = ReadEndpointContext(*state->GetInputContext(), 64, 2);
+  }
   auto ring_phys =
-      static_cast<zx_paddr_t>(static_cast<uint64_t>(endpoint_context->dequeue_pointer_a) |
-                              (static_cast<uint64_t>(endpoint_context->dequeue_pointer_b) << 32)) &
+      static_cast<zx_paddr_t>(static_cast<uint64_t>(endpoint_context.dequeue_pointer_a) |
+                              (static_cast<uint64_t>(endpoint_context.dequeue_pointer_b) << 32)) &
       (~1);
 
   auto trb_start = FakeTRB::get(ring_phys);
@@ -3967,14 +3980,16 @@ TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
   {
     fbl::AutoLock l(&state->transaction_lock());
     EXPECT_FALSE(state->GetHubLocked().has_value());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 0u);
-    auto* slot_ctx =
-        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 3u);
-    EXPECT_EQ(slot_ctx->HUB(), 0u);
-    EXPECT_EQ(slot_ctx->PORT_COUNT(), 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0u);
+    const SlotContext slot_ctx = ReadSlotContext(input_context, slot_size);
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 3u);
+    EXPECT_EQ(slot_ctx.HUB(), 0u);
+    EXPECT_EQ(slot_ctx.PORT_COUNT(), 0u);
+    EXPECT_EQ(slot_ctx.PORTNO(), 1u);
+    EXPECT_EQ(slot_ctx.SPEED(), USB_SPEED_FULL);
   }
 
   next_event = &success_event;
@@ -3982,14 +3997,12 @@ TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
   EXPECT_EQ(configure_cmd_count, 3u);
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    auto* slot_ctx =
-        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->PORT_COUNT(), 4u);
-    EXPECT_EQ(slot_ctx->TTT(), 2u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
-    EXPECT_EQ(slot_ctx->SPEED(), USB_SPEED_HIGH);
+    const SlotContext slot_ctx = ReadSlotContext(*state->GetInputContext(), slot_size);
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.PORT_COUNT(), 4u);
+    EXPECT_EQ(slot_ctx.TTT(), 2u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
+    EXPECT_EQ(slot_ctx.SPEED(), USB_SPEED_HIGH);
   }
 
   EXPECT_OK(driver_test().driver()->UsbHciConfigureHub(0, USB_SPEED_FULL, &fs_hub_desc, false));
@@ -4006,15 +4019,15 @@ TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
     }
     state->GetHubLocked()->port_to_device[2] = 5;
 
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 1u);
-    auto* slot_ctx =
-        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->PORT_COUNT(), 7u);
-    EXPECT_EQ(slot_ctx->TTT(), 0u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 1u);
+    const SlotContext slot_ctx = ReadSlotContext(input_context, slot_size);
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.PORT_COUNT(), 7u);
+    EXPECT_EQ(slot_ctx.TTT(), 0u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // Reconfiguring an already-configured hub must preserve hub_depth and port_to_device without
@@ -4042,12 +4055,19 @@ TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
   EXPECT_EQ(configure_cmd_count, 7u);
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 1u << 5u);
-    EXPECT_EQ(control[1], 1u);
-    auto* slot_ctx =
-        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 3u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 1u << 5u);
+    EXPECT_EQ(control.add_flags, 1u);
+    const SlotContext slot_ctx = ReadSlotContext(input_context, slot_size);
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 3u);
+    const EndpointContext disabled_ep =
+        ReadEndpointContext(input_context, slot_size, XhciEndpointIndex(0x82));
+    EXPECT_EQ(disabled_ep.a, 0u);
+    EXPECT_EQ(disabled_ep.b, 0u);
+    EXPECT_EQ(disabled_ep.dequeue_pointer_a, 0u);
+    EXPECT_EQ(disabled_ep.dequeue_pointer_b, 0u);
+    EXPECT_EQ(disabled_ep.c, 0u);
   }
 
   // Disabling the last remaining non-EP0 endpoint (0x81, DCI 3) must reset CONTEXT_ENTRIES to 1.
@@ -4055,12 +4075,19 @@ TEST_F(XhciMmioHarness, ConfigureHubWithActiveEndpointAndDisableEndpoint) {
   EXPECT_EQ(configure_cmd_count, 8u);
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 1u << 3u);
-    EXPECT_EQ(control[1], 1u);
-    auto* slot_ctx =
-        reinterpret_cast<SlotContext*>(reinterpret_cast<uint8_t*>(control) + slot_size);
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 1u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 1u << 3u);
+    EXPECT_EQ(control.add_flags, 1u);
+    const SlotContext slot_ctx = ReadSlotContext(input_context, slot_size);
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 1u);
+    const EndpointContext disabled_ep =
+        ReadEndpointContext(input_context, slot_size, XhciEndpointIndex(0x81));
+    EXPECT_EQ(disabled_ep.a, 0u);
+    EXPECT_EQ(disabled_ep.b, 0u);
+    EXPECT_EQ(disabled_ep.dequeue_pointer_a, 0u);
+    EXPECT_EQ(disabled_ep.dequeue_pointer_b, 0u);
+    EXPECT_EQ(disabled_ep.c, 0u);
   }
 
   // Configuring a nested Tier-2 hub attached downstream of slot 1 must preserve its parent
@@ -4157,11 +4184,11 @@ TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
   const uint8_t ep_index = XhciEndpointIndex(hs_int_ep.b_endpoint_address);
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
-    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ep_index)));
-    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
-    EXPECT_EQ(ep_ctx->MaxBurstSize(), 2u);
-    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 3072u);
+    const EndpointContext ep_ctx =
+        ReadEndpointContext(*state->GetInputContext(), slot_size, ep_index);
+    EXPECT_EQ(ep_ctx.MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx.MaxBurstSize(), 2u);
+    EXPECT_EQ(ep_ctx.MAX_ESIT_PAYLOAD_LOW(), 3072u);
   }
 
   ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &hs_int_ep, nullptr, false));
@@ -4188,11 +4215,11 @@ TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
   const uint8_t ss_ep_index = XhciEndpointIndex(ss_int_ep.b_endpoint_address);
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
-    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ss_ep_index)));
-    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
-    EXPECT_EQ(ep_ctx->MaxBurstSize(), 3u);
-    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 2048u);
+    const EndpointContext ep_ctx =
+        ReadEndpointContext(*state->GetInputContext(), slot_size, ss_ep_index);
+    EXPECT_EQ(ep_ctx.MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx.MaxBurstSize(), 3u);
+    EXPECT_EQ(ep_ctx.MAX_ESIT_PAYLOAD_LOW(), 2048u);
   }
 
   ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &ss_int_ep, &ss_comp, false));
@@ -4203,11 +4230,11 @@ TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
   ASSERT_OK(driver_test().driver()->UsbHciEnableEndpoint(0, &ss_int_ep, &ss_comp, true));
   {
     fbl::AutoLock l(&state->transaction_lock());
-    auto* control = static_cast<uint8_t*>(state->GetInputContext()->virt());
-    auto* ep_ctx = reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + ss_ep_index)));
-    EXPECT_EQ(ep_ctx->MAX_PACKET_SIZE(), 1024u);
-    EXPECT_EQ(ep_ctx->MaxBurstSize(), 3u);
-    EXPECT_EQ(ep_ctx->MAX_ESIT_PAYLOAD_LOW(), 4096u);
+    const EndpointContext ep_ctx =
+        ReadEndpointContext(*state->GetInputContext(), slot_size, ss_ep_index);
+    EXPECT_EQ(ep_ctx.MAX_PACKET_SIZE(), 1024u);
+    EXPECT_EQ(ep_ctx.MaxBurstSize(), 3u);
+    EXPECT_EQ(ep_ctx.MAX_ESIT_PAYLOAD_LOW(), 4096u);
   }
 }
 
@@ -4279,25 +4306,47 @@ TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxP
   // Verify the !state->GetInputContext() guard on a registered slot that has not run 4-arg
   // AddressDeviceCommand yet.
   const uint8_t unaddressed_slot = static_cast<uint8_t>((slot % 32) + 1);
+  const uint32_t unaddressed_device_id = static_cast<uint32_t>(unaddressed_slot - 1);
   xhci->SetDeviceInformation(unaddressed_slot, 2, std::nullopt);
   cmd_count = 0;
   EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(unaddressed_slot, 2)),
                 ZX_ERR_IO_NOT_PRESENT);
   EXPECT_STATUS(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(unaddressed_slot, 64)),
                 ZX_ERR_IO_NOT_PRESENT);
+  const usb_hub_descriptor_t unaddressed_hub_desc = {.b_nbr_ports = 4};
+  EXPECT_STATUS(
+      xhci->UsbHciConfigureHub(unaddressed_device_id, USB_SPEED_HIGH, &unaddressed_hub_desc, false),
+      ZX_ERR_IO_NOT_PRESENT);
+  const usb_endpoint_descriptor_t unaddressed_ep_desc = {
+      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = 0x81,
+      .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+      .w_max_packet_size = 512,
+  };
+  EXPECT_STATUS(
+      xhci->RunSynchronously(
+          0, xhci->UsbHciEnableEndpoint(unaddressed_device_id, &unaddressed_ep_desc, nullptr)),
+      ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_STATUS(
+      xhci->RunSynchronously(0, xhci->UsbHciDisableEndpoint(
+                                    unaddressed_device_id, unaddressed_ep_desc.b_endpoint_address)),
+      ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(cmd_count, 0u);
 
   zx_paddr_t expected_input_phys = 0;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    expected_input_phys = state->GetInputContext()->phys()[0];
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    control[0] = 0xdeadbeefu;
-    control[1] = 0xffffffffu;
-    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
-                                                       (xhci->slot_size_bytes() * 2));
-    ep0_ctx->Deinit();
-    ep0_ctx->set_MAX_PACKET_SIZE(16);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    expected_input_phys = input_context.phys()[0];
+    // Verify InitializeSlotBuffer() set add_flags = 0x3 (Slot + EP0) with drop_flags = 0.
+    const InputControlContext initial_control = ReadInputControlContext(input_context);
+    EXPECT_EQ(initial_control.drop_flags, 0u);
+    EXPECT_EQ(initial_control.add_flags, 0x3u);
+    WriteInputControlContext(input_context, {.drop_flags = 0xdeadbeefu, .add_flags = 0xffffffffu});
+    EndpointContext ep0_ctx = {};
+    ep0_ctx.set_MAX_PACKET_SIZE(16);
+    WriteEndpointContext(input_context, xhci->slot_size_bytes(), 0, ep0_ctx);
   }
 
   cmd_count = 0;
@@ -4314,21 +4363,20 @@ TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxP
   EXPECT_EQ(last_cmd_bsr, 0u);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 0x3u);
-    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
-                                                       (xhci->slot_size_bytes() * 2));
-    EXPECT_EQ(ep0_ctx->EP_TYPE(), EndpointContext::Control);
-    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), 16u);
-    EXPECT_EQ(ep0_ctx->CErr(), 3u);
-    EXPECT_EQ(ep0_ctx->AVG_TRB_LENGTH(), 8u);
-    EXPECT_EQ(ep0_ctx->DCS(), 1u);
-    EXPECT_EQ(ep0_ctx->dequeue_pointer_a, static_cast<uint32_t>(kPeekPtr) | 1u);
-    EXPECT_EQ(ep0_ctx->dequeue_pointer_b,
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0x3u);
+    const EndpointContext ep0_ctx = ReadEndpointContext(input_context, xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0_ctx.EP_TYPE(), EndpointContext::Control);
+    EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), 16u);
+    EXPECT_EQ(ep0_ctx.CErr(), 3u);
+    EXPECT_EQ(ep0_ctx.AVG_TRB_LENGTH(), 8u);
+    EXPECT_EQ(ep0_ctx.DCS(), 1u);
+    EXPECT_EQ(ep0_ctx.dequeue_pointer_a, static_cast<uint32_t>(kPeekPtr) | 1u);
+    EXPECT_EQ(ep0_ctx.dequeue_pointer_b,
               static_cast<uint32_t>(static_cast<uint64_t>(kPeekPtr) >> 32u));
-    control[0] = 0xfeedfaceu;
-    control[1] = 0xffffffffu;
+    WriteInputControlContext(input_context, {.drop_flags = 0xfeedfaceu, .add_flags = 0xffffffffu});
   }
 
   cmd_count = 0;
@@ -4344,12 +4392,19 @@ TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxP
   EXPECT_EQ((last_cmd_control >> 9u) & 1u, 0u);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 0x2u);
-    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
-                                                       (xhci->slot_size_bytes() * 2));
-    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), 64u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0x2u);
+    const EndpointContext ep0_ctx = ReadEndpointContext(input_context, xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), 64u);
+    EXPECT_EQ(ep0_ctx.EP_TYPE(), EndpointContext::Control);
+    EXPECT_EQ(ep0_ctx.DCS(), 1u);
+    EXPECT_EQ(ep0_ctx.CErr(), 3u);
+    EXPECT_EQ(ep0_ctx.AVG_TRB_LENGTH(), 8u);
+    EXPECT_EQ(ep0_ctx.dequeue_pointer_a, static_cast<uint32_t>(kPeekPtr) | 1u);
+    EXPECT_EQ(ep0_ctx.dequeue_pointer_b,
+              static_cast<uint32_t>(static_cast<uint64_t>(kPeekPtr) >> 32u));
     // Verify the state->IsDisconnecting() guard when InputContext is still present.
     state->Disconnect();
   }
@@ -4385,16 +4440,13 @@ TEST_F(XhciMmioHarness, SetMaxPacketSizeCommandValidatesFullSpeedMps) {
   fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
   ASSERT_TRUE(state);
   ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1)));
-  auto ep0_context = [slot_size_bytes = xhci->slot_size_bytes()](uint32_t* control) {
-    return reinterpret_cast<EndpointContext*>(reinterpret_cast<unsigned char*>(control) +
-                                              (slot_size_bytes * 2));
-  };
   {
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    ep0_context(control)->set_MAX_PACKET_SIZE(16);
-    control[0] = 0xfeedfaceu;
-    control[1] = 0xffffffffu;
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    EndpointContext ep0_ctx = ReadEndpointContext(input_context, xhci->slot_size_bytes(), 0);
+    ep0_ctx.set_MAX_PACKET_SIZE(16);
+    WriteEndpointContext(input_context, xhci->slot_size_bytes(), 0, ep0_ctx);
+    WriteInputControlContext(input_context, {.drop_flags = 0xfeedfaceu, .add_flags = 0xffffffffu});
   }
 
   cmd_count = 0;
@@ -4410,10 +4462,12 @@ TEST_F(XhciMmioHarness, SetMaxPacketSizeCommandValidatesFullSpeedMps) {
   EXPECT_EQ(cmd_count, 0u);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[0], 0xfeedfaceu);
-    EXPECT_EQ(control[1], 0xffffffffu);
-    EXPECT_EQ(ep0_context(control)->MAX_PACKET_SIZE(), 16u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    EXPECT_EQ(control.drop_flags, 0xfeedfaceu);
+    EXPECT_EQ(control.add_flags, 0xffffffffu);
+    const EndpointContext ep0_ctx = ReadEndpointContext(input_context, xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), 16u);
   }
 
   constexpr uint8_t kValidMps[] = {8, 16, 32, 64};
@@ -4423,8 +4477,9 @@ TEST_F(XhciMmioHarness, SetMaxPacketSizeCommandValidatesFullSpeedMps) {
     ASSERT_OK(xhci->RunSynchronously(0, xhci->SetMaxPacketSizeCommand(slot, valid_mps)));
     EXPECT_EQ(cmd_count, 1u);
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(ep0_context(control)->MAX_PACKET_SIZE(), valid_mps);
+    const EndpointContext ep0_ctx =
+        ReadEndpointContext(*state->GetInputContext(), xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), valid_mps);
   }
 }
 
@@ -5518,9 +5573,8 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     SetDoorbellListener([](uint8_t, uint8_t) {});
   });
 
-  auto slot_ctx_of = [xhci](const dma_buffer::PagedBuffer* input_context) -> SlotContext* {
-    return reinterpret_cast<SlotContext*>(static_cast<unsigned char*>(input_context->virt()) +
-                                          xhci->slot_size_bytes());
+  auto read_slot_ctx = [xhci](const dma_buffer::PagedBuffer* input_context) -> SlotContext {
+    return ReadSlotContext(*input_context, xhci->slot_size_bytes());
   };
   auto hub_device_added_info = [&](uint32_t parent_device_id, uint32_t port,
                                    usb_speed_t speed) -> std::optional<HubInfo> {
@@ -5534,7 +5588,9 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
   ASSERT_TRUE(hub_state);
   {
     fbl::AutoLock _(&hub_state->transaction_lock());
-    slot_ctx_of(hub_state->GetInputContext().get())->set_CONTEXT_ENTRIES(0);
+    SlotContext slot_ctx = read_slot_ctx(hub_state->GetInputContext().get());
+    slot_ctx.set_CONTEXT_ENTRIES(0);
+    WriteSlotContext(*hub_state->GetInputContext(), xhci->slot_size_bytes(), slot_ctx);
   }
 
   usb_hub_descriptor_t hub_desc = {};
@@ -5548,29 +5604,30 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
   {
     fbl::AutoLock _(&hub_state->transaction_lock());
     EXPECT_FALSE(hub_state->GetHubLocked().has_value());
-    auto* slot_ctx = slot_ctx_of(hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 0u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
-    EXPECT_EQ(slot_ctx->HUB(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 0u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
+    EXPECT_EQ(slot_ctx.HUB(), 0u);
   }
   command_event.set_CompletionCode(CommandCompletionEvent::Success);
 
   ASSERT_OK(xhci->UsbHciConfigureHub(hub_dev.device_id, USB_SPEED_HIGH, &hub_desc, true));
   {
     fbl::AutoLock _(&hub_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
-    slot_ctx->set_CONTEXT_ENTRIES(4);
+    SlotContext slot_ctx = read_slot_ctx(hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
+    slot_ctx.set_CONTEXT_ENTRIES(4);
+    WriteSlotContext(*hub_state->GetInputContext(), xhci->slot_size_bytes(), slot_ctx);
   }
 
   // Re-configuring when hub interrupt IN endpoint already raised CONTEXT_ENTRIES to 4 preserves 4.
   ASSERT_OK(xhci->UsbHciConfigureHub(hub_dev.device_id, USB_SPEED_HIGH, &hub_desc, true));
   {
     fbl::AutoLock _(&hub_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 4u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
+    SlotContext slot_ctx = read_slot_ctx(hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 4u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
   }
 
   // Failed re-configure from an already-configured multi_tt = true hub (requesting multi_tt =
@@ -5583,10 +5640,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     const auto& hub = hub_state->GetHubLocked();
     ASSERT_TRUE(hub.has_value());
     EXPECT_TRUE(hub->multi_tt);
-    auto* slot_ctx = slot_ctx_of(hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->CONTEXT_ENTRIES(), 4u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
+    SlotContext slot_ctx = read_slot_ctx(hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 4u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
   }
   command_event.set_CompletionCode(CommandCompletionEvent::Success);
 
@@ -5600,9 +5657,9 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     const auto& hub = root_fs_hub_state->GetHubLocked();
     ASSERT_TRUE(hub.has_value());
     EXPECT_FALSE(hub->multi_tt);
-    auto* slot_ctx = slot_ctx_of(root_fs_hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(root_fs_hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   FakeUsbDevice root_ss_hub_dev = ConnectDevice(3, USB_SPEED_SUPER);
@@ -5614,9 +5671,9 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     const auto& hub = root_ss_hub_state->GetHubLocked();
     ASSERT_TRUE(hub.has_value());
     EXPECT_FALSE(hub->multi_tt);
-    auto* slot_ctx = slot_ctx_of(root_ss_hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(root_ss_hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // Single-TT High-Speed root hub keeps multi_tt = false and SlotContext MULTI_TT = 0.
@@ -5629,9 +5686,9 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     const auto& hub = stt_hub_state->GetHubLocked();
     ASSERT_TRUE(hub.has_value());
     EXPECT_FALSE(hub->multi_tt);
-    auto* slot_ctx = slot_ctx_of(stt_hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(stt_hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // Low-Speed child behind Multi-TT High-Speed hub propagates multi_tt = true via
@@ -5646,10 +5703,13 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto ls_state = xhci->GetDeviceState(ls_slot - 1);
     ASSERT_TRUE(ls_state);
     fbl::AutoLock _(&ls_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(ls_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 3u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
+    SlotContext slot_ctx = read_slot_ctx(ls_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 1u);
+    EXPECT_EQ(slot_ctx.PORTNO(), 1u);
+    EXPECT_EQ(slot_ctx.SPEED(), USB_SPEED_LOW);
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 3u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
   }
 
   // Full-Speed non-hub child behind Multi-TT High-Speed hub gets TT slot/port and MULTI_TT = 1.
@@ -5663,10 +5723,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto fs_state = xhci->GetDeviceState(fs_slot - 1);
     ASSERT_TRUE(fs_state);
     fbl::AutoLock _(&fs_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(fs_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 4u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
+    SlotContext slot_ctx = read_slot_ctx(fs_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 4u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
   }
 
   // Low-Speed child behind Single-TT High-Speed hub propagates multi_tt = false and gets TT
@@ -5683,10 +5743,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto stt_ls_state = xhci->GetDeviceState(stt_ls_slot - 1);
     ASSERT_TRUE(stt_ls_state);
     fbl::AutoLock _(&stt_ls_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(stt_ls_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), stt_hub_state->GetSlot());
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 2u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(stt_ls_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), stt_hub_state->GetSlot());
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 2u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // Cascaded Full-Speed hub behind Multi-TT High-Speed hub clears SlotContext MULTI_TT to 0
@@ -5711,9 +5771,9 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     EXPECT_EQ(tt_info->tt_slot_id, hub_state->GetSlot());
     EXPECT_EQ(tt_info->tt_port_number, 1u);
     EXPECT_TRUE(tt_info->multi_tt);
-    auto* slot_ctx = slot_ctx_of(fs_hub_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->HUB(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(fs_hub_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.HUB(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // Tier-3 Low-Speed child behind cascaded Full-Speed hub inherits ancestor HS hub's TT slot,
@@ -5734,10 +5794,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto tier3_ls_state = xhci->GetDeviceState(tier3_ls_slot - 1);
     ASSERT_TRUE(tier3_ls_state);
     fbl::AutoLock _(&tier3_ls_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(tier3_ls_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 1u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 1u);
+    SlotContext slot_ctx = read_slot_ctx(tier3_ls_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), hub_state->GetSlot());
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 1u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
   }
 
   // High-Speed child behind High-Speed hub must NOT inherit TT fields even if tt_info is present.
@@ -5753,10 +5813,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto hs_state = xhci->GetDeviceState(hs_slot - 1);
     ASSERT_TRUE(hs_state);
     fbl::AutoLock _(&hs_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(hs_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), 0u);
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 0u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(hs_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), 0u);
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 0u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 
   // SuperSpeed child must NOT inherit TT fields even if tt_info is present.
@@ -5775,10 +5835,10 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
     auto ss_state = xhci->GetDeviceState(ss_slot - 1);
     ASSERT_TRUE(ss_state);
     fbl::AutoLock _(&ss_state->transaction_lock());
-    auto* slot_ctx = slot_ctx_of(ss_state->GetInputContext().get());
-    EXPECT_EQ(slot_ctx->PARENT_HUB_SLOT_ID(), 0u);
-    EXPECT_EQ(slot_ctx->PARENT_PORT_NUMBER(), 0u);
-    EXPECT_EQ(slot_ctx->MULTI_TT(), 0u);
+    SlotContext slot_ctx = read_slot_ctx(ss_state->GetInputContext().get());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), 0u);
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 0u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 0u);
   }
 }
 
@@ -6421,10 +6481,9 @@ TEST_F(XhciMmioHarness, InitialEp0MaxPacketSizeMatchesPortSpeed) {
     ASSERT_TRUE(state);
     fbl::AutoLock _(&state->transaction_lock());
     ASSERT_NE(state->GetInputContext(), nullptr);
-    auto* ep0_ctx = reinterpret_cast<EndpointContext*>(
-        static_cast<unsigned char*>(state->GetInputContext()->virt()) +
-        (xhci->slot_size_bytes() * 2));
-    EXPECT_EQ(ep0_ctx->MAX_PACKET_SIZE(), c.expected_mps);
+    const EndpointContext ep0_ctx =
+        ReadEndpointContext(*state->GetInputContext(), xhci->slot_size_bytes(), 0);
+    EXPECT_EQ(ep0_ctx.MAX_PACKET_SIZE(), c.expected_mps);
   };
 
   for (const Case& c : {
@@ -6961,8 +7020,8 @@ class XhciHCHaltedTimeoutHarness : public XhciMmioHarness {
                     ZX_ERR_IO_NOT_PRESENT);
       {
         fbl::AutoLock _(&state->transaction_lock());
-        const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-        EXPECT_NE(control[1], 0u);
+        const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+        EXPECT_NE(control.add_flags, 0u);
         EXPECT_TRUE(state->GetEndpoint(ep_out_idx).transfer_ring().active());
       }
       halt_ctrl->AllowHaltAfterReads(0);
@@ -6981,31 +7040,31 @@ class XhciHCHaltedTimeoutHarness : public XhciMmioHarness {
       auto in_unhalted_stop = std::make_shared<std::atomic<bool>>(false);
       auto enable_done = std::make_shared<libsync::Completion>();
       auto enable_status = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
-      xhci->ScheduleTask(
-          0, xhci->UsbHciEnableEndpoint(dev.device_id, &ep_out_desc, nullptr)
-                 .then([in_unhalted_stop, enable_done, enable_status, state,
-                        ep_out_idx](fpromise::result<void, zx_status_t>& res) {
-                   const zx_status_t status = res.is_ok() ? ZX_OK : res.error();
-                   enable_status->store(status, std::memory_order_release);
-                   if (in_unhalted_stop->load(std::memory_order_acquire)) {
-                     bool pinned = false;
-                     {
-                       fbl::AutoLock _(&state->transaction_lock());
-                       const auto* control =
-                           reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-                       pinned = control[1] != 0u &&
-                                state->GetEndpoint(ep_out_idx).transfer_ring().active();
-                     }
-                     if (status != ZX_ERR_IO_NOT_PRESENT || !pinned) {
-                       _exit(0);
-                     }
-                     std::println(stderr, "ENABLE_EP_STOP_ABORTED_PINNED");
-                     fflush(stderr);
-                   }
-                   enable_done->Signal();
-                   return res;
-                 })
-                 .box());
+      xhci->ScheduleTask(0, xhci->UsbHciEnableEndpoint(dev.device_id, &ep_out_desc, nullptr)
+                                .then([in_unhalted_stop, enable_done, enable_status, state,
+                                       ep_out_idx](fpromise::result<void, zx_status_t>& res) {
+                                  const zx_status_t status = res.is_ok() ? ZX_OK : res.error();
+                                  enable_status->store(status, std::memory_order_release);
+                                  if (in_unhalted_stop->load(std::memory_order_acquire)) {
+                                    bool pinned = false;
+                                    {
+                                      fbl::AutoLock _(&state->transaction_lock());
+                                      const InputControlContext control =
+                                          ReadInputControlContext(*state->GetInputContext());
+                                      pinned =
+                                          control.add_flags != 0u &&
+                                          state->GetEndpoint(ep_out_idx).transfer_ring().active();
+                                    }
+                                    if (status != ZX_ERR_IO_NOT_PRESENT || !pinned) {
+                                      _exit(0);
+                                    }
+                                    std::println(stderr, "ENABLE_EP_STOP_ABORTED_PINNED");
+                                    fflush(stderr);
+                                  }
+                                  enable_done->Signal();
+                                  return res;
+                                })
+                                .box());
       xhci->RunUntilIdle();
       doorbell->command_queued.Wait();
 
@@ -7132,7 +7191,8 @@ TEST_F(XhciHCHaltedTimeoutHarness, UsbHciEnableEndpointCommandRingFailureRollsBa
   ASSERT_TRUE(state);
 
   constexpr uint8_t kBulkOutEp = 0x02;
-  const uint8_t ep_out_idx = static_cast<uint8_t>(XhciEndpointIndex(kBulkOutEp) - 1);
+  const uint8_t ep_out_ctx_idx = XhciEndpointIndex(kBulkOutEp);
+  const uint8_t ep_out_idx = static_cast<uint8_t>(ep_out_ctx_idx - 1);
   usb_endpoint_descriptor_t ep_out_desc = {};
   ep_out_desc.b_length = sizeof(ep_out_desc);
   ep_out_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
@@ -7150,8 +7210,16 @@ TEST_F(XhciHCHaltedTimeoutHarness, UsbHciEnableEndpointCommandRingFailureRollsBa
       ZX_ERR_NO_MEMORY);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[1], 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    const EndpointContext ep_context =
+        ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep_out_ctx_idx);
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), 1u);
+    EXPECT_EQ(slot_context.PORTNO(), 1u);
+    EXPECT_EQ(slot_context.SPEED(), USB_SPEED_HIGH);
+    EXPECT_EQ(ep_context.EP_TYPE(), EndpointContext::Invalid);
     EXPECT_FALSE(state->GetEndpoint(ep_out_idx).transfer_ring().active());
   }
 
@@ -7163,11 +7231,45 @@ TEST_F(XhciHCHaltedTimeoutHarness, UsbHciEnableEndpointCommandRingFailureRollsBa
     EXPECT_TRUE(state->GetEndpoint(ep_out_idx).transfer_ring().active());
   }
 
+  // Seed distinct InputControlContext and lower CONTEXT_ENTRIES so any
+  // premature InputContext write before InitEndpoint() fails is detected.
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    WriteInputControlContext(input_context, {.drop_flags = 0x55u, .add_flags = 0xaau});
+    SlotContext lowered = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    lowered.set_CONTEXT_ENTRIES(1u);
+    WriteSlotContext(input_context, xhci->slot_size_bytes(), lowered);
+  }
+  usb_endpoint_descriptor_t dup_ep_desc = ep_out_desc;
+  dup_ep_desc.w_max_packet_size = htole16(64);
+  EXPECT_STATUS(
+      xhci->RunSynchronously(0, xhci->UsbHciEnableEndpoint(dev.device_id, &dup_ep_desc, nullptr)),
+      ZX_ERR_BAD_STATE);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    const EndpointContext ep_context =
+        ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep_out_ctx_idx);
+    EXPECT_EQ(control.drop_flags, 0x55u);
+    EXPECT_EQ(control.add_flags, 0xaau);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), 1u);
+    EXPECT_EQ(ep_context.EP_TYPE(), EndpointContext::BulkOut);
+    EXPECT_EQ(ep_context.MAX_PACKET_SIZE(), 512u);
+    EXPECT_TRUE(state->GetEndpoint(ep_out_idx).transfer_ring().active());
+    // Restore CONTEXT_ENTRIES before testing second-endpoint rollback below.
+    slot_context.set_CONTEXT_ENTRIES(ep_out_ctx_idx + 1);
+    WriteSlotContext(input_context, xhci->slot_size_bytes(), slot_context);
+  }
+
   // When Shutdown() halts the hardware (HCHalted == 1) while a ConfigureEndpoint command is
   // in flight and DrainPendingOnce() aborts it with ZX_ERR_IO_NOT_PRESENT, rollback must run
   // immediately without deferring to ResetAllDevices().
   constexpr uint8_t kSecondBulkOutEp = 0x04;
-  const uint8_t ep2_out_idx = static_cast<uint8_t>(XhciEndpointIndex(kSecondBulkOutEp) - 1);
+  const uint8_t ep2_out_ctx_idx = XhciEndpointIndex(kSecondBulkOutEp);
+  const uint8_t ep2_out_idx = static_cast<uint8_t>(ep2_out_ctx_idx - 1);
   usb_endpoint_descriptor_t ep2_out_desc = ep_out_desc;
   ep2_out_desc.b_endpoint_address = kSecondBulkOutEp;
   EXPECT_STATUS(
@@ -7177,8 +7279,14 @@ TEST_F(XhciHCHaltedTimeoutHarness, UsbHciEnableEndpointCommandRingFailureRollsBa
       ZX_ERR_IO_NOT_PRESENT);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    EXPECT_EQ(control[1], 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    const EndpointContext ep2_context =
+        ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep2_out_ctx_idx);
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), static_cast<uint32_t>(ep_out_ctx_idx + 1));
+    EXPECT_EQ(ep2_context.EP_TYPE(), EndpointContext::Invalid);
     EXPECT_FALSE(state->GetEndpoint(ep2_out_idx).transfer_ring().active());
   }
 }
@@ -7201,11 +7309,11 @@ TEST_F(XhciHCHaltedTimeoutHarness, ConfigureHubCommandRollbackRespectsHaltedStat
   {
     fbl::AutoLock _(&state->transaction_lock());
     EXPECT_FALSE(state->GetHubLocked().has_value());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_EQ(control[1], 0u);
-    EXPECT_EQ(slot_context->HUB(), 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.HUB(), 0u);
   }
 
   // Case 2: Aborted during Shutdown() while HCHalted == 0 leaves InputContext unmodified while
@@ -7226,12 +7334,12 @@ TEST_F(XhciHCHaltedTimeoutHarness, ConfigureHubCommandRollbackRespectsHaltedStat
   {
     fbl::AutoLock _(&unhalted_state->transaction_lock());
     EXPECT_FALSE(unhalted_state->GetHubLocked().has_value());
-    const auto* unhalted_control =
-        reinterpret_cast<const uint32_t*>(unhalted_state->GetInputContext()->virt());
-    const auto* unhalted_slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(unhalted_control) + xhci->slot_size_bytes());
-    EXPECT_EQ(unhalted_control[1], 1u);
-    EXPECT_EQ(unhalted_slot_context->HUB(), 1u);
+    const dma_buffer::PagedBuffer& input_context = *unhalted_state->GetInputContext();
+    const InputControlContext unhalted_control = ReadInputControlContext(input_context);
+    const SlotContext unhalted_slot_context =
+        ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(unhalted_control.add_flags, 1u);
+    EXPECT_EQ(unhalted_slot_context.HUB(), 1u);
   }
 
   // Clean up once HCHalted == 1.
@@ -7269,11 +7377,11 @@ TEST_F(XhciHCHaltedTimeoutHarness, ConfigureHubCommandAbortedWhenHaltedRollsBack
   {
     fbl::AutoLock _(&state->transaction_lock());
     EXPECT_FALSE(state->GetHubLocked().has_value());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_EQ(control[1], 0u);
-    EXPECT_EQ(slot_context->HUB(), 0u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.HUB(), 0u);
   }
 }
 
@@ -7295,12 +7403,14 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableEndpointCommandRollbackRespectsHaltedS
                 ZX_ERR_NO_MEMORY);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 0u);
-    EXPECT_EQ(slot_context->CONTEXT_ENTRIES(), 2u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), 2u);
+    EXPECT_EQ(slot_context.PORTNO(), 1u);
+    EXPECT_EQ(slot_context.SPEED(), USB_SPEED_HIGH);
   }
 
   // Case 2: Aborted during Shutdown() while HCHalted == 0 leaves InputContext unmodified.
@@ -7324,12 +7434,12 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableEndpointCommandRollbackRespectsHaltedS
   ASSERT_FALSE(xhci->IsControllerHalted());
   {
     fbl::AutoLock _(&state->transaction_lock());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_NE(control[0], 0u);
-    EXPECT_EQ(control[1], 1u);
-    EXPECT_EQ(slot_context->CONTEXT_ENTRIES(), 1u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_NE(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 1u);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), 1u);
   }
 
   // Case 3: New configure/enable/disable calls once IsHaltedOrStopping() is already true (both
@@ -7350,13 +7460,12 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableEndpointCommandRollbackRespectsHaltedS
   uint32_t prev_entries = 0;
   {
     fbl::AutoLock _(&stopped_state->transaction_lock());
-    const auto* control =
-        reinterpret_cast<const uint32_t*>(stopped_state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    prev_c0 = control[0];
-    prev_c1 = control[1];
-    prev_entries = slot_context->CONTEXT_ENTRIES();
+    const dma_buffer::PagedBuffer& input_context = *stopped_state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    prev_c0 = control.drop_flags;
+    prev_c1 = control.add_flags;
+    prev_entries = slot_context.CONTEXT_ENTRIES();
   }
   // Subcase 3a: !running_ && !IsControllerHalted().
   EXPECT_STATUS(
@@ -7383,13 +7492,12 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableEndpointCommandRollbackRespectsHaltedS
   restore_running.call();
   {
     fbl::AutoLock _(&stopped_state->transaction_lock());
-    const auto* control =
-        reinterpret_cast<const uint32_t*>(stopped_state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_EQ(control[0], prev_c0);
-    EXPECT_EQ(control[1], prev_c1);
-    EXPECT_EQ(slot_context->CONTEXT_ENTRIES(), prev_entries);
+    const dma_buffer::PagedBuffer& input_context = *stopped_state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(control.drop_flags, prev_c0);
+    EXPECT_EQ(control.add_flags, prev_c1);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), prev_entries);
     EXPECT_FALSE(stopped_state->GetHubLocked().has_value());
     EXPECT_EQ(stopped_state->TryGetEndpoint(ep2_out_idx), nullptr);
   }
@@ -7419,12 +7527,14 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableEndpointCommandAbortedWhenHaltedRollsB
                 ZX_ERR_IO_NOT_PRESENT);
   {
     fbl::AutoLock _(&state->transaction_lock());
-    const auto* control = reinterpret_cast<const uint32_t*>(state->GetInputContext()->virt());
-    const auto* slot_context = reinterpret_cast<const SlotContext*>(
-        reinterpret_cast<const unsigned char*>(control) + xhci->slot_size_bytes());
-    EXPECT_EQ(control[0], 0u);
-    EXPECT_EQ(control[1], 0u);
-    EXPECT_EQ(slot_context->CONTEXT_ENTRIES(), 2u);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_context = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_context.CONTEXT_ENTRIES(), 2u);
+    EXPECT_EQ(slot_context.PORTNO(), 1u);
+    EXPECT_EQ(slot_context.SPEED(), USB_SPEED_HIGH);
   }
 }
 
@@ -8692,6 +8802,132 @@ TEST_F(XhciHarness, HciFinalizePartialInterrupterStartFailureReleasesIrqsAndFenc
   driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
     EXPECT_EQ(env.fake_device().cmd_or_sts_reads(), cmd_sts_reads_after_fail);
   });
+}
+
+TEST(InputContextHelpersTest, RoundTrips32And64ByteContexts) {
+  auto factory = ddk_fake::CreateBufferFactory();
+  const size_t page_size = zx_system_get_page_size();
+  constexpr uint32_t kSentinel = 0xa5a5a5a5u;
+
+  for (size_t slot_size : {32u, 64u}) {
+    std::unique_ptr<dma_buffer::PagedBuffer> buffer;
+    ASSERT_OK(
+        factory->CreatePaged(zx::bti(), page_size, dma_buffer::CacheOptions::kDisabled, &buffer));
+    for (size_t off = 0; off < page_size; off += sizeof(uint32_t)) {
+      ASSERT_OK(buffer->WriteStruct<uint32_t>(kSentinel, off));
+    }
+
+    constexpr size_t kLastEpIndex = kMaxEndpoints - 2;
+    EndpointContext last_ep_ctx = {};
+    last_ep_ctx.set_MAX_ESIT_PAYLOAD_HI(0x12u)
+        .set_Interval(9u)
+        .set_Mult(2u)
+        .set_MAX_PACKET_SIZE(1024u)
+        .set_MaxBurstSize(15u)
+        .set_EP_TYPE(EndpointContext::BulkIn)
+        .set_CErr(3u)
+        .set_MAX_ESIT_PAYLOAD_LOW(0x3456u)
+        .set_AVG_TRB_LENGTH(0x0400u);
+    last_ep_ctx.dequeue_pointer_a = 0x12345671u;
+    last_ep_ctx.dequeue_pointer_b = 0x89abcdefu;
+
+    EndpointContext ep0_ctx = {};
+    ep0_ctx.set_MAX_ESIT_PAYLOAD_HI(0x34u)
+        .set_Interval(3u)
+        .set_Mult(1u)
+        .set_MAX_PACKET_SIZE(64u)
+        .set_MaxBurstSize(0u)
+        .set_EP_TYPE(EndpointContext::Control)
+        .set_CErr(3u)
+        .set_MAX_ESIT_PAYLOAD_LOW(0x0040u)
+        .set_AVG_TRB_LENGTH(0x0008u);
+    ep0_ctx.dequeue_pointer_a = 0x2468ace1u;
+    ep0_ctx.dequeue_pointer_b = 0x13579bdfu;
+
+    SlotContext slot_ctx = {};
+    slot_ctx.set_CONTEXT_ENTRIES(31u)
+        .set_HUB(1u)
+        .set_MULTI_TT(1u)
+        .set_SPEED(3u)
+        .set_ROUTE_STRING(0x54321u)
+        .set_PORT_COUNT(7u)
+        .set_PORTNO(5u)
+        .set_MAX_EXIT_LATENCY(0x0123u)
+        .set_INTERRUPTER_TARGET(2u)
+        .set_TTT(3u)
+        .set_PARENT_PORT_NUMBER(4u)
+        .set_PARENT_HUB_SLOT_ID(6u);
+    slot_ctx.d = 0xdeadbeefu;
+
+    // Write higher contexts before lower contexts so any over-wide write from a lower context
+    // would clobber higher contexts or intervening padding sentinels.
+    WriteEndpointContext(*buffer, slot_size, kLastEpIndex, last_ep_ctx);
+    WriteEndpointContext(*buffer, slot_size, 0, ep0_ctx);
+    WriteSlotContext(*buffer, slot_size, slot_ctx);
+    WriteInputControlContext(*buffer, {.drop_flags = 0x12345678u, .add_flags = 0x9abcdef0u});
+
+    const InputControlContext got_ctrl = ReadInputControlContext(*buffer);
+    EXPECT_EQ(got_ctrl.drop_flags, 0x12345678u);
+    EXPECT_EQ(got_ctrl.add_flags, 0x9abcdef0u);
+
+    const SlotContext got_slot = ReadSlotContext(*buffer, slot_size);
+    EXPECT_EQ(got_slot.a, slot_ctx.a);
+    EXPECT_EQ(got_slot.b, slot_ctx.b);
+    EXPECT_EQ(got_slot.c, slot_ctx.c);
+    EXPECT_EQ(got_slot.d, slot_ctx.d);
+
+    const EndpointContext got_ep0 = ReadEndpointContext(*buffer, slot_size, 0);
+    EXPECT_EQ(got_ep0.a, ep0_ctx.a);
+    EXPECT_EQ(got_ep0.b, ep0_ctx.b);
+    EXPECT_EQ(got_ep0.dequeue_pointer_a, ep0_ctx.dequeue_pointer_a);
+    EXPECT_EQ(got_ep0.dequeue_pointer_b, ep0_ctx.dequeue_pointer_b);
+    EXPECT_EQ(got_ep0.c, ep0_ctx.c);
+
+    const EndpointContext got_last_ep = ReadEndpointContext(*buffer, slot_size, kLastEpIndex);
+    EXPECT_EQ(got_last_ep.a, last_ep_ctx.a);
+    EXPECT_EQ(got_last_ep.b, last_ep_ctx.b);
+    EXPECT_EQ(got_last_ep.dequeue_pointer_a, last_ep_ctx.dequeue_pointer_a);
+    EXPECT_EQ(got_last_ep.dequeue_pointer_b, last_ep_ctx.dequeue_pointer_b);
+    EXPECT_EQ(got_last_ep.c, last_ep_ctx.c);
+
+    // Independently verify xHCI 1.2 §6.2.5 raw byte offsets for all dwords and
+    // trailing padding.
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(0).value(), 0x12345678u);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(4).value(), 0x9abcdef0u);
+    for (size_t off = sizeof(InputControlContext); off < slot_size; off += sizeof(uint32_t)) {
+      EXPECT_EQ(buffer->ReadStruct<uint32_t>(off).value(), kSentinel);
+    }
+
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(slot_size).value(), slot_ctx.a);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(slot_size + 4).value(), slot_ctx.b);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(slot_size + 8).value(), slot_ctx.c);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(slot_size + 12).value(), slot_ctx.d);
+    for (size_t off = sizeof(SlotContext); off < slot_size; off += sizeof(uint32_t)) {
+      EXPECT_EQ(buffer->ReadStruct<uint32_t>(slot_size + off).value(), kSentinel);
+    }
+
+    const size_t ep0_base = 2 * slot_size;
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base).value(), ep0_ctx.a);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base + 4).value(), ep0_ctx.b);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base + 8).value(), ep0_ctx.dequeue_pointer_a);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base + 12).value(), ep0_ctx.dequeue_pointer_b);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base + 16).value(), ep0_ctx.c);
+    for (size_t off = sizeof(EndpointContext); off < slot_size; off += sizeof(uint32_t)) {
+      EXPECT_EQ(buffer->ReadStruct<uint32_t>(ep0_base + off).value(), kSentinel);
+    }
+
+    const size_t last_ep_base = (2 + kLastEpIndex) * slot_size;
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base).value(), last_ep_ctx.a);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base + 4).value(), last_ep_ctx.b);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base + 8).value(),
+              last_ep_ctx.dequeue_pointer_a);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base + 12).value(),
+              last_ep_ctx.dequeue_pointer_b);
+    EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base + 16).value(), last_ep_ctx.c);
+    for (size_t off = sizeof(EndpointContext); off < slot_size; off += sizeof(uint32_t)) {
+      EXPECT_EQ(buffer->ReadStruct<uint32_t>(last_ep_base + off).value(), kSentinel);
+    }
+  }
 }
 }  // namespace
 

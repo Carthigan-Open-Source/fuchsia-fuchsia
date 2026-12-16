@@ -55,24 +55,24 @@ zx_status_t DeviceState::InitializeSlotBuffer(const UsbXhci& hci, uint8_t slot_i
     return ZX_ERR_NO_MEMORY;
   }
   // 6.2.5.1 -- Initialize input control context
-  // NOTE: Input Control Context consumes 64 bytes if CSZ is 1
-  // Enable bit starts at offset 2
-  auto control = static_cast<uint32_t*>(buffer->virt());
-  control[1] = 0x3;  // Enable both slot and endpoint context.
+  // NOTE: Input Control Context consumes 64 bytes if CSZ is 1.
+  // Set Add Context Flags A0 (slot) and A1 (EP0) in Dword 1.
   size_t slot_size = hci.slot_size_bytes();
+  ZX_ASSERT(buffer->size() >= slot_size * (1 + kMaxEndpoints));
+  WriteInputControlContext(*buffer, {.drop_flags = 0, .add_flags = 0x3});
   // Initialize input slot context data structure (6.2.2) with 1 context entry
   // Set root hub port number to port number and context entries to 1
-  auto slot_context =
-      reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) + slot_size);
+  SlotContext slot_context = {};
   if (hub_info) {
-    slot_context->set_CONTEXT_ENTRIES(1)
+    slot_context.set_CONTEXT_ENTRIES(1)
         .set_ROUTE_STRING(hub_info->route_string)
         .set_PORTNO(hub_info->rh_port)
         .set_SPEED(hub_info->speed)
         .set_INTERRUPTER_TARGET(interrupter_target_);
   } else {
-    slot_context->set_CONTEXT_ENTRIES(1).set_PORTNO(port_id).set_SPEED(hci.GetPortSpeed(port_id));
+    slot_context.set_CONTEXT_ENTRIES(1).set_PORTNO(port_id).set_SPEED(hci.GetPortSpeed(port_id));
   }
+  WriteSlotContext(*buffer, slot_size, slot_context);
   *out = std::move(buffer);
   return ZX_OK;
 }
@@ -82,14 +82,7 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
                                                    std::optional<HubInfo>& hub_info,
                                                    dma_buffer::PagedBuffer* slot_context_buffer) {
   CRCR trb_phys = tr_.transfer_ring().phys(hci.CapLength());
-  auto* control = static_cast<uint32_t*>(slot_context_buffer->virt());
   size_t slot_size = hci.slot_size_bytes();
-  auto slot_context =
-      reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) + slot_size);
-  // Initialize endpoint context 0
-  // Set CERR to 3, TR dequeue pointer, max packet size, EP type = control, DCS = 1
-  auto endpoint_context = reinterpret_cast<EndpointContext*>(
-      reinterpret_cast<unsigned char*>(control) + (slot_size * 2));
   uint16_t mps;
   usb_speed_t speed;
   if (hub_info) {
@@ -114,9 +107,11 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
     // device connected through a parent High-Speed hub (Hub = 0 during Address Device), and must
     // remain 0 for High-Speed and SuperSpeed slots.
     if (is_ls_or_fs && hub_info->tt_info) {
-      slot_context->set_PARENT_HUB_SLOT_ID(hub_info->tt_info->tt_slot_id)
+      SlotContext slot_context = ReadSlotContext(*slot_context_buffer, slot_size);
+      slot_context.set_PARENT_HUB_SLOT_ID(hub_info->tt_info->tt_slot_id)
           .set_PARENT_PORT_NUMBER(hub_info->tt_info->tt_port_number)
           .set_MULTI_TT(hub_info->tt_info->multi_tt);
+      WriteSlotContext(*slot_context_buffer, slot_size, slot_context);
     }
   } else {
     speed = hci.GetPortSpeed(port_id);
@@ -141,7 +136,11 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
       mps = 8;
       break;
   }
-  endpoint_context->Init(EndpointContext::Control, trb_phys, mps);
+  // Initialize endpoint context 0 on the fresh zero-initialized buffer.
+  // Set CERR to 3, TR dequeue pointer, max packet size, EP type = control, DCS = 1.
+  EndpointContext endpoint_context = {};
+  endpoint_context.Init(EndpointContext::Control, trb_phys, mps);
+  WriteEndpointContext(*slot_context_buffer, slot_size, 0, endpoint_context);
   return ZX_OK;
 }
 

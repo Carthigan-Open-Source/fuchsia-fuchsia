@@ -92,15 +92,16 @@ class EndpointHarness : public ::testing::Test {
     auto state = driver_test().driver()->GetDeviceState(kDeviceId);
     ASSERT_TRUE(state);
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = reinterpret_cast<unsigned char*>(state->GetInputContext()->virt());
-    auto* slot_context =
-        reinterpret_cast<SlotContext*>(control + driver_test().driver()->slot_size_bytes());
-    slot_context->set_SPEED(fidl::ToUnderlying(speed));
-    uint8_t index = static_cast<uint8_t>(XhciEndpointIndex(ep_->ep_addr()) - 1);
-    auto* endpoint_context = reinterpret_cast<EndpointContext*>(
-        control + (driver_test().driver()->slot_size_bytes() * (2 + (index + 1))));
-    endpoint_context->set_MAX_PACKET_SIZE(max_packet_size);
-    endpoint_context->set_MaxBurstSize(max_burst_size);
+    const size_t slot_size = driver_test().driver()->slot_size_bytes();
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    SlotContext slot_context = ReadSlotContext(input_context, slot_size);
+    slot_context.set_SPEED(fidl::ToUnderlying(speed));
+    WriteSlotContext(input_context, slot_size, slot_context);
+    uint8_t ep_ctx_index = XhciEndpointIndex(ep_->ep_addr());
+    EndpointContext endpoint_context = ReadEndpointContext(input_context, slot_size, ep_ctx_index);
+    endpoint_context.set_MAX_PACKET_SIZE(max_packet_size);
+    endpoint_context.set_MaxBurstSize(max_burst_size);
+    WriteEndpointContext(input_context, slot_size, ep_ctx_index, endpoint_context);
   }
 
   void ExpectRequestCompletion(frequest::Request req, zx_status_t expected_status) {
@@ -1763,13 +1764,13 @@ TEST_F(EndpointHarness, IsochRevalidatesTokenAndContextAfterWaitForIsochronousRe
   auto state = driver_test().driver()->GetDeviceState(kDeviceId);
   ASSERT_TRUE(state);
   const size_t slot_size = driver_test().driver()->slot_size_bytes();
-  const uint8_t ep_index = static_cast<uint8_t>(XhciEndpointIndex(ep_->ep_addr()) - 1);
+  const uint8_t ep_ctx_index = XhciEndpointIndex(ep_->ep_addr());
   auto set_max_packet_size = [&](uint16_t max_packet_size) {
     fbl::AutoLock _(&state->transaction_lock());
-    auto* control = reinterpret_cast<unsigned char*>(state->GetInputContext()->virt());
-    auto* endpoint_context =
-        reinterpret_cast<EndpointContext*>(control + (slot_size * (2 + (ep_index + 1))));
-    endpoint_context->set_MAX_PACKET_SIZE(max_packet_size);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    EndpointContext endpoint_context = ReadEndpointContext(input_context, slot_size, ep_ctx_index);
+    endpoint_context.set_MAX_PACKET_SIZE(max_packet_size);
+    WriteEndpointContext(input_context, slot_size, ep_ctx_index, endpoint_context);
   };
   auto clear_hook = fit::defer([&] { set_get_current_frame_hook(nullptr); });
 

@@ -5,14 +5,19 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_XHCI_XHCI_DEVICE_STATE_H_
 #define SRC_DEVICES_USB_DRIVERS_XHCI_XHCI_DEVICE_STATE_H_
 
+#include <lib/dma-buffer/buffer.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/inspect/cpp/vmo/types.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/result.h>
+#include <zircon/assert.h>
 
+#include <cstddef>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/xhci-endpoint.h"
 #include "src/devices/usb/drivers/xhci/xhci-hub.h"
 #include "zircon/compiler.h"
@@ -21,6 +26,68 @@ namespace usb_xhci {
 
 // The maximum number of endpoints a USB device can support
 constexpr uint8_t kMaxEndpoints = 32;
+
+// Input Control Context (xHCI 1.2 §6.2.5.1): Drop Context Flags (Dword 0) and
+// Add Context Flags (Dword 1). Accessed via dma_buffer::PagedBuffer
+// ReadStruct/WriteStruct because InputContext is mapped uncached Device memory.
+struct InputControlContext {
+  uint32_t drop_flags = 0;
+  uint32_t add_flags = 0;
+};
+static_assert(sizeof(InputControlContext) == 2 * sizeof(uint32_t));
+static_assert(offsetof(InputControlContext, drop_flags) == 0);
+static_assert(offsetof(InputControlContext, add_flags) == sizeof(uint32_t));
+
+// Per xHCI 1.2 §6.2.5, Context Size (HCCPARAMS1.CSZ) is either 32 or 64 bytes.
+// InputContext is always a driver-allocated page (>= 4096 bytes), so in-bounds
+// accesses at valid context indices are infallible.
+inline InputControlContext ReadInputControlContext(const dma_buffer::PagedBuffer& input_context) {
+  zx::result<InputControlContext> res = input_context.ReadStruct<InputControlContext>(0);
+  ZX_ASSERT_MSG(res.is_ok(), "ReadInputControlContext failed: %s", res.status_string());
+  return res.value();
+}
+
+inline void WriteInputControlContext(const dma_buffer::PagedBuffer& input_context,
+                                     const InputControlContext& control) {
+  zx::result<> res = input_context.WriteStruct(control, 0);
+  ZX_ASSERT_MSG(res.is_ok(), "WriteInputControlContext failed: %s", res.status_string());
+}
+
+inline SlotContext ReadSlotContext(const dma_buffer::PagedBuffer& input_context,
+                                   size_t slot_size_bytes) {
+  ZX_ASSERT(slot_size_bytes == 32 || slot_size_bytes == 64);
+  zx::result<SlotContext> res = input_context.ReadStruct<SlotContext>(slot_size_bytes);
+  ZX_ASSERT_MSG(res.is_ok(), "ReadSlotContext failed: %s", res.status_string());
+  return res.value();
+}
+
+inline void WriteSlotContext(const dma_buffer::PagedBuffer& input_context, size_t slot_size_bytes,
+                             const SlotContext& slot_context) {
+  ZX_ASSERT(slot_size_bytes == 32 || slot_size_bytes == 64);
+  zx::result<> res = input_context.WriteStruct(slot_context, slot_size_bytes);
+  ZX_ASSERT_MSG(res.is_ok(), "WriteSlotContext failed: %s", res.status_string());
+}
+
+// endpoint_context_index: 0 for EP0, 1..30 for XhciEndpointIndex(ep_addr).
+inline EndpointContext ReadEndpointContext(const dma_buffer::PagedBuffer& input_context,
+                                           size_t slot_size_bytes, size_t endpoint_context_index) {
+  ZX_ASSERT(slot_size_bytes == 32 || slot_size_bytes == 64);
+  ZX_ASSERT(endpoint_context_index < kMaxEndpoints - 1);
+  zx::result<EndpointContext> res =
+      input_context.ReadStruct<EndpointContext>(slot_size_bytes * (2 + endpoint_context_index));
+  ZX_ASSERT_MSG(res.is_ok(), "ReadEndpointContext failed: %s", res.status_string());
+  return res.value();
+}
+
+inline void WriteEndpointContext(const dma_buffer::PagedBuffer& input_context,
+                                 size_t slot_size_bytes, size_t endpoint_context_index,
+                                 const EndpointContext& endpoint_context) {
+  ZX_ASSERT(slot_size_bytes == 32 || slot_size_bytes == 64);
+  ZX_ASSERT(endpoint_context_index < kMaxEndpoints - 1);
+  zx::result<> res =
+      input_context.WriteStruct(endpoint_context, slot_size_bytes * (2 + endpoint_context_index));
+  ZX_ASSERT_MSG(res.is_ok(), "WriteEndpointContext failed: %s", res.status_string());
+}
 
 // DeviceState is RefCounted. The device itself holds a reference to DeviceState and all its direct
 // descendents (if the device is a hub) hold references to DeviceState. DeviceState calls its
