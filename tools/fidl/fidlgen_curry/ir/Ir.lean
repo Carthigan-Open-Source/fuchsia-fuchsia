@@ -783,14 +783,22 @@ private def dedupStrings : List String → List String → List String
     if seen.contains x then dedupStrings xs seen
     else x :: dedupStrings xs (x :: seen)
 
-/-- Restrict `lib` to the requested qualified `wanted` protocol names and the
-    type declarations transitively referenced by those protocols' payloads,
-    failing closed with `Except.error` if reachability closure exhausts `fuel`. -/
+/-- Restrict `lib` to the requested qualified `wanted` protocol names, optional
+    qualified local `extraTypes` (`struct`, `table`, `union`, `enum`, or `bits`),
+    and the type declarations transitively referenced by those seeds, failing
+    closed with `Except.error` if any requested declaration is absent or if
+    reachability closure exhausts `fuel`. -/
 def filterLibraryByProtocolsWithFuel (fuel : Nat) (lib : IrLibrary)
-    (wanted : List String) : Except String IrLibrary := do
+    (wanted : List String) (extraTypes : List String := []) : Except String IrLibrary := do
   for pname in wanted do
     if !(lib.protocols.any (·.name == pname)) then
       throw s!"requested protocol '{pname}' not found in library '{lib.name}'"
+  for tname in extraTypes do
+    match lib.lookupLocal tname with
+    | some (.struct _) | some (.table _) | some (.union _) | some (.enum _) | some (.bits _) =>
+      pure ()
+    | _ =>
+      throw s!"requested extra type '{tname}' not found in library '{lib.name}'"
   let keptProtos := lib.protocols.filter (fun p => wanted.contains p.name)
   let stepOnce (names : List String) : List String :=
     names.flatMap (fun n =>
@@ -805,9 +813,10 @@ def filterLibraryByProtocolsWithFuel (fuel : Nat) (lib : IrLibrary)
       let fresh := (stepOnce acc).filter (fun n => !acc.contains n)
       if fresh.isEmpty then .ok acc
       else closure rem (acc ++ dedupStrings fresh [])
-  let seeds := dedupStrings (keptProtos.flatMap (fun p => p.methods.flatMap (fun m =>
+  let protoSeeds := keptProtos.flatMap (fun p => p.methods.flatMap (fun m =>
     (m.requestPayload.map (typeDeclRefs typeFuel) |>.getD []) ++
-    (m.responsePayload.map (typeDeclRefs typeFuel) |>.getD [])))) []
+    (m.responsePayload.map (typeDeclRefs typeFuel) |>.getD [])))
+  let seeds := dedupStrings (protoSeeds ++ extraTypes) []
   let reachable ←
     if seeds.isEmpty then .ok []
     else closure fuel seeds
@@ -825,9 +834,11 @@ def filterLibraryByProtocolsWithFuel (fuel : Nat) (lib : IrLibrary)
     protocols := keptProtos
   }
 
-/-- Restrict `lib` to the requested qualified `wanted` protocol names and the
-    type declarations transitively referenced by those protocols' payloads. -/
-def filterLibraryByProtocols (lib : IrLibrary) (wanted : List String) : Except String IrLibrary :=
-  filterLibraryByProtocolsWithFuel typeFuel lib wanted
+/-- Restrict `lib` to the requested qualified `wanted` protocol names, optional
+    qualified local `extraTypes`, and the type declarations transitively referenced
+    by those seeds. -/
+def filterLibraryByProtocols (lib : IrLibrary) (wanted : List String)
+    (extraTypes : List String := []) : Except String IrLibrary :=
+  filterLibraryByProtocolsWithFuel typeFuel lib wanted extraTypes
 
 end FidlgenCurry.Ir

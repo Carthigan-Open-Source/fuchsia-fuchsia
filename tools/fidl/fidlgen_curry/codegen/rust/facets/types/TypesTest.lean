@@ -541,20 +541,31 @@ private def testComprehensiveEmission : IO Unit := do
   assertTrue "comprehensive.exclude_result_union"
     (findEnumAttrs m.items "StoreOpenResult" == none)
 
-  -- `reprCForPod = true` attaches `#[repr(C)]` ONLY to non-empty POD value structs.
+  -- `reprCForPod = true` attaches `#[curry::stable]` + `#[repr(C)]` ONLY to non-empty POD value structs.
   let podItems := emitTypesItems comprehensiveLib { reprCForPod := true }
   assertTrue "comprehensive.pod.point_repr_c"
     (findStructAttrs podItems "Point" ==
-      some [RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"], RustAttr.repr ["C"]])
+      some [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"], RustAttr.repr ["C"]])
   assertTrue "comprehensive.pod.sample_repr_c"
     (findStructAttrs podItems "Sample" ==
-      some [RustAttr.derive ["Copy", "Clone"], RustAttr.repr ["C"]])
+      some [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone"], RustAttr.repr ["C"]])
   assertTrue "comprehensive.pod.message_no_repr_c"
     (findStructAttrs podItems "Message" == some [RustAttr.derive ["Copy", "Clone"]])
   assertTrue "comprehensive.pod.transfer_no_repr_c"
     (findStructAttrs podItems "Transfer" == some [])
   assertTrue "comprehensive.pod.empty_no_repr_c"
     (findStructAttrs podItems "Empty" == some [RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"]])
+
+  -- Bits and enums carry `#[curry::stable]` first plus `Hash` (and `Ord`/`PartialOrd` on enums).
+  assertTrue "comprehensive.stable.bits"
+    (findStructAttrs m.items "OpenFlags" ==
+      some [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Hash"], RustAttr.repr ["transparent"]])
+  assertTrue "comprehensive.stable.strict_enum"
+    (findEnumAttrs m.items "Color" ==
+      some [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Ord", "PartialOrd", "Hash"], RustAttr.repr ["u8"]])
+  assertTrue "comprehensive.stable.flex_enum"
+    (findStructAttrs m.items "Mode" ==
+      some [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Ord", "PartialOrd", "Hash"], RustAttr.repr ["transparent"]])
 
   let rendered ← match renderValidatedTypesModule comprehensiveLib discCfg with
     | .ok s => pure s
@@ -586,13 +597,21 @@ private def testComprehensiveEmission : IO Unit := do
   assertTrue "comprehensive.write_handle_disposition"
     (containsSubstr rendered "write_handle_disposition(")
 
-  -- Protocol ordinals, marker struct, `impl ProtocolMarker`, and `impl DiscoverableProtocolMarker`.
+  -- Protocol ordinals, inline wire-size constants, marker struct, `impl ProtocolMarker`, and `impl DiscoverableProtocolMarker`.
   assertTrue "comprehensive.ord_open"
     (containsSubstr rendered "pub const STORE_OPEN_ORDINAL: u64 = 0x1122334455667788;")
   assertTrue "comprehensive.ord_ping"
     (containsSubstr rendered "pub const STORE_PING_ORDINAL: u64 = 0x2233445566778899;")
   assertTrue "comprehensive.ord_on_ready"
     (containsSubstr rendered "pub const STORE_ON_READY_ORDINAL: u64 = 0x33445566778899aa;")
+  assertTrue "comprehensive.inline_open_req"
+    (containsSubstr rendered "pub const STORE_OPEN_REQUEST_INLINE_BYTES: usize = 24;")
+  assertTrue "comprehensive.inline_open_resp"
+    (containsSubstr rendered "pub const STORE_OPEN_RESPONSE_INLINE_BYTES: usize = 32;")
+  assertTrue "comprehensive.inline_ping_req"
+    (containsSubstr rendered "pub const STORE_PING_REQUEST_INLINE_BYTES: usize = 16;")
+  assertTrue "comprehensive.inline_on_ready_event"
+    (containsSubstr rendered "pub const STORE_ON_READY_EVENT_INLINE_BYTES: usize = 16;")
   assertTrue "comprehensive.proto_name"
     (containsSubstr rendered "pub const STORE_PROTOCOL_NAME: &str = \"test.types.Store\";")
   assertTrue "comprehensive.proto_marker" (containsSubstr rendered "pub struct StoreMarker;")
@@ -1517,6 +1536,12 @@ private def checkRealEchoIr (irPath : String) (genRsPath? : Option String) : IO 
       "",
       "/// FIDL method ordinal for `fidl.examples.routing.echo/Echo.EchoString`.",
       "pub const ECHO_ECHO_STRING_ORDINAL: u64 = 0x638ea3c09c0084f2;",
+      "",
+      "/// Inline wire size (including the 16-byte FIDL header) for `fidl.examples.routing.echo/Echo.EchoString` requests.",
+      "pub const ECHO_ECHO_STRING_REQUEST_INLINE_BYTES: usize = 32;",
+      "",
+      "/// Inline wire size (including the 16-byte FIDL header) for `fidl.examples.routing.echo/Echo.EchoString` responses.",
+      "pub const ECHO_ECHO_STRING_RESPONSE_INLINE_BYTES: usize = 32;",
       "",
       "/// Discoverable name of protocol `fidl.examples.routing.echo/Echo`.",
       "pub const ECHO_PROTOCOL_NAME: &str = \"fidl.examples.routing.echo.Echo\";",

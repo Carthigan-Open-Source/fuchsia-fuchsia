@@ -537,15 +537,20 @@ private def testSampleSurfaceAndTargets : IO Unit := do
   assertTrue "B5.discoverables_override_precedence"
     (containsSubstr rsOverride "pub const SERVICE_PROTOCOL_NAME: &str = \"custom.override.Service\";")
 
-  -- Reserved local bindings in `asyncReservedParams` never shadow encoder/SRET locals.
-  for reservedParam in ["out", "out_bytes", "out_handles", "ool", "hcount", "elems_start", "vi"] do
+  -- Reserved local bindings in `asyncReservedParams` never shadow encoder/SRET/deadline locals.
+  for reservedParam in ["out", "out_bytes", "out_handles", "ool", "hcount", "elems_start", "vi", "deadline"] do
     assertTrue s!"reserved.param_{reservedParam}"
       (asyncParamIdent reservedParam == s!"{reservedParam}_")
 
   -- `poll_get_counter` checks SRET on `Result<Option<u64>, Status>` (24B > 16B on arm64 -> `#[inline(always)]`),
-  -- while `get_counter` returns `Result<u64, Status>` (16B <= 16B on arm64 -> `#[inline(never)]`).
-  assertTrue "sret.arm64.get_counter_inline_never"
-    (containsSubstr rsArm64 "#[inline(never)]\n    pub fn get_counter(")
+  -- `get_counter` is an `#[inline(always)]` forwarder to `get_counter_with_deadline(ZX_TIME_INFINITE)`,
+  -- and `get_counter_with_deadline` returns `Result<u64, Status>` (16B <= 16B on arm64 -> `#[inline(never)]`).
+  assertTrue "sret.arm64.get_counter_inline_always"
+    (containsSubstr rsArm64 "#[inline(always)]\n    pub fn get_counter(")
+  assertTrue "sret.arm64.get_counter_with_deadline_inline_never"
+    (containsSubstr rsArm64 "#[inline(never)]\n    pub fn get_counter_with_deadline(&mut self, deadline: ZxTime)")
+  assertTrue "sret.arm64.get_counter_forwards_infinite"
+    (containsSubstr (extractFnBlock rsArm64 "pub fn get_counter(") "self.get_counter_with_deadline(ZX_TIME_INFINITE)")
   assertTrue "sret.arm64.poll_get_counter_inline_always"
     (containsSubstr rsArm64 "#[inline(always)]\n    pub fn poll_get_counter(")
 
@@ -764,6 +769,9 @@ private def testRealProtocolIrs (echoPath ioPath : String) (ioDeps : List String
     | .ok s => pure s
     | .error e => throw <| IO.userError s!"FAIL [real fuchsia.io standalone]: {e}"
   assertTrue "real_io.has_directory_proxy" (containsSubstr ioRs "pub struct DirectoryAsyncProxy")
+  assertTrue "real_io.typed_directory_send_open" (containsSubstr ioRs "pub fn send_open(")
+  assertTrue "real_io.typed_directory_open_options" (containsSubstr ioRs "options: &Options<'_>")
+  assertFalse "real_io.no_directory_open_encoded" (containsSubstr ioRs "fn open_encoded")
   assertTrue "real_io.has_async_marker" (containsSubstr ioRs "impl AsyncProtocolMarker for DirectoryMarker")
   assertFalse "real_io.standalone_no_markers_omits_async_marker"
     (containsSubstr ioStandaloneRs "impl AsyncProtocolMarker for DirectoryMarker")
@@ -1688,7 +1696,7 @@ private def testOpaqueHandleResponsesFailClosed : IO Unit := do
      containsSubstr twoErrBody "Ok(Err(err_val))")
   assertTrue "async_hp.opaque_doc_note"
     (containsSubstr rs "always closes received handles and returns `Err(Status::NOT_SUPPORTED)`")
-  let afterFlex := ((rs.splitOn "pub fn flex_get_vmo(").drop 1).headD ""
+  let afterFlex := ((rs.splitOn "pub fn flex_get_vmo_with_deadline(").drop 1).headD ""
   let flexBody := (afterFlex.splitOn "\n    #[").headD afterFlex
   assertTrue "async_hp.flex_vmo_checked"
     (containsSubstr flexBody "take_handle_checked(" && !containsSubstr flexBody "EncodedResponse {")

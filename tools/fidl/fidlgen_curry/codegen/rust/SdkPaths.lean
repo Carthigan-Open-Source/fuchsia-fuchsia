@@ -78,6 +78,9 @@ def manuallyDropNewPath : RustPath :=
 def statusTy : RustTy :=
   RustTy.named (zxPath "Status")
 
+def zxTimeTy : RustTy :=
+  RustTy.named (typesPath "ZxTime")
+
 def unitResultTy : RustTy :=
   RustTy.result .unit statusTy
 

@@ -222,6 +222,25 @@ def main : IO Unit := do
     assertEq "empty.enums" filtered.enums.length 0
     assertEq "empty.bits" filtered.bits.length 0
 
+  -- 6b. extraTypes keeps unreferenced local types (and their transitive deps) and rejects unknown ones.
+  match filterLibraryByProtocols sampleLib ["fuchsia.example/Beta"] ["fuchsia.example/SharedTable"] with
+  | .error e => throw (IO.userError s!"FAIL extra.ok: unexpected error: {e}")
+  | .ok filtered =>
+    assertEq "extra.protocols" (filtered.protocols.map (·.name)) ["fuchsia.example/Beta"]
+    assertEq "extra.tables" (filtered.tables.map (·.name)) ["fuchsia.example/SharedTable"]
+    assertEq "extra.unions" (filtered.unions.map (·.name)) ["fuchsia.example/LeafUnion"]
+    assertEq "extra.enums" (filtered.enums.map (·.name))
+      ["fuchsia.example/LeafEnum", "fuchsia.example/BetaOnlyEnum"]
+    assertEq "extra.bits" (filtered.bits.map (·.name)) ["fuchsia.example/LeafBits"]
+  match filterLibraryByProtocols sampleLib ["fuchsia.example/Beta"] ["fuchsia.example/NoSuchType"] with
+  | .ok _ => throw (IO.userError "FAIL extra.missing: expected error for unknown extra type")
+  | .error msg =>
+    assertTrue "extra.missing.name" (containsSubstr msg "fuchsia.example/NoSuchType")
+  match filterLibraryByProtocols sampleLib ["fuchsia.example/Beta"] ["fuchsia.example/Alpha"] with
+  | .ok _ => throw (IO.userError "FAIL extra.proto: expected error when protocol passed as extra type")
+  | .error msg =>
+    assertTrue "extra.proto.name" (containsSubstr msg "fuchsia.example/Alpha")
+
   -- 7. Fail-closed JSON parser checks: missing/malformed strict, openness, mask, handle keys.
   let assertParseFails (label jsonText expected : String) : IO Unit := do
     match parse jsonText with

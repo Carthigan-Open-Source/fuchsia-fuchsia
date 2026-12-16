@@ -389,6 +389,17 @@ private def testEchoFixture : IO Unit := do
   assertTrue "echo.no_control_handle_struct" (!containsSubstr out "EchoControlHandle")
   assertTrue "echo.event_send_method" (containsSubstr out "pub fn send_on_string(")
   assertTrue "echo.single_proto_alias" (containsSubstr out "pub use self::decode_echo_request as decode_request;")
+  -- Per-method request decoders (two-way includes chan/txid/responder; one-way omits them; events skipped)
+  assertTrue "echo.decode_method_twoway_sig"
+    (containsSubstr out "pub fn decode_echo_echo_string_request<'a>(\n    chan: HandleRef<'a>,\n    msg: &'a [u8],\n    handles: &'a mut [HandleInfo],\n) -> Option<(u32, Option<&'a str>, EchoEchoStringResponder<'a>)>")
+  assertTrue "echo.decode_method_twoway_validates"
+    (containsSubstr out "wire::validate_echo_echo_string_request(msg, handles)?")
+  assertTrue "echo.decode_method_oneway_sig"
+    (containsSubstr out "pub fn decode_echo_send_string_request<'a>(\n    msg: &'a [u8],\n    handles: &'a mut [HandleInfo],\n) -> Option<&'a str>")
+  assertTrue "echo.decode_method_oneway_validates"
+    (containsSubstr out "wire::validate_echo_send_string_request(msg, handles)?")
+  assertTrue "echo.decode_method_skips_event"
+    (!containsSubstr out "decode_echo_on_string_request")
 
 private def testDirectoryFixture : IO Unit := do
   -- Default standalone mode (`useTypedEndpoints := false`) uses `vx_zx::Channel` (no client ProtocolMarker dep).
@@ -428,6 +439,12 @@ private def testDirectoryFixture : IO Unit := do
   assertTrue "dir.get_token_send_encoded_handles"
     (containsSubstr out "pub fn send_encoded_handles(\n        &self,\n        msg: &mut [u8],\n        handles: &mut [HandleDisposition<'_>],\n    ) -> Result<(), Status>")
   assertTrue "dir.write_handle_call" (containsSubstr out "write_handle_disposition(")
+  assertTrue "dir.decode_method_open"
+    (containsSubstr out "pub fn decode_directory_open_request<'a>(")
+  assertTrue "dir.decode_method_open_validates"
+    (containsSubstr out "wire::validate_directory_open_request(msg, handles)?")
+  assertTrue "dir.decode_method_get_token_sig"
+    (containsSubstr out "pub fn decode_directory_get_token_request<'a>(\n    chan: HandleRef<'a>,\n    msg: &'a [u8],\n    handles: &'a mut [HandleInfo],\n) -> Option<(u32, DirectoryGetTokenResponder<'a>)>")
   -- Error-syntax send_ok / send_err helpers
   assertTrue "dir.send_ok_unit" (containsSubstr out "pub fn send_ok(&self) -> Result<(), Status>")
   assertTrue "dir.send_err_status" (containsSubstr out "pub fn send_err(&self, err: Status)")
@@ -503,6 +520,12 @@ private def testBudgetParameterizationAndEscaping : IO Unit := do
   assertTrue "embedded.no_inner_forbid_unsafe" (!containsSubstr embOut "\n#![forbid(unsafe_code)]\n")
   assertTrue "embedded.no_marker_struct" (!containsSubstr embOut "pub struct EchoMarker;")
   assertTrue "embedded.local_validate_request" (containsSubstr embOut "validate_request(msg, handles)?")
+  assertTrue "embedded.local_decode_method_twoway_validates"
+    (containsSubstr embOut "let txid = validate_echo_echo_string_request(msg, handles)?;")
+  assertTrue "embedded.local_decode_method_oneway_validates"
+    (containsSubstr embOut "let txid = validate_echo_send_string_request(msg, handles)?;")
+  assertTrue "embedded.no_wire_decode_method"
+    (!containsSubstr embOut "wire::validate_echo_send_string_request")
 
 /-! ### Fixture 4: OOL Cursor Tracking, Raw Handles & Local Shadowing Regressions -/
 

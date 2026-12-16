@@ -749,13 +749,27 @@ def _dedup_preserve(items: Sequence[str]) -> Sequence[str]:
 
 
 def _filter_by_protocols(
-    lib: Mapping[str, Any], wanted: Sequence[str]
+    lib: Mapping[str, Any],
+    wanted: Sequence[str],
+    extra_types: Sequence[str] = (),
 ) -> Mapping[str, Any]:
     proto_names = {p["name"] for p in lib["protocols"]}
     for pname in wanted:
         if pname not in proto_names:
             raise ValueError(
                 f"requested protocol '{pname}' not found in '{lib['name']}'"
+            )
+    for tname in extra_types:
+        found = _lookup_local(lib, tname)
+        if found is None or found[0] not in (
+            "struct",
+            "table",
+            "union",
+            "enum",
+            "bits",
+        ):
+            raise ValueError(
+                f"requested extra type '{tname}' not found in '{lib['name']}'"
             )
     kept_protos = tuple(p for p in lib["protocols"] if p["name"] in wanted)
     seeds = []
@@ -765,6 +779,7 @@ def _filter_by_protocols(
                 seeds.extend(_type_decl_refs(m["requestPayload"], True))
             if m["responsePayload"] is not None:
                 seeds.extend(_type_decl_refs(m["responsePayload"], True))
+    seeds.extend(extra_types)
     acc = list(_dedup_preserve(seeds))
     while True:
         step = []
@@ -1083,6 +1098,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional comma-separated protocol filter matching fidlgen_curry --protocols",
     )
     parser.add_argument(
+        "--extra-types",
+        action="append",
+        default=[],
+        help="Optional comma-separated extra local type filter matching fidlgen_curry --extra-types (repeatable)",
+    )
+    parser.add_argument(
         "--ir-conformance",
         required=True,
         type=pathlib.Path,
@@ -1110,8 +1131,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         for tok in parsed_args.protocols.split(",")
         if (stripped := tok.strip())
     )
+    extra_types_list: list[str] = []
+    for raw_arg in parsed_args.extra_types:
+        for tok in raw_arg.split(","):
+            stripped = tok.strip()
+            if not stripped:
+                parser.error(
+                    "--extra-types must not contain empty or whitespace-only entries"
+                )
+            extra_types_list.append(stripped)
+    extra_types = tuple(extra_types_list)
+    if extra_types and not wanted:
+        parser.error("--extra-types requires non-empty --protocols")
     if wanted:
-        lib = _filter_by_protocols(parsed_lib, wanted)
+        lib = _filter_by_protocols(parsed_lib, wanted, extra_types)
     else:
         lib = parsed_lib
 

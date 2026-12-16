@@ -213,6 +213,18 @@ def methodStem (crate proto method : String) : String :=
 def ordinalConstName (proto method : String) : String :=
   s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_ORDINAL"
 
+/-- Canonical request inline wire-size constant name `<PROTOCOL>_<METHOD>_REQUEST_INLINE_BYTES`. -/
+def requestInlineBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_REQUEST_INLINE_BYTES"
+
+/-- Canonical response inline wire-size constant name `<PROTOCOL>_<METHOD>_RESPONSE_INLINE_BYTES`. -/
+def responseInlineBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_RESPONSE_INLINE_BYTES"
+
+/-- Canonical event inline wire-size constant name `<PROTOCOL>_<METHOD>_EVENT_INLINE_BYTES`. -/
+def eventInlineBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_EVENT_INLINE_BYTES"
+
 /-- Canonical unified Rust crate name for a FIDL library (`"fuchsia.io"` ↦ `"fidl_fuchsia_io"`). -/
 def fidlCrateName (libName : String) : String :=
   "fidl_" ++ toSnakeCase libName

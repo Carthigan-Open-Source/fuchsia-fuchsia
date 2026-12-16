@@ -64,6 +64,7 @@ structure Options where
   ir : Option String := none
   depIrs : List String := []
   protocols : List String := []
+  extraTypes : List String := []
   ns : Option String := none
   crate : Option String := none
   fidlCrate : Option String := none
@@ -87,13 +88,23 @@ private def splitCsv (raw : String) : List String :=
     let t := tok.trimAscii.toString
     if t.isEmpty then none else some t
 
+/-- Split a comma-separated list of tokens, trimming whitespace and rejecting empty tokens. -/
+private def splitCsvStrict (flagName : String) (raw : String) : Except String (List String) :=
+  (raw.splitOn ",").mapM fun tok =>
+    let t := tok.trimAscii.toString
+    if t.isEmpty then .error s!"{flagName} must not contain empty or whitespace-only entries"
+    else .ok t
+
 /-- Parse `--flag value` pairs (plus `--arch=`, `--emit=`, `--facets=`, `--out-dir=`,
-    and `--protocols=` forms). -/
+    `--protocols=`, and `--extra-types=` forms). -/
 def parseArgs : List String → Options → Except String Options
   | [], o => .ok o
   | "--ir" :: v :: rest, o => parseArgs rest { o with ir := some v }
   | "--dep-ir" :: v :: rest, o => parseArgs rest { o with depIrs := o.depIrs ++ [v] }
   | "--protocols" :: v :: rest, o => parseArgs rest { o with protocols := o.protocols ++ splitCsv v }
+  | "--extra-types" :: v :: rest, o => do
+    let toks ← splitCsvStrict "--extra-types" v
+    parseArgs rest { o with extraTypes := o.extraTypes ++ toks }
   | "--namespace" :: v :: rest, o => parseArgs rest { o with ns := some v }
   | "--crate-name" :: v :: rest, o => parseArgs rest { o with crate := some v }
   | "--fidl-crate-name" :: v :: rest, o => parseArgs rest { o with fidlCrate := some v }
@@ -121,12 +132,16 @@ def parseArgs : List String → Options → Except String Options
       parseArgs rest { o with outDir := some v.toString }
     else if let some v := a.dropPrefix? "--protocols=" then
       parseArgs rest { o with protocols := o.protocols ++ splitCsv v.toString }
+    else if let some v := a.dropPrefix? "--extra-types=" then
+      match splitCsvStrict "--extra-types" v.toString with
+      | .ok toks => parseArgs rest { o with extraTypes := o.extraTypes ++ toks }
+      | .error e => .error e
     else
       .error s!"unrecognized argument '{a}'"
 
 /-- Usage string. -/
 def usage : String :=
-  "usage: fidlgen_curry --ir <in.fidl.json> [--dep-ir <dep.fidl.json> ...] [--protocols <p1,p2,...>]\n" ++
+  "usage: fidlgen_curry --ir <in.fidl.json> [--dep-ir <dep.fidl.json> ...] [--protocols <p1,p2,...>] [--extra-types <t1,t2,...>]\n" ++
   "                     [--namespace <LeanNS>] [--crate-name <crate>] [--fidl-crate-name <fidl_crate>]\n" ++
   "                     [--schema-module <Lean.Module>] [--out-schema|--emit-schema <Schema.lean>]\n" ++
   "                     [--emit-ir-conformance <IrConformance.lean>]\n" ++
@@ -466,10 +481,12 @@ def run (args : List String) : IO UInt32 := do
     | .error e => throw (IO.userError s!"{dp}: dependency IR parse error: {e}")
   let parsedLib := { parsedLib0 with deps := loadedDeps }
   let lib ←
-    if opts.protocols.isEmpty then
+    if opts.protocols.isEmpty && opts.extraTypes.isEmpty then
       pure parsedLib
+    else if opts.protocols.isEmpty then
+      throw (IO.userError s!"{irPath}: protocol filter error: --extra-types requires non-empty --protocols")
     else
-      match Ir.filterLibraryByProtocols parsedLib opts.protocols with
+      match Ir.filterLibraryByProtocols parsedLib opts.protocols opts.extraTypes with
       | .ok l => pure l
       | .error e => throw (IO.userError s!"{irPath}: protocol filter error: {e}")
   match Lower.validateLayoutHints lib with

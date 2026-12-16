@@ -77,6 +77,40 @@ def emitProtocolOrdinalItems (protos : List IrProtocol) : List RustItem :=
       })))
   (dedupBy Prod.fst raw).map Prod.snd
 
+/-- Emit `pub const <PROTO>_<METHOD>_{REQUEST,RESPONSE,EVENT}_INLINE_BYTES: usize = ...;`
+    (`16 + al8 payload.shape.inlineSize`, or `16` when a message has no payload). -/
+def emitProtocolInlineSizeItems (protos : List IrProtocol) : List RustItem :=
+  let payloadInlineBytes (payload : Option IrType) : Nat :=
+    16 + al8 (payload.map (·.shape.inlineSize) |>.getD 0)
+  let mkConst (cname doc : String) (bytes : Nat) : String × RustItem :=
+    (cname, RustItem.const_ {
+      doc := [doc]
+      vis := .pub
+      name := cname
+      ty := RustTy.usize
+      value := intLit bytes
+    })
+  let raw := protos.flatMap (fun p =>
+    p.methods.flatMap (fun m =>
+      let req :=
+        if m.hasRequest then
+          [mkConst (requestInlineBytesConstName p.name m.name)
+            s!"Inline wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` requests."
+            (payloadInlineBytes m.requestPayload)]
+        else []
+      let resp :=
+        if m.hasResponse then
+          let cname :=
+            if m.hasRequest then responseInlineBytesConstName p.name m.name
+            else eventInlineBytesConstName p.name m.name
+          let kind := if m.hasRequest then "responses" else "events"
+          [mkConst cname
+            s!"Inline wire size (including the 16-byte FIDL header) for `{p.name}.{m.name}` {kind}."
+            (payloadInlineBytes m.responsePayload)]
+        else []
+      req ++ resp))
+  (dedupBy Prod.fst raw).map Prod.snd
+
 /-- Emit `<PROTO>_PROTOCOL_NAME`, `#[derive(Copy, Clone)] pub struct <Proto>Marker;`, and
     (per `markerProxyMode`) `impl ProtocolMarker` and `impl DiscoverableProtocolMarker`. -/
 def emitProtocolMarkerItems (protos : List IrProtocol)
@@ -196,7 +230,7 @@ def emitBitsItems (emitWireScalar : Bool) (b : IrBits) : List RustItem :=
   ]
   let structItem : RustItem := .struct_ {
     doc := [s!"FIDL bits `{b.name}`."]
-    attrs := [RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"], RustAttr.repr ["transparent"]]
+    attrs := [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Hash"], RustAttr.repr ["transparent"]]
     vis := .pub
     name := rsName
     kind := .tuple [(.pub, pTy)]
@@ -260,7 +294,7 @@ def emitEnumItems (emitWireScalar : Bool) (en : IrEnum) : List RustItem :=
           .mk checks (some RustExpr.none_)
       let enumItem : RustItem := .enum_ {
         doc := [s!"Strict FIDL enum `{en.name}`."]
-        attrs := [RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"], RustAttr.repr [pRs]]
+        attrs := [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Ord", "PartialOrd", "Hash"], RustAttr.repr [pRs]]
         vis := .pub
         name := rsName
         variants := variants
@@ -299,7 +333,7 @@ def emitEnumItems (emitWireScalar : Bool) (en : IrEnum) : List RustItem :=
         orChain (en.members.map (fun m => .binary .eq (.var "raw") (.lit (parseIntLit m.value))))
       let structItem : RustItem := .struct_ {
         doc := [s!"Flexible FIDL enum `{en.name}` (transparent wrapper; zero jump tables)."]
-        attrs := [RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq"], RustAttr.repr ["transparent"]]
+        attrs := [RustAttr.curryStable, RustAttr.derive ["Copy", "Clone", "Eq", "PartialEq", "Ord", "PartialOrd", "Hash"], RustAttr.repr ["transparent"]]
         vis := .pub
         name := rsName
         kind := .tuple [(.pub, pTy)]
@@ -343,9 +377,11 @@ def emitStructItemsWith (lib : IrLibrary) (cyclicDecls wrappers : List String)
   let hasHandles := s.resource || s.shape.maxHandles > 0 || fields.any (fun (_, _, fi) => fi.hasHandles)
   let supportsEq := !hasHandles && fields.all (fun (_, _, fi) => fi.supportsEq)
   let isPod := !hasHandles && !borrows && !s.members.isEmpty && fields.all (fun (_, _, fi) => fi.isPod)
+  let isStablePod := cfg.reprCForPod && isPod
   let attrs :=
+    (if isStablePod then [RustAttr.curryStable] else []) ++
     deriveAttrs hasHandles supportsEq ++
-    (if cfg.reprCForPod && isPod then [RustAttr.repr ["C"]] else [])
+    (if isStablePod then [RustAttr.repr ["C"]] else [])
   let generics : List RustGenericParam := if borrows then [.lifetime "a"] else []
   let declItem : RustItem :=
     if s.members.isEmpty then
@@ -474,6 +510,10 @@ def emitTypesItems (lib : IrLibrary) (cfg : TypesConfig := {}) : List RustItem :
   let needWireScalar (declName : String) : Bool :=
     cfg.emitWireScalarImpls || scalarVecDecls.contains declName
   let ordItems := if cfg.emitProtocolOrdinals then emitProtocolOrdinalItems lib.protocols else []
+  let inlineSizeItems :=
+    if cfg.emitProtocolOrdinals || cfg.emitProtocolMarkers then
+      emitProtocolInlineSizeItems lib.protocols
+    else []
   let markerItems :=
     if cfg.emitProtocolMarkers then
       emitProtocolMarkerItems lib.protocols cfg.discoverables cfg.markerProxyMode
@@ -503,7 +543,7 @@ def emitTypesItems (lib : IrLibrary) (cfg : TypesConfig := {}) : List RustItem :
   let vecViewItems :=
     handleVecSpecs.flatMap emitHandleVecItems ++
     compoundVecSpecs.flatMap emitCompoundVecItems
-  ordItems ++ markerItems ++ constItems ++ enumItems ++ bitsItems ++
+  ordItems ++ inlineSizeItems ++ markerItems ++ constItems ++ enumItems ++ bitsItems ++
   structItems ++ tableItems ++ unionItems ++ vecViewItems
 
 /-- Build a complete `RustModule` for the FIDL Types facet of `lib`. -/

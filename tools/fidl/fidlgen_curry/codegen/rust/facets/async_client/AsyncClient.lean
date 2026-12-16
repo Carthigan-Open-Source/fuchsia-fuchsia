@@ -481,13 +481,14 @@ private def callTwoWayAsyncHelperFn : RustItem :=
   let hExpr := RustExpr.var "resp_handles"
   .fn_ (mkFn "call_two_way_async"
     [param "client" (.ref none true asyncClientTy), param "ordinal" RustTy.u64, param "flexible" RustTy.bool,
+     param "deadline" zxTimeTy,
      param "req" mutByteSliceTy, param "req_handles" (mutHandleSliceTy "_"),
      param "resp" mutByteSliceTy, param "resp_handles" (.ref none true (.slice handleInfoTy)),
      param "out_len" (.ref none true replyLenTy)]
     unitResultTy
     (.mk
-      ([ letVar "len" (.try_ (.method (.var "client") "call"
-           [.var "ordinal", .var "flexible", .pathOf (typesPath "ZX_TIME_INFINITE"),
+      ([ letVar "len" (.try_ (.method (.var "client") "call_may_discard"
+           [.var "ordinal", .var "flexible", .var "deadline",
             .var "req", .var "req_handles", .var "resp", hExpr])) ] ++
        getSliceOrCloseHandles "reply" "resp" "byte_len" hExpr ++
        getSliceOrCloseHandles "hslice" "resp_handles" "handle_len" hExpr ++
@@ -862,14 +863,23 @@ private def emitTwoWayCallPair (target : TargetAbi) (p : IrProtocol) (m : IrMeth
     [ letVar "len" (.pathOf (asyncClientPath "ReplyLen" ["ZERO"])) true,
       tryStmt (.call (.var "call_two_way_async")
         [.unary .refMut (.unary .deref (.field (.var "self") "client")), .pathOf (ordPath p m), flex,
-         reqSliceExpr, dispSliceExpr, .var "resp_buf", respHMut, .unary .refMut (.var "len")]) ]
+         .var "deadline", reqSliceExpr, dispSliceExpr, .var "resp_buf", respHMut, .unary .refMut (.var "len")]) ]
+  let deadlineName := s!"{pubName}_with_deadline"
+  let deadlineParam := param "deadline" zxTimeTy
   let callDocs := [docLine] ++ opaqueHandleRespDocNote respPlan
+  let deadlineDocs := [s!"{docLine} Fails with `Status::TIMED_OUT` if the reply does not arrive before `deadline`."] ++ opaqueHandleRespDocNote respPlan
+  let infWrapper :=
+    .fn_ (mkFn pubName (reqParams ++ respParams) retTy
+      (.mk [] (some (.method (.var "self") deadlineName
+        (reqFwdArgs ++ respFwd ++ [.pathOf (typesPath "ZX_TIME_INFINITE")]))))
+      .pub [RustAttr.inlineAlways] callDocs (.refMut none) generics)
   if !sret then
-    [.fn_ (mkFn pubName (reqParamsMut ++ respParams) retTy
-      (.mk (reqSetupStmts ++ respSetup ++ callStmts ++ decStmts) decTail)
-      .pub [RustAttr.inlineNever] callDocs (.refMut none) generics)]
+    [ infWrapper,
+      .fn_ (mkFn deadlineName (reqParamsMut ++ respParams ++ [deadlineParam]) retTy
+        (.mk (reqSetupStmts ++ respSetup ++ callStmts ++ decStmts) decTail)
+        .pub [RustAttr.inlineNever] deadlineDocs (.refMut none) generics) ]
   else
-    let callParams := reqParamsMut ++ respParams ++ [param "out" (.ref none true retTy)]
+    let callParams := reqParamsMut ++ respParams ++ [deadlineParam, param "out" (.ref none true retTy)]
     let sretDecAndAssign : List RustStmt :=
       match respPlan with
       | .fields [{ fidlName := _, ident := _, offset := fOff, ty := .tableTy _ rs _ _ _ _ }] inlSz _ maxRH =>
@@ -900,11 +910,12 @@ private def emitTwoWayCallPair (target : TargetAbi) (p : IrProtocol) (m : IrMeth
         (.mk (reqSetupStmts ++ respSetup ++ callStmts ++ sretDecAndAssign)
           (some (RustExpr.ok RustExpr.unit)))
         .priv [RustAttr.inlineNever] [] (.refMut none) generics),
-      .fn_ (mkFn pubName (reqParams ++ respParams) retTy
+      infWrapper,
+      .fn_ (mkFn deadlineName (reqParams ++ respParams ++ [deadlineParam]) retTy
         (.mk [ letVar "out" (statusErr "INTERNAL") true (some retTy),
-               tryStmt (.method (.var "self") callName (reqFwdArgs ++ respFwd ++ [.unary .refMut (.var "out")])) ]
+               tryStmt (.method (.var "self") callName (reqFwdArgs ++ respFwd ++ [.var "deadline", .unary .refMut (.var "out")])) ]
           (some (.var "out")))
-        .pub [RustAttr.inlineAlways] callDocs (.refMut none) generics) ]
+        .pub [RustAttr.inlineAlways] deadlineDocs (.refMut none) generics) ]
 
 private def emitTwoWayStartFn (p : IrProtocol) (m : IrMethod) (startName : String)
     (reqParams : List RustParam) (reqSetupStmts : List RustStmt)
@@ -988,10 +999,16 @@ private def emitTwoWayProxyMethods (target : TargetAbi) (lib : IrLibrary) (p : I
         let startInto := emitTwoWayStartFn p m startIntoName intoParamsMut setup rS dS
         if fitsStack then
           intoFns ++
-          [ emitStackBufWrapper fnName s!"Call two-way `{shortName p.name}.{m.name}` using a stack request buffer."
-              (.refMut none) generics (pSig ++ respParams) retTy (al8 maxW)
+          [ .fn_ (mkFn fnName (pSig ++ respParams) retTy
+              (.mk [] (some (.method (.var "self") s!"{fnName}_with_deadline"
+                (pVars ++ respFwd ++ [.pathOf (typesPath "ZX_TIME_INFINITE")]))))
+              .pub [RustAttr.inlineAlways]
+              [s!"Call two-way `{shortName p.name}.{m.name}` using a stack request buffer."]
+              (.refMut none) generics),
+            emitStackBufWrapper s!"{fnName}_with_deadline" s!"Call two-way `{shortName p.name}.{m.name}` using a stack request buffer and `deadline`."
+              (.refMut none) generics (pSig ++ respParams ++ [param "deadline" zxTimeTy]) retTy (al8 maxW)
               (if sret then RustAttr.inlineAlways else RustAttr.inlineNever)
-              (fun bufE => .method (.var "self") intoName (fields.map (fun f => RustExpr.var f.ident) ++ [bufE] ++ reqHArgs ++ respFwd)),
+              (fun bufE => .method (.var "self") s!"{intoName}_with_deadline" (fields.map (fun f => RustExpr.var f.ident) ++ [bufE] ++ reqHArgs ++ respFwd ++ [.var "deadline"])),
             startInto,
             emitStackBufWrapper s!"start_{fnStem}" s!"Start non-blocking `{shortName p.name}.{m.name}` using a stack buffer."
               (.refMut none) [] pSig (RustTy.result futTy statusTy) (al8 maxW) RustAttr.inlineNever

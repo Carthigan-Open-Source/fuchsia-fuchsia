@@ -153,7 +153,7 @@ structure CrateConfig where
   crateName : Option String := none
   /-- Optional `@discoverable` wire-name overrides `(qualifiedProtocolName, wireName)`. -/
   discoverables : List (String × String) := []
-  /-- Attach `#[repr(C)]` to non-empty fixed-size POD value structs in the `Types` facet. -/
+  /-- Attach `#[curry::stable]` and `#[repr(C)]` to non-empty fixed-size POD value structs in the `Types` facet. -/
   reprCForPod : Bool := false
   /-- Emit `impl WireScalar` for all enums/bits in `Types` (still emitted on demand for `ScalarVec`). -/
   emitWireScalarImpls : Bool := false

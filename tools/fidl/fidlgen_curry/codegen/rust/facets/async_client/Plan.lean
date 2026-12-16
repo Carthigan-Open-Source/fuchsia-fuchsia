@@ -52,7 +52,7 @@ def asyncReservedParams : List String :=
   [ "ch", "cur", "handles", "raw_handles", "req_buf", "req_handles", "resp_buf", "resp_handles",
     "req_storage", "req_slice", "req_slice_buf", "req_disp", "nbytes", "nhandles",
     "dcount", "txid", "pending", "len", "fut", "msg", "reply", "polled", "tag",
-    "out", "out_bytes", "out_handles", "ool", "hcount", "elems_start", "vi" ]
+    "out", "out_bytes", "out_handles", "ool", "hcount", "elems_start", "vi", "deadline" ]
 
 /-- Maximum handle dispositions allocated on the stack (`8 * 20B = 160B`). -/
 def maxStackReqHandles : Nat := 8
@@ -203,6 +203,13 @@ def classifyAsyncType (lib : IrLibrary) : Nat → IrType → AsyncTy
           | none => .raw
       | some (.protocol _) =>
         .handle (.clientEnd n s!"{typeIdent n}Marker") nullable zxEndpointObjType zxEndpointRights
+      | some (.table tb) =>
+        let cyclicDecls := computeCyclicDecls lib
+        if !nullable && !tb.members.isEmpty && isEmittableTable cyclicDecls tb then
+          let wrappers := payloadWrapperNames lib
+          let borrows := tb.members.any (fun mem => irTypeBorrowsWith lib cyclicDecls wrappers codecFuel mem.type)
+          .tableTy n (typeIdent tb.name) borrows (tableHasHandles lib tb)
+        else .raw
       | some (.union u) =>
         let cyclicDecls := computeCyclicDecls lib
         if !nullable && isEmittableUnion cyclicDecls u then

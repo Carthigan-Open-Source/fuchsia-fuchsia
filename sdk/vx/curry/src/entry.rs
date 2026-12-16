@@ -12,8 +12,8 @@ use crate::tokens::{compile_error, parse_optional_mode};
 enum MainMode {
     /// Standalone `#[curry::main]` taking `()`.
     StandaloneDir,
-    /// `#[vx_component::main]` / `#[curry::component_main]` taking
-    /// `dir: vx_component::OutgoingDir` or `()`.
+    /// `#[vx_component::main(inline_entry)]` / `#[curry::main(component)]`
+    /// taking `()`.
     VxComponent,
     /// `#[vx_component::main(bootstrap)]` passing raw bootstrap handle via `vx_component::__vx`.
     VxComponentBootstrap,
@@ -24,7 +24,8 @@ enum MainMode {
     ///   emits `pub fn __vx_component_main() -> !` backed by `vx_runtime` /
     ///   `vx_component::client` and `vx_std::process::exit`.
     /// - Under `#[cfg(not(curry_fls_entry))]`: emits the legacy bootstrap-channel
-    ///   `pub fn __vx_component_main(bootstrap: ::vx_component::__vx::ZxHandle) -> !`.
+    ///   `pub fn __vx_component_main(bootstrap: ::vx_component::__vx::ZxHandle) -> !`
+    ///   (taking `()` only).
     VxComponentSafeEntry,
     /// `#[vx_component::main(startup)]` unconditionally emitting the zero-`unsafe`,
     /// zero-argument runtime-backed `pub fn __vx_component_main() -> !` without a
@@ -328,48 +329,33 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                 0 => finish_safe(""),
                 1 => match info.first_param_type_ident.as_deref() {
                     Some("IncomingSvc") => {
-                        let tail = finish_safe("svc");
-                        format!(
-                            "let svc = match ::vx_component::client::__vx::take_incoming_svc(bootstrap) {{\n        \
-                                 ::core::result::Result::Ok(v) => v,\n        \
-                                 ::core::result::Result::Err(_) => {safe_exit}(1),\n    \
-                             }};\n    \
-                             {tail}"
-                        )
+                        return compile_error(
+                            "#[vx_component::main(inline_entry)] does not initialize vx_runtime startup handles; use `#[vx_component::main(startup)]` (or `#[vx_component::main]` with `standalone_fls = True`) for `IncomingSvc`",
+                        );
                     }
                     Some("ComponentContext") => {
-                        let tail = finish_safe("ctx");
-                        format!(
-                            "let ctx = match ::vx_component::client::__vx::take_component_context(bootstrap) {{\n        \
-                                 ::core::result::Result::Ok(v) => v,\n        \
-                                 ::core::result::Result::Err(_) => {safe_exit}(1),\n    \
-                             }};\n    \
-                             {tail}"
-                        )
+                        return compile_error(
+                            "#[vx_component::main(inline_entry)] does not initialize vx_runtime startup handles; use `#[vx_component::main(startup)]` (or `#[vx_component::main]` with `standalone_fls = True`) for `ComponentContext`",
+                        );
                     }
                     Some("OutgoingDir") => {
-                        let tail = finish_safe("dir");
-                        format!(
-                            "let dir = match ::vx_component::__vx::take_outgoing_dir(bootstrap) {{\n        \
-                                 ::core::option::Option::Some(v) => v,\n        \
-                                 ::core::option::Option::None => {safe_exit}(1),\n    \
-                             }};\n    \
-                             {tail}"
-                        )
+                        return compile_error(
+                            "#[vx_component::main(inline_entry)] does not initialize vx_runtime startup handles; use `#[vx_component::main(startup)]` (or `#[vx_component::main]` with `standalone_fls = True`) for `OutgoingDir`",
+                        );
                     }
                     _ => {
                         return compile_error(
-                            "#[vx_component::main(inline_entry)] unrecognized parameter type; expected `OutgoingDir`, `IncomingSvc`, or `ComponentContext` (use `#[vx_component::main(bootstrap)]` for raw `ZxHandle`)",
+                            "#[vx_component::main(inline_entry)] only accepts `fn main()`; use `#[vx_component::main(bootstrap)]` for raw `ZxHandle`, or `#[vx_component::main(startup)]` (or `#[vx_component::main]` with `standalone_fls = True`) for `OutgoingDir`, `IncomingSvc`, or `ComponentContext`",
                         );
                     }
                 },
                 _ => {
                     return compile_error(
-                        "#[vx_component::main(inline_entry)] expects `fn main()`, `fn main(dir: OutgoingDir)`, `fn main(svc: IncomingSvc)`, or `fn main(ctx: ComponentContext)`",
+                        "#[vx_component::main(inline_entry)] expects `fn main()`; use `#[vx_component::main(startup)]` (or `#[vx_component::main]` with `standalone_fls = True`) for startup parameters",
                     );
                 }
             };
-            let boot_param = if info.param_count == 0 { "_bootstrap" } else { "bootstrap" };
+            let boot_param = "_bootstrap";
             format!(
                 "#[panic_handler]\n\
                  fn _curry_panic(_: &::core::panic::PanicInfo) -> ! {{\n    \
@@ -437,7 +423,7 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                     Some("IncomingSvc") => {
                         if info.returns_never {
                             format!(
-                                "match ::vx_component::client::IncomingSvc::from_fls() {{\n        \
+                                "match ::vx_component::client::IncomingSvc::from_startup() {{\n        \
                                      ::core::result::Result::Ok(svc) => {fn_name}(svc),\n        \
                                      ::core::result::Result::Err(_) => {startup_exit_fn}(1),\n    \
                                  }}"
@@ -445,7 +431,7 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                         } else {
                             let eval = startup_exit_code("svc");
                             format!(
-                                "let __curry_exit: i32 = match ::vx_component::client::IncomingSvc::from_fls() {{\n        \
+                                "let __curry_exit: i32 = match ::vx_component::client::IncomingSvc::from_startup() {{\n        \
                                      ::core::result::Result::Ok(svc) => {eval},\n        \
                                      ::core::result::Result::Err(_) => 1,\n    \
                                  }};\n    \
@@ -456,7 +442,7 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                     Some("ComponentContext") => {
                         if info.returns_never {
                             format!(
-                                "match ::vx_component::client::ComponentContext::from_fls() {{\n        \
+                                "match ::vx_component::ComponentContext::from_startup() {{\n        \
                                      ::core::result::Result::Ok(ctx) => {fn_name}(ctx),\n        \
                                      ::core::result::Result::Err(_) => {startup_exit_fn}(1),\n    \
                                  }}"
@@ -464,7 +450,7 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                         } else {
                             let eval = startup_exit_code("ctx");
                             format!(
-                                "let __curry_exit: i32 = match ::vx_component::client::ComponentContext::from_fls() {{\n        \
+                                "let __curry_exit: i32 = match ::vx_component::ComponentContext::from_startup() {{\n        \
                                      ::core::result::Result::Ok(ctx) => {eval},\n        \
                                      ::core::result::Result::Err(_) => 1,\n    \
                                  }};\n    \
@@ -541,68 +527,20 @@ fn expand_main(mode: MainMode, item: TokenStream) -> TokenStream {
                         }
                     }
                     1 => match info.first_param_type_ident.as_deref() {
-                        Some("IncomingSvc") => {
-                            if info.returns_never {
-                                format!(
-                                    "match ::vx_component::client::__vx::take_incoming_svc(bootstrap) {{\n        \
-                                         ::core::result::Result::Ok(svc) => {fn_name}(svc),\n        \
-                                         ::core::result::Result::Err(_) => {exit_fn}(1),\n    \
-                                     }}"
-                                )
-                            } else {
-                                let eval = safe_exit_code("svc");
-                                format!(
-                                    "let __curry_exit: i64 = match ::vx_component::client::__vx::take_incoming_svc(bootstrap) {{\n        \
-                                         ::core::result::Result::Ok(svc) => {eval},\n        \
-                                         ::core::result::Result::Err(_) => 1,\n    \
-                                     }};\n    \
-                                     {exit_fn}(__curry_exit)"
-                                )
-                            }
-                        }
-                        Some("ComponentContext") => {
-                            if info.returns_never {
-                                format!(
-                                    "match ::vx_component::client::__vx::take_component_context(bootstrap) {{\n        \
-                                         ::core::result::Result::Ok(ctx) => {fn_name}(ctx),\n        \
-                                         ::core::result::Result::Err(_) => {exit_fn}(1),\n    \
-                                     }}"
-                                )
-                            } else {
-                                let eval = safe_exit_code("ctx");
-                                format!(
-                                    "let __curry_exit: i64 = match ::vx_component::client::__vx::take_component_context(bootstrap) {{\n        \
-                                         ::core::result::Result::Ok(ctx) => {eval},\n        \
-                                         ::core::result::Result::Err(_) => 1,\n    \
-                                     }};\n    \
-                                     {exit_fn}(__curry_exit)"
-                                )
-                            }
-                        }
-                        Some("OutgoingDir") => {
-                            if info.returns_never {
-                                format!(
-                                    "match ::vx_component::__vx::take_outgoing_dir(bootstrap) {{\n        \
-                                         ::core::option::Option::Some(dir) => {fn_name}(dir),\n        \
-                                         ::core::option::Option::None => {exit_fn}(1),\n    \
-                                     }}"
-                                )
-                            } else {
-                                let eval = safe_exit_code("dir");
-                                format!(
-                                    "let __curry_exit: i64 = match ::vx_component::__vx::take_outgoing_dir(bootstrap) {{\n        \
-                                         ::core::option::Option::Some(dir) => {eval},\n        \
-                                         ::core::option::Option::None => 1,\n    \
-                                     }};\n    \
-                                     {exit_fn}(__curry_exit)"
-                                )
-                            }
-                        }
+                        Some("IncomingSvc") => String::from(
+                            "::core::compile_error!(\"#[vx_component::main] with `IncomingSvc` requires `cfg(curry_fls_entry)` / `standalone_fls = True` so vx_runtime startup handles are initialized\");",
+                        ),
+                        Some("ComponentContext") => String::from(
+                            "::core::compile_error!(\"#[vx_component::main] with `ComponentContext` requires `cfg(curry_fls_entry)` / `standalone_fls = True` so vx_runtime startup handles are initialized\");",
+                        ),
+                        Some("OutgoingDir") => String::from(
+                            "::core::compile_error!(\"#[vx_component::main] with `OutgoingDir` requires `cfg(curry_fls_entry)` / `standalone_fls = True` so vx_runtime startup handles are initialized\");",
+                        ),
                         _ => unreachable!(),
                     },
                     _ => unreachable!(),
                 };
-                let boot_param = if info.param_count == 0 { "_bootstrap" } else { "bootstrap" };
+                let boot_param = "_bootstrap";
                 format!(
                     "#[cfg(curry_fls_entry)]\n\
                      #[doc(hidden)]\n\

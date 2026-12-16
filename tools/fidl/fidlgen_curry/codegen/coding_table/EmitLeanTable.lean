@@ -517,6 +517,9 @@ private def emitTypeRootsDenoteDecls (typeDenoteFuel : Nat)
               (doc := ["Each `<TYPE>_CODING_ROOT_IDX` node denotes its named type in the trusted FIDL schema."])
             consumeTypeRootsHelperDecls ++ [targetDef] ++ leafThms ++ [rootThm]
 
+private def typeRootChunkThreshold : Nat := 16
+private def typeRootChunkSize : Nat := 8
+
 private def emitTypeRootsDecls (compiledTypes : List CompiledType)
     (typeDenoteFuel : Nat) (schemaTypeNames : List String)
     (haveNodeWordOffsetsEq : Bool) (expectedTypesExpr : Option String) : List LeanDecl :=
@@ -547,11 +550,11 @@ private def emitTypeRootsDecls (compiledTypes : List CompiledType)
         thmProof
         (doc := ["`codingTable.typeRootSummaries` matches the emitted Rust `<TYPE>_CODING_ROOT_IDX` constants."]) ] ++
     emitTypeRootsDenoteDecls typeDenoteFuel schemaTypeNames entries none expectedTypesExpr
-  if entries.length ≤ methodChunkThreshold then
+  if entries.length ≤ typeRootChunkThreshold then
     fallbackDecls
   else
-    let entryChunks := makeSliceChunks "codingTypeRootEntries_chunk" methodChunkSize entries
-    let summaryChunks := makeSliceChunks "codingTypeRoots_chunk" methodChunkSize summaries
+    let entryChunks := makeSliceChunks "codingTypeRootEntries_chunk" typeRootChunkSize entries
+    let summaryChunks := makeSliceChunks "codingTypeRoots_chunk" typeRootChunkSize summaries
     match buildChunkTree entryChunks, buildChunkTree summaryChunks with
     | some et, some st =>
       match chunkTreeZip et st with

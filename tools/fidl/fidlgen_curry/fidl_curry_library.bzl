@@ -73,6 +73,7 @@ def _fidlgen_genrule(
         extra_args,
         dep_irs,
         protocols,
+        extra_types,
         crate_name,
         schema_module,
         testonly,
@@ -84,6 +85,13 @@ def _fidlgen_genrule(
     cmd += ["--dep-ir $(execpath {})".format(d) for d in dep_irs]
     if protocols:
         cmd.append("--protocols=" + ",".join(protocols))
+    if extra_types:
+        if not protocols:
+            fail("fidl_curry_library: extra_types requires non-empty protocols")
+        for tok in extra_types:
+            if not tok.strip() or "," in tok or "'" in tok:
+                fail("fidl_curry_library: invalid extra_types entry {}".format(repr(tok)))
+        cmd.append("--extra-types='" + ",".join(extra_types) + "'")
     cmd.append("--namespace " + namespace)
     if crate_name:
         cmd.append("--crate-name " + crate_name)
@@ -97,7 +105,6 @@ def _fidlgen_genrule(
         tools = ["//tools/fidl/fidlgen_curry"],
         cmd = " ".join(cmd),
         tags = tags,
-        target_compatible_with = HOST_OS_CONSTRAINTS,
         testonly = testonly,
     )
 
@@ -109,6 +116,7 @@ def _emit_ir_conformance_tests(
         fidl_json,
         dep_irs,
         protocols,
+        extra_types,
         namespace,
         tags):
     """Emits `<name>_ir_conformance_test` (`lean_proof_test`) and `<name>_ir_json_verify_test` (`host_test`)."""
@@ -128,6 +136,13 @@ def _emit_ir_conformance_tests(
         verify_args.extend(["--dep-ir", "$(rootpath {})".format(d)])
     if protocols:
         verify_args.extend(["--protocols", ",".join(protocols)])
+    if extra_types:
+        if not protocols:
+            fail("fidl_curry_library: extra_types requires non-empty protocols")
+        for tok in extra_types:
+            if not tok.strip() or "," in tok or "'" in tok:
+                fail("fidl_curry_library: invalid extra_types entry {}".format(repr(tok)))
+        verify_args.extend(["--extra-types", ",".join(extra_types)])
     verify_args.extend([
         "--ir-conformance",
         "$(rootpath :{})".format(ir_conformance_lean),
@@ -184,6 +199,7 @@ def _fidl_curry_spec_decoders_impl(
         namespace,
         dep_irs,
         protocols,
+        extra_types,
         decoders_namespace,
         role,
         testonly,
@@ -199,6 +215,7 @@ def _fidl_curry_spec_decoders_impl(
         fidl_json = fidl_json,
         dep_irs = dep_irs,
         protocols = protocols,
+        extra_types = extra_types,
         namespace = namespace,
         crate_name = "",
         schema_module = schema_module,
@@ -255,6 +272,11 @@ fidl_curry_spec_decoders = macro(
             configurable = False,
             doc = "Optional subset of qualified protocol names to include.",
         ),
+        "extra_types": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
+        ),
         "decoders_namespace": attr.string(
             default = "",
             configurable = False,
@@ -285,6 +307,7 @@ def _fidl_curry_schema_impl(
         namespace,
         dep_irs,
         protocols,
+        extra_types,
         emit_decoders,
         decoders_namespace,
         emit_ir_conformance,
@@ -299,6 +322,7 @@ def _fidl_curry_schema_impl(
         fidl_json = fidl_json,
         dep_irs = dep_irs,
         protocols = protocols,
+        extra_types = extra_types,
         namespace = namespace,
         crate_name = "",
         schema_module = "",
@@ -325,6 +349,7 @@ def _fidl_curry_schema_impl(
             fidl_json = fidl_json,
             dep_irs = dep_irs,
             protocols = protocols,
+            extra_types = extra_types,
             namespace = namespace,
             crate_name = "",
             schema_module = schema_module,
@@ -340,6 +365,7 @@ def _fidl_curry_schema_impl(
             fidl_json = fidl_json,
             dep_irs = dep_irs,
             protocols = protocols,
+            extra_types = extra_types,
             namespace = namespace,
             tags = tags,
         )
@@ -352,6 +378,7 @@ def _fidl_curry_schema_impl(
             namespace = namespace,
             dep_irs = dep_irs,
             protocols = protocols,
+            extra_types = extra_types,
             decoders_namespace = decoders_namespace,
             role = role,
             visibility = visibility,
@@ -382,6 +409,11 @@ fidl_curry_schema = macro(
             default = [],
             configurable = False,
             doc = "Optional subset of qualified protocol names to include.",
+        ),
+        "extra_types": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
         ),
         "emit_decoders": attr.bool(
             default = False,
@@ -424,6 +456,7 @@ def _fidl_curry_library_impl(
         schema,
         dep_irs,
         protocols,
+        extra_types,
         crate_name,
         fidl_crate_name,
         facets,
@@ -471,6 +504,7 @@ def _fidl_curry_library_impl(
         fidl_json = fidl_json,
         dep_irs = dep_irs,
         protocols = protocols,
+        extra_types = extra_types,
         namespace = namespace,
         crate_name = fidl_crate,
         schema_module = schema_module,
@@ -505,6 +539,7 @@ def _fidl_curry_library_impl(
             fidl_json = fidl_json,
             dep_irs = dep_irs,
             protocols = protocols,
+            extra_types = extra_types,
             namespace = namespace,
             tags = tags,
         )
@@ -594,6 +629,11 @@ fidl_curry_library = macro(
             default = [],
             configurable = False,
             doc = "Optional subset of qualified protocol names to include.",
+        ),
+        "extra_types": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Optional subset of qualified local type names (`struct`, `table`, `union`, `enum`, or `bits`) to retain alongside `protocols`.",
         ),
         "crate_name": attr.string(
             default = "",

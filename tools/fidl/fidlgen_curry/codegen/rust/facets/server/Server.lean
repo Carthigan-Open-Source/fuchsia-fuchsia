@@ -744,42 +744,86 @@ private def emitFidlProtocolImpl (p : IrProtocol) (reqBorrows : Bool) : RustItem
                retTy := some (.assoc RustTy.selfTy none "ControlHandle<'a>"),
                body := controlBody } ] }
 
+private def buildDecodeMethodStmts (mp : ReqMethodPlan) (mkTail : List RustStmt) : List RustStmt :=
+  let rawHandleFs := mp.fields.filter (·.ty.isRawWithHandles)
+  if !rawHandleFs.isEmpty then
+    [ .comment "opaque handle-bearing field rejected: handles cannot be attenuated without typed decoding",
+      retNone ]
+  else
+    let orderedFs := mp.fields
+    let useCursor := orderedFs.any (·.ty.needsCursor)
+    let curSetup :=
+      if useCursor then
+        [ letVar "__curry_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
+            [.var "msg", .var "handles", intLit (16 + al8 mp.inlineSize)])) true ]
+      else []
+    let decodeStmts := orderedFs.flatMap (fun f =>
+      emitDecodeStmts useCursor codecFuel f.ty (intLit f.offset) f.varName)
+    curSetup ++ decodeStmts ++ mkTail
+
 private def buildDecodeArmStmt (p : IrProtocol) (enumName : String) (useOutParam : Bool)
     (mp : ReqMethodPlan) : RustStmt :=
   let m := mp.method
   let ordName := ordinalConstName p.name m.name
-  let rawHandleFs := mp.fields.filter (·.ty.isRawWithHandles)
-  let armBody : List RustStmt :=
-    if !rawHandleFs.isEmpty then
-      [ .comment "opaque handle-bearing field rejected: handles cannot be attenuated without typed decoding",
-        retNone ]
+  let fieldInits : List (String × Option RustExpr) :=
+    [("txid", none)] ++
+    mp.fields.map (fun f => (f.fieldName, some (.var f.varName))) ++
+    (if m.hasResponse then
+      [("responder", some (callPath (RustPath.plainAssoc (responderStructName p.name m.name) ["new"])
+        [.var "chan", .var "txid"]))]
+     else [])
+  let valExpr := RustExpr.some_
+    (.structLit (RustPath.plainAssoc enumName [variantIdent m.name]) fieldInits none)
+  let retStmts : List RustStmt :=
+    if useOutParam then
+      [ .assign .assign (.unary .deref (.var "__curry_out")) valExpr,
+        exprStmt (.return_ (some (RustExpr.some_ RustExpr.unit))) ]
     else
-      let orderedFs := mp.fields
-      let useCursor := orderedFs.any (·.ty.needsCursor)
-      let curSetup :=
-        if useCursor then
-          [ letVar "__curry_cur" (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
-              [.var "msg", .var "handles", intLit (16 + al8 mp.inlineSize)])) true ]
-        else []
-      let decodeStmts := orderedFs.flatMap (fun f =>
-        emitDecodeStmts useCursor codecFuel f.ty (intLit f.offset) f.varName)
-      let fieldInits : List (String × Option RustExpr) :=
-        [("txid", none)] ++
-        mp.fields.map (fun f => (f.fieldName, some (.var f.varName))) ++
-        (if m.hasResponse then
-          [("responder", some (callPath (RustPath.plainAssoc (responderStructName p.name m.name) ["new"])
-            [.var "chan", .var "txid"]))]
-         else [])
-      let valExpr := RustExpr.some_
-        (.structLit (RustPath.plainAssoc enumName [variantIdent m.name]) fieldInits none)
-      let retStmts : List RustStmt :=
-        if useOutParam then
-          [ .assign .assign (.unary .deref (.var "__curry_out")) valExpr,
-            exprStmt (.return_ (some (RustExpr.some_ RustExpr.unit))) ]
-        else
-          [ exprStmt (.return_ (some valExpr)) ]
-      curSetup ++ decodeStmts ++ retStmts
-  ifStmt (.binary .eq (.var "__curry_ord") (.pathOf (RustPath.plain ordName))) armBody
+      [ exprStmt (.return_ (some valExpr)) ]
+  ifStmt (.binary .eq (.var "__curry_ord") (.pathOf (RustPath.plain ordName)))
+    (buildDecodeMethodStmts mp retStmts)
+
+private def emitDecodeMethodFn (cfg : ServerConfig) (p : IrProtocol) (ps : String)
+    (mp : ReqMethodPlan) : RustItem :=
+  let m := mp.method
+  let ms := toSnakeCase m.name
+  let pfx := if ps.isEmpty then ms else s!"{ps}_{ms}"
+  let valName := s!"validate_{pfx}_request"
+  let valPath : RustPath :=
+    if cfg.validatorCrate.isEmpty then RustPath.plain valName
+    else RustPath.qual ["wire"] valName
+  let twoWay := m.hasResponse
+  let mBorrows := twoWay || mp.fields.any (·.ty.borrows)
+  let ltOpt := if mBorrows then some "a" else none
+  let fieldTys := mp.fields.map (fun f => f.ty.fieldTy ltOpt)
+  let fieldExprs := mp.fields.map (fun f => RustExpr.var f.varName)
+  let (outTy, outExpr) : RustTy × RustExpr :=
+    if twoWay then
+      let respTy := RustTy.named (RustPath.plain (responderStructName p.name m.name)) [.lifetime "a"]
+      let respExpr := callPath (RustPath.plainAssoc (responderStructName p.name m.name) ["new"])
+        [.var "chan", .var "txid"]
+      (.tuple ([RustTy.u32] ++ fieldTys ++ [respTy]),
+       .tuple ([.var "txid"] ++ fieldExprs ++ [respExpr]))
+    else
+      match fieldTys, fieldExprs with
+      | [], [] => (.unit, .unit)
+      | [t], [e] => (t, e)
+      | ts, es => (.tuple ts, .tuple es)
+  let params : List RustParam :=
+    (if twoWay then [{ name := "chan", ty := handleRefTy (some "a") }] else []) ++
+    [{ name := "msg", ty := RustTy.byteSlice ltOpt false },
+     { name := "handles", ty := .ref ltOpt true (.slice handleInfoTy) }]
+  let validateStmt := letVar "txid" (.try_ (callPath valPath [.var "msg", .var "handles"]))
+  let bodyStmts := buildDecodeMethodStmts mp [exprStmt (.return_ (some (RustExpr.some_ outExpr)))]
+  .fn_ {
+    doc := [ s!"Validate `msg` / `handles` with [`{valName}`] and decode a single `{p.name}.{m.name}` request",
+             s!"without materializing the full `{typeIdent p.name}Request` enum." ],
+    attrs := [RustAttr.allow ["unused_mut", "unused_variables"], RustAttr.curryVerified],
+    vis := .pub, name := s!"decode_{pfx}_request",
+    generics := if mBorrows then [.lifetime "a"] else [],
+    params := params,
+    retTy := some (RustTy.option outTy),
+    body := .mk (validateStmt :: bodyStmts) none }
 
 /-- Partition `xs` into contiguous sub-lists of at most `n` elements (`n ≥ 1`). -/
 private def splitIntoChunks {α : Type} (n : Nat) : List α → List (List α)
@@ -1022,7 +1066,7 @@ private def emitDecodeRequestItems (cfg : ServerConfig) (p : IrProtocol)
     retTy := some (RustTy.option reqTy),
     body := .mk (letVar "txid" (.try_ (callPath validatePath [.var "msg", .var "handles"])) :: dispatchStmts)
       (some mainTail) }
-  chunkIdxFns ++ chunkFns ++ dispatchFns ++ [mainFn]
+  chunkIdxFns ++ chunkFns ++ dispatchFns ++ [mainFn] ++ plans.map (emitDecodeMethodFn cfg p ps)
 
 /-- Emit all structured Rust AST server items for one protocol `p`. -/
 def emitProtocolServerItems (cfg : ServerConfig) (lib : IrLibrary) (p : IrProtocol) : List RustItem :=

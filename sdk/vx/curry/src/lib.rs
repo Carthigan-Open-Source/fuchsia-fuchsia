@@ -153,7 +153,7 @@ pub fn stable(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// Supported forms:
 /// - `#[curry::main]` on `fn main()`
-/// - `#[curry::main(component)]` on `fn main()` or `fn main(dir: vx_component::OutgoingDir)`
+/// - `#[curry::main(component)]` on `fn main()`
 /// - `#[curry::main(bootstrap)]` on `fn main(bootstrap: ZxHandle)`
 /// - `#[curry::main(bare)]` on `fn main(bootstrap: ZxHandle, vdso_base: usize)`
 /// - `#[curry::main(raw)]` on `fn main(bootstrap: ZxHandle, vdso_base: usize)` (no vDSO init)
@@ -165,20 +165,23 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Component entry point macro re-exported as `#[vx_component::main]`.
 ///
 /// Supported forms:
-/// - `#[vx_component::main]` (and explicit alias `#[vx_component::main(safe_entry)]`)
-///   on `fn main()`, `fn main(dir: OutgoingDir)`, `fn main(svc: IncomingSvc)`, or
-///   `fn main(ctx: ComponentContext)` - emits zero `unsafe` tokens (compatible
-///   with crate-level `#![forbid(unsafe_code)]`) and generates:
+/// - `#[vx_component::main]` (and explicit alias `#[vx_component::main(safe_entry)]`) -
+///   emits zero `unsafe` tokens (compatible with crate-level `#![forbid(unsafe_code)]`)
+///   and generates:
 ///   - under `#[cfg(curry_fls_entry)]` (`vx_component_library` and
 ///     `rust_fuchsia_binary(..., component_entry = True, standalone_fls = True)`):
+///     accepts `fn main()`, `fn main(dir: OutgoingDir)`, `fn main(svc: IncomingSvc)`,
+///     or `fn main(ctx: ComponentContext)`, emitting
 ///     `#[doc(hidden)] pub fn __vx_component_main() -> !` backed by `vx_runtime` /
 ///     `vx_component::client` and `vx_std::process::exit`.
 ///   - under `#[cfg(not(curry_fls_entry))]`:
+///     accepts `fn main()` only, emitting
 ///     `#[doc(hidden)] pub fn __vx_component_main(bootstrap: ZxHandle) -> !` for
 ///     legacy bootstrap-channel `rust_fuchsia_binary(..., component_entry = True)`.
-/// - `#[vx_component::main(startup)]` on the same 4 `main` signatures - unconditionally
+/// - `#[vx_component::main(startup)]` on `fn main()`, `fn main(dir: OutgoingDir)`,
+///   `fn main(svc: IncomingSvc)`, or `fn main(ctx: ComponentContext)` - unconditionally
 ///   emits the zero-argument runtime-backed `pub fn __vx_component_main() -> !`.
-/// - `#[vx_component::main(inline_entry)]` on the same 4 `main` signatures -
+/// - `#[vx_component::main(inline_entry)]` on `fn main()` -
 ///   generates `_start` and `#[panic_handler]` inline for legacy targets without
 ///   `component_entry = True`.
 /// - `#[vx_component::main(bootstrap)]` on `fn main(bootstrap: ZxHandle)`
