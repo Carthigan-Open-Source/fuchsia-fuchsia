@@ -95,6 +95,7 @@ class VsockUsb : public fdf::DriverBase2,
   // into the Unconfigured state if it's not already there.
   zx_status_t UnconfigureEndpoints(bool disable_immediately = true);
   zx_status_t DisableEndpoints();
+  zx_status_t DisableAndUnpinEndpoints();
 
   // Cancels all pending requests on bulk IN and OUT endpoints.
   void CancelAllEndpoints();
@@ -136,9 +137,8 @@ class VsockUsb : public fdf::DriverBase2,
   // Unconfigured state. We have no transactions queued and cannot receive data.
   class Unconfigured : public BaseNoSocketState {
    public:
-    // Called when we receive data from the host while  in this state. Warns and discards it.
-    State ReceiveData(uint8_t* data, size_t len, std::optional<zx::socket>* peer_socket,
-                      VsockUsb* owner) &&;
+    // Called when we receive data from the host while in this state. Warns and discards it.
+    State ReceiveData(uint8_t* data, size_t len, VsockUsb* owner) &&;
     // Called when we are asked to send data from this state. Should never be called.
     State SendData(uint8_t*, size_t, size_t*, zx_status_t* status) && {
       *status = ZX_ERR_SHOULD_WAIT;
@@ -151,8 +151,9 @@ class VsockUsb : public fdf::DriverBase2,
   // on the RCS socket.
   class Running {
    public:
-    Running(zx::socket socket, VsockUsb* owner)
+    Running(zx::socket socket, zx::socket peer_socket, VsockUsb* owner)
         : socket_(std::move(socket)),
+          peer_socket_(std::move(peer_socket)),
           read_waiter_(
               std::make_unique<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketReadable>>(
                   owner, socket_.get(), ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED)),
@@ -164,6 +165,7 @@ class VsockUsb : public fdf::DriverBase2,
     Running& operator=(Running&& other) noexcept {
       this->~Running();
       socket_ = std::move(other.socket_);
+      peer_socket_ = std::move(other.peer_socket_);
       socket_out_queue_ = std::move(other.socket_out_queue_);
       socket_is_new_ = other.socket_is_new_;
       read_waiter_ = std::move(other.read_waiter_);
@@ -172,8 +174,7 @@ class VsockUsb : public fdf::DriverBase2,
       return *this;
     }
     // Called when we receive data from the host while in this state. Pushes the data into socket_.
-    State ReceiveData(uint8_t* data, size_t len, std::optional<zx::socket>* peer_socket,
-                      VsockUsb* owner) &&;
+    State ReceiveData(uint8_t* data, size_t len, VsockUsb* owner) &&;
     // Called when we ware asked to send data from this state. Populates the given buffer with data
     // read from socket_.
     State SendData(uint8_t* data, size_t len, size_t* actual, zx_status_t* status) &&;
@@ -184,6 +185,13 @@ class VsockUsb : public fdf::DriverBase2,
 
     // Called when socket_ is writable. Pumps socket_out_queue_ into socket_.
     State Writable() &&;
+
+    bool has_peer_socket() const { return peer_socket_.has_value(); }
+    std::optional<zx::socket> TakePeerSocket() {
+      std::optional<zx::socket> peer = std::move(peer_socket_);
+      peer_socket_.reset();
+      return peer;
+    }
 
     zx::socket* socket() { return &socket_; }
     async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketReadable>* read_waiter() {
@@ -209,6 +217,7 @@ class VsockUsb : public fdf::DriverBase2,
 
    private:
     zx::socket socket_;
+    std::optional<zx::socket> peer_socket_;
     std::queue<std::vector<uint8_t>> socket_out_queue_;
     bool socket_is_new_ = true;
     std::unique_ptr<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketReadable>> read_waiter_;
@@ -223,8 +232,7 @@ class VsockUsb : public fdf::DriverBase2,
       }
     }
     // Called when we receive data from the host while in this state. Warns and discards it.
-    State ReceiveData(uint8_t* data, size_t len, std::optional<zx::socket>* peer_socket,
-                      VsockUsb* owner) &&;
+    State ReceiveData(uint8_t* data, size_t len, VsockUsb* owner) &&;
     // Called when we receive data from the host while in this state. Ignores with SHOULD_WAIT.
     State SendData(uint8_t*, size_t, size_t*, zx_status_t* status) && {
       *status = ZX_ERR_SHOULD_WAIT;
@@ -377,7 +385,6 @@ class VsockUsb : public fdf::DriverBase2,
 
   std::optional<Callback> callback_;
   uint64_t callback_id_ = 0;
-  std::optional<zx::socket> peer_socket_;
 
   fidl::SyncClient<fuchsia_driver_framework::NodeController> node_controller_;
   fidl::ServerBindingGroup<fuchsia_hardware_vsockbridge::Usb> device_binding_group_;

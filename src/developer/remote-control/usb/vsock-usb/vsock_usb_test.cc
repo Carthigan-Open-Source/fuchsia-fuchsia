@@ -219,7 +219,11 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
     fbl::AutoLock lock(&lock_);
     std::vector<fuchsia_hardware_usb_endpoint::VmoHandle> ret;
+    const size_t limit = register_vmo_limit_.value_or(request.vmo_ids().size());
     for (const auto& vmo_id : request.vmo_ids()) {
+      if (ret.size() >= limit) {
+        break;
+      }
       if (!vmo_id.id().has_value() || !vmo_id.size().has_value()) {
         ADD_FAILURE() << "RegisterVmos received VmoId without id or size";
         continue;
@@ -255,6 +259,16 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
     completer.Reply({{}, {}});
   }
 
+  size_t registered_vmo_count() override {
+    fbl::AutoLock lock(&lock_);
+    return vmos_.size();
+  }
+
+  void set_register_vmo_limit(std::optional<size_t> limit) {
+    fbl::AutoLock lock(&lock_);
+    register_vmo_limit_ = limit;
+  }
+
   [[nodiscard]] bool WithVmo(uint64_t vmo_id, fit::function<void(zx::vmo&)> cb) {
     ZX_ASSERT(cb != nullptr);
     fbl::AutoLock lock(&lock_);
@@ -275,6 +289,7 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   std::deque<fuchsia_hardware_usb_request::Request> requests_ __TA_GUARDED(lock_);
   std::unordered_map<uint64_t, zx::vmo> vmos_ __TA_GUARDED(lock_);
   std::optional<zx_status_t> cancel_all_status_ __TA_GUARDED(lock_);
+  std::optional<size_t> register_vmo_limit_ __TA_GUARDED(lock_);
 };
 
 class TestCallback : public fidl::WireServer<fuchsia_hardware_vsockbridge::Callback> {
@@ -1128,6 +1143,7 @@ TEST_F(VsockUsbTest, ShortFlagOnTxRequest) {
 // in the ShuttingDown state (e.g. from an incoming FIDL call during teardown).
 TEST_F(VsockUsbTest, TeardownRace) {
   ConfigureDevice();
+  ExpectDisableEndpoints();
 
   auto shutdown_done = std::make_shared<std::atomic<bool>>(false);
   auto completer = [shutdown_done]() { shutdown_done->store(true); };
@@ -1146,6 +1162,7 @@ TEST_F(VsockUsbTest, TeardownRace) {
 // without configuring or disabling endpoints when the driver is shutting down.
 TEST_F(VsockUsbTest, SetConfiguredWhileShuttingDown) {
   ConfigureDevice();
+  ExpectDisableEndpoints();
 
   auto shutdown_done = std::make_shared<std::atomic<bool>>(false);
   driver_test().RunInDriverContext([&](VsockUsb& driver) {
@@ -1171,6 +1188,7 @@ TEST_F(VsockUsbTest, SetConfiguredWhileShuttingDown) {
 // invoked reliably without dropping completers.
 TEST_F(VsockUsbTest, MultipleShutdownCallbacks) {
   ConfigureDevice();
+  ExpectDisableEndpoints();
 
   auto shutdown_done_1 = std::make_shared<std::atomic<bool>>(false);
   auto shutdown_done_2 = std::make_shared<std::atomic<bool>>(false);
@@ -1214,11 +1232,16 @@ TEST_F(VsockUsbTest, CleanShutdownWithCanceledRequestsInFlight) {
   });
 
   // Stop the driver with both RX and TX requests in flight. StopDriver() invokes VsockUsb::Stop ->
-  // Shutdown(), which cancels all in-flight requests and waits for them to drain back into the
-  // request pool.
+  // Shutdown(), which cancels all in-flight requests, disables endpoints, and unpins all VMOs.
+  ExpectDisableEndpoints();
   zx::result<> result = driver_test().StopDriver();
   EXPECT_TRUE(result.is_ok());
   driver_stopped_ = true;
+
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 0u);
+  });
 }
 
 TEST_F(VsockUsbTest, SetInterfaceCompliance) {
@@ -1475,6 +1498,243 @@ TEST_F(VsockUsbTest, ReadErrorDisconnectLoopRegression) {
   });
 
   UnconfigureDevice();
+}
+
+TEST_F(VsockUsbTest, VmosRegisteredOnlyWhileConfigured) {
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 0u);
+  });
+
+  ConfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 8u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 8u);
+  });
+
+  UnconfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 0u);
+  });
+
+  // Re-configuring registers fresh VMOs and transfers data normally.
+  ConfigureDevice();
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+  std::string_view payload = "After re-registering VMOs";
+  ASSERT_TRUE(SendTx(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+  ASSERT_TRUE(
+      SocketReadExpect(&socket, reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbTest, ConfigureRollbackOnRegisterVmosFailure) {
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    env.fake_usb_->ExpectConfigureEndpoint(kBulkInEndpoint);
+    env.fake_usb_->ExpectConfigureEndpoint(kBulkOutEndpoint);
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_register_vmo_limit(0);
+    env.fake_usb_->ExpectDisableEndpoint(kBulkOutEndpoint);
+    env.fake_usb_->ExpectDisableEndpoint(kBulkInEndpoint);
+  });
+
+  fidl::Result res = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(res.is_error());
+  ASSERT_TRUE(res.error_value().is_domain_error());
+  EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_NO_RESOURCES);
+
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 0u);
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_register_vmo_limit(std::nullopt);
+  });
+
+  // Subsequent configure succeeds cleanly.
+  ConfigureDevice();
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbTest, ConfigureContinuesWithPartialRequestPool) {
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_register_vmo_limit(2);
+    env.fake_usb_->fake_endpoint(kBulkInEndpoint).set_register_vmo_limit(3);
+  });
+
+  ConfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 2u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 3u);
+  });
+
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+
+  std::string_view host_data = "partial_pool_rx";
+  ASSERT_TRUE(SendTx(reinterpret_cast<const uint8_t*>(host_data.data()), host_data.size()));
+  ASSERT_TRUE(SocketReadExpect(&socket, reinterpret_cast<const uint8_t*>(host_data.data()),
+                               host_data.size()));
+
+  std::string_view device_data = "partial_pool_tx";
+  ASSERT_TRUE(SocketWriteAll(&socket, reinterpret_cast<const uint8_t*>(device_data.data()),
+                             device_data.size()));
+  ASSERT_TRUE(
+      GetRxConcatExpect(reinterpret_cast<const uint8_t*>(device_data.data()), device_data.size()));
+
+  UnconfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkInEndpoint).registered_vmo_count(), 0u);
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_register_vmo_limit(std::nullopt);
+    env.fake_usb_->fake_endpoint(kBulkInEndpoint).set_register_vmo_limit(std::nullopt);
+  });
+}
+
+TEST_F(VsockUsbTest, UnconfigureBeforeCallbackDoesNotDeliverClosedSocket) {
+  // Configure without a callback (creates peer_socket_), then unconfigure before SetCallback().
+  ConfigureDevice();
+  UnconfigureDevice();
+  driver_test().runtime().RunUntilIdle();
+
+  // Registering a callback while unconfigured must not deliver the closed peer_socket_ from the
+  // prior session.
+  auto callback = SetupCallback(1);
+  driver_test().runtime().RunUntilIdle();
+
+  // Configuring a fresh session delivers a single open socket.
+  ConfigureDevice();
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+
+  std::string_view payload = "fresh_socket_after_unconfigure";
+  ASSERT_TRUE(SendTx(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+  ASSERT_TRUE(
+      SocketReadExpect(&socket, reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbTest, IoNotPresentBeforeCallbackDoesNotDeliverClosedSocket) {
+  // Configure without a callback (creates Running with a buffered peer socket), then deliver
+  // ZX_ERR_IO_NOT_PRESENT on Bulk OUT before SetCallback() is called.
+  ConfigureDevice();
+
+  auto request = WaitForRequestOn(kBulkOutEndpoint);
+  ASSERT_TRUE(request.has_value());
+  ASSERT_TRUE(CompleteMockUsbOutRequest(std::move(*request), kBulkOutEndpoint, nullptr, 0,
+                                        ZX_ERR_IO_NOT_PRESENT));
+  driver_test().runtime().RunUntil([&]() {
+    bool offline = false;
+    driver_test().RunInDriverContext(
+        [&](VsockUsb& driver) { offline = !VsockUsbTestHelper::Online(driver); });
+    return offline;
+  });
+
+  // Registering a callback must start a fresh open session rather than delivering the closed peer
+  // socket from the disconnected session.
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+
+  zx_signals_t pending = 0;
+  EXPECT_EQ(socket.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &pending),
+            ZX_ERR_TIMED_OUT);
+
+  std::string_view payload = "fresh_socket_after_io_not_present";
+  ASSERT_TRUE(SendTx(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+  ASSERT_TRUE(
+      SocketReadExpect(&socket, reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbTest, IoNotPresentCompletingUnconfigurePreservesDeferredConfigure) {
+  ConfigureDevice();
+  auto callback = SetupCallback(2);
+  zx::socket socket1 = WaitForSocket(*callback);
+  ASSERT_TRUE(socket1.is_valid());
+
+  // Pop one Bulk OUT request so SetConfigured(false) cannot finish draining until it completes.
+  auto held_req = WaitForRequestOn(kBulkOutEndpoint);
+  ASSERT_TRUE(held_req.has_value());
+
+  async::Loop client_loop(&kAsyncLoopConfigNeverAttachToThread);
+  client_loop.StartThread("vsock-usb-test-fn-client");
+  fidl::SharedClient<fuchsia_hardware_usb_function::UsbFunctionInterface> async_fn_client(
+      function_client_.TakeClientEnd(), client_loop.dispatcher());
+
+  ExpectDisableEndpoints();
+  ExpectConfigureEndpoints();
+
+  std::atomic<bool> unconfig_done = false;
+  std::atomic<bool> reconfig_done = false;
+  std::atomic<zx_status_t> unconfig_status = ZX_ERR_INTERNAL;
+  std::atomic<zx_status_t> reconfig_status = ZX_ERR_INTERNAL;
+  std::atomic<bool> final_unconfig_done = false;
+  auto shutdown_loop = fit::defer([&] { client_loop.Shutdown(); });
+
+  async_fn_client->SetConfigured({{.configured = false}})
+      .Then([&](fidl::Result<fuchsia_hardware_usb_function::UsbFunctionInterface::SetConfigured>&
+                    result) {
+        unconfig_status.store(result.is_ok() ? ZX_OK : ZX_ERR_IO);
+        unconfig_done.store(true);
+      });
+  async_fn_client->SetConfigured({{.configured = true, .speed = fdescriptor::UsbSpeed::kHigh}})
+      .Then([&](fidl::Result<fuchsia_hardware_usb_function::UsbFunctionInterface::SetConfigured>&
+                    result) {
+        reconfig_status.store(result.is_ok() ? ZX_OK : ZX_ERR_IO);
+        reconfig_done.store(true);
+      });
+
+  // Wait until SetConfigured(false) has started draining and cancelled the other requests.
+  driver_test().runtime().RunUntil([&]() {
+    bool waiting = false;
+    driver_test().RunInDriverContext([&](VsockUsb& driver) {
+      waiting =
+          !VsockUsbTestHelper::Online(driver) && VsockUsbTestHelper::RxInFlightCount(driver) == 1u;
+    });
+    return waiting;
+  });
+  EXPECT_FALSE(unconfig_done.load());
+  EXPECT_FALSE(reconfig_done.load());
+
+  // Complete the final held Bulk OUT request with ZX_ERR_IO_NOT_PRESENT, which finishes the
+  // unconfigure drain and runs the deferred ConfigureEndpoints() inside CheckUnconfigureComplete().
+  ASSERT_TRUE(CompleteMockUsbOutRequest(std::move(*held_req), kBulkOutEndpoint, nullptr, 0,
+                                        ZX_ERR_IO_NOT_PRESENT));
+
+  driver_test().runtime().RunUntil([&]() { return unconfig_done.load() && reconfig_done.load(); });
+  EXPECT_EQ(unconfig_status.load(), ZX_OK);
+  EXPECT_EQ(reconfig_status.load(), ZX_OK);
+
+  // The deferred ConfigureEndpoints() session must remain Running with a live peer socket.
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_TRUE(VsockUsbTestHelper::Online(driver)); });
+  zx::socket socket2 = WaitForSocket(*callback);
+  ASSERT_TRUE(socket2.is_valid());
+  zx_signals_t pending = 0;
+  EXPECT_EQ(socket2.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &pending),
+            ZX_ERR_TIMED_OUT);
+
+  std::string_view payload = "deferred_configure_preserved";
+  ASSERT_TRUE(SendTx(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+  ASSERT_TRUE(
+      SocketReadExpect(&socket2, reinterpret_cast<const uint8_t*>(payload.data()), payload.size()));
+
+  // Unconfigure via the async client and shut down its loop cleanly before TearDown().
+  ExpectDisableEndpoints();
+  async_fn_client->SetConfigured({{.configured = false}})
+      .Then([&](fidl::Result<fuchsia_hardware_usb_function::UsbFunctionInterface::SetConfigured>&
+                    result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        final_unconfig_done.store(true);
+      });
+  driver_test().runtime().RunUntil([&]() { return final_unconfig_done.load(); });
+  shutdown_loop.call();
 }
 // NOLINTEND(readability-container-data-pointer)
 // NOLINTEND(readability-convert-member-functions-to-static)
